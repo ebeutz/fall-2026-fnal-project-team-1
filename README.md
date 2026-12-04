@@ -393,7 +393,14 @@ Safety: `robocar-vesc` turns a zero speed into a zero speed set-point, which mak
 brake (zero current would only release the motor and let the car coast). It sends the same
 stop if no motor command arrives for `cmd_timeout` (0.5 s), and on SIGINT/SIGTERM before it
 exits; the VESC releases the motor after its own timeout (1 s). `robocar-teleop` sends one zero
-command when LB is released or the controller drops out, then goes quiet. `robocar-safety`
+command when LB is released or when `joy` goes quiet for `joy_timeout` (0.5 s), then goes quiet
+itself. `joy` goes quiet when the controller's device disappears, which is not when the radio
+link does: a Bluetooth controller that is switched off or out of range keeps its device for a
+while (with BlueZ 5.73 to 5.76 for good), `robocar-joy` goes on repeating its last state, LB and
+throttle included, and **the car drives on**. `idle_timeout` in `[nodes.joy.params]` stops the
+repeating after that long without an event from the controller; it is off (0) as shipped,
+because a controller held still sends no events either. Until it is set and tried on the car,
+the website's E-STOP is what stops a car whose controller is gone. `robocar-safety`
 sits between every driver and the VESC: see [Autonomy](#autonomy).
 
 **Calibrate before driving:** `speed_to_erpm_gain`, `steering_angle_to_servo_gain/offset` and
@@ -527,9 +534,11 @@ single fixes does not swing the steering. The website shows the route on a map
 (with the car) and links it to Google Maps.
 
 Obstacles: a traffic cone or any other lidar return in the path within `avoid_distance` makes
-the navigator steer to the widest free gap towards the route (AVOIDING), then rejoin the
-route. A person in the path makes the safety node stop the car; the navigator reports
-WAITING and drives on by itself once the person has left.
+the navigator leave the route (AVOIDING, at `avoid_speed`): it drives the steering circle that
+is free for longest and turns least from the route, goes no further than `avoid_max_offset`
+(2 m) from the route, and rejoins it once the way along it is clear. A person in the path
+makes the safety node stop the car; the navigator reports WAITING and drives on by itself
+once the person has left.
 
 `nav/command` (std_msgs/String) is the text interface the website uses, and works from any
 Jazzy machine too: `start [route]`, `load <route>`, `goto <lat,lon>`, `reverse`, `pause`,
@@ -779,7 +788,8 @@ The arm64 images are built and smoke-tested by CI on GitHub's arm64 runners (see
   `robocar-bringup` started all five nodes.
   * `/scan` at 10 Hz, `/fix` and `/odom` all correct.
   * `cmd_vel` became SET_RPM and SET_SERVO_POS frames.
-  * The 0.5 s timeout and SIGTERM both zeroed the motor current.
+  * The 0.5 s timeout and SIGTERM both zeroed the motor current. (Since then the node stops
+    with COMM_SET_RPM 0, which brakes; `crates/robocar_nodes/tests/vesc_wire.rs` checks both on a pty.)
   * The joystick node waited for a controller.
 * Interop: from a stock Ubuntu `ros:jazzy` container on the same domain, `ros2 topic hz /scan`
   (9.7 Hz), `ros2 topic echo /fix`, `ros2 node list`, `ros2 param get/set` all worked against
