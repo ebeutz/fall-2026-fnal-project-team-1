@@ -97,6 +97,15 @@ impl Gga {
     pub fn altitude_ellipsoid(&self) -> Option<f64> {
         Some(self.altitude_msl? + self.geoid_separation.unwrap_or(0.0))
     }
+
+    /// Whether this is a position measured from satellites: quality 1 (GPS), 2
+    /// (differential/SBAS), 3 (PPS), 4 or 5 (RTK), or 9 (SBAS on some receivers), with a
+    /// latitude and a longitude. Quality 6 is dead reckoning (the receiver extrapolating
+    /// after it lost the satellites, drifting by the second), 7 a manually entered
+    /// position and 8 a simulator: none of them is where the antenna is.
+    pub fn is_fix(&self) -> bool {
+        matches!(self.quality, 1..=5 | 9) && self.latitude.is_some() && self.longitude.is_some()
+    }
 }
 
 /// RMC: recommended minimum data.
@@ -259,6 +268,26 @@ mod tests {
         let Some(Sentence::Gga(g)) = parse(GGA_NOFIX) else { panic!() };
         assert_eq!((g.quality, g.satellites), (0, 0));
         assert_eq!(g.latitude, None);
+        assert!(!g.is_fix());
+    }
+
+    #[test]
+    fn only_satellite_positions_are_fixes() {
+        let gga = |quality: &str| {
+            let s = format!("GNGGA,203015.00,3252.70212,N,11714.10598,W,{quality},12,0.84,112.3,M,-34.5,M,,");
+            let Some(Sentence::Gga(g)) = parse(&s) else { panic!("{s}") };
+            g
+        };
+        for q in ["1", "2", "3", "4", "5", "9"] {
+            assert!(gga(q).is_fix(), "quality {q}");
+        }
+        // 6 dead reckoning, 7 manual input, 8 simulator; anything else is unknown.
+        for q in ["0", "6", "7", "8", "10", "255", ""] {
+            assert!(!gga(q).is_fix(), "quality {q:?}");
+        }
+        // A quality without a position (seen while a receiver starts) is not a fix either.
+        let Some(Sentence::Gga(g)) = parse("GNGGA,203015.00,,,,,1,04,2.5,,,,,,") else { panic!() };
+        assert!(!g.is_fix());
     }
 
     #[test]

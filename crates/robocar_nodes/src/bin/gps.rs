@@ -17,9 +17,13 @@ use std::io::Read;
 use std::time::{Duration, Instant};
 
 fn status_for(g: &nmea::Gga) -> i8 {
+    // Dead reckoning (6), manual (7) and simulated (8) positions are not fixes: whoever
+    // navigates on `fix` must not take them for where the car is.
+    if !g.is_fix() {
+        return NavSatStatus::STATUS_NO_FIX;
+    }
     match g.quality {
-        0 => NavSatStatus::STATUS_NO_FIX,
-        2 => NavSatStatus::STATUS_SBAS_FIX,
+        2 | 9 => NavSatStatus::STATUS_SBAS_FIX,
         4 | 5 => NavSatStatus::STATUS_GBAS_FIX,
         _ => NavSatStatus::STATUS_FIX,
     }
