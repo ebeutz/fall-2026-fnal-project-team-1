@@ -261,18 +261,48 @@ pub fn fit_ground(depth_le: &[u8], dw: usize, dh: usize, stride: usize, hfov_deg
         if !floor_like(&n, -d) {
             continue;
         }
-        let count = pts.iter().filter(|p| (n[0] * p[0] + n[1] * p[1] + n[2] * p[2] - d).abs() < 0.025 + 0.01 * p[2]).count();
+        let count = pts.iter().filter(|p| on_plane(&n, d, p)).count();
         if best.is_none_or(|(_, _, c)| count > c) {
             best = Some((n, d, count));
         }
     }
-    let (n, d, count) = best?;
+    let (mut n, mut d, mut count) = best?;
+    // A plane through three noisy points is a rough answer (a few degrees off with the
+    // noise of real stereo depth): fit the plane to all its inliers, twice. In inverse
+    // depth the plane n·P = d is linear, 1/z = (n0 X/z + n1 Y/z + n2) / d, the stereo
+    // noise is the same at every distance and the position in the image is exact.
+    for _ in 0..2 {
+        let (mut a, mut b) = ([[0.0; 3]; 3], [0.0; 3]);
+        for p in pts.iter().filter(|p| on_plane(&n, d, p)) {
+            let row = [p[0] / p[2], p[1] / p[2], 1.0];
+            for i in 0..3 {
+                for j in 0..3 {
+                    a[i][j] += row[i] * row[j];
+                }
+                b[i] += row[i] / p[2];
+            }
+        }
+        // q = n / d; d is negative for a normal that points up from a floor below.
+        let Some(q) = solve3(a, b) else { break };
+        let len = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2]).sqrt();
+        let (n2, d2) = ([-q[0] / len, -q[1] / len, -q[2] / len], -1.0 / len);
+        if !floor_like(&n2, -d2) {
+            break;
+        }
+        (n, d) = (n2, d2);
+        count = pts.iter().filter(|p| on_plane(&n, d, p)).count();
+    }
     let share = count as f64 / pts.len() as f64;
     if share < 0.5 || count < 100 {
         return None;
     }
     // The up direction in camera coordinates is (0, -cos p, -sin p) for pitch p (down +).
     Some(Ground { height: -d, pitch_deg: (-n[2]).atan2(-n[1]).to_degrees(), roll_deg: n[0].asin().to_degrees(), inliers: share })
+}
+
+/// Is the point within 2.5 cm (plus 1 % of its depth) of the plane n·P = d?
+fn on_plane(n: &[f64; 3], d: f64, p: &[f64; 3]) -> bool {
+    (n[0] * p[0] + n[1] * p[1] + n[2] * p[2] - d).abs() < 0.025 + 0.01 * p[2]
 }
 
 /// A plane below the camera, roughly level across, tilted within the pitch range.
@@ -754,5 +784,136 @@ mod tests {
         std::fs::write(&path, r#"{"hfov_deg": 300, "yaw_deg": 0, "x": 0, "height": 0.2, "pitch_deg": 0}"#).unwrap();
         assert!(CameraCalibration::load(&path).is_none());
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// Objects around the car as the detector sees them, for `frames` frames: a camera
+    /// that really is `truth`, a lidar, and the node's own matching (`match_lidar` around
+    /// where the current calibration puts each object). `width` is the objects' width (m):
+    /// about 0.45 for people, 0.1 for posts. `moved` of them have moved up to 30 cm
+    /// sideways between the camera frame and the scan. Returns how many matches were found.
+    fn watch_objects(truth: &CameraCalibration, cal: &mut AutoCalibrator, frames: usize, width: f64, seed: u64, moved: f64) -> usize {
+        let mut rng = seed;
+        let mut random = || {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (rng >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut matched = 0;
+        for _ in 0..frames {
+            // Three objects in view, a wall 7 m ahead, and what the lidar returns from them.
+            let objects: Vec<(f64, f64)> = (0..3)
+                .map(|_| {
+                    let (bearing, range) = ((-26.0 + 52.0 * random()).to_radians(), 1.0 + 3.5 * random());
+                    (truth.x + range * bearing.cos(), range * bearing.sin())
+                })
+                .collect();
+            let mut scan: Vec<(f64, f64)> = (0..160).map(|i| (7.0, -4.0 + 0.05 * i as f64)).collect();
+            for &(x, y) in &objects {
+                let n = (width / 0.03).ceil() as usize + 1;
+                let y = if random() < moved { y + 0.6 * (random() - 0.5) } else { y };
+                scan.extend((0..n).map(|i| (x + 0.02 * (random() - 0.5), y - width / 2.0 + width * i as f64 / (n - 1) as f64)));
+            }
+            for &(x, y) in &objects {
+                let (u, z) = observe(truth, x, y);
+                if !(20.0..W as f64 - 20.0).contains(&u) {
+                    continue;
+                }
+                let z = z * (1.0 + 0.04 * (random() - 0.5));
+                let c = cal.cal;
+                let focal = c.focal_px(W);
+                let half_angle = (0.6 * (width * truth.focal_px(W) / z / 2.0 / focal).atan()).clamp(1.5f64.to_radians(), 8f64.to_radians());
+                let v = H as f64 / 2.0;
+                if let Some(l) = match_lidar(&scan, c.to_car(u, v, z, W, H), (c.x, 0.0), half_angle) {
+                    matched += 1;
+                    cal.add_sample(Sample::new(u, v, W, H, z, l));
+                }
+            }
+        }
+        matched
+    }
+
+    #[test]
+    fn learns_from_its_own_matching_whatever_the_objects_are() {
+        // The whole loop as the detector runs it: the matches are looked for where the
+        // calibration so far puts the objects, starting from the configured values.
+        let t = truth();
+        for (width, yaw_tol, hfov_tol) in [(0.10, 0.5, 1.0), (0.45, 2.0, 2.0)] {
+            let mut cal = AutoCalibrator::new(CameraCalibration::configured(69.0, 0.40, 0.22, 9.0), None);
+            let matched = watch_objects(&t, &mut cal, 600, width, 5, 0.0);
+            let c = cal.cal;
+            assert!(matched > 1000 && c.lidar_samples > 100, "{matched} matches: {}", c.summary());
+            assert!((c.yaw_deg - 3.0).abs() < yaw_tol && (c.hfov_deg - 62.0).abs() < hfov_tol && (c.x - 0.33).abs() < 0.05, "width {width}: {}", c.summary());
+        }
+    }
+
+    #[test]
+    fn people_who_move_between_the_frame_and_the_scan_do_not_bend_it() {
+        let t = truth();
+        let mut cal = AutoCalibrator::new(CameraCalibration::configured(69.0, 0.40, 0.22, 9.0), None);
+        watch_objects(&t, &mut cal, 600, 0.45, 6, 0.4);
+        let c = cal.cal;
+        assert!((c.yaw_deg - 3.0).abs() < 2.5 && (c.hfov_deg - 62.0).abs() < 3.0 && (c.x - 0.33).abs() < 0.08, "{}", c.summary());
+    }
+
+    #[test]
+    fn recovers_from_a_saved_calibration_that_is_wrong() {
+        // The camera was turned 10° and given another lens since the last run.
+        let t = truth();
+        let saved = CameraCalibration { yaw_deg: 13.0, hfov_deg: 80.0, lidar_samples: 200, lidar_rms: 0.03, ..t };
+        let mut cal = AutoCalibrator::new(CameraCalibration::configured(69.0, 0.40, 0.22, 9.0), Some(saved));
+        watch_objects(&t, &mut cal, 2500, 0.45, 9, 0.0);
+        let c = cal.cal;
+        assert!((c.yaw_deg - 3.0).abs() < 2.5 && (c.hfov_deg - 62.0).abs() < 3.5, "{}", c.summary());
+        // And back to the configured values at once on a reset.
+        cal.reset();
+        assert!(cal.cal.yaw_deg == 0.0 && cal.cal.hfov_deg == 69.0 && cal.cal.lidar_samples == 0 && cal.sample_count() == 0);
+    }
+
+    #[test]
+    fn one_noisy_frame_gives_a_floor_good_enough_for_the_depth_scan() {
+        use crate::depth_scan::{depth_scan, tests::stereo, DepthScanParams};
+        // The floor as the OAK-D Lite measures it: disparities in whole pixels (or
+        // eighths), with noise and holes. A plane through three such points was up to
+        // 2.6° and 3 cm off, and with it the depth scan saw the floor itself as a wall in
+        // one frame of seven.
+        for subpixel in [false, true] {
+            for seed in 1..=12u64 {
+                let mut img = floor_image(69.0, 0.22, 9.0, None);
+                stereo(&mut img, subpixel, 0.2, seed);
+                let g = fit_ground(&img, W as usize, H as usize, W as usize, 69.0).unwrap();
+                assert!((g.height - 0.22).abs() < 0.005 && (g.pitch_deg - 9.0).abs() < 0.3 && g.roll_deg.abs() < 0.3, "subpixel {subpixel}, seed {seed}: {g:?}");
+                let c = CameraCalibration { height: g.height, pitch_deg: g.pitch_deg, ..CameraCalibration::configured(69.0, 0.33, 0.0, 0.0) };
+                let s = depth_scan(&img, W as usize, H as usize, W as usize, &c, &DepthScanParams::default()).unwrap();
+                assert!(s.ranges.iter().all(|r| r.is_infinite()), "subpixel {subpixel}, seed {seed}: {} obstacle and {} drop points on a bare floor", s.obstacle_points, s.drop_points);
+            }
+        }
+    }
+
+    #[test]
+    fn finds_the_floor_through_stereo_noise_and_refuses_odd_images() {
+        use crate::depth_scan::tests::stereo;
+        // With a box in the way on one side.
+        for subpixel in [false, true] {
+            let mut img = floor_image(69.0, 0.22, 9.0, Some(480));
+            stereo(&mut img, subpixel, 0.3, 21);
+            let g = fit_ground(&img, W as usize, H as usize, W as usize, 69.0).unwrap();
+            assert!((g.height - 0.22).abs() < 0.01 && (g.pitch_deg - 9.0).abs() < 0.5, "subpixel {subpixel}: {g:?}");
+        }
+        let (w, h) = (W as usize, H as usize);
+        let floor = floor_image(69.0, 0.22, 9.0, None);
+        assert!(fit_ground(&[], 0, 0, 0, 69.0).is_none());
+        assert!(fit_ground(&floor[..1000], w, h, w, 69.0).is_none(), "fewer bytes than the size says");
+        assert!(fit_ground(&floor, w, h, w / 2, 69.0).is_none(), "rows shorter than the width");
+        assert!(fit_ground(&vec![0; w * h * 2], w, h, w, 69.0).is_none(), "no depth at all");
+        assert!(fit_ground(&vec![0xff; w * h * 2], w, h, w, 69.0).is_none(), "nothing in range");
+        assert!(fit_ground(&floor, w, h, w, f64::NAN).is_none(), "a field of view that is not a number");
+        // Noise without any plane in it.
+        let mut rng = 3u64;
+        let noise: Vec<u8> = (0..w * h * 2)
+            .map(|_| {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (rng >> 33) as u8
+            })
+            .collect();
+        assert!(fit_ground(&noise, w, h, w, 69.0).is_none());
     }
 }
