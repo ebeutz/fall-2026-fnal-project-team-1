@@ -171,7 +171,8 @@ FROM base AS oakd-skeleton
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
-RUN find crates -name '*.rs' -exec sh -c 'echo "fn main() {}" > "$1"' _ {} \;
+# ("{ }", not "{}": find -exec would replace "{}" with the file name)
+RUN find crates -name '*.rs' -exec sh -c 'echo "fn main() { }" > "$1"' _ {} \;
 
 FROM dev AS oakd-deps
 
