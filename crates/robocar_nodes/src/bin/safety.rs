@@ -48,6 +48,8 @@ struct Inputs {
     /// Last source that commanded, to send one zero when it goes quiet.
     last_source: &'static str,
     last_status: Option<Instant>,
+    /// When a command that is not a number was last reported.
+    last_bad_cmd: Option<Instant>,
 }
 
 fn main() -> Result<()> {
@@ -155,11 +157,23 @@ fn main() -> Result<()> {
         let geo = geometry();
         let range = max_range.get();
 
-        let (cmd, source) = match (&g.teleop, &g.nav) {
+        let (mut cmd, source) = match (&g.teleop, &g.nav) {
             (Some((t, at)), _) if fresh(*at, cmd_timeout.get()) => (Some(t.clone()), "teleop"),
             (_, Some((t, at))) if fresh(*at, cmd_timeout.get()) => (Some(t.clone()), "nav"),
             _ => (None, ""),
         };
+        // A speed or steering angle that is not a number (a bug upstream) is nothing to
+        // follow: a NaN steering angle has no arc to check and would put the servo at one
+        // end. Stop instead.
+        if let Some(c) = &mut cmd {
+            if !c.linear.x.is_finite() || !c.angular.z.is_finite() {
+                if g.last_bad_cmd.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(2)) {
+                    log::warn!("{source} commanded speed {} and steering {}: not numbers, stopping", c.linear.x, c.angular.z);
+                    g.last_bad_cmd = Some(now);
+                }
+                *c = Twist::default();
+            }
+        }
 
         // The lidar plane plus what the stereo depth sees above and below it. Without the
         // lidar there is no scan: the camera alone does not see the sides and the rear.
