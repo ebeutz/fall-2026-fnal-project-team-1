@@ -449,7 +449,9 @@ fn main() -> Result<()> {
             if let Some((d, _)) = n.depth_points.as_ref().filter(|(_, t)| now.duration_since(*t) < Duration::from_millis(500)) {
                 points.extend_from_slice(d);
             }
-            for &(x, y, _) in &n.cones {
+            // Cones are dropped when the next frame arrives, so a camera that stops would
+            // leave its last ones in front of the car for good, wherever the car goes.
+            for &(x, y, _) in n.cones.iter().filter(|c| now.duration_since(c.2) < Duration::from_millis(600)) {
                 points.extend(lidar::obstacle_points(x, y, cone_radius.get()));
             }
             let governor = n.safety.as_ref().filter(|(_, t)| now.duration_since(*t) < Duration::from_millis(500)).map(|(s, _)| s.state);

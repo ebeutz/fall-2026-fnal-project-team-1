@@ -259,6 +259,29 @@ fn cone_on_the_route() {
     }
 }
 
+/// The camera stops (robocar-oakd restarting, its cable) with a cone in view. The navigator
+/// must forget the cone with the camera: a cone it keeps stays 3 m ahead of the car
+/// wherever the car goes, and the car weaves around it at avoid_speed for the rest of the
+/// route. The lidar still sees this cone, so the car goes around it once.
+#[test]
+fn camera_stops_with_a_cone_in_view() {
+    for seed in 1..=3 {
+        let mut setup = on_straight(seed);
+        setup.obstacles = vec![Obstacle::cone((20.0, 0.0), 0.15)];
+        let mut sim = Sim::new(setup.clone());
+        sim.run_to_arrival(120.0);
+        let off = sim.out.trace.iter().find(|s| s.pose.x > 17.3).map(|s| s.t).expect("the car passes the cone");
+        setup.camera_off = vec![(off, f64::INFINITY)];
+        let mut sim = Sim::new(setup);
+        sim.run_to_arrival(120.0);
+        let around = sim.out.trace.iter().filter(|s| s.t > off && s.nav_mode == mode::AVOIDING).count() as f64 * 0.05;
+        println!("camera off for good at {off:.1} s, 2.7 m before a cone, seed {seed}: going around for {around:.1} s, arrived at {:?}", sim.out.arrived_at);
+        assert!(sim.out.contact_speed.is_none(), "seed {seed}: touched the cone at {:?} m/s", sim.out.contact_speed);
+        assert!(sim.out.arrived_at.is_some(), "seed {seed}: stuck at ({:.1}, {:.1}): {}", sim.pose.x, sim.pose.y, sim.nav.message);
+        assert!(around < 12.0, "seed {seed}: went around a cone that is no longer there for {around:.1} s");
+    }
+}
+
 /// A person steps into the path 12 s into the drive and leaves at 25 s.
 #[test]
 fn person_steps_in_and_leaves() {

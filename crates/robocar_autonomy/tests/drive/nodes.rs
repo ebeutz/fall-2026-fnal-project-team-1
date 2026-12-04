@@ -648,7 +648,7 @@ impl NavNode {
             if let Some((d, _)) = self.depth_points.as_ref().filter(|(_, t)| now - *t < 0.5) {
                 points.extend_from_slice(d);
             }
-            for &(x, y, _) in &self.cones {
+            for &(x, y, _) in self.cones.iter().filter(|c| now - c.2 < 0.6) {
                 points.extend(lidar::obstacle_points(x, y, c.cone_radius));
             }
             let governor = self.safety.as_ref().filter(|(_, t)| now - *t < 0.5).map(|(s, _)| *s);
