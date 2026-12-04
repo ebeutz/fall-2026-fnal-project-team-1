@@ -1,0 +1,389 @@
+# Minimal ROS 2 Jazzy source set for Rust (rclrs) nodes: rcl + Fast DDS + common message
+# packages, with Rust message generation (rosidl_generator_rs is part of Jazzy's
+# rosidl_core_generators). Every entry is pinned to a released tag.
+#
+# Generated on 2026-12-03 with:
+#   rosinstall_generator --rosdistro jazzy --deps --format repos \
+#     rcl rcl_action rcl_yaml_param_parser rcutils rmw rmw_implementation rmw_fastrtps_cpp \
+#     ros_environment rosidl_default_generators rosidl_default_runtime builtin_interfaces \
+#     rcl_interfaces action_msgs lifecycle_msgs unique_identifier_msgs statistics_msgs \
+#     rosgraph_msgs type_description_interfaces service_msgs std_msgs std_srvs sensor_msgs \
+#     geometry_msgs nav_msgs tf2_msgs diagnostic_msgs visualization_msgs ackermann_msgs \
+#     example_interfaces
+# then pruned of Connext, Cyclone DDS/iceoryx, launch, linters and test-only packages
+# (the image builds with BUILD_TESTING=OFF), and of rosidl_generator_py: generators are
+# found at build time through the ament index, so without it no Python message bindings
+# (and no libpython-linked libraries) are produced. See scripts/regen-ros-repos.sh.
+repositories:
+  ackermann_msgs:
+    type: git
+    url: https://github.com/ros2-gbp/ackermann_msgs-release.git
+    version: release/jazzy/ackermann_msgs/2.0.2-6
+  ament_cmake/ament_cmake:
+    type: git
+    url: https://github.com/ros2-gbp/ament_cmake-release.git
+    version: release/jazzy/ament_cmake/2.5.7-1
+  ament_cmake/ament_cmake_core:
+    type: git
+    url: https://github.com/ros2-gbp/ament_cmake-release.git
+    version: release/jazzy/ament_cmake_core/2.5.7-1
+  ament_cmake/ament_cmake_export_definitions:
+    type: git
+    url: https://github.com/ros2-gbp/ament_cmake-release.git
+    version: release/jazzy/ament_cmake_export_definitions/2.5.7-1
+  ament_cmake/ament_cmake_export_dependencies:
+    type: git
+    url: https://github.com/ros2-gbp/ament_cmake-release.git
+    version: release/jazzy/ament_cmake_export_dependencies/2.5.7-1
+  ament_cmake/ament_cmake_export_include_directories:
+    type: git
+    url: https://github.com/ros2-gbp/ament_cmake-release.git
+    version: release/jazzy/ament_cmake_export_include_directories/2.5.7-1
+  ament_cmake/ament_cmake_export_interfaces:
+    type: git
+    url: https://github.com/ros2-gbp/ament_cmake-release.git
+    version: release/jazzy/ament_cmake_export_interfaces/2.5.7-1
+  ament_cmake/ament_cmake_export_libraries:
+    type: git
+    url: https://github.com/ros2-gbp/ament_cmake-release.git
+    version: release/jazzy/ament_cmake_export_libraries/2.5.7-1
+  ament_cmake/ament_cmake_export_link_flags:
+    type: git
+    url: https://github.com/ros2-gbp/ament_cmake-release.git
+    version: release/jazzy/ament_cmake_export_link_flags/2.5.7-1
+  ament_cmake/ament_cmake_export_targets:
+    type: git
+    url: https://github.com/ros2-gbp/ament_cmake-release.git
+    version: release/jazzy/ament_cmake_export_targets/2.5.7-1
+  ament_cmake/ament_cmake_gen_version_h:
+    type: git
+    url: https://github.com/ros2-gbp/ament_cmake-release.git
+    version: release/jazzy/ament_cmake_gen_version_h/2.5.7-1
+  ament_cmake/ament_cmake_gmock:
+    type: git
+    url: https://github.com/ros2-gbp/ament_cmake-release.git
+    version: release/jazzy/ament_cmake_gmock/2.5.7-1
+  ament_cmake/ament_cmake_gtest:
+    type: git
+    url: https://github.com/ros2-gbp/ament_cmake-release.git
+    version: release/jazzy/ament_cmake_gtest/2.5.7-1
+  ament_cmake/ament_cmake_include_directories:
+    type: git
+    url: https://github.com/ros2-gbp/ament_cmake-release.git
+    version: release/jazzy/ament_cmake_include_directories/2.5.7-1
+  ament_cmake/ament_cmake_libraries:
+    type: git
+    url: https://github.com/ros2-gbp/ament_cmake-release.git
+    version: release/jazzy/ament_cmake_libraries/2.5.7-1
+  ament_cmake/ament_cmake_pytest:
+    type: git
+    url: https://github.com/ros2-gbp/ament_cmake-release.git
+    version: release/jazzy/ament_cmake_pytest/2.5.7-1
+  ament_cmake/ament_cmake_python:
+    type: git
+    url: https://github.com/ros2-gbp/ament_cmake-release.git
+    version: release/jazzy/ament_cmake_python/2.5.7-1
+  ament_cmake/ament_cmake_target_dependencies:
+    type: git
+    url: https://github.com/ros2-gbp/ament_cmake-release.git
+    version: release/jazzy/ament_cmake_target_dependencies/2.5.7-1
+  ament_cmake/ament_cmake_test:
+    type: git
+    url: https://github.com/ros2-gbp/ament_cmake-release.git
+    version: release/jazzy/ament_cmake_test/2.5.7-1
+  ament_cmake/ament_cmake_vendor_package:
+    type: git
+    url: https://github.com/ros2-gbp/ament_cmake-release.git
+    version: release/jazzy/ament_cmake_vendor_package/2.5.7-1
+  ament_cmake/ament_cmake_version:
+    type: git
+    url: https://github.com/ros2-gbp/ament_cmake-release.git
+    version: release/jazzy/ament_cmake_version/2.5.7-1
+  ament_cmake_ros/ament_cmake_ros:
+    type: git
+    url: https://github.com/ros2-gbp/ament_cmake_ros-release.git
+    version: release/jazzy/ament_cmake_ros/0.12.2-1
+  ament_cmake_ros/domain_coordinator:
+    type: git
+    url: https://github.com/ros2-gbp/ament_cmake_ros-release.git
+    version: release/jazzy/domain_coordinator/0.12.2-1
+  ament_index/ament_index_cpp:
+    type: git
+    url: https://github.com/ros2-gbp/ament_index-release.git
+    version: release/jazzy/ament_index_cpp/1.8.4-1
+  ament_index/ament_index_python:
+    type: git
+    url: https://github.com/ros2-gbp/ament_index-release.git
+    version: release/jazzy/ament_index_python/1.8.4-1
+  ament_package:
+    type: git
+    url: https://github.com/ros2-gbp/ament_package-release.git
+    version: release/jazzy/ament_package/0.16.5-1
+  common_interfaces/diagnostic_msgs:
+    type: git
+    url: https://github.com/ros2-gbp/common_interfaces-release.git
+    version: release/jazzy/diagnostic_msgs/5.3.8-1
+  common_interfaces/geometry_msgs:
+    type: git
+    url: https://github.com/ros2-gbp/common_interfaces-release.git
+    version: release/jazzy/geometry_msgs/5.3.8-1
+  common_interfaces/nav_msgs:
+    type: git
+    url: https://github.com/ros2-gbp/common_interfaces-release.git
+    version: release/jazzy/nav_msgs/5.3.8-1
+  common_interfaces/sensor_msgs:
+    type: git
+    url: https://github.com/ros2-gbp/common_interfaces-release.git
+    version: release/jazzy/sensor_msgs/5.3.8-1
+  common_interfaces/std_msgs:
+    type: git
+    url: https://github.com/ros2-gbp/common_interfaces-release.git
+    version: release/jazzy/std_msgs/5.3.8-1
+  common_interfaces/std_srvs:
+    type: git
+    url: https://github.com/ros2-gbp/common_interfaces-release.git
+    version: release/jazzy/std_srvs/5.3.8-1
+  common_interfaces/visualization_msgs:
+    type: git
+    url: https://github.com/ros2-gbp/common_interfaces-release.git
+    version: release/jazzy/visualization_msgs/5.3.8-1
+  example_interfaces:
+    type: git
+    url: https://github.com/ros2-gbp/example_interfaces-release.git
+    version: release/jazzy/example_interfaces/0.12.1-1
+  fastcdr:
+    type: git
+    url: https://github.com/ros2-gbp/fastcdr-release.git
+    version: release/jazzy/fastcdr/2.2.9-1
+  fastrtps:
+    type: git
+    url: https://github.com/ros2-gbp/fastdds-release.git
+    version: release/jazzy/fastrtps/2.14.8-1
+  foonathan_memory_vendor:
+    type: git
+    url: https://github.com/ros2-gbp/foonathan_memory_vendor-release.git
+    version: release/jazzy/foonathan_memory_vendor/1.3.1-3
+  geometry2/tf2_msgs:
+    type: git
+    url: https://github.com/ros2-gbp/geometry2-release.git
+    version: release/jazzy/tf2_msgs/0.36.23-1
+  googletest/gmock_vendor:
+    type: git
+    url: https://github.com/ros2-gbp/googletest-release.git
+    version: release/jazzy/gmock_vendor/1.14.9000-2
+  googletest/gtest_vendor:
+    type: git
+    url: https://github.com/ros2-gbp/googletest-release.git
+    version: release/jazzy/gtest_vendor/1.14.9000-2
+  libyaml_vendor:
+    type: git
+    url: https://github.com/ros2-gbp/libyaml_vendor-release.git
+    version: release/jazzy/libyaml_vendor/1.6.4-2
+  python_cmake_module:
+    type: git
+    url: https://github.com/ros2-gbp/python_cmake_module-release.git
+    version: release/jazzy/python_cmake_module/0.11.1-2
+  rcl/rcl:
+    type: git
+    url: https://github.com/ros2-gbp/rcl-release.git
+    version: release/jazzy/rcl/9.2.11-1
+  rcl/rcl_action:
+    type: git
+    url: https://github.com/ros2-gbp/rcl-release.git
+    version: release/jazzy/rcl_action/9.2.11-1
+  rcl/rcl_yaml_param_parser:
+    type: git
+    url: https://github.com/ros2-gbp/rcl-release.git
+    version: release/jazzy/rcl_yaml_param_parser/9.2.11-1
+  rcl_interfaces/action_msgs:
+    type: git
+    url: https://github.com/ros2-gbp/rcl_interfaces-release.git
+    version: release/jazzy/action_msgs/2.0.4-1
+  rcl_interfaces/builtin_interfaces:
+    type: git
+    url: https://github.com/ros2-gbp/rcl_interfaces-release.git
+    version: release/jazzy/builtin_interfaces/2.0.4-1
+  rcl_interfaces/lifecycle_msgs:
+    type: git
+    url: https://github.com/ros2-gbp/rcl_interfaces-release.git
+    version: release/jazzy/lifecycle_msgs/2.0.4-1
+  rcl_interfaces/rcl_interfaces:
+    type: git
+    url: https://github.com/ros2-gbp/rcl_interfaces-release.git
+    version: release/jazzy/rcl_interfaces/2.0.4-1
+  rcl_interfaces/rosgraph_msgs:
+    type: git
+    url: https://github.com/ros2-gbp/rcl_interfaces-release.git
+    version: release/jazzy/rosgraph_msgs/2.0.4-1
+  rcl_interfaces/service_msgs:
+    type: git
+    url: https://github.com/ros2-gbp/rcl_interfaces-release.git
+    version: release/jazzy/service_msgs/2.0.4-1
+  rcl_interfaces/statistics_msgs:
+    type: git
+    url: https://github.com/ros2-gbp/rcl_interfaces-release.git
+    version: release/jazzy/statistics_msgs/2.0.4-1
+  rcl_interfaces/type_description_interfaces:
+    type: git
+    url: https://github.com/ros2-gbp/rcl_interfaces-release.git
+    version: release/jazzy/type_description_interfaces/2.0.4-1
+  rcl_logging/rcl_logging_interface:
+    type: git
+    url: https://github.com/ros2-gbp/rcl_logging-release.git
+    version: release/jazzy/rcl_logging_interface/3.1.1-1
+  rcl_logging/rcl_logging_spdlog:
+    type: git
+    url: https://github.com/ros2-gbp/rcl_logging-release.git
+    version: release/jazzy/rcl_logging_spdlog/3.1.1-1
+  rcpputils:
+    type: git
+    url: https://github.com/ros2-gbp/rcpputils-release.git
+    version: release/jazzy/rcpputils/2.11.4-1
+  rcutils:
+    type: git
+    url: https://github.com/ros2-gbp/rcutils-release.git
+    version: release/jazzy/rcutils/6.7.7-1
+  rmw/rmw:
+    type: git
+    url: https://github.com/ros2-gbp/rmw-release.git
+    version: release/jazzy/rmw/7.3.4-1
+  rmw/rmw_implementation_cmake:
+    type: git
+    url: https://github.com/ros2-gbp/rmw-release.git
+    version: release/jazzy/rmw_implementation_cmake/7.3.4-1
+  rmw_dds_common:
+    type: git
+    url: https://github.com/ros2-gbp/rmw_dds_common-release.git
+    version: release/jazzy/rmw_dds_common/3.1.1-1
+  rmw_fastrtps/rmw_fastrtps_cpp:
+    type: git
+    url: https://github.com/ros2-gbp/rmw_fastrtps-release.git
+    version: release/jazzy/rmw_fastrtps_cpp/8.4.5-1
+  rmw_fastrtps/rmw_fastrtps_shared_cpp:
+    type: git
+    url: https://github.com/ros2-gbp/rmw_fastrtps-release.git
+    version: release/jazzy/rmw_fastrtps_shared_cpp/8.4.5-1
+  rmw_implementation:
+    type: git
+    url: https://github.com/ros2-gbp/rmw_implementation-release.git
+    version: release/jazzy/rmw_implementation/2.15.7-1
+  ros2_tracing/tracetools:
+    type: git
+    url: https://github.com/ros2-gbp/ros2_tracing-release.git
+    version: release/jazzy/tracetools/8.2.7-1
+  ros_environment:
+    type: git
+    url: https://github.com/ros2-gbp/ros_environment-release.git
+    version: release/jazzy/ros_environment/4.2.1-1
+  rosidl/rosidl_adapter:
+    type: git
+    url: https://github.com/ros2-gbp/rosidl-release.git
+    version: release/jazzy/rosidl_adapter/4.6.10-1
+  rosidl/rosidl_cli:
+    type: git
+    url: https://github.com/ros2-gbp/rosidl-release.git
+    version: release/jazzy/rosidl_cli/4.6.10-1
+  rosidl/rosidl_cmake:
+    type: git
+    url: https://github.com/ros2-gbp/rosidl-release.git
+    version: release/jazzy/rosidl_cmake/4.6.10-1
+  rosidl/rosidl_generator_c:
+    type: git
+    url: https://github.com/ros2-gbp/rosidl-release.git
+    version: release/jazzy/rosidl_generator_c/4.6.10-1
+  rosidl/rosidl_generator_cpp:
+    type: git
+    url: https://github.com/ros2-gbp/rosidl-release.git
+    version: release/jazzy/rosidl_generator_cpp/4.6.10-1
+  rosidl/rosidl_generator_type_description:
+    type: git
+    url: https://github.com/ros2-gbp/rosidl-release.git
+    version: release/jazzy/rosidl_generator_type_description/4.6.10-1
+  rosidl/rosidl_parser:
+    type: git
+    url: https://github.com/ros2-gbp/rosidl-release.git
+    version: release/jazzy/rosidl_parser/4.6.10-1
+  rosidl/rosidl_pycommon:
+    type: git
+    url: https://github.com/ros2-gbp/rosidl-release.git
+    version: release/jazzy/rosidl_pycommon/4.6.10-1
+  rosidl/rosidl_runtime_c:
+    type: git
+    url: https://github.com/ros2-gbp/rosidl-release.git
+    version: release/jazzy/rosidl_runtime_c/4.6.10-1
+  rosidl/rosidl_runtime_cpp:
+    type: git
+    url: https://github.com/ros2-gbp/rosidl-release.git
+    version: release/jazzy/rosidl_runtime_cpp/4.6.10-1
+  rosidl/rosidl_typesupport_interface:
+    type: git
+    url: https://github.com/ros2-gbp/rosidl-release.git
+    version: release/jazzy/rosidl_typesupport_interface/4.6.10-1
+  rosidl/rosidl_typesupport_introspection_c:
+    type: git
+    url: https://github.com/ros2-gbp/rosidl-release.git
+    version: release/jazzy/rosidl_typesupport_introspection_c/4.6.10-1
+  rosidl/rosidl_typesupport_introspection_cpp:
+    type: git
+    url: https://github.com/ros2-gbp/rosidl-release.git
+    version: release/jazzy/rosidl_typesupport_introspection_cpp/4.6.10-1
+  rosidl_core/rosidl_core_generators:
+    type: git
+    url: https://github.com/ros2-gbp/rosidl_core-release.git
+    version: release/jazzy/rosidl_core_generators/0.2.1-1
+  rosidl_core/rosidl_core_runtime:
+    type: git
+    url: https://github.com/ros2-gbp/rosidl_core-release.git
+    version: release/jazzy/rosidl_core_runtime/0.2.1-1
+  rosidl_defaults/rosidl_default_generators:
+    type: git
+    url: https://github.com/ros2-gbp/rosidl_defaults-release.git
+    version: release/jazzy/rosidl_default_generators/1.6.1-1
+  rosidl_defaults/rosidl_default_runtime:
+    type: git
+    url: https://github.com/ros2-gbp/rosidl_defaults-release.git
+    version: release/jazzy/rosidl_default_runtime/1.6.1-1
+  rosidl_dynamic_typesupport:
+    type: git
+    url: https://github.com/ros2-gbp/rosidl_dynamic_typesupport-release.git
+    version: release/jazzy/rosidl_dynamic_typesupport/0.1.2-3
+  rosidl_dynamic_typesupport_fastrtps:
+    type: git
+    url: https://github.com/ros2-gbp/rosidl_dynamic_typesupport_fastrtps-release.git
+    version: release/jazzy/rosidl_dynamic_typesupport_fastrtps/0.1.0-3
+  rosidl_generator_rs:
+    type: git
+    url: https://github.com/ros2-gbp/rosidl_rust-release.git
+    version: release/jazzy/rosidl_generator_rs/0.5.0-1
+  rosidl_typesupport/rosidl_typesupport_c:
+    type: git
+    url: https://github.com/ros2-gbp/rosidl_typesupport-release.git
+    version: release/jazzy/rosidl_typesupport_c/3.2.3-1
+  rosidl_typesupport/rosidl_typesupport_cpp:
+    type: git
+    url: https://github.com/ros2-gbp/rosidl_typesupport-release.git
+    version: release/jazzy/rosidl_typesupport_cpp/3.2.3-1
+  rosidl_typesupport_fastrtps/fastrtps_cmake_module:
+    type: git
+    url: https://github.com/ros2-gbp/rosidl_typesupport_fastrtps-release.git
+    version: release/jazzy/fastrtps_cmake_module/3.6.4-1
+  rosidl_typesupport_fastrtps/rosidl_typesupport_fastrtps_c:
+    type: git
+    url: https://github.com/ros2-gbp/rosidl_typesupport_fastrtps-release.git
+    version: release/jazzy/rosidl_typesupport_fastrtps_c/3.6.4-1
+  rosidl_typesupport_fastrtps/rosidl_typesupport_fastrtps_cpp:
+    type: git
+    url: https://github.com/ros2-gbp/rosidl_typesupport_fastrtps-release.git
+    version: release/jazzy/rosidl_typesupport_fastrtps_cpp/3.6.4-1
+  rpyutils:
+    type: git
+    url: https://github.com/ros2-gbp/rpyutils-release.git
+    version: release/jazzy/rpyutils/0.4.2-1
+  spdlog_vendor:
+    type: git
+    url: https://github.com/ros2-gbp/spdlog_vendor-release.git
+    version: release/jazzy/spdlog_vendor/1.6.2-1
+  unique_identifier_msgs:
+    type: git
+    url: https://github.com/ros2-gbp/unique_identifier_msgs-release.git
+    version: release/jazzy/unique_identifier_msgs/2.5.1-1

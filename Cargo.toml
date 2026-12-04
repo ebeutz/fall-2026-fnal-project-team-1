@@ -1,0 +1,36 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/robocar_hw",
+    "crates/robocar_ports",
+    "crates/robocar_bringup",
+    "crates/robocar_nodes",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+rust-version = "1.85"
+
+[workspace.dependencies]
+robocar_hw = { path = "crates/robocar_hw" }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+ctrlc = { version = "3", features = ["termination"] }
+env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
+libc = "0.2"
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+# No default features: enumeration through libudev is not needed (ports are found through sysfs).
+serialport = { version = "4", default-features = false }
+tempfile = "3"
+toml = "0.9"
+# ROS 2 Rust client library. Message crates come from the ROS install via ros-env.
+rclrs = "0.8"
+ros-env = "0.3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

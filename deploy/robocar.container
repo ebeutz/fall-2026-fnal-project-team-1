@@ -1,0 +1,25 @@
+# Quadlet unit for rootful podman: install to /etc/containers/systemd/robocar.container
+# (scripts/install-host.sh does this), then `systemctl daemon-reload && systemctl start robocar`.
+[Unit]
+Description=Robocar ROS 2 drivers (Rust, Rocky Linux 10)
+Wants=network-online.target
+After=network-online.target bluetooth.service
+
+[Container]
+Image=localhost/robocar-ros2-rust:latest
+ContainerName=robocar_rust
+Network=host
+# Live /dev instead of podman's start-time snapshot: hotplugged devices appear in the
+# container. --privileged grants access to them.
+Volume=/dev:/dev
+Volume=/etc/robocar:/etc/robocar:ro
+Environment=ROS_DOMAIN_ID=1
+PodmanArgs=--privileged --stop-timeout=10
+Exec=robocar-bringup --config /etc/robocar/robocar.toml
+
+[Service]
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

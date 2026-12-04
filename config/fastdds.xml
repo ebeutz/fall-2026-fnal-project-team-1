@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!--
+  Fast DDS profile for the robocar container: UDP only, shared-memory transport off.
+
+  With shared memory on, two containers on the same host (for example this one and the
+  existing robocar_team1 Jazzy container) discover each other but exchange no data unless
+  they also share /dev/shm. UDP always works. To use shared memory instead, run every ROS
+  container with `--ipc host` and unset FASTRTPS_DEFAULT_PROFILES_FILE.
+-->
+<profiles xmlns="http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles">
+  <transport_descriptors>
+    <transport_descriptor>
+      <transport_id>udp_only</transport_id>
+      <type>UDPv4</type>
+    </transport_descriptor>
+  </transport_descriptors>
+  <participant profile_name="udp_only_participant" is_default_profile="true">
+    <rtps>
+      <userTransports>
+        <transport_id>udp_only</transport_id>
+      </userTransports>
+      <useBuiltinTransports>false</useBuiltinTransports>
+    </rtps>
+  </participant>
+</profiles>

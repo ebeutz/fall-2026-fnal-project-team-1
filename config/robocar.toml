@@ -1,0 +1,103 @@
+# Robocar configuration (team 1). Read by robocar-bringup, robocar-ports and every node.
+# Mounted at /etc/robocar/robocar.toml (override with ROBOCAR_CONFIG).
+#
+# Device ports: every node takes `port = "auto"`, which finds the device by USB identity
+# (vendor:product, serial number, interface) through sysfs. Port numbers such as ttyUSB0
+# change on replug, so do not hard-code them. Run `robocar-ports` to see what is found.
+
+[bringup]
+restart_delay_s = 2.0
+
+# ---------------------------------------------------------------------------------------
+# Device identification. The built-in rules match HARDWARE.md; a [devices.<role>] table
+# here replaces the built-in rule for that role. Examples:
+#
+# [devices.lidar]              # pin to one adapter if a second CP2102 is ever plugged in
+# vid = "10c4"
+# pid = "ea60"
+# serial = "0001"
+#
+# [devices.vesc]               # or bypass discovery entirely
+# path = "/dev/robocar/vesc"   # symlink from udev/99-robocar.rules
+#
+# Built-in rules (see `robocar-ports list`):
+#   vesc      usb 0483:5740                (VESC, STM32 ChibiOS virtual COM port)
+#   lidar     usb 10c4:ea60                (LD06 behind a CP2102)
+#   gps       usb 10c4:ea70, interface 1   (CP2105 port 1: NMEA only)
+#   gps_rtcm  usb 10c4:ea70, interface 0   (CP2105 port 0: NMEA + RTCM3)
+#   joystick  js device named *Xbox*
+#   oakd      usb 03e7:2485|f63b|f63c
+
+# ---------------------------------------------------------------------------------------
+# Nodes. Each runs as its own process: `executable --ros-args -r __node:=<name> -p ...`.
+# Keys: executable, enabled (default true), restart (default true), args, remap, params.
+
+[nodes.vesc]
+executable = "robocar-vesc"
+[nodes.vesc.params]
+port = "auto"
+# cmd_vel (geometry_msgs/Twist): linear.x is speed in m/s, angular.z is the steering
+# angle in rad (Ackermann convention). Calibrate the gains for this car.
+speed_to_erpm_gain = 4614.0
+speed_to_erpm_offset = 0.0
+steering_angle_to_servo_gain = -1.2135
+steering_angle_to_servo_offset = 0.5304
+servo_min = 0.15
+servo_max = 0.85
+max_erpm = 20000.0
+# Stop the motor and centre the servo if no command arrives for this long (s).
+cmd_timeout = 0.5
+# Telemetry rate (Hz): vesc/state, odom, battery.
+poll_rate = 20.0
+wheelbase = 0.33
+publish_odom = true
+publish_tf = false
+odom_frame = "odom"
+base_frame = "base_link"
+
+[nodes.lidar]
+executable = "robocar-ld06"
+[nodes.lidar.params]
+port = "auto"
+frame_id = "laser"
+# 450 beams = 0.8 deg, about what the LD06 delivers per revolution at 10 Hz.
+beams = 450
+counterclockwise = true
+angle_offset_deg = 0.0
+range_min = 0.02
+range_max = 12.0
+min_intensity = 0
+
+[nodes.gps]
+executable = "robocar-gps"
+[nodes.gps.params]
+port = "auto"
+role = "gps"          # CP2105 port 1 (NMEA only); "gps_rtcm" for port 0
+baud = 460800
+frame_id = "gps"
+# Receiver position error (m) at HDOP 1, used for the NavSatFix covariance.
+position_uere = 2.5
+
+[nodes.joy]
+executable = "robocar-joy"
+[nodes.joy.params]
+device = "auto"
+deadzone = 0.05
+autorepeat_rate = 20.0
+
+[nodes.teleop]
+executable = "robocar-teleop"
+[nodes.teleop.params]
+# Xbox Wireless Controller over Bluetooth with the xpadneo driver: left stick up/down is
+# axis 1, right stick left/right is axis 3, LB is button 4, RB is button 5. The mapping
+# depends on the kernel driver: check with `robocar-ports joy-test`.
+axis_throttle = 1
+axis_steering = 3
+enable_button = 4
+turbo_button = 5
+max_speed = 1.0
+turbo_speed = 2.5
+max_steering = 0.4
+invert_throttle = false
+invert_steering = false
+joy_timeout = 0.5

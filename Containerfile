@@ -1,0 +1,159 @@
+# Robocar ROS 2 (Jazzy) image for Rust nodes, on Rocky Linux 10.
+#
+# Build on the Pi (native arm64), or cross-build elsewhere with qemu-user-static:
+#   podman build --platform linux/arm64 -t localhost/robocar-ros2-rust:dev --target dev .
+#   podman build --platform linux/arm64 -t localhost/robocar-ros2-rust:latest .
+# (scripts/build-image.sh wraps this.)
+#
+# Stages:
+#   ros-build      ROS 2 Jazzy core compiled from source (rcl, Fast DDS, messages), with the
+#                  Rust message crates generated. This is the ONLY stage that contains Python:
+#                  colcon and the rosidl generators are Python, and they run once, here.
+#   dev            Python-free: Rocky 10 minimal + ROS libraries + Rust toolchain (rustc,
+#                  cargo, rustfmt, clippy). Use it to develop and build rclrs nodes with plain
+#                  `cargo build`.
+#   nodes-build    Builds this repository's Rust workspace.
+#   runtime        Python-free, no compiler: ROS libraries + the robocar binaries. Default target.
+
+ARG ROCKY_IMAGE=docker.io/rockylinux/rockylinux:10
+ARG ROCKY_MINIMAL_IMAGE=docker.io/rockylinux/rockylinux:10-minimal
+
+###############################################################################
+FROM ${ROCKY_IMAGE} AS ros-build
+
+ARG BUILD_JOBS=4
+ARG ROS_DISTRO=jazzy
+
+# Only C/C++ build dependencies come from dnf. The Python build tooling lives in a throwaway
+# venv so its versions match what Jazzy is released against (EPEL's empy 4 breaks Jazzy's
+# rosidl templates, which need empy 3).
+RUN dnf -y install epel-release dnf-plugins-core \
+ && dnf config-manager --set-enabled crb \
+ && dnf -y install \
+      gcc gcc-c++ make cmake git-core patch \
+      python3 \
+      openssl-devel libacl-devel libatomic \
+      tinyxml2-devel libyaml-devel spdlog-devel fmt-devel asio-devel \
+ && dnf clean all
+
+ENV VIRTUAL_ENV=/opt/rosbuild-venv
+ENV PATH=${VIRTUAL_ENV}/bin:${PATH}
+RUN python3 -m venv ${VIRTUAL_ENV} \
+ && pip install --no-cache-dir \
+      "setuptools==68.1.2" "empy==3.3.4" "lark==1.1.9" \
+      "catkin_pkg==1.0.0" "pyyaml==6.0.2" "packaging" \
+      "colcon-common-extensions==0.3.0" "vcstool==0.3.0"
+
+WORKDIR /ros_ws
+COPY ros/jazzy-rust-core.repos /ros_ws/
+RUN mkdir -p src \
+ && vcs import --shallow --retry 3 --input jazzy-rust-core.repos src \
+ && rm -rf src/*/.git src/*/*/.git
+
+# Robocar's own message packages (Rust crates are generated for these too).
+COPY interfaces/ /ros_ws/src/robocar_interfaces_src/
+
+RUN export MAKEFLAGS="-j${BUILD_JOBS}" \
+ && colcon build \
+      --merge-install --install-base /opt/ros/${ROS_DISTRO} \
+      --parallel-workers ${BUILD_JOBS} \
+      --event-handlers console_direct- console_stderr- status- desktop_notification- \
+      --cmake-args \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DBUILD_TESTING=OFF \
+        -DCMAKE_INSTALL_LIBDIR=lib \
+        -DPython3_EXECUTABLE=${VIRTUAL_ENV}/bin/python3 \
+        -DSECURITY=OFF \
+        -DTRACETOOLS_DISABLED=ON \
+        -DRMW_IMPLEMENTATION_DISABLE_RUNTIME_SELECTION=OFF \
+        --no-warn-unused-cli \
+    || { for f in log/latest_build/*/stderr.log; do [ -s "$f" ] && { echo "=== $f"; tail -n 60 "$f"; }; done; exit 1; }
+
+# rosidl_generator_py is not in the source set, so no Python message bindings exist; what
+# remains in lib/python3* is build tooling (ament, rosidl generators) and is dropped. Then
+# record which RPMs the shared libraries need, so the Python-free stages install exactly
+# those. The build fails if any library would need Python at runtime.
+RUN cd /opt/ros/${ROS_DISTRO} \
+ && rm -rf lib/python3* local/lib/python3* \
+ && find . -name '__pycache__' -prune -exec rm -rf {} + \
+ && ! ls lib | grep -q rosidl_generator_py \
+ && find . -type f \( -name '*.so' -o -name '*.so.*' \) -print0 \
+      | xargs -0 ldd 2>/dev/null \
+      | awk '/=> \// {print $3}' | sort -u | grep -v "^/opt/ros/" \
+      | xargs -r rpm -qf --qf '%{NAME}\n' | grep -v 'not owned' | sort -u > .runtime-rpms \
+ && echo "Runtime RPMs:" && cat .runtime-rpms \
+ && ! grep -q '^python3' .runtime-rpms
+
+# Runtime tree: drop headers, CMake config and Rust sources (only needed to compile).
+RUN cp -a /opt/ros/${ROS_DISTRO} /opt/ros-runtime \
+ && cd /opt/ros-runtime \
+ && rm -rf include lib/*.a share/*/rust share/*/cmake share/*/msg share/*/srv share/*/action
+
+###############################################################################
+FROM ${ROCKY_MINIMAL_IMAGE} AS base
+
+ARG ROS_DISTRO=jazzy
+COPY --from=ros-build /opt/ros/${ROS_DISTRO}/.runtime-rpms /tmp/runtime-rpms
+# install_weak_deps=0 matters: epel-release only *recommends* dnf-plugins-core, which would
+# pull in dnf and Python. The last line fails the build if Python ever sneaks back in.
+RUN microdnf -y --setopt=install_weak_deps=0 install epel-release \
+ && microdnf -y --setopt=install_weak_deps=0 --enablerepo=crb install $(cat /tmp/runtime-rpms) \
+      bash procps-ng iproute findutils which less \
+ && microdnf clean all && rm -f /tmp/runtime-rpms \
+ && ! rpm -q python3 python3-libs
+
+# The environment that `source /opt/ros/jazzy/setup.bash` would produce, written out
+# statically: colcon's setup scripts call python3, which these images do not have.
+ENV ROS_DISTRO=${ROS_DISTRO} \
+    ROS_VERSION=2 \
+    AMENT_PREFIX_PATH=/opt/ros/${ROS_DISTRO} \
+    CMAKE_PREFIX_PATH=/opt/ros/${ROS_DISTRO} \
+    LD_LIBRARY_PATH=/opt/ros/${ROS_DISTRO}/lib \
+    PATH=/opt/robocar/bin:/opt/ros/${ROS_DISTRO}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin \
+    RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
+    ROS_DOMAIN_ID=1 \
+    FASTRTPS_DEFAULT_PROFILES_FILE=/etc/robocar/fastdds.xml \
+    RCUTILS_COLORIZED_OUTPUT=1
+
+COPY config/ /etc/robocar/
+COPY container/entrypoint.sh /usr/local/bin/robocar-entrypoint
+ENTRYPOINT ["/usr/local/bin/robocar-entrypoint"]
+
+###############################################################################
+FROM base AS dev
+
+ARG ROS_DISTRO=jazzy
+RUN microdnf -y --setopt=install_weak_deps=0 install \
+      rust cargo rustfmt clippy gcc git-core pkgconf-pkg-config ca-certificates \
+      vim-minimal tar \
+ && microdnf clean all \
+ && ! rpm -q python3 python3-libs
+COPY --from=ros-build /opt/ros/${ROS_DISTRO} /opt/ros/${ROS_DISTRO}
+# Every ROS library must load with only the installed RPMs.
+RUN ! find /opt/ros/${ROS_DISTRO}/lib -name '*.so*' -type f -exec ldd {} + | grep 'not found'
+
+ENV CARGO_HOME=/root/.cargo \
+    CARGO_TARGET_DIR=/workspace/target
+WORKDIR /workspace
+CMD ["bash"]
+
+###############################################################################
+FROM dev AS nodes-build
+
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates/ crates/
+RUN --mount=type=cache,target=/root/.cargo/registry \
+    CARGO_TARGET_DIR=/src/target cargo build --release --locked \
+ && mkdir -p /opt/robocar/bin \
+ && find target/release -maxdepth 1 -type f -executable -name 'robocar*' -exec cp {} /opt/robocar/bin/ \;
+
+###############################################################################
+FROM base AS runtime
+
+ARG ROS_DISTRO=jazzy
+COPY --from=ros-build /opt/ros-runtime /opt/ros/${ROS_DISTRO}
+COPY --from=nodes-build /opt/robocar/bin/ /opt/robocar/bin/
+RUN ! find /opt/ros/${ROS_DISTRO}/lib /opt/robocar/bin -type f \( -name '*.so*' -o -perm -u+x \) \
+        -exec ldd {} + 2>/dev/null | grep 'not found'
+CMD ["robocar-bringup", "--config", "/etc/robocar/robocar.yaml"]
