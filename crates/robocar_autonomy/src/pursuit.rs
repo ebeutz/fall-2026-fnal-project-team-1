@@ -216,10 +216,12 @@ impl Tracker {
         let (tx, ty) = (target.0 - pos.0, target.1 - pos.1);
         let dist = tx.hypot(ty).max(0.3);
         let alpha = wrap_pi(ty.atan2(tx) - yaw);
-        // Level with the end counts as there, however far to the side: turning back for a
-        // last waypoint the car has passed by more than the tolerance (GPS error, or a
-        // tolerance smaller than its turning circle) would circle it for good.
-        let arrived = (to_end < p.goal_tolerance && remaining < p.goal_tolerance + lookahead) || remaining <= 1e-6;
+        // Past the end counts as there, even beside it: turning back for a last waypoint
+        // the car has passed by more than the tolerance (GPS error, or a tolerance smaller
+        // than its turning circle) would circle it for good. Only close by, though: a
+        // route of one point, or one started from beyond its end, is still driven to.
+        let passed = remaining <= 1e-6 && alpha.abs() > std::f64::consts::FRAC_PI_2 && to_end < p.goal_tolerance + lookahead;
+        let arrived = (to_end < p.goal_tolerance && remaining < p.goal_tolerance + lookahead) || passed;
 
         let curvature = 2.0 * alpha.sin() / dist;
         let mut steer = (p.wheelbase * curvature).atan();
@@ -475,6 +477,30 @@ mod tests {
         assert!(!t.update((19.5, 3.0), 0.0, 1.0, &p).arrived);
         let c = t.update((20.1, 3.0), 0.0, 1.0, &p);
         assert!(c.arrived && c.speed == 0.0, "{c:?}");
+    }
+
+    /// A route of one point (a single place from a map link) and a route started from
+    /// beyond its end have no way left to go, but the car is not there yet.
+    #[test]
+    fn a_place_is_driven_to() {
+        let p = PursuitParams::default();
+        for path in [vec![(20.0, 0.0)], vec![(40.0, 0.0), (20.0, 0.0)]] {
+            let mut t = Tracker::new(Path::new(path));
+            let (mut x, mut y, mut yaw) = (0.0, 1.0, 0.4_f64);
+            let mut arrived = false;
+            for step in 0..2000 {
+                let c = t.update((x, y), yaw, 1.0, &p);
+                assert!(step > 0 || !c.arrived, "arrived 20 m from the place without moving");
+                if c.arrived {
+                    arrived = true;
+                    break;
+                }
+                x += c.speed * yaw.cos() * 0.05;
+                y += c.speed * yaw.sin() * 0.05;
+                yaw += c.speed * c.steer.tan() / p.wheelbase * 0.05;
+            }
+            assert!(arrived && (x - 20.0).hypot(y) < p.goal_tolerance, "ended at ({x:.1}, {y:.1})");
+        }
     }
 
     /// A lap of a short loop, set down just before the start/finish point: that is also
