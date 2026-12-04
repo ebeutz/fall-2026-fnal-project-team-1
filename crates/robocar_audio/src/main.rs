@@ -257,7 +257,7 @@ fn main() -> Result<()> {
         let (d, audio) = (drive.clone(), audio.clone());
         node.create_timer_repeating(Duration::from_millis(200), move || {
             let now = Instant::now();
-            let (state, heard, route, estop_held) = {
+            let (state, heard, route, estop_held, unwatched) = {
                 let l = d.latest.lock().unwrap();
                 let nav = l.nav.as_ref().filter(|(_, t)| fresh(*t, 2.0)).map(|(n, _)| n);
                 let safety = l.safety.as_ref().filter(|(_, t)| fresh(*t, 2.0)).map(|(s, _)| s);
@@ -275,9 +275,15 @@ fn main() -> Result<()> {
                     (nav.map(|n| n.mode), safety_heard, safety.is_some_and(|s| s.requested_speed != 0.0)),
                     nav.map(|n| n.route.clone()).unwrap_or_default(),
                     l.estop_held,
+                    nav.is_some_and(|n| robocar_autonomy::watch::nobody_looking(&n.message)),
                 )
             };
-            for line in announcer.lock().unwrap().on_status(now, heard.0, heard.1, heard.2, &route) {
+            let lines = {
+                let mut a = announcer.lock().unwrap();
+                a.unwatched = unwatched;
+                a.on_status(now, heard.0, heard.1, heard.2, &route)
+            };
+            for line in lines {
                 audio.announce(&line);
             }
             if let Some(m) = moods.update(now, audio_policy::mood(&state)) {

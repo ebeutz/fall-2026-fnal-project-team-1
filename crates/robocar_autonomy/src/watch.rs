@@ -82,9 +82,26 @@ impl PeopleWatch {
     }
 }
 
+/// Whether a status message of the navigator is one of `PeopleWatch::why_not`'s: for
+/// those who have the status only (the car's voice). The mode is the same as while a
+/// person is in the way.
+pub fn nobody_looking(message: &str) -> bool {
+    message.ends_with("looking for people")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_messages_for_nobody_looking_are_recognised() {
+        let mut w = PeopleWatch::default();
+        assert!(nobody_looking(w.why_not()));
+        w.frame(90.0, 0.0);
+        assert!(nobody_looking(w.why_not()));
+        assert!(!nobody_looking("waiting: person in the path"));
+        assert!(!nobody_looking(""));
+    }
 
     /// The VESC's servo output was off: the car drove straight at full lock for the rest
     /// of the route's time, 45 m from the route and still going.

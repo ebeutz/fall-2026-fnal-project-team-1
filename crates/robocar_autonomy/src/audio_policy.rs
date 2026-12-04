@@ -153,6 +153,11 @@ pub struct Seen {
 pub struct Announcer {
     prev_nav: u8,
     prev_safety: u8,
+    /// The navigator's status says that its route waits because nobody is looking for
+    /// people (`watch::nobody_looking`), not for a person. Set it before `on_status`.
+    pub unwatched: bool,
+    /// The mode the navigator was in before such a wait.
+    unwatched_from: Option<u8>,
     last_said: HashMap<&'static str, Instant>,
     /// Shortest time between two announcements of the same kind.
     pub repeat_after: Duration,
@@ -160,7 +165,14 @@ pub struct Announcer {
 
 impl Default for Announcer {
     fn default() -> Self {
-        Announcer { prev_nav: nav::IDLE, prev_safety: safety::IDLE, last_said: HashMap::new(), repeat_after: Duration::from_secs(20) }
+        Announcer {
+            prev_nav: nav::IDLE,
+            prev_safety: safety::IDLE,
+            unwatched: false,
+            unwatched_from: None,
+            last_said: HashMap::new(),
+            repeat_after: Duration::from_secs(20),
+        }
     }
 }
 
@@ -208,13 +220,25 @@ impl Announcer {
                 self.say(now, "person_clear", short, "Thank you. The path is clear. Resuming.".into(), &mut out);
             }
         }
+        // After a person, "the path is clear" is what there is to say.
+        if safety_state == safety::STOP_PERSON {
+            self.unwatched_from = None;
+        }
         if nav_mode != pn {
             let route = if route.is_empty() { "the destination".to_string() } else { route.replace(['_', '-'], " ") };
+            let unwatched_from = self.unwatched_from.take();
             match nav_mode {
+                // Held with nobody in the way: the navigator waits until the detector's
+                // model looks for people (again).
+                nav::WAITING if self.unwatched => {
+                    self.unwatched_from = Some(pn);
+                    self.say(now, "unwatched", self.repeat_after, "Waiting for the camera.".into(), &mut out)
+                }
                 nav::FOLLOWING if pn == nav::PAUSED => self.say(now, "resume", short, "Resuming the route.".into(), &mut out),
-                nav::FOLLOWING if matches!(pn, nav::IDLE | nav::ARRIVED | nav::NO_FIX) => {
+                nav::FOLLOWING if matches!(unwatched_from.unwrap_or(pn), nav::IDLE | nav::ARRIVED | nav::NO_FIX) => {
                     self.say(now, "start", short, format!("Starting the route to {route}."), &mut out)
                 }
+                nav::FOLLOWING if unwatched_from.is_some() => self.say(now, "resume", short, "Resuming the route.".into(), &mut out),
                 nav::AVOIDING => self.say(now, "avoid", Duration::from_secs(8), "Obstacle ahead. Going around it.".into(), &mut out),
                 nav::ARRIVED => self.say(now, "arrived", short, "We have arrived at the destination.".into(), &mut out),
                 nav::NO_FIX => self.say(now, "nofix", self.repeat_after, "Waiting for a GPS fix.".into(), &mut out),
@@ -304,6 +328,39 @@ mod tests {
         assert_eq!(on(9, nav::ARRIVED, safety::IDLE, ""), vec!["Emergency stop released."]);
     }
 
+    /// The navigator holds a route while the detector's model is not looking for people
+    /// (`require_people_check`): the same mode as waiting for a person, with nobody there.
+    #[test]
+    fn a_route_that_waits_for_the_camera_says_so() {
+        let t0 = Instant::now();
+        let mut a = Announcer::default();
+        let mut on = |s: u64, nav_mode: u8, unwatched: bool, safety_state: u8| {
+            a.unwatched = unwatched;
+            a.on_status(t0 + Duration::from_secs(s), Some(nav_mode), Some(safety_state), false, "loop")
+        };
+        // Started before the model has loaded.
+        assert_eq!(on(0, nav::WAITING, true, safety::IDLE), vec!["Waiting for the camera."]);
+        assert!(on(5, nav::WAITING, true, safety::IDLE).is_empty());
+        assert_eq!(on(10, nav::FOLLOWING, false, safety::CLEAR), vec!["Starting the route to loop."]);
+        // The camera stops on the way and comes back.
+        assert_eq!(on(40, nav::WAITING, true, safety::CLEAR), vec!["Waiting for the camera."]);
+        assert_eq!(on(45, nav::FOLLOWING, false, safety::CLEAR), vec!["Resuming the route."]);
+        // A person is not the camera, whatever the governor says when the status is read.
+        assert_eq!(on(60, nav::WAITING, false, safety::STOP_PERSON), vec!["Person ahead. Stopping."]);
+        assert_eq!(on(70, nav::FOLLOWING, false, safety::CLEAR), vec!["Thank you. The path is clear. Resuming."]);
+        assert!(on(80, nav::WAITING, false, safety::SLOW).is_empty());
+        assert!(on(85, nav::FOLLOWING, false, safety::CLEAR).is_empty());
+        // The camera stops, and when it is back somebody stands there: one sentence when
+        // they have gone, not two.
+        assert_eq!(on(100, nav::WAITING, true, safety::CLEAR), vec!["Waiting for the camera."]);
+        assert_eq!(on(105, nav::WAITING, false, safety::STOP_PERSON), vec!["Person ahead. Stopping."]);
+        assert_eq!(on(115, nav::FOLLOWING, false, safety::CLEAR), vec!["Thank you. The path is clear. Resuming."]);
+        // Around something right after the camera is back: that is what to say.
+        assert_eq!(on(140, nav::WAITING, true, safety::CLEAR), vec!["Waiting for the camera."]);
+        assert_eq!(on(145, nav::AVOIDING, false, safety::SLOW), vec!["Obstacle ahead. Going around it."]);
+        assert!(on(150, nav::FOLLOWING, false, safety::CLEAR).is_empty());
+    }
+
     #[test]
     fn a_node_that_went_quiet_has_not_changed_state() {
         let t0 = Instant::now();
@@ -374,9 +431,12 @@ mod tests {
             moods.insert(mood(&DriveState { nav_mode: n1, safety_state: s1, manual: c1 }));
             // Every change from one published state to another.
             for (n2, s2, c2) in navs.iter().flat_map(|n| safeties.iter().flat_map(move |s| [false, true].map(|c| (*n, *s, c)))) {
-                let mut a = Announcer::default();
-                a.on_status(t0, Some(n1), Some(s1), c1, "");
-                said.extend(a.on_status(t0 + Duration::from_secs(60), Some(n2), Some(s2), c2, ""));
+                for unwatched in [false, true] {
+                    let mut a = Announcer::default();
+                    a.on_status(t0, Some(n1), Some(s1), c1, "");
+                    a.unwatched = unwatched;
+                    said.extend(a.on_status(t0 + Duration::from_secs(60), Some(n2), Some(s2), c2, ""));
+                }
             }
         }
         assert_eq!(moods.len(), Mood::ALL.len(), "{moods:?}");
@@ -392,6 +452,7 @@ mod tests {
             "Starting the route to the destination.",
             "Thank you. The path is clear. Resuming.",
             "Waiting for a GPS fix.",
+            "Waiting for the camera.",
             "We have arrived at the destination.",
         ];
         assert_eq!(said.iter().map(String::as_str).collect::<Vec<_>>(), expected);
