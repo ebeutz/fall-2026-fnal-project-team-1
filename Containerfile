@@ -6,39 +6,42 @@
 # (scripts/build-image.sh wraps this.)
 #
 # Stages:
-#   ros-build      ROS 2 Jazzy core compiled from source (rcl, Fast DDS, messages), with the
-#                  Rust message crates generated. This is the ONLY stage that contains Python:
-#                  colcon and the rosidl generators are Python, and they run once, here.
-#   ros-artifacts  Only what later stages take from ros-build (/opt/ros/<distro> and the
-#                  runtime tree). Cached: CI publishes it as ghcr.io/<repo>:cache-ros-<key>
-#                  and passes it back in with --build-arg ROS_ARTIFACTS=<image>.
+#   ros-tools      Compilers and the Python build tooling (colcon, rosidl generators) in a
+#                  venv. The ros-* stages are the ONLY ones that contain Python.
+#   ros-core-build ROS 2 Jazzy core compiled from source (rcl, Fast DDS, messages), with the
+#   ros-core       Rust message crates generated; ros-core is its install tree alone.
+#   ros-build      The custom interfaces (interfaces/) built on top of ros-core, then the
+#   ros-artifacts  Python build tooling removed; ros-artifacts is the result alone.
 #   dev            Python-free: Rocky 10 minimal + ROS libraries + Rust toolchain (rustc,
 #                  cargo, rustfmt, clippy). Use it to develop and build rclrs nodes with plain
 #                  `cargo build`.
 #   nodes-build    Builds this repository's Rust workspace.
-#   oakd-deps      Build robocar-oakd (oakd-deps: its dependencies, cached; oakd-build: the
-#   oakd-build     node itself) on the experimental `depthai` crate, which compiles
+#   oakd-*         Build robocar-oakd on the experimental `depthai` crate, which compiles
 #                  DepthAI-Core v3 and its C++ dependencies (OpenCV, FFmpeg, libusb, ...)
 #                  from source through vcpkg. Slow (hours on a Pi 5) and needs network
 #                  access to GitHub. Build-time only; skip it with --build-arg WITH_OAKD=0.
 #   runtime        Python-free, no compiler: ROS libraries + the robocar binaries. Default target.
+#
+# Cached stages: ros-core, ros-artifacts and oakd-deps take hours to build and rarely change.
+# CI publishes each as ghcr.io/<repo>:cache-<name>-<key> (scripts/cache-key.sh computes the
+# keys) and passes it back in through the build arguments below; scripts/build-image.sh
+# pulls them too. Each cache is keyed only on its own inputs: a change to the interfaces
+# rebuilds ros-build alone, and the OAK-D dependencies do not depend on ROS at all.
 
 ARG ROCKY_IMAGE=docker.io/rockylinux/rockylinux:10
 ARG ROCKY_MINIMAL_IMAGE=docker.io/rockylinux/rockylinux:10-minimal
 # 1: build robocar-oakd (OAK-D Lite camera node); 0: leave it out of the image.
 ARG WITH_OAKD=1
-# Image with robocar-oakd's dependencies already compiled: the oakd-deps stage by default,
-# or a published copy (CI uses ghcr.io/<repo>:cache-oakd-<key>).
-ARG OAKD_DEPS=oakd-deps
-# The ROS 2 build: the ros-artifacts stage by default, or a published copy
-# (CI uses ghcr.io/<repo>:cache-ros-<key>; see scripts/cache-key.sh).
+# Each of these names the stage of the same name by default, or a published copy of it.
+ARG ROS_CORE=ros-core
 ARG ROS_ARTIFACTS=ros-artifacts
+ARG OAKD_DEPS=oakd-deps
+# An earlier oakd-deps image to start from: its target dir already holds DepthAI-Core, so
+# after a dependency change only what changed is recompiled. Default: start empty.
+ARG OAKD_SEED=oakd-noseed
 
 ###############################################################################
-FROM ${ROCKY_IMAGE} AS ros-build
-
-ARG BUILD_JOBS=4
-ARG ROS_DISTRO=jazzy
+FROM ${ROCKY_IMAGE} AS ros-tools
 
 # Only C/C++ build dependencies come from dnf. The Python build tooling lives in a throwaway
 # venv so its versions match what Jazzy is released against (EPEL's empy 4 breaks Jazzy's
@@ -59,15 +62,17 @@ RUN python3 -m venv ${VIRTUAL_ENV} \
       "setuptools==68.1.2" "empy==3.3.4" "lark==1.1.9" \
       "catkin_pkg==1.0.0" "pyyaml==6.0.2" "packaging" \
       "colcon-common-extensions==0.3.0" "vcstool==0.3.0"
-
 WORKDIR /ros_ws
+
+###############################################################################
+FROM ros-tools AS ros-core-build
+
+ARG BUILD_JOBS=4
+ARG ROS_DISTRO=jazzy
 COPY ros/jazzy-rust-core.repos /ros_ws/
 RUN mkdir -p src \
  && vcs import --shallow --retry 3 --input jazzy-rust-core.repos src \
  && rm -rf src/*/.git src/*/*/.git
-
-# Robocar's own message packages (Rust crates are generated for these too).
-COPY interfaces/ /ros_ws/src/robocar_interfaces_src/
 
 RUN export MAKEFLAGS="-j${BUILD_JOBS}" \
  && colcon build \
@@ -82,6 +87,37 @@ RUN export MAKEFLAGS="-j${BUILD_JOBS}" \
         -DSECURITY=OFF \
         -DTRACETOOLS_DISABLED=ON \
         -DRMW_IMPLEMENTATION_DISABLE_RUNTIME_SELECTION=OFF \
+        --no-warn-unused-cli \
+    || { for f in log/latest_build/*/stderr.log; do [ -s "$f" ] && { echo "=== $f"; tail -n 60 "$f"; }; done; exit 1; }
+
+# The ROS 2 install tree alone, with the rosidl generators (Python) still in it: ros-build
+# needs them to generate the custom interfaces.
+FROM scratch AS ros-core
+COPY --from=ros-core-build /opt/ros/ /opt/ros/
+
+FROM ${ROS_CORE} AS ros-core-image
+
+###############################################################################
+FROM ros-tools AS ros-build
+
+ARG BUILD_JOBS=4
+ARG ROS_DISTRO=jazzy
+COPY --from=ros-core-image /opt/ros/ /opt/ros/
+
+# Robocar's own message packages (Rust crates are generated for these too), built with
+# ros-core as the underlay and installed into the same prefix.
+COPY interfaces/ /ros_ws/src/robocar_interfaces_src/
+RUN . /opt/ros/${ROS_DISTRO}/setup.sh \
+ && export MAKEFLAGS="-j${BUILD_JOBS}" \
+ && colcon build \
+      --merge-install --install-base /opt/ros/${ROS_DISTRO} \
+      --parallel-workers ${BUILD_JOBS} \
+      --event-handlers console_direct- console_stderr- status- desktop_notification- \
+      --cmake-args \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DBUILD_TESTING=OFF \
+        -DCMAKE_INSTALL_LIBDIR=lib \
+        -DPython3_EXECUTABLE=${VIRTUAL_ENV}/bin/python3 \
         --no-warn-unused-cli \
     || { for f in log/latest_build/*/stderr.log; do [ -s "$f" ] && { echo "=== $f"; tail -n 60 "$f"; }; done; exit 1; }
 
@@ -105,14 +141,11 @@ RUN cp -a /opt/ros/${ROS_DISTRO} /opt/ros-runtime \
  && cd /opt/ros-runtime \
  && rm -rf include lib/*.a share/*/rust share/*/cmake share/*/msg share/*/srv share/*/action
 
-###############################################################################
-# The products of ros-build alone (no compilers, sources or build trees), small enough to
-# publish and pull as a cache image.
+# The products of ros-build alone (no compilers, sources or build trees).
 FROM scratch AS ros-artifacts
 COPY --from=ros-build /opt/ros/ /opt/ros/
 COPY --from=ros-build /opt/ros-runtime/ /opt/ros-runtime/
 
-# ROS_ARTIFACTS is the ros-artifacts stage, or a published copy of it.
 FROM ${ROS_ARTIFACTS} AS ros
 
 ###############################################################################
@@ -175,28 +208,25 @@ RUN --mount=type=cache,target=/root/.cargo/registry \
  && find target/release -maxdepth 1 -type f -executable -name 'robocar*' -exec cp {} /opt/robocar/bin/ \;
 
 ###############################################################################
-# The OAK-D build is split so that DepthAI-Core is not rebuilt for every code change:
-#   oakd-skeleton  the workspace with every .rs file replaced by a stub: it changes only
-#                  when a Cargo.toml, Cargo.lock or the set of files changes
-#   oakd-deps      compiles all of robocar-oakd's dependencies (DepthAI-Core, OpenCV,
-#                  FFmpeg, rclrs, ...) against the skeleton. Hours, but cached as a layer;
-#                  CI also publishes it to ghcr.io and passes it back in with
-#                  --build-arg OAKD_DEPS=<image> (see .github/workflows/container.yml).
-#   oakd-build-1   copies the real sources onto it and compiles only the robocar crates.
-FROM base AS oakd-skeleton
-WORKDIR /src
-COPY Cargo.toml Cargo.lock ./
-COPY crates/ crates/
-# ("{ }", not "{}": find -exec would replace "{}" with the file name)
-RUN find crates -name '*.rs' -exec sh -c 'echo "fn main() { }" > "$1"' _ {} \;
-
-FROM dev AS oakd-deps
+# The OAK-D build is split so that DepthAI-Core is not rebuilt for every change:
+#   oakd-toolchain  Rust, clang and the C/C++ build tools; no ROS, so a ROS change does not
+#                   touch anything below except oakd-build-1
+#   oakd-skeleton   the workspace with every .rs file replaced by a stub
+#   oakd-deps       compiles the depthai crate (DepthAI-Core, OpenCV, FFmpeg, ...) against
+#                   the skeleton. Hours. Cached (cache-oakd-<key>) and, when its key
+#                   changes, started from the previous image (OAKD_SEED): DepthAI-Core's
+#                   CMake build in target/dai-build is reused incrementally
+#   oakd-build-1    adds ROS, copies the real sources and compiles robocar-oakd: rclrs, the
+#                   message crates and the robocar crates
+FROM ${ROCKY_MINIMAL_IMAGE} AS oakd-toolchain
 
 ARG BUILD_JOBS=4
 # Build tools for DepthAI-Core and vcpkg. Python and perl are needed by some vcpkg ports
 # (OpenCV, OpenSSL); they stay in the build stages. libclang is for autocxx.
-RUN microdnf -y --setopt=install_weak_deps=0 --enablerepo=crb install \
-      clang clang-devel gcc-c++ make cmake ninja-build curl zip unzip perl python3 nasm \
+RUN microdnf -y --setopt=install_weak_deps=0 install epel-release \
+ && microdnf -y --setopt=install_weak_deps=0 --enablerepo=crb install \
+      rust cargo gcc gcc-c++ clang clang-devel make cmake ninja-build git-core \
+      pkgconf-pkg-config ca-certificates curl zip unzip tar perl python3 nasm \
       autoconf automake autoconf-archive libtool openssl-devel kernel-headers patch \
       bison flex findutils \
  && microdnf clean all
@@ -211,15 +241,35 @@ ENV VCPKG_FORCE_SYSTEM_BINARIES=1 \
     DEPTHAI_DYNAMIC_CALIBRATION_SUPPORT=0 \
     DEPTHAI_ENABLE_EVENTS_MANAGER=0 \
     BINDGEN_EXTRA_CLANG_ARGS="-Wno-missing-template-arg-list-after-template-kw" \
+    CARGO_HOME=/root/.cargo \
     CARGO_TARGET_DIR=/src/target
 WORKDIR /src
-COPY --from=oakd-skeleton /src/ /src/
+
+FROM oakd-toolchain AS oakd-skeleton
+COPY Cargo.toml Cargo.lock ./
+COPY crates/ crates/
+# ("{ }", not "{}": find -exec would replace "{}" with the file name)
+RUN find crates -name '*.rs' -exec sh -c 'echo "fn main() { }" > "$1"' _ {} \;
+
+FROM oakd-toolchain AS oakd-noseed
+RUN mkdir -p /src/target /root/.cargo/registry
+
+FROM ${OAKD_SEED} AS oakd-seed
+
+FROM oakd-toolchain AS oakd-deps
+ARG BUILD_JOBS=4
+COPY --from=oakd-seed /src/target/ /src/target/
+COPY --from=oakd-seed /root/.cargo/registry/ /root/.cargo/registry/
+COPY --from=oakd-skeleton /src/Cargo.toml /src/Cargo.lock /src/
+COPY --from=oakd-skeleton /src/crates/ /src/crates/
+# Only the depthai crate: it needs no ROS, and this builds the same units (same features,
+# same hashes) that `cargo build -p robocar_oakd` uses later.
 # The target dir and the cargo registry stay in this layer (no cache mounts): oakd-build-1
 # needs both to find the dependencies up to date. vcpkg's intermediate build trees are
 # deleted to keep the layer small; the installed libraries and DepthAI-Core stay.
 # On failure, show vcpkg's own logs: cargo only reports that the build script failed.
 RUN --mount=type=cache,target=/root/.cache/vcpkg \
-    { cargo build --release --locked -p robocar_oakd -j ${BUILD_JOBS} \
+    { cargo build --release --locked -p depthai -j ${BUILD_JOBS} \
       || { for f in target/dai-build/*/vcpkg-manifest-install.log \
                     $(ls -t target/dai-build/*/vcpkg/buildtrees/*/*.log 2>/dev/null | head -n 4); do \
              echo "===== $f"; tail -n 80 "$f"; done; exit 1; }; } \
@@ -231,9 +281,22 @@ RUN --mount=type=cache,target=/root/.cache/vcpkg \
 FROM ${OAKD_DEPS} AS oakd-build-1
 
 ARG BUILD_JOBS=4
+ARG ROS_DISTRO=jazzy
+# ROS: the development tree and the system libraries it links against (from EPEL and CRB).
+COPY --from=ros /opt/ros/${ROS_DISTRO} /opt/ros/${ROS_DISTRO}
+RUN microdnf -y --setopt=install_weak_deps=0 --enablerepo=crb install \
+      $(cat /opt/ros/${ROS_DISTRO}/.runtime-rpms) \
+ && microdnf clean all
+# What rclrs and ros-env read to find ROS and the message packages.
+ENV ROS_DISTRO=${ROS_DISTRO} \
+    ROS_VERSION=2 \
+    AMENT_PREFIX_PATH=/opt/ros/${ROS_DISTRO} \
+    LD_LIBRARY_PATH=/opt/ros/${ROS_DISTRO}/lib
+COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
 # COPY keeps the files' own (checkout) times, which can be older than the stub build:
-# touch them so cargo rebuilds the robocar crates.
+# touch them so cargo rebuilds the robocar crates. depthai-sys is normally reused as it is;
+# if cargo does rerun it ("Compiling depthai-sys"), it reuses DepthAI-Core's CMake build.
 RUN find crates -name '*.rs' -exec touch {} + \
  && cargo build --release --locked -p robocar_oakd -j ${BUILD_JOBS} \
  && mkdir -p /out/oakd \

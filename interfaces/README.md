@@ -13,4 +13,6 @@ This is the only place Python runs: the ROS interface generators are Python, and
 at image build time. The `dev` and `runtime` images contain no Python interpreter.
 
 To add a package: create `interfaces/<name>/` (standard `ament_cmake` +
-`rosidl_generate_interfaces`), then rebuild the image.
+`rosidl_generate_interfaces`), then rebuild the image. The `ros-build` stage builds these
+packages on top of the cached ROS 2 core (`cache-roscore-<key>`), so a change here rebuilds
+only the interfaces, not ROS 2 itself.

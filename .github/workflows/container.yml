@@ -5,11 +5,15 @@
 #   :no-oakd    runtime image without the OAK-D node (published before the long OAK-D build)
 #   :latest     runtime image with the OAK-D node (robocar-oakd)
 #   :<tag>-<commit>  the same images pinned to a commit; version tags (v*) also get :<version>
-#   :cache-ros-<key>   internal: the ROS 2 Jazzy build (ros-artifacts stage)
-#   :cache-oakd-<key>  internal: robocar-oakd's compiled dependencies (DepthAI-Core, OpenCV,
-#                      FFmpeg, ...; oakd-deps stage)
-#   Each cache is built once per key (scripts/cache-key.sh) and reused, so a code change
-#   rebuilds only the robocar crates, not ROS 2 or DepthAI-Core.
+#   :cache-roscore-<key>  internal: ROS 2 Jazzy core (ros-core stage)
+#   :cache-ros-<key>      internal: ROS 2 with the custom interfaces (ros-artifacts stage)
+#   :cache-oakd-<key>     internal: the depthai crate compiled (DepthAI-Core, OpenCV,
+#                         FFmpeg, ...; oakd-deps stage)
+#   :cache-oakdseed-<key> internal: the latest cache-oakd image for a toolchain and DepthAI
+#                         version, the starting point when cache-oakd's key changes
+#   Each cache is keyed only on its own inputs (scripts/cache-key.sh) and reused, so a code
+#   change rebuilds only the robocar crates, an interfaces change only the interfaces, and
+#   the OAK-D dependencies do not depend on ROS.
 #
 # Pull requests build :dev and :no-oakd to check them, and publish nothing.
 name: container
@@ -28,11 +32,11 @@ on:
         type: boolean
         default: true
       rebuild_ros:
-        description: "Rebuild the cached ROS 2 build even if a cached copy exists"
+        description: "Rebuild the cached ROS 2 build (core and interfaces) from scratch"
         type: boolean
         default: false
       rebuild_oakd_deps:
-        description: "Rebuild the cached OAK-D dependencies even if a cached copy exists"
+        description: "Rebuild the cached OAK-D dependencies from scratch"
         type: boolean
         default: false
 
@@ -101,8 +105,9 @@ jobs:
           TOKEN: ${{ github.token }}
         run: echo "$TOKEN" | sudo podman login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
 
-      # Pull the cached ROS 2 build, or build and publish it. Exports ROS_ARTIFACTS, which
-      # every later scripts/ci-build.sh call passes as a build argument.
+      # Pull the cached ROS 2 build, or build and publish it (on the cached ROS 2 core when
+      # only the interfaces changed). Exports ROS_ARTIFACTS, which every later
+      # scripts/ci-build.sh call passes as a build argument.
       - name: ROS 2 build (cached on ghcr.io)
         env:
           REBUILD: ${{ github.event_name == 'workflow_dispatch' && inputs.rebuild_ros }}
@@ -124,7 +129,8 @@ jobs:
             scripts/ci-push.sh "${{ steps.meta.outputs.image }}" "$t" "${{ steps.meta.outputs.short }}" "${{ steps.meta.outputs.version }}"
           done
 
-      # Exports OAKD_DEPS for the next step.
+      # Pull the cached OAK-D dependencies, or build them (from the previous ones when only
+      # Cargo.lock changed) and publish them. Exports OAKD_DEPS for the next step.
       - name: OAK-D dependencies (cached on ghcr.io)
         if: env.WITH_OAKD == 'true'
         env:

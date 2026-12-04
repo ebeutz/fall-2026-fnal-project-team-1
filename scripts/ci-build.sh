@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build one image target with rootful podman (used by .github/workflows/container.yml).
 #   scripts/ci-build.sh <target> <image:tag> <with_oakd 0|1>
-# ROS_ARTIFACTS=<image> and OAKD_DEPS=<image> use cached ros-artifacts / oakd-deps stages
+# ROS_CORE, ROS_ARTIFACTS, OAKD_DEPS and OAKD_SEED name cached stages to build on
 # (see scripts/ci-cache.sh).
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -25,8 +25,10 @@ $SUDO podman build \
     --platform linux/arm64 \
     --build-arg BUILD_JOBS="${BUILD_JOBS:-$(nproc)}" \
     --build-arg WITH_OAKD="$with_oakd" \
-    ${OAKD_DEPS:+--build-arg OAKD_DEPS="$OAKD_DEPS"} \
+    ${ROS_CORE:+--build-arg ROS_CORE="$ROS_CORE"} \
     ${ROS_ARTIFACTS:+--build-arg ROS_ARTIFACTS="$ROS_ARTIFACTS"} \
+    ${OAKD_DEPS:+--build-arg OAKD_DEPS="$OAKD_DEPS"} \
+    ${OAKD_SEED:+--build-arg OAKD_SEED="$OAKD_SEED"} \
     --target "$target" \
     --label org.opencontainers.image.source="$repo_url" \
     --label org.opencontainers.image.revision="${GITHUB_SHA:-$(git rev-parse HEAD 2>/dev/null || echo unknown)}" \

@@ -14,13 +14,17 @@
 # the OAK-D node, which compiles DepthAI-Core + OpenCV from source and takes hours on a
 # Pi; 0 leaves it out).
 #
-# Cached stages: ROS_ARTIFACTS (the ROS 2 build) and OAKD_DEPS (the OAK-D dependencies:
-# DepthAI-Core, OpenCV, ...) each take
-#   auto   (default) pull the copy CI published for these exact inputs,
-#          $CACHE_IMAGE:cache-ros-<key> / cache-oakd-<key> (scripts/cache-key.sh), and
-#          build only what is left; if there is none, build it here
-#   build  always build it here (ROS: ~1 h on a Pi 5; OAK-D: hours)
-#   <image reference>  use that image
+# Cached stages (see the Containerfile): CI publishes the slow stages, each keyed on its own
+# inputs (scripts/cache-key.sh), as $CACHE_IMAGE:cache-<name>-<key>. By default the build
+# pulls the ones that match this checkout and compiles only what is left:
+#   ROS_ARTIFACTS  the ROS 2 build with the custom interfaces (cache-ros-<key>); if there is
+#                  none, ROS_CORE: ROS 2 without them (cache-roscore-<key>), so only the
+#                  interfaces are built here
+#   OAKD_DEPS      the OAK-D dependencies: DepthAI-Core, OpenCV, ... (cache-oakd-<key>); if
+#                  there is none, OAKD_SEED: the last ones built with the same toolchain and
+#                  DepthAI version (cache-oakdseed-<key>), so only what changed is recompiled
+# Each takes: auto (the default, as above), build (build it here: ROS ~1 h on a Pi 5,
+# OAK-D hours), or an image reference to use.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -28,24 +32,27 @@ IMAGE=${IMAGE:-localhost/robocar-ros2-rust}
 PLATFORM=${PLATFORM:-linux/arm64}
 BUILD_JOBS=${BUILD_JOBS:-$(nproc)}
 WITH_OAKD=${WITH_OAKD:-1}
-OAKD_DEPS=${OAKD_DEPS:-auto}
 ROS_ARTIFACTS=${ROS_ARTIFACTS:-auto}
+ROS_CORE=${ROS_CORE:-auto}
+OAKD_DEPS=${OAKD_DEPS:-auto}
+OAKD_SEED=${OAKD_SEED:-auto}
 CACHE_IMAGE=${CACHE_IMAGE:-ghcr.io/ebeutz/fall-2026-fnal-project-team-1}
 # The robocar runs rootful podman (see HARDWARE.md), so build into root's image store.
 SUDO=""; [ "$(id -u)" -eq 0 ] || SUDO="sudo"
 
-# resolve_cache <ros|oakd> <current value>: print the image to use, or nothing to build it.
+# resolve_cache <roscore|ros|oakd|oakdseed> <value>: print the image to use, or nothing to
+# build the stage here.
 resolve_cache() {
     local name=$1 value=$2 ref
     case "$value" in
-        build) return ;;
+        build|none) return ;;
         auto)
             ref="$CACHE_IMAGE:cache-$name-$(scripts/cache-key.sh "$name")"
             echo ">>> looking for the prebuilt $name stage: $ref" >&2
             if $SUDO podman pull --platform "$PLATFORM" "$ref" >&2; then
                 echo "$ref"
             else
-                echo ">>> none published for these inputs: building it here" >&2
+                echo ">>> none published for these inputs" >&2
             fi ;;
         *) echo "$value" ;;
     esac
@@ -58,21 +65,28 @@ build() {
         --platform "$PLATFORM" \
         --build-arg BUILD_JOBS="$BUILD_JOBS" \
         --build-arg WITH_OAKD="$WITH_OAKD" \
-        ${OAKD_DEPS:+--build-arg OAKD_DEPS="$OAKD_DEPS"} \
+        ${ROS_CORE:+--build-arg ROS_CORE="$ROS_CORE"} \
         ${ROS_ARTIFACTS:+--build-arg ROS_ARTIFACTS="$ROS_ARTIFACTS"} \
+        ${OAKD_DEPS:+--build-arg OAKD_DEPS="$OAKD_DEPS"} \
+        ${OAKD_SEED:+--build-arg OAKD_SEED="$OAKD_SEED"} \
         --target "$target" \
         --tag "$IMAGE:$tag" \
         --file Containerfile .
 }
 
-case "${1:-all}" in
-    ros-build) ROS_ARTIFACTS="" ;;
-    *)         ROS_ARTIFACTS=$(resolve_cache ros "$ROS_ARTIFACTS") ;;
-esac
-if [ "$WITH_OAKD" = 1 ] && [[ "${1:-all}" =~ ^(all|runtime|oakd)$ ]]; then
-    OAKD_DEPS=$(resolve_cache oakd "$OAKD_DEPS")
+target=${1:-all}
+if [ "$target" = ros-build ]; then
+    ROS_ARTIFACTS=""
 else
-    OAKD_DEPS=""
+    ROS_ARTIFACTS=$(resolve_cache ros "$ROS_ARTIFACTS")
+fi
+# ROS_CORE is only used when ROS_ARTIFACTS is built here.
+if [ -z "$ROS_ARTIFACTS" ]; then ROS_CORE=$(resolve_cache roscore "$ROS_CORE"); else ROS_CORE=""; fi
+if [ "$WITH_OAKD" = 1 ] && [[ "$target" =~ ^(all|runtime|oakd)$ ]]; then
+    OAKD_DEPS=$(resolve_cache oakd "$OAKD_DEPS")
+    if [ -z "$OAKD_DEPS" ]; then OAKD_SEED=$(resolve_cache oakdseed "$OAKD_SEED"); else OAKD_SEED=""; fi
+else
+    OAKD_DEPS="" OAKD_SEED=""
 fi
 
 case "${1:-all}" in
