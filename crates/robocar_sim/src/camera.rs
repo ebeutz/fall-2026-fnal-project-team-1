@@ -16,8 +16,9 @@
 //! * without sub-pixel mode (the repo's configuration) the disparity is a whole number of
 //!   pixels up to 95: depth comes in steps (12 cm at 2 m, 50 cm at 4 m) and nothing nearer
 //!   than 0.34 m can be measured;
-//! * where matching fails there is no depth: surfaces without texture, the sky, the strip
-//!   beside a near object that only one of the two cameras sees, and scattered pixels.
+//! * where matching fails there is no depth: surfaces without texture, the sky, the strips
+//!   beside a near object that only one of the two stereo cameras sees, and scattered
+//!   pixels.
 
 use crate::geom::{v3, Vec2, Vec3};
 use crate::rng::hash2;
@@ -396,13 +397,22 @@ fn stereo_depth(cfg: &CameraConfig, depth: &[f64], textured: &[bool], seed: u64)
     for v in 0..h {
         // Disparity along the row; 0 for the sky.
         let disparity: Vec<f64> = (0..w).map(|u| if depth[v * w + u].is_finite() { fb / depth[v * w + u] } else { 0.0 }).collect();
-        // The strip of background to the left of a nearer object is hidden from the other
-        // camera: as wide as the disparities differ.
+        // Background beside a nearer object is seen by the colour camera in the middle but
+        // hidden from one of the two stereo cameras either side of it (from the left one
+        // on the object's right, from the right one on its left), so there is nothing to
+        // match: a strip without depth on both sides, each half as wide as the
+        // disparities differ. (Unaligned depth, in the right camera's view, has the whole
+        // strip on the object's right.)
         let mut hidden = vec![false; w];
         for u in 1..w {
             let jump = disparity[u] - disparity[u - 1];
+            let strip = (jump.abs() / 2.0).round() as usize;
             if jump >= 1.0 {
-                for x in u.saturating_sub(jump.round() as usize)..u {
+                for x in u.saturating_sub(strip)..u {
+                    hidden[x] = true;
+                }
+            } else if jump <= -1.0 {
+                for x in u..(u + strip).min(w) {
                     hidden[x] = true;
                 }
             }
@@ -570,11 +580,11 @@ mod tests {
         let open = Camera::new(CameraConfig::default(), 4).render(&World::default(), 0.0, CAR, 0.0);
         assert!(open.depth_mm[..640 * 190].iter().all(|&d| d == 0));
         // The pole is at columns 394 to 432 (1 m away: disparity 32); the wall behind it
-        // (disparity 11) has a strip of about 21 px without depth on the pole's left.
+        // (disparity 11) has a strip of about 11 px without depth either side of the pole.
         assert!(frame.depth(410, 150) > 900 && frame.depth(410, 150) < 1100);
-        let strip = (372..392).filter(|&u| frame.depth(u, 150) == 0).count();
-        assert_eq!(strip, 20);
-        assert!(valid(440..460, 100..180) > 0.95, "nothing is hidden on its right");
+        let holes = |us: std::ops::Range<usize>| us.filter(|&u| frame.depth(u, 150) == 0).count();
+        assert_eq!((holes(384..393), holes(434..443)), (9, 9));
+        assert!(valid(350..380, 100..180) > 0.95 && valid(447..477, 100..180) > 0.95, "the wall is measured beyond the strips");
 
         // Nearer than 0.34 m (disparity over 95) there is no depth either.
         let close = World { walls: vec![wall("close", v2(0.25, -5.0), v2(0.25, 5.0))], ..Default::default() };
