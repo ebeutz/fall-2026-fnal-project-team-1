@@ -178,6 +178,12 @@ person_hold = 1.0
 # Also stop for obstacles in the camera's stereo depth (scan/depth from the detector).
 use_depth = true
 estop_at_start = false
+# Inputs older than these count as missing (s): a scan (blind_speed then applies) and a
+# speed command (the car then stops).
+scan_timeout = 0.5
+cmd_timeout = 0.5
+# Clearance beyond this is reported as this (m).
+max_range = 10.0
 
 [nodes.navigator]
 executable = "robocar-navigator"
@@ -195,6 +201,21 @@ lookahead_min = 2.0
 lookahead_gain = 1.0
 lookahead_max = 6.0
 goal_tolerance = 2.0
+# Slowing down: before the end of the route (m/s^2), and in turns (sideways, m/s^2).
+decel = 0.8
+max_lateral_accel = 1.5
+# A fix older than this counts as lost (s): the car stands until GPS is back. With a
+# receiver that reports once a second, 3.0 rides out one lost sentence.
+fix_timeout = 2.0
+# Heading: after 'start' the car drives straight at acquire_speed until the GPS course
+# shows which way it points. The course is used above heading_min_speed (keep it below
+# min_speed, or the heading is never corrected), each one with weight heading_gain.
+acquire_speed = 0.7
+heading_min_speed = 0.3
+heading_gain = 0.3
+# Time constant with which a GPS fix corrects the position carried by the odometry (s);
+# 0 jumps to each fix.
+position_filter = 1.5
 # 'start' and 'goto' are refused when the route or the point is further from the car than
 # this (m): the wrong file, or latitude and longitude the wrong way round.
 max_route_distance = 500.0
@@ -206,6 +227,8 @@ avoid_speed = 0.6
 avoid_max_offset = 2.0
 avoid_horizon = 4.0
 avoid_min_free = 1.0
+# Radius given to a cone the camera reports (m).
+cone_radius = 0.2
 record_spacing = 2.0
 half_width = 0.15
 margin = 0.15
@@ -245,6 +268,16 @@ person_margin = 0.45
 in_path_range = 4.0
 cone_detector = true
 cone_height = 0.45
+# Cone colour: hue range in degrees (negative wraps through red), lowest saturation and
+# brightness (0..1), and the smallest blob in 4x4-pixel cells.
+cone_hue_min = -8.0
+cone_hue_max = 28.0
+cone_sat_min = 0.55
+cone_val_min = 0.35
+cone_min_cells = 8
+# Once the camera has found the floor, cone-coloured things that do not stand on it
+# (faces, clothes, walls) are dropped.
+cone_floor_check = true
 # Obstacles from the stereo depth (scan/depth), merged with the lidar by the safety node and
 # the navigator. The LD06 scans one horizontal plane at its own height and misses curbs,
 # low cones, steps down and overhangs; the depth covers about 70° ahead, to about 4 m.
