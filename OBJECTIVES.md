@@ -1,0 +1,59 @@
+# Project objectives
+
+## Final project objective
+
+Build an intelligent autonomous RC car that can navigate to a destination, understand its
+surroundings, react to obstacles, and interact with people.
+
+### Core functionality
+
+* **GPS:** Determine the car's location and autonomously follow a recorded route to a
+  destination. Ideally allow using Google Maps or similar software to plot a path ahead of
+  time.
+* **AI Camera (OAK-D Lite):** Recognize people, traffic cones, vehicles, signs and other
+  objects. Stop when a person is in its path, resume when the path is clear, and navigate
+  around traffic cones. Use the Vulkan GPU port as reference at:
+  <https://github.com/ebeutz/yolo_vk>
+* **LiDAR:** Measure distances to obstacles, determine available clearance and prevent
+  collisions.
+* **Intelligent Audio:** Automatically play different music depending on driving
+  situations and make voice announcements.
+* **Phone Website:** Control music, adjust volume and type custom messages for the car to
+  speak. Use this repo as reference: <https://github.com/ebeutz/Autonomous-Robocar-Sound>,
+  adding to it as needed.
+* **Raspberry Pi 5:** Process sensor information and run the vehicle's software.
+* **ROS 2:** Allow all hardware and software components to communicate.
+
+### Constraints
+
+* Rust only: no Python in the images or in the code written for this project.
+* Commits carry no `Claude-Session:` lines.
+
+## How each objective is met
+
+What runs where, and how far each part has been tested. Details are in the
+[README](README.md#autonomy). Nothing has run on the real car yet: everything below was tested
+in containers without hardware (unit tests, simulated sensors, and the CI smoke test on
+GitHub's arm64 runners).
+
+| Objective | Implementation | Tested |
+|---|---|---|
+| **GPS** | `robocar-gps` reads the GNSS receiver (`fix`, `vel`). `robocar-navigator` follows a route with pure pursuit, using a heading from the GPS course and the VESC odometry. Routes can be drawn in **Google My Maps** (KML export), given as a **Google Maps directions link**, uploaded as GPX/GeoJSON or a lat,lon list, or **recorded** by driving the car along the path. They are stored in `/var/lib/robocar/routes`. | Route import (every format) and simulated drives along straight and curved routes in unit tests; uploading and starting a route through the website in the runtime image |
+| **AI camera** | `robocar-oakd` streams the OAK-D Lite colour and stereo depth images. `robocar-detector` runs **YOLO26n on the Pi 5 GPU through yolo_vk** (vendored in `crates/yolo_vk`). It recognises people, vehicles, signs, traffic lights and animals, and a colour detector finds traffic cones. Stereo depth gives each object's distance and whether it is in the path. The depth also covers the obstacles the single-plane lidar misses (see LiDAR). A person in the path makes `robocar-safety` **stop** the car; the navigator **resumes** on its own once the path is clear and **steers around cones**. The camera **calibrates itself** against the floor and the lidar. | Cone detection, camera geometry and self-calibration in unit tests; self-calibration against a simulated camera and lidar over ROS (it recovered the camera's field of view, aim, position, height and tilt); the model is in the image. YOLO on the Pi 5 GPU has not run: the test machines have no Pi GPU |
+| **LiDAR** | `robocar-ld06` publishes `scan`. The LD06 is a **2D lidar: it scans one horizontal plane at its mounting height**, so it misses anything entirely below or above that plane (curbs, low cones, steps down, overhangs). The **OAK-D Lite stereo depth is therefore used for obstacles as well**: `robocar-detector` turns it into `scan/depth` (obstacles above the floor and drops below it, about 70° ahead to 4 m), and both are merged. `robocar-safety` measures the free distance along the arc the car is about to drive, against the lidar and depth points, and limits the speed so the car can always stop short of an obstacle. It publishes `clearance` (front, rear, left, right) and handles the emergency stop. The navigator uses both to find a free gap around obstacles. | Clearance, gap finding, stopping speeds, and obstacles and drops in synthetic depth images in unit tests; over ROS, a 10 cm curb below the lidar plane (simulated) was seen at 1.81 m by `scan/depth`, and `robocar-safety` reported 1.36 m clear ahead of the bumper; the LD06 protocol against the manual's sample packet |
+| **Intelligent audio** | `robocar-audio` plays music from `/var/lib/robocar/music/<situation>/`, chosen by the driving situation (idle, manual, cruise, caution, stopped, arrived). It speaks announcements with espeak-ng, for example "Person ahead. Stopping.", "Thank you. The path is clear. Resuming." and "We have arrived at the destination." | Music and announcement choices in unit tests; espeak-ng is in the image. Not heard on a real speaker yet |
+| **Phone website** | Built from Autonomous-Robocar-Sound and served by `robocar-audio` on port 8000 (password protected). It has music controls, volume, typed messages to speak and quick phrases, and an on/off switch for announcements. Added for driving: an **E-STOP** button; route start, pause, stop and reverse; a route map with a Google Maps link; route upload and recording; what the camera sees; and the camera calibration. | Unit tests for forms, routes and the page; in the runtime image, the CI smoke test (password required), plus a route upload, start and E-STOP through the website |
+| **Raspberry Pi 5** | Rocky Linux 10 arm64 container images, prebuilt on GitHub's arm64 runners and published to ghcr.io. They run under podman with a systemd unit (`scripts/install-host.sh`). YOLO uses the Pi 5 GPU through Mesa's v3dv Vulkan driver. | The images are built and smoke-tested on arm64 in CI; not yet run on a Pi |
+| **ROS 2** | ROS 2 Jazzy with the Rust bindings (rclrs). Every node is in Rust and uses Fast DDS on domain 1, so other Jazzy machines on the network see the topics. Custom messages are in `interfaces/robocar_interfaces`. `robocar-bringup` starts and supervises the nodes from `robocar.toml`. | All nodes start under bringup in the smoke test; earlier interop checks from a stock Ubuntu Jazzy container |
+| **Rust only** | Every node, the website and the inference engine are Rust. The `dev` and `runtime` images install no Python, and the build fails if `python3` gets in. Python runs only inside the throwaway stages that build ROS 2 itself (colcon and the message generators). | Checked by the Containerfile and the smoke test |
+
+## Still to do on the car
+
+* Run the images on the Pi with the real devices (`scripts/run.sh probe`).
+* Calibrate the VESC speed and steering and the car outline in `robocar.toml`.
+* Check YOLO's speed on the Pi 5 GPU.
+* Let the camera calibrate itself with real scenes, and check that `scan/depth` sees curbs
+  and steps down without stopping for the floor.
+* Set up the speaker (`alsa_card`).
+* Drive routes with the real GNSS accuracy, slowly at first, with someone holding the
+  controller or the website's E-STOP.

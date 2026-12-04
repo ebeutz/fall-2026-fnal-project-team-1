@@ -10,6 +10,7 @@ pub mod audio_policy;
 pub mod camera_calib;
 pub mod codes;
 pub mod commands;
+pub mod depth_scan;
 pub mod geo;
 pub mod lidar;
 pub mod pursuit;

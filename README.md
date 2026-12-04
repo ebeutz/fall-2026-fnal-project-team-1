@@ -10,14 +10,17 @@ OAK-D Lite, Xbox controller over Bluetooth).
 
 The car drives a GPS route on its own (routes drawn in Google Maps or recorded by driving),
 recognises people, vehicles, signs and traffic cones with the OAK-D Lite and YOLO on the Pi 5
-GPU, stops for people in its path and resumes when they leave, goes around cones, never
-drives into what the lidar sees, plays music that fits the situation, announces what it is
-doing, and is controlled from a phone website. See [Autonomy](#autonomy).
+GPU, stops for people in its path and resumes when they leave, goes around cones, slows and
+stops for what the lidar and the camera's stereo depth see, plays music that fits the
+situation, announces what it is doing, and is controlled from a phone website. See
+[Autonomy](#autonomy), and [OBJECTIVES.md](OBJECTIVES.md) for the project objectives and how
+each one is met.
 
 ## What's here
 
 | Path | What |
 |---|---|
+| `OBJECTIVES.md` | The project objectives, and how and how far each one is met |
 | `Containerfile` | Multi-stage podman build: ROS 2 Jazzy core from source → Python-free `dev` and `runtime` images |
 | `ros/jazzy-rust-core.repos` | Pinned ROS 2 sources (rcl, Fast DDS, common messages, Rust message generator) |
 | `interfaces/robocar_interfaces` | Custom messages (`VescState`, `Detection(s)`, `Clearance`, `SafetyStatus`, `NavStatus`), compiled into the image with Rust bindings |
@@ -332,14 +335,14 @@ container and any Jazzy machine on the network see the topics.
 | Node (executable) | Publishes | Subscribes |
 |---|---|---|
 | `vesc` (`robocar-vesc`) | `vesc/state` (robocar_interfaces/VescState), `battery` (BatteryState), `odom` (Odometry), `/tf` (optional) | `cmd_vel` (Twist: `linear.x` m/s, `angular.z` steering angle rad), `commands/motor/{duty_cycle,current,brake,speed}`, `commands/servo/position` (Float64) |
-| `lidar` (`robocar-ld06`) | `scan` (LaserScan, frame `laser`, ~10 Hz) | |
+| `lidar` (`robocar-ld06`) | `scan` (LaserScan, frame `laser`, ~10 Hz; one horizontal plane) | |
 | `gps` (`robocar-gps`) | `fix` (NavSatFix), `vel` (TwistStamped, ENU), `time_reference` | |
 | `joy` (`robocar-joy`) | `joy` (Joy) | |
 | `teleop` (`robocar-teleop`) | `cmd_vel/teleop` (remapped from `cmd_vel`) while the dead-man button (LB) is held | `joy` |
 | `oakd` (`robocar-oakd`) | `oakd/rgb/image_raw` (Image, `rgb8`), `oakd/stereo/depth` (Image, `16UC1` mm, aligned to rgb) | |
-| `safety` (`robocar-safety`) | `cmd_vel` (the only node that drives the VESC), `clearance` (Clearance), `safety/status` (SafetyStatus) | `cmd_vel/teleop`, `cmd_vel/nav`, `scan`, `detections`, `safety/estop` (Bool) |
-| `navigator` (`robocar-navigator`) | `cmd_vel/nav`, `nav/status` (NavStatus) | `fix`, `vel`, `odom`, `scan`, `detections`, `safety/status`, `nav/command` (String) |
-| `detector` (`robocar-detector`) | `detections` (Detections), `detections/image` (optional, annotated), `camera/calibration` (String) | `oakd/rgb/image_raw`, `oakd/stereo/depth`, `scan`, `odom`, `camera/calibration/reset` (String) |
+| `safety` (`robocar-safety`) | `cmd_vel` (the only node that drives the VESC), `clearance` (Clearance), `safety/status` (SafetyStatus) | `cmd_vel/teleop`, `cmd_vel/nav`, `scan`, `scan/depth`, `detections`, `safety/estop` (Bool) |
+| `navigator` (`robocar-navigator`) | `cmd_vel/nav`, `nav/status` (NavStatus) | `fix`, `vel`, `odom`, `scan`, `scan/depth`, `detections`, `safety/status`, `nav/command` (String) |
+| `detector` (`robocar-detector`) | `detections` (Detections), `detections/image` (optional, annotated), `scan/depth` (LaserScan: obstacles from the stereo depth), `camera/calibration` (String) | `oakd/rgb/image_raw`, `oakd/stereo/depth`, `scan`, `odom`, `camera/calibration/reset` (String) |
 | `audio` (`robocar-audio`) | `nav/command`, `safety/estop`, `camera/calibration/reset` (from the website) | `nav/status`, `safety/status`, `detections`, `camera/calibration`, `announce`, `tts_request` (String) |
 
 Safety: `robocar-vesc` sets the motor current to zero if no motor command arrives for
@@ -377,8 +380,9 @@ unit tested with simulated drives); the nodes only move data in and out.
 The only node that publishes `cmd_vel`. Each cycle (20 Hz) it takes the teleop command (wins
 while LB is held) or else the navigator's, and limits the speed:
 
-- **Lidar clearance**: the free distance is measured along the arc the car will actually drive
-  at the commanded steering angle, through a band as wide as the car plus `margin`. The speed
+- **Lidar and depth clearance**: the free distance is measured along the arc the car will
+  actually drive at the commanded steering angle, against the lidar points plus the camera's
+  depth obstacles (see [below](#what-the-lidar-cannot-see-use-the-cameras-depth-too)), through a band as wide as the car plus `margin`. The speed
   is cut to what can still stop `stop_distance` short of the nearest point
   (`v·reaction_time + v²/(2·decel) = room`), so the car slows as it closes in and stops before
   touching anything. Reversing is checked against the points behind the car.
@@ -390,6 +394,37 @@ while LB is held) or else the navigator's, and limits the speed:
 `safety/status` says what it is doing (CLEAR, SLOW, STOP_OBSTACLE, STOP_PERSON, ESTOP, NO_SCAN)
 and `clearance` gives free distances front, rear, left and right. This is a software safety
 layer only: keep a hand on the controller (or the website's E-STOP) while testing.
+
+### What the lidar cannot see: use the camera's depth too
+
+The LD06 is a **2D lidar**: it spins one laser and measures distances in **a single
+horizontal plane at its own mounting height**, all the way around the car. Anything entirely
+below that plane is invisible to it: a curb, a low traffic cone, a wheel stop, a step down, a
+ditch. So is anything entirely above it: a table top, a branch, the underside of a barrier.
+On its own, the lidar can drive the car into those.
+
+So the **stereo depth of the OAK-D Lite is used for obstacles too**. It sees the whole volume
+in front of the car, about 70° wide and reliably to about 4 m. Each depth frame
+`robocar-detector` places every depth pixel (on a grid) in the car frame with the camera
+calibration, including its height above the floor. It reports:
+
+- **Obstacles:** points between `depth_min_height` (5 cm, plus 1 cm per metre of distance
+  for stereo noise) and `depth_max_height` (0.6 m) above the floor.
+- **Drops:** with `detect_drops`, ground more than 12 cm below the floor, such as a step
+  down or a ditch. The obstacle is put where the floor ends.
+
+It publishes them as a virtual laser scan, `scan/depth` (1° sectors, origin on the rear
+axle; a sector counts once it has at least 3 points, so stray pixels are ignored).
+`robocar-safety` (`use_depth`) and `robocar-navigator` add these points to the lidar's, so the
+car slows, stops or steers around a curb the same way as around a wall.
+
+Limits:
+- **Start:** `scan/depth` starts once the camera has found the floor, a few seconds after
+  start (see [Automatic camera calibration](#automatic-camera-calibration)). Until then, and
+  outside the camera's view (the sides and the rear), only the lidar plane is watched.
+- **Stereo:** it needs texture and light. A blank wall, glass or darkness gives little depth.
+- **Mounting:** mount the lidar low (about bumper height), so the plane it scans catches as
+  much as possible.
 
 ### Following a GPS route (`robocar-navigator`)
 
@@ -684,8 +719,8 @@ The arm64 images are built and smoke-tested by CI on GitHub's arm64 runners (see
 * Autonomy (safety, navigator, detector, audio and website): built in the `dev` image and
   unit-tested without hardware. The tests cover route import (Google Maps links, My Maps KML,
   GPX, GeoJSON), simulated pure-pursuit drives along straight and curved routes, lidar
-  clearance along steering arcs, gap finding, stopping speeds, cone detection on synthetic
-  images, the camera self-calibration (floor fits on synthetic depth images, recovering a
+  clearance along steering arcs, gap finding, stopping speeds, obstacles and drops in
+  synthetic depth images, cone detection on synthetic images, the camera self-calibration (floor fits on synthetic depth images, recovering a
   7° field-of-view, 3° yaw and 7 cm position error from noisy camera/lidar matches with
   outliers), music and announcement choices, the website's forms and route storage, and the
   node command handling. The `runtime` image smoke test starts every node, checks the
@@ -696,8 +731,8 @@ The arm64 images are built and smoke-tested by CI on GitHub's arm64 runners (see
 Still to check on the car: the images on the Pi, real devices (`scripts/run.sh probe`), the
 OAK-D node with the camera, the VESC and steering calibration, the Xbox controller's axis
 mapping, YOLO on the Pi 5 GPU (speed, and the Mesa v3dv driver), the car outline, the
-camera self-calibration with real scenes, the speaker, and route following with the real
-GNSS accuracy.
+camera self-calibration and the depth obstacles with real scenes, the speaker, and route
+following with the real GNSS accuracy.
 
 ## Development
 
