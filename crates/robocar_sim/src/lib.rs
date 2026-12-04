@@ -16,6 +16,7 @@ pub mod geom;
 pub mod gnss;
 pub mod ld06;
 pub mod pty;
+pub mod rig;
 pub mod rng;
 pub mod scenario;
 pub mod sim;
