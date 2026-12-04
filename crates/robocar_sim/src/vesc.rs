@@ -527,6 +527,11 @@ impl Vesc {
         self.mode
     }
 
+    /// The speed last asked for with COMM_SET_RPM, in ERPM (before the firmware's ramp).
+    pub fn speed_command(&self) -> f64 {
+        self.speed_command
+    }
+
     pub fn has_timeout(&self) -> bool {
         self.has_timeout
     }

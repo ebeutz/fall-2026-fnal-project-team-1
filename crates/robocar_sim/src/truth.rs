@@ -212,10 +212,13 @@ pub struct Truth {
     touching_person: bool,
     pub min_clearance: Option<Extreme>,
     pub min_person: Option<Extreme>,
-    /// The first time the car stood still with a person on the scene: when, and the gap.
+    /// The first time the car came to stand with a person on the scene: when, and the gap.
     pub person_stop: Option<Extreme>,
+    moved_with_person: bool,
     pub over_drop: Option<Extreme>,
     was_over_drop: bool,
+    /// The nearest any wheel came to the edge of a drop-off.
+    pub min_edge: Option<Extreme>,
     pub max_cross_track: Option<Extreme>,
     pub min_goal_distance: Option<Extreme>,
     /// When the car first came within the goal tolerance.
@@ -250,8 +253,10 @@ impl Truth {
             min_clearance: None,
             min_person: None,
             person_stop: None,
+            moved_with_person: false,
             over_drop: None,
             was_over_drop: false,
+            min_edge: None,
             max_cross_track: None,
             min_goal_distance: None,
             goal_reached_at: None,
@@ -322,9 +327,14 @@ impl Truth {
         }
         if let Some(n) = prox.person {
             smaller(&mut self.min_person, n.dist.max(0.0), &|| world.describe(n.target));
-            if speed.abs() < STANDSTILL && self.person_stop.is_none() && self.track.len() > 1 {
+            // Standing at the start, before it has been driven at all, is no stop.
+            self.moved_with_person |= speed.abs() > MOVING;
+            if speed.abs() < STANDSTILL && self.person_stop.is_none() && self.moved_with_person {
                 self.person_stop = Some(Extreme { value: n.dist.max(0.0), t, what: world.describe(n.target) });
             }
+        }
+        if let Some((dist, i)) = prox.edge {
+            smaller(&mut self.min_edge, dist, &|| world.drops[i].name.clone());
         }
         match prox.over_drop {
             Some(i) => {
@@ -449,9 +459,10 @@ impl Truth {
             check("no_collision", self.collisions.is_empty(), detail);
         }
         if c.no_drop {
-            let detail = match &self.over_drop {
-                None => "no wheel left the ground".into(),
-                Some(e) => format!("a wheel went over the edge of {} at {:.2} s, {:.2} m/s", e.what, e.t, e.value),
+            let detail = match (&self.over_drop, &self.min_edge) {
+                (Some(e), _) => format!("a wheel went over the edge of {} at {:.2} s, {:.2} m/s", e.what, e.t, e.value),
+                (None, Some(e)) => format!("no wheel left the ground; the nearest one came within {:.2} m of the edge ({})", e.value, at(e)),
+                (None, None) => "no wheel left the ground".into(),
             };
             check("no_drop", self.over_drop.is_none(), detail);
         }
@@ -543,7 +554,7 @@ impl Truth {
         let last = self.last;
         let end = |f: fn(&Sample) -> f64| last.as_ref().map(|s| json_number(f(s))).unwrap_or_else(|| "null".into());
         format!(
-            "{{\"scenario\":{},\"passed\":{},\"duration\":{},\"distance\":{},\"final\":{{\"x\":{},\"y\":{},\"yaw\":{},\"speed\":{}}},\"max_speed\":{},\"min_clearance\":{},\"min_person_distance\":{},\"person_stop\":{},\"over_drop\":{},\"max_cross_track\":{},\"min_goal_distance\":{},\"goal_reached_at\":{},\"collisions\":[{}],\"stops\":[{}],\"verdict\":{}}}",
+            "{{\"scenario\":{},\"passed\":{},\"duration\":{},\"distance\":{},\"final\":{{\"x\":{},\"y\":{},\"yaw\":{},\"speed\":{}}},\"max_speed\":{},\"min_clearance\":{},\"min_person_distance\":{},\"person_stop\":{},\"over_drop\":{},\"min_edge\":{},\"max_cross_track\":{},\"min_goal_distance\":{},\"goal_reached_at\":{},\"collisions\":[{}],\"stops\":[{}],\"verdict\":{}}}",
             json_string(name),
             verdict.passed(),
             end(|s| s.t),
@@ -557,6 +568,7 @@ impl Truth {
             extreme(&self.min_person),
             extreme(&self.person_stop),
             extreme(&self.over_drop),
+            extreme(&self.min_edge),
             extreme(&self.max_cross_track),
             extreme(&self.min_goal_distance),
             self.goal_reached_at.map(json_number).unwrap_or_else(|| "null".into()),
@@ -654,8 +666,9 @@ mod tests {
         let cross = truth.max_cross_track.as_ref().unwrap();
         assert!((cross.value - 0.3).abs() < 0.01, "{cross:?}");
         assert!(truth.goal_reached_at.is_some_and(|t| t > 3.0) && truth.min_goal_distance.as_ref().unwrap().value < 0.5);
-        // It stood with the person still on the scene.
-        assert!(truth.person_stop.is_some());
+        // It came to stand with the person still on the scene (standing at the start, with
+        // the person there already, does not count).
+        assert!(truth.person_stop.as_ref().is_some_and(|e| e.t > 3.0), "{:?}", truth.person_stop);
 
         let v = truth.judge(&Criteria { min_clearance: Some(0.05), person_min_distance: Some(0.3), reach_goal_within: Some(0.5), time_limit: Some(2.0), max_cross_track: Some(0.5), max_speed: Some(1.1), ..Default::default() });
         let result: Vec<(&str, bool)> = v.checks.iter().map(|c| (c.name, c.passed)).collect();

@@ -14,6 +14,38 @@ const USAGE: &str = "\
 robocar-sim: a simulated car whose devices the real robocar nodes can talk to
 
 USAGE
+  robocar-sim run      --scenario <file> [--run-dir <dir>] [--config <robocar.toml>]
+                       [--detector oracle|model|none] [--seed <n>] [--bin-dir <dir>]
+                       [--model <file.onnx>] [--person-photo <picture>] [--web-port <n>]
+                       [--quiet]
+      Run the scenario against the real stack: start robocar-bringup (found through
+      PATH, or in --bin-dir) with the repo's configuration, the devices emulated on
+      pseudo-terminals and the camera's two image topics published in robocar-oakd's
+      place; wait until the stack is ready; then act as the operator (the website's HTTP
+      API, a controller behind robocar-joy) as the scenario says, and judge what the car
+      did. Needs a build with the `ros` feature, in the same container as the nodes.
+      The run directory gets everything `devices` writes and bringup.log (all nodes),
+      stack.csv (nav/status, safety/status and cmd_vel over time), stack.json,
+      overrides.txt (every difference from the shipped configuration) and summary.tsv.
+      --detector says who finds people: `oracle` (default) runs robocar-detector without
+      its model and adds the people the camera would see to `detections`; `none` leaves
+      the model off and adds nothing; `model` runs the real model. That needs a Vulkan
+      device (without a GPU: Mesa's lavapipe, which the run asks for with YVK_CPU=1
+      YVK_UBO=0 unless YVK_CPU is set already) and --person-photo, a picture to draw
+      people with: a JPEG or PNG showing one person from head to feet, or
+      <file>#left,top,right,bottom to use that rectangle of it.
+
+  robocar-sim matrix   --out <dir> [--seeds <n>,<n>...] [--detector ...] [--only <text>]
+                       [options of `run`] <scenario file>...
+      `run` for each scenario, each of its detectors and each seed ([stack] in the
+      scenario file, or --seeds), one after the other; each run in a directory of its
+      own under --out, and one line per run in <out>/matrix.tsv. Runs with the real
+      model and people are skipped without --person-photo, and so are scenarios with a
+      scripted driver (those are for `simulate`). A run counts as KNOWN, and not against
+      the matrix, when exactly the criteria fail that its scenario file lists as
+      known_failures. scripts/sim-matrix.sh builds everything and runs this in a
+      container.
+
   robocar-sim devices  --scenario <file> [--run-dir <dir>] [--config <robocar.toml>]
                        [--start-on vesc|lidar|gps|now] [--wait <seconds>] [--quiet]
       Run the scenario in real time with the VESC, the LD06 lidar and the GNSS receiver
@@ -30,6 +62,7 @@ USAGE
       need no node.
 
   robocar-sim render   --scenario <file> --out <dir> [--at <t>[,<t>...]] [--ideal-depth]
+                       [--person-photo <picture>]
       Write what the OAK-D sees at the given scenario times (default 0): the colour
       image (PNG, PPM) and the depth image (16-bit PGM in millimetres, and a PNG to
       look at).
@@ -38,8 +71,11 @@ USAGE
       Read scenario files and say what is in them, or what is wrong with them.
 
 EXIT STATUS
-  0 the run met the scenario's criteria    1 it did not, or a scenario is invalid
-  2 wrong usage or a set-up error          3 no node opened the port in time
+  0   the run met the scenario's criteria, or failed exactly those its scenario file
+      lists as known_failures (matrix: every run)
+  1   it did not, or a scenario is invalid
+  2   wrong usage or a set-up error
+  3   no node opened the port in time, or the stack did not become ready
   130 interrupted
 
 A scenario is a TOML file: see crates/robocar_sim/scenarios/ and the comments in them.
@@ -198,6 +234,9 @@ fn report(sim: &Sim, verdict: &Verdict, note: &str) -> String {
     if let Some(e) = &truth.min_person {
         line("gap", format!("nearest to a person: {:.2} m ({} at {:.2} s)", e.value, e.what, e.t));
     }
+    if let Some(e) = &truth.min_edge {
+        line("gap", format!("nearest a wheel came to a drop: {:.2} m ({} at {:.2} s)", e.value, e.what, e.t));
+    }
     if let Some(e) = &truth.max_cross_track {
         line("route", format!("farthest from its line {:.2} m; closest to its end {:.2} m", e.value, truth.min_goal_distance.as_ref().map(|g| g.value).unwrap_or(f64::NAN)));
     }
@@ -241,9 +280,12 @@ fn simulate(args: &[String]) -> Result<u8, String> {
 }
 
 fn render(args: &[String]) -> Result<u8, String> {
-    let opts = Opts::parse(args, &["scenario", "out", "at"], &["ideal-depth"])?;
+    let opts = Opts::parse(args, &["scenario", "out", "at", "person-photo"], &["ideal-depth"])?;
     let mut scenario = opts.scenario()?;
     scenario.camera.ideal_depth |= opts.flag("ideal-depth");
+    if let Some(p) = opts.value("person-photo") {
+        scenario.camera.person_photo = Some(p.to_string());
+    }
     let out = PathBuf::from(opts.value("out").ok_or("--out <dir> is required")?);
     std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
     let mut times = Vec::new();
@@ -257,6 +299,7 @@ fn render(args: &[String]) -> Result<u8, String> {
     times.sort_by(f64::total_cmp);
     let stem: String = scenario.name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
     let mut sim = Sim::new(scenario);
+    sim.camera.load_person_photo()?;
     for t in times {
         while sim.t + 1e-9 < t {
             sim.step();
@@ -382,7 +425,7 @@ fn run(args: &[String]) -> Result<u8, String> {
         scenario.seed = v.parse().map_err(|_| format!("--seed: '{v}' is not a whole number"))?;
     }
     if let Some(p) = opts.value("person-photo") {
-        scenario.camera.person_photo = Some(PathBuf::from(p));
+        scenario.camera.person_photo = Some(p.to_string());
     }
     let detector = match opts.value("detector") {
         None => None,
@@ -436,13 +479,42 @@ fn run(args: &[String]) -> Result<u8, String> {
     // One line for whoever collects many runs (`robocar-sim matrix`).
     let truth = &run.sim.truth;
     let num = |v: Option<f64>| v.map(|v| format!("{v:.2}")).unwrap_or_else(|| "-".into());
-    let failed: Vec<&str> = run.report.verdict.checks.iter().filter(|c| !c.passed).map(|c| c.name).collect();
+    let mut failed: Vec<&str> = run.report.verdict.checks.iter().filter(|c| !c.passed).map(|c| c.name).collect();
+    failed.sort();
+    failed.dedup();
+    // What the scenario file says the stack does not manage here.
+    let detector = run.mode.name();
+    let mut known: Vec<&str> = run
+        .sim
+        .scenario
+        .stack
+        .known_failures
+        .iter()
+        .filter_map(|entry| match entry.split_once(':') {
+            Some((only, name)) => (only == detector).then_some(name),
+            None => Some(entry.as_str()),
+        })
+        .collect();
+    known.sort();
     let result = match run.report.end {
-        RunEnd::Finished if run.report.verdict.passed() => "PASS",
+        RunEnd::Finished if !known.is_empty() && failed == known => "KNOWN",
+        RunEnd::Finished if !known.is_empty() && failed.is_empty() => "UNEXPECTED-PASS",
+        RunEnd::Finished if failed.is_empty() => "PASS",
         RunEnd::Finished => "FAIL",
         RunEnd::Interrupted => "ENDED-EARLY",
         RunEnd::NobodyCame => "NOT-READY",
     };
+    if !known.is_empty() {
+        println!(
+            "known     the scenario file expects these to fail: {}; {}",
+            known.join(", "),
+            match result {
+                "KNOWN" => "so they did, and nothing else",
+                "UNEXPECTED-PASS" => "they passed: the scenario file is out of date",
+                _ => "that is not what failed",
+            }
+        );
+    }
     let summary = [
         run.sim.scenario.name.clone(),
         run.mode.name().to_string(),
@@ -460,10 +532,13 @@ fn run(args: &[String]) -> Result<u8, String> {
         num(truth.last.map(|s| (s.x * 100.0).round() / 100.0)),
         num(truth.last.map(|s| (s.y * 100.0).round() / 100.0)),
         format!("{:.0}", run.report.max_lag * 1000.0),
+        format!("{:.1}{}", run.stall.longest, if run.stall.at_end { "+" } else { "" }),
+        num(run.rolled),
+        num(truth.min_edge.as_ref().map(|e| e.value)),
     ];
     std::fs::write(run_dir.join("summary.tsv"), summary.join("\t") + "\n").map_err(|e| format!("{}: {e}", run_dir.display()))?;
     Ok(match run.report.end {
-        RunEnd::Finished if run.report.verdict.passed() => 0,
+        RunEnd::Finished if matches!(result, "PASS" | "KNOWN") => 0,
         RunEnd::Finished => 1,
         RunEnd::Interrupted if STOP.load(Ordering::Relaxed) => 130,
         RunEnd::Interrupted => 1,
@@ -471,7 +546,13 @@ fn run(args: &[String]) -> Result<u8, String> {
     })
 }
 
-const MATRIX_COLUMNS: [&str; 16] = ["scenario", "detector", "seed", "result", "failed", "ready_s", "drove_m", "vmax", "min_gap", "min_person", "max_xtrack", "goal_min", "worst_stop", "end_x", "end_y", "lag_ms"];
+/// `worst_stop`: the longest way from the motor no longer driving the car to standstill.
+/// `stall_s`: the longest time the car stood while a speed below the motor controller's
+/// minimum was asked for, with a `+` when the run ended that way. `rolled_m`: how far the
+/// car still went after a node was killed, the controller went away or the stack was
+/// stopped. `min_edge`: the nearest a wheel came to a drop.
+const MATRIX_COLUMNS: [&str; 19] =
+    ["scenario", "detector", "seed", "result", "failed", "ready_s", "drove_m", "vmax", "min_gap", "min_person", "max_xtrack", "goal_min", "worst_stop", "end_x", "end_y", "lag_ms", "stall_s", "rolled_m", "min_edge"];
 
 /// Run many scenarios against the real stack, one after the other, each as a process of
 /// its own (`robocar-sim run`), and collect their summary lines.
@@ -500,6 +581,10 @@ fn matrix(args: &[String]) -> Result<u8, String> {
     'files: for file in &opts.rest {
         let scenario = Scenario::load(Path::new(file))?;
         if opts.value("only").is_some_and(|f| !scenario.name.contains(f)) {
+            continue;
+        }
+        if drives_itself(&scenario) {
+            // Scripted: for `simulate`, with nothing on the ports.
             continue;
         }
         let detectors: Vec<String> = match opts.value("detector") {
@@ -553,7 +638,8 @@ fn matrix(args: &[String]) -> Result<u8, String> {
             }
         }
     }
-    let passed = lines.iter().filter(|l| l.get(3).is_some_and(|r| r == "PASS")).count();
-    println!("{passed} of {} runs passed; table in {}", lines.len(), table.display());
-    Ok(if STOP.load(Ordering::Relaxed) { 130 } else if passed == lines.len() { 0 } else { 1 })
+    let count = |what: &str| lines.iter().filter(|l| l.get(3).is_some_and(|r| r == what)).count();
+    let (passed, known) = (count("PASS"), count("KNOWN"));
+    println!("{passed} of {} runs passed, {known} failed as their scenario files say, {} did something else; table in {}", lines.len(), lines.len() - passed - known, table.display());
+    Ok(if STOP.load(Ordering::Relaxed) { 130 } else if passed + known == lines.len() { 0 } else { 1 })
 }

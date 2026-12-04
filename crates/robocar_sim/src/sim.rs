@@ -488,7 +488,7 @@ mod tests {
     /// The scenario files that come with the crate. All of them read. The `bench-`
     /// ones drive the car themselves and come out as their comments say: several fail,
     /// and that is their point (each shows a way the car does not do what the stack
-    /// assumes). The `drive-` ones wait for the real stack.
+    /// assumes). All the others wait for the real stack.
     #[test]
     fn the_scenarios_that_come_with_the_crate() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scenarios");
@@ -531,16 +531,22 @@ mod tests {
         enabled.vesc.servo_out_enable = true;
         assert!(failed(enabled).0.is_empty());
 
-        // The others are for the stack: a route, no scripted driver, and a start pose
-        // that is clear of everything and at the route's first point.
-        let drive: Vec<&String> = names.iter().filter(|n| n.starts_with("drive-")).collect();
-        assert!(drive.len() >= 12 && drive.len() + bench.len() == names.len(), "{names:?}");
-        for name in drive {
+        // The others are for the stack (`robocar-sim run`): no scripted driver, and a
+        // start pose that is clear of everything. Where there is a route the car starts
+        // at its first point; the `teleop-` ones and `stack-idle` have none, the car is
+        // driven by the controller or not at all.
+        let stack: Vec<&String> = names.iter().filter(|n| !n.starts_with("bench-")).collect();
+        assert!(stack.len() >= 40, "{names:?}");
+        for name in stack {
             let s = load(name);
             assert_eq!(&s.name, name);
             assert!(!s.events.iter().any(|e| matches!(e, crate::scenario::Event::Drive { .. })), "{name}");
             let route = s.route_local();
-            assert!(route.len() >= 2 && route[0].dist(v2(s.start.x, s.start.y)) < 0.5, "{name}: {route:?}");
+            if name.starts_with("teleop-") || name == "stack-idle" {
+                assert!(route.is_empty(), "{name}: {route:?}");
+            } else {
+                assert!(route.len() >= 2 && route[0].dist(v2(s.start.x, s.start.y)) < 0.5, "{name}: {route:?}");
+            }
             let mut sim = Sim::new(s);
             for _ in 0..200 {
                 sim.step();

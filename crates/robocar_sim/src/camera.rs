@@ -4,7 +4,11 @@
 //! The colour image is a plain pinhole view: sky, ground with a grain, walls, orange cones,
 //! curbs, drop-offs, people as shaded cylinders with a head. It is good enough for a colour
 //! detector and for a person to look at; it is not a photograph, and a neural network
-//! trained on photographs will not recognise the people in it.
+//! trained on photographs will not recognise the people in it. For that, give the camera a
+//! photograph of a person ([`CameraConfig::person_photo`]): people are then drawn as that
+//! photograph standing upright against the front of the person's body and facing the
+//! camera, life-size. The depth image shows the same outline at that distance; the lidar
+//! and the ground truth keep the person's geometry.
 //!
 //! The depth image is what matters to the car, and it is modelled as stereo depth really
 //! behaves (Luxonis documents the relations used here:
@@ -58,10 +62,13 @@ pub struct CameraConfig {
     pub speckle: f64,
     /// Fraction of pixels on a textureless surface that still get a depth.
     pub textureless_fill: f64,
-    /// A photograph of a person (JPEG or PNG, cropped to the person from head to feet)
-    /// to draw people with, so that an image model can recognise them; without it
-    /// people are drawn as plain figures. Also `robocar-sim run --person-photo`.
-    pub person_photo: Option<std::path::PathBuf>,
+    /// A photograph of a person (JPEG or PNG) to draw people with, so that an image model
+    /// can recognise them; without it people are drawn as plain figures. The picture has
+    /// to show the person from head to feet and little else: either it is cropped that
+    /// way, or the rectangle to use follows the file name as `#left,top,right,bottom` in
+    /// pixels (`people/anna.jpg#190,98,275,375`). Transparent pixels of a PNG stay
+    /// transparent. Also `robocar-sim run --person-photo`. See [`Sprite::load`].
+    pub person_photo: Option<String>,
 }
 
 impl Default for CameraConfig {
@@ -253,17 +260,165 @@ impl View {
 /// The sun, for shading: from the south-east, well up.
 const SUN: Vec3 = Vec3 { x: 0.38, y: -0.42, z: 0.82 };
 
+/// A picture to draw a person with: 8-bit RGBA, rows top to bottom, and smaller copies of
+/// itself (each half the size of the one before), because a person 10 m away is 40 pixels
+/// tall and a photograph is not.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sprite {
+    /// Width, height, RGBA of each copy, the original first.
+    levels: Vec<(usize, usize, Vec<u8>)>,
+}
+
+impl Sprite {
+    pub fn from_rgba(width: usize, height: usize, rgba: Vec<u8>) -> Sprite {
+        assert!(width > 0 && height > 0 && rgba.len() == width * height * 4, "a {width} x {height} picture needs {} bytes", width * height * 4);
+        let mut levels = vec![(width, height, rgba)];
+        loop {
+            let (w, h, src) = levels.last().expect("at least the original");
+            if *w < 2 || *h < 2 {
+                break;
+            }
+            let (hw, hh) = (w / 2, h / 2);
+            let mut half = Vec::with_capacity(hw * hh * 4);
+            for y in 0..hh {
+                for x in 0..hw {
+                    // Colours count by how opaque they are, or transparent pixels would
+                    // bleed their (arbitrary) colour into the outline.
+                    let (mut sum, mut alpha) = ([0.0f64; 3], 0.0);
+                    for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                        let i = ((y * 2 + dy) * w + x * 2 + dx) * 4;
+                        let a = src[i + 3] as f64;
+                        alpha += a;
+                        for c in 0..3 {
+                            sum[c] += src[i + c] as f64 * a;
+                        }
+                    }
+                    for s in sum {
+                        half.push(if alpha > 0.0 { (s / alpha).round() as u8 } else { 0 });
+                    }
+                    half.push((alpha / 4.0).round() as u8);
+                }
+            }
+            levels.push((hw, hh, half));
+        }
+        Sprite { levels }
+    }
+
+    /// Read a JPEG or PNG. `spec` is the file's path, optionally followed by
+    /// `#left,top,right,bottom`: the rectangle of the picture to use, in pixels.
+    pub fn load(spec: &str) -> Result<Sprite, String> {
+        let (path, crop) = match spec.rsplit_once('#') {
+            Some((path, rect)) => {
+                let n: Vec<u32> = rect.split(',').map(|s| s.trim().parse::<u32>()).collect::<Result<_, _>>().map_err(|_| format!("{spec}: after '#' come four whole numbers: left,top,right,bottom"))?;
+                let &[left, top, right, bottom] = n.as_slice() else { return Err(format!("{spec}: after '#' come four whole numbers: left,top,right,bottom")) };
+                (path, Some((left, top, right, bottom)))
+            }
+            None => (spec, None),
+        };
+        // By what is in the file, not by its name: a mounted file may have any name.
+        let picture = image::ImageReader::open(path)
+            .and_then(|reader| reader.with_guessed_format())
+            .map_err(|e| format!("{path}: {e}"))?
+            .decode()
+            .map_err(|e| format!("{path}: {e}"))?
+            .to_rgba8();
+        let (left, top, right, bottom) = crop.unwrap_or((0, 0, picture.width(), picture.height()));
+        if left >= right || top >= bottom || right > picture.width() || bottom > picture.height() {
+            return Err(format!("{spec}: the picture is {} x {}, the rectangle does not fit in it", picture.width(), picture.height()));
+        }
+        let cut = image::imageops::crop_imm(&picture, left, top, right - left, bottom - top).to_image();
+        Ok(Sprite::from_rgba(cut.width() as usize, cut.height() as usize, cut.into_raw()))
+    }
+
+    pub fn size(&self) -> (usize, usize) {
+        (self.levels[0].0, self.levels[0].1)
+    }
+
+    /// Width over height.
+    pub fn aspect(&self) -> f64 {
+        self.levels[0].0 as f64 / self.levels[0].1 as f64
+    }
+
+    /// Colour and opacity (0..=1) at `(u, v)`, both 0..=1 from the top left corner, when
+    /// one pixel of the image being drawn covers `texels` pixels of this picture.
+    pub fn sample(&self, u: f64, v: f64, texels: f64) -> ([f64; 3], f64) {
+        let level = (texels.max(1.0).log2().round() as usize).min(self.levels.len() - 1);
+        let (w, h, data) = &self.levels[level];
+        let (x, y) = ((u * *w as f64 - 0.5).clamp(0.0, (*w - 1) as f64), (v * *h as f64 - 0.5).clamp(0.0, (*h - 1) as f64));
+        let (x0, y0) = (x.floor() as usize, y.floor() as usize);
+        let (x1, y1) = ((x0 + 1).min(*w - 1), (y0 + 1).min(*h - 1));
+        let (fx, fy) = (x - x0 as f64, y - y0 as f64);
+        let (mut rgb, mut alpha) = ([0.0f64; 3], 0.0);
+        for (px, py, weight) in [(x0, y0, (1.0 - fx) * (1.0 - fy)), (x1, y0, fx * (1.0 - fy)), (x0, y1, (1.0 - fx) * fy), (x1, y1, fx * fy)] {
+            let i = (py * w + px) * 4;
+            let a = data[i + 3] as f64 / 255.0 * weight;
+            alpha += a;
+            for c in 0..3 {
+                rgb[c] += data[i + c] as f64 * a;
+            }
+        }
+        if alpha > 0.0 {
+            rgb = rgb.map(|c| c / alpha);
+        }
+        (rgb, alpha)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Camera {
     pub cfg: CameraConfig,
     seed: u64,
     /// Frames rendered so far (the noise differs from frame to frame).
     pub frames: u64,
+    /// The photograph people are drawn with, if any.
+    pub person_sprite: Option<std::sync::Arc<Sprite>>,
 }
 
 impl Camera {
     pub fn new(cfg: CameraConfig, seed: u64) -> Camera {
-        Camera { cfg, seed, frames: 0 }
+        Camera { cfg, seed, frames: 0, person_sprite: None }
+    }
+
+    /// Read the photograph named by [`CameraConfig::person_photo`]. Returns whether there
+    /// is one.
+    pub fn load_person_photo(&mut self) -> Result<bool, String> {
+        self.person_sprite = match &self.cfg.person_photo {
+            Some(spec) => Some(std::sync::Arc::new(Sprite::load(spec)?)),
+            None => None,
+        };
+        Ok(self.person_sprite.is_some())
+    }
+
+    /// Where a ray meets the photograph of person `i`, and the photograph's colour there.
+    /// The photograph stands upright against the front of the person's body, as tall as
+    /// the person, and faces the camera.
+    fn photo_hit(&self, world: &World, i: usize, sprite: &Sprite, view: &View, dir: Vec3, t_now: f64) -> Option<(Hit, [f64; 3])> {
+        let p = &world.persons[i];
+        let pos = p.position(t_now)?;
+        let to_camera = view.origin.xy() - pos;
+        if to_camera.norm() < p.radius {
+            return None;
+        }
+        let n = to_camera.unit();
+        let foot = pos + n * (p.radius * 0.8);
+        let approach = dir.xy().dot(n);
+        if approach > -1e-9 {
+            return None;
+        }
+        let t = (foot - view.origin.xy()).dot(n) / approach;
+        let point = view.origin + dir * t;
+        if t <= 0.0 || point.z < 0.0 || point.z > p.height {
+            return None;
+        }
+        // To the camera's right along the picture.
+        let across = (point.xy() - foot).dot(Vec2 { x: -n.y, y: n.x });
+        let width = p.height * sprite.aspect();
+        if across.abs() > width / 2.0 {
+            return None;
+        }
+        let texels = sprite.size().1 as f64 * t / (view.focal * p.height);
+        let (rgb, alpha) = sprite.sample(across / width + 0.5, 1.0 - point.z / p.height, texels);
+        (alpha >= 0.5).then(|| (Hit { t, point, normal: v3(n.x, n.y, 0.0), target: Target::Person(i), color: rgb.map(|c| c.round() as u8), textured: true }, rgb))
     }
 
     /// Where the camera is and looks for a car pose.
@@ -312,9 +467,16 @@ impl Camera {
         for i in 0..world.obstacles.len() {
             candidates.push((Target::Obstacle(i), screen_box(world.obstacle_bounds(i))));
         }
+        let sprite = self.person_sprite.clone();
         for i in 0..world.persons.len() {
-            if let Some(b) = world.person_bounds(i, t) {
-                candidates.push((Target::Person(i), screen_box(b)));
+            if let Some((mut lo, mut hi)) = world.person_bounds(i, t) {
+                if let Some(sprite) = &sprite {
+                    // The photograph may be wider than the body it stands against.
+                    let p = &world.persons[i];
+                    let extra = ((p.height * sprite.aspect() / 2.0).hypot(p.radius) - p.radius).max(0.0);
+                    (lo, hi) = (v3(lo.x - extra, lo.y - extra, lo.z), v3(hi.x + extra, hi.y + extra, hi.z));
+                }
+                candidates.push((Target::Person(i), screen_box((lo, hi))));
             }
         }
         candidates.retain(|(_, (u0, u1, v0, v1))| u0 < u1 && v0 < v1);
@@ -327,19 +489,23 @@ impl Camera {
             for u in 0..w {
                 let dir = view.ray(u, v);
                 let mut best: Option<Hit> = world.ground_hit(view.origin, dir);
+                // The colour of a photograph, which is used as it is.
+                let mut photo: Option<[f64; 3]> = None;
                 for &(target, (u0, u1, v0, v1)) in &candidates {
                     if u < u0 || u >= u1 || v < v0 || v >= v1 {
                         continue;
                     }
-                    let hit = match target {
-                        Target::Wall(i) => world.wall_hit(i, view.origin, dir),
-                        Target::Obstacle(i) => world.obstacle_hit(i, view.origin, dir),
-                        Target::Person(i) => world.person_hit(i, view.origin, dir, t),
-                        _ => None,
+                    let (hit, color) = match (target, &sprite) {
+                        (Target::Wall(i), _) => (world.wall_hit(i, view.origin, dir), None),
+                        (Target::Obstacle(i), _) => (world.obstacle_hit(i, view.origin, dir), None),
+                        (Target::Person(i), None) => (world.person_hit(i, view.origin, dir, t), None),
+                        (Target::Person(i), Some(sprite)) => self.photo_hit(world, i, sprite, &view, dir, t).unzip(),
+                        _ => (None, None),
                     };
                     if let Some(hit) = hit {
                         if best.is_none_or(|b| hit.t < b.t) {
                             best = Some(hit);
+                            photo = color;
                         }
                     }
                 }
@@ -349,7 +515,7 @@ impl Camera {
                     Some(hit) => {
                         depth[i] = hit.t;
                         textured[i] = hit.textured;
-                        shade(&hit, self.seed)
+                        photo.unwrap_or_else(|| shade(&hit, self.seed))
                     }
                     None => sky(dir),
                 };
@@ -725,5 +891,107 @@ mod tests {
         assert_eq!(&png[png.len() - 8..png.len() - 4], b"IEND");
         // Raw size plus zlib and chunk overhead.
         assert_eq!(png.len(), 8 + 25 + (12 + 2 + 5 + (64 * 3 + 1) * 40 + 4) + 12);
+    }
+
+    /// A picture 40 x 120: red above, green below, the 11 columns on the left transparent
+    /// (and white, which must never show).
+    fn flag() -> Sprite {
+        let (w, h) = (40, 120);
+        let mut rgba = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                let top = y < h / 2;
+                rgba.extend_from_slice(&if x < 11 { [255, 255, 255, 0] } else { [if top { 230 } else { 20 }, if top { 20 } else { 200 }, 20, 255] });
+            }
+        }
+        Sprite::from_rgba(w, h, rgba)
+    }
+
+    fn is_red(p: [u8; 3]) -> bool {
+        p[0] > 200 && p[1] < 50
+    }
+
+    fn is_green(p: [u8; 3]) -> bool {
+        p[1] > 170 && p[0] < 50
+    }
+
+    #[test]
+    fn a_person_is_drawn_with_the_photograph_when_there_is_one() {
+        // A person 1.8 m tall 3 m ahead, seen from half their height.
+        let mut person = Person::new("p", keyframes(&[(0.0, 3.0, 0.0)]), true);
+        person.height = 1.8;
+        let world = World { persons: vec![person], ..Default::default() };
+        let mut cam = Camera::new(CameraConfig { z: 0.9, ..ideal() }, 9);
+        cam.person_sprite = Some(std::sync::Arc::new(flag()));
+        let frame = cam.render(&world, 0.0, CAR, 0.0);
+        // The picture stands against the front of the body (3 m - 0.8 * 0.25 m = 2.8 m
+        // away): 1.8 m are 299 px there (f = 465.6 px), and a third of that across.
+        let at_picture = |u: usize, v: usize| (frame.depth(u, v) as i32 - 2800).abs() <= 2;
+        assert!(is_red(frame.pixel(330, 150)) && at_picture(330, 150), "{:?} {}", frame.pixel(330, 150), frame.depth(330, 150));
+        assert!(is_green(frame.pixel(330, 250)) && at_picture(330, 250), "{:?} {}", frame.pixel(330, 250), frame.depth(330, 250));
+        // Head and feet: 150 px above and below the centre row.
+        assert!(is_red(frame.pixel(330, 55)) && !is_red(frame.pixel(330, 45)));
+        assert!(is_green(frame.pixel(330, 345)) && !is_green(frame.pixel(330, 355)));
+        // 50 px either side of the centre column, and the left quarter of that is
+        // transparent: the sky shows through (no depth), and the ground below the horizon.
+        assert!(at_picture(365, 150) && frame.depth(375, 150) == 0);
+        assert!(at_picture(300, 150) && frame.depth(285, 150) == 0 && frame.depth(265, 150) == 0);
+        assert!(frame.depth(285, 250) > 5000 && !is_green(frame.pixel(285, 250)));
+        // Nothing of the plain figure is left: its shirt would be blue at the centre.
+        assert!(is_red(frame.pixel(320, 190)));
+
+        // From far away the picture is drawn from its smaller copies, and stays a picture.
+        let far = World { persons: vec![Person::new("p", keyframes(&[(0.0, 12.2, 0.0)]), true)], ..Default::default() };
+        let frame = cam.render(&far, 0.0, CAR, 0.0);
+        // 12 m to the picture: 1.7 m are 66 px; the camera is 0.9 m up: rows 169 to 235.
+        assert!(is_red(frame.pixel(322, 180)) && is_green(frame.pixel(322, 225)), "{:?} {:?}", frame.pixel(322, 180), frame.pixel(322, 225));
+        assert!((frame.depth(322, 180) as i32 - 12_000).abs() <= 2);
+    }
+
+    #[test]
+    fn a_photograph_is_read_from_a_file_and_cut_to_the_rectangle_asked_for() {
+        // 8 x 6, every pixel its own colour.
+        let rgb: Vec<u8> = (0..6u8).flat_map(|y| (0..8u8).flat_map(move |x| [x * 30, y * 40, 7])).collect();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p.png");
+        std::fs::write(&path, png_rgb(8, 6, &rgb)).unwrap();
+        let path = path.to_str().unwrap();
+
+        let whole = Sprite::load(path).unwrap();
+        assert_eq!(whole.size(), (8, 6));
+        assert_eq!(whole.sample(0.5 / 8.0, 0.5 / 6.0, 1.0), ([0.0, 0.0, 7.0], 1.0));
+        assert_eq!(whole.sample(7.5 / 8.0, 5.5 / 6.0, 1.0), ([210.0, 200.0, 7.0], 1.0));
+
+        let cut = Sprite::load(&format!("{path}#2,1,6,5")).unwrap();
+        assert_eq!((cut.size(), cut.aspect()), ((4, 4), 1.0));
+        assert_eq!(cut.sample(0.5 / 4.0, 0.5 / 4.0, 1.0), ([60.0, 40.0, 7.0], 1.0));
+        assert_eq!(cut.sample(3.5 / 4.0, 3.5 / 4.0, 1.0), ([150.0, 160.0, 7.0], 1.0));
+        // Two pixels of the picture to one of the image: the average of each 2 x 2 block.
+        assert_eq!(cut.sample(0.25, 0.25, 2.0), ([75.0, 60.0, 7.0], 1.0));
+
+        for bad in [format!("{path}#2,1,9,5"), format!("{path}#4,1,4,5"), format!("{path}#1,2,3"), format!("{path}#a,b,c,d"), format!("{}/none.png", dir.path().display())] {
+            assert!(Sprite::load(&bad).is_err(), "{bad}");
+        }
+        let mut cam = Camera::new(CameraConfig { person_photo: Some(format!("{path}#2,1,6,5")), ..Default::default() }, 1);
+        assert_eq!(cam.load_person_photo(), Ok(true));
+        assert_eq!(cam.person_sprite.as_deref(), Some(&cut));
+        cam.cfg.person_photo = None;
+        assert_eq!((cam.load_person_photo(), cam.person_sprite.is_none()), (Ok(false), true));
+    }
+
+    #[test]
+    fn transparent_pixels_do_not_colour_the_outline_of_the_smaller_copies() {
+        let s = flag();
+        // Column 10 is transparent and white, column 11 opaque and red: at half size they
+        // share a pixel, which is half opaque and as red as before.
+        let red = |rgb: [f64; 3]| rgb.iter().zip([230.0, 20.0, 20.0]).all(|(a, b)| (a - b).abs() < 1e-9);
+        let (rgb, alpha) = s.sample(5.5 / 20.0, 0.25, 2.0);
+        assert!((alpha - 0.5).abs() < 0.01 && red(rgb), "{rgb:?} {alpha}");
+        // So is what lies between a transparent and an opaque pixel of the original.
+        let (rgb, alpha) = s.sample(11.0 / 40.0, 0.25, 1.0);
+        assert!((alpha - 0.5).abs() < 1e-9 && red(rgb), "{rgb:?} {alpha}");
+        assert_eq!(s.sample(0.05, 0.25, 4.0).1, 0.0);
+        // However small it is drawn, something is left of it.
+        assert!(s.sample(0.9, 0.9, 64.0).1 > 0.5);
     }
 }

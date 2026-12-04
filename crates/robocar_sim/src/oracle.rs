@@ -47,6 +47,7 @@ pub struct SeenPerson {
 const MIN_BOX_HEIGHT: f32 = 24.0;
 
 /// The people in view at time `t`. `width` and `height`: the image's size in pixels.
+#[allow(clippy::too_many_arguments)]
 pub fn people_seen(world: &World, t: f64, car_pos: Vec2, car_yaw: f64, view: &View, width: usize, height: usize, rules: &PathRules) -> Vec<SeenPerson> {
     let mut out = Vec::new();
     for (i, person) in world.persons.iter().enumerate() {

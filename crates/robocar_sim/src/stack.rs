@@ -11,6 +11,7 @@ use crate::scenario::{web_default_expect, Action, DetectorMode, Device, Scenario
 use crate::sim::Sim;
 use crate::stackconf::StackConfig;
 use crate::truth::{json_number, json_string, Check, Verdict};
+use crate::vesc::MotorAction;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
@@ -41,6 +42,7 @@ pub struct StackOptions {
 
 /// The shipped configuration, changed for a simulated car. Everything changed is listed
 /// in the result's `overrides`.
+#[allow(clippy::too_many_arguments)]
 pub fn configure(shipped: &str, scenario: &Scenario, mode: DetectorMode, dir: &Path, ports: &Ports, joystick: &Path, listen: &str, model: Option<&Path>) -> Result<StackConfig, String> {
     let text = |p: PathBuf| toml::Value::String(p.to_string_lossy().into_owned());
     let mut c = StackConfig::new(shipped);
@@ -206,8 +208,66 @@ struct Stack<'a> {
     csv: BufWriter<File>,
     web: Vec<WebOutcome>,
     node_events: Vec<NodeEvent>,
-    /// (scenario time, what, odometer then)
-    stop_marks: Vec<(f64, String, f64)>,
+    stop_marks: Vec<StopMark>,
+    stall: Stall,
+}
+
+/// Something was done to the stack that should stop the car: how far did it still go?
+struct StopMark {
+    t: f64,
+    what: String,
+    odometer: f64,
+    /// Metres and seconds from then until the car first stood (None: it has not yet).
+    rolled: Option<(f64, f64)>,
+}
+
+impl StopMark {
+    /// "0.73 m in 1.00 s", or how far it has come if it never stood.
+    fn outcome(&self, sim: &Sim) -> (f64, String) {
+        match self.rolled {
+            Some((m, s)) => (m, format!("the car stood after {m:.2} m and {s:.2} s")),
+            None => {
+                let m = Stack::odometer(sim) - self.odometer;
+                (m, format!("the car never stood: {m:.2} m by the end of the run"))
+            }
+        }
+    }
+}
+
+/// The car standing still while the stack asks the motor controller for a speed below the
+/// lowest one it regulates (`s_pid_min_erpm`): the firmware brakes instead of creeping, and
+/// the stack, which believes it is driving slowly, waits for a movement that never comes.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Stall {
+    last_t: f64,
+    /// Seconds in all, and of the stretch that is going on.
+    pub total: f64,
+    pub current: f64,
+    /// The longest stretch: how long, when it began, and the speed asked for (ERPM).
+    pub longest: f64,
+    pub longest_from: f64,
+    pub longest_erpm: f64,
+    /// It was still going on when the run ended.
+    pub at_end: bool,
+}
+
+impl Stall {
+    fn observe(&mut self, sim: &Sim) {
+        let dt = (sim.t - self.last_t).max(0.0);
+        self.last_t = sim.t;
+        let erpm = sim.vesc.speed_command();
+        let asked_too_little = sim.vesc.action() == MotorAction::SpeedBelowMinimum && erpm != 0.0 && erpm.abs() < sim.vesc.cfg.s_pid_min_erpm;
+        self.at_end = asked_too_little && sim.car.speed.abs() < 0.02;
+        if !self.at_end {
+            self.current = 0.0;
+            return;
+        }
+        self.total += dt;
+        self.current += dt;
+        if self.current > self.longest {
+            (self.longest, self.longest_from, self.longest_erpm) = (self.current, sim.t - self.current, erpm);
+        }
+    }
 }
 
 impl Stack<'_> {
@@ -238,7 +298,7 @@ impl Stack<'_> {
                 match present {
                     Some(false) => {
                         self.joystick.disconnect();
-                        self.stop_marks.push((sim.t, "controller gone".into(), Self::odometer(sim)));
+                        self.stop_marks.push(StopMark { t: sim.t, what: "controller gone".into(), odometer: Self::odometer(sim), rolled: None });
                     }
                     Some(true) => self.joystick.connect()?,
                     None => {}
@@ -251,7 +311,7 @@ impl Stack<'_> {
                     if ![libc::SIGSTOP, libc::SIGCONT].contains(signal) {
                         self.killed.insert(node.clone());
                     }
-                    self.stop_marks.push((sim.t, format!("{node} sent signal {signal}"), Self::odometer(sim)));
+                    self.stop_marks.push(StopMark { t: sim.t, what: format!("{node} sent signal {signal}"), odometer: Self::odometer(sim), rolled: None });
                 }
                 None => {
                     sim.truth.note(sim.t, "node", format!("{node} was to be killed, but robocar-bringup runs no such node now"), Vec::new());
@@ -261,7 +321,7 @@ impl Stack<'_> {
             Action::StopStack => {
                 operator::signal(self.bringup.pid(), libc::SIGTERM)?;
                 self.stopped_stack = true;
-                self.stop_marks.push((sim.t, "stack stopped".into(), Self::odometer(sim)));
+                self.stop_marks.push(StopMark { t: sim.t, what: "stack stopped".into(), odometer: Self::odometer(sim), rolled: None });
             }
             Action::Camera(on) => self.camera_on = *on,
             Action::Model(on) => self.ros.model_on.store(*on, Ordering::Relaxed),
@@ -457,13 +517,22 @@ impl Stack<'_> {
             .filter(|n| n.what != "started")
             .map(|n| format!("{{\"t\":{},\"clock\":{},\"node\":{},\"what\":{},\"expected\":{}}}", json_number(n.t), json_number(n.clock), json_string(&n.node), json_string(n.what), n.expected))
             .collect();
-        let rolls: Vec<String> = self.stop_marks.iter().map(|(t, what, odo)| format!("{{\"t\":{},\"what\":{},\"rolled\":{}}}", json_number(*t), json_string(what), json_number(Self::odometer(sim) - odo))).collect();
+        let rolls: Vec<String> = self
+            .stop_marks
+            .iter()
+            .map(|m| format!("{{\"t\":{},\"what\":{},\"rolled\":{},\"stood_after\":{}}}", json_number(m.t), json_string(&m.what), json_number(m.outcome(sim).0), m.rolled.map(|(_, s)| json_number(s)).unwrap_or_else(|| "null".into())))
+            .collect();
         let list = |v: &[&'static str]| v.iter().map(|s| json_string(s)).collect::<Vec<_>>().join(",");
         let over: Vec<String> = overrides.overrides.iter().map(|o| json_string(&o.what)).collect();
         let cam = &self.ros.camera;
         format!(
-            "{{\"detector\":\"{}\",\"ready_after\":{},\"waiting_for\":{},\"rates\":{{{}}},\"modes_seen\":[{}],\"safety_seen\":[{}],\"final_mode\":{},\"final_safety\":{},\"web\":[{}],\"node_events\":[{}],\"rolled_after\":[{}],\"camera\":{{\"published\":{},\"skipped\":{},\"worst_ms\":{}}},\"overrides\":[{}]}}",
+            "{{\"detector\":\"{}\",\"stall\":{{\"total\":{},\"longest\":{},\"from\":{},\"erpm\":{},\"at_end\":{}}},\"ready_after\":{},\"waiting_for\":{},\"rates\":{{{}}},\"modes_seen\":[{}],\"safety_seen\":[{}],\"final_mode\":{},\"final_safety\":{},\"web\":[{}],\"node_events\":[{}],\"rolled_after\":[{}],\"camera\":{{\"published\":{},\"skipped\":{},\"worst_ms\":{}}},\"overrides\":[{}]}}",
             mode.name(),
+            json_number((self.stall.total * 100.0).round() / 100.0),
+            json_number((self.stall.longest * 100.0).round() / 100.0),
+            json_number((self.stall.longest_from * 100.0).round() / 100.0),
+            json_number(self.stall.longest_erpm.round()),
+            self.stall.at_end,
             self.ready_after.map(json_number).unwrap_or_else(|| "null".into()),
             json_string(&self.waiting_for),
             rates.join(","),
@@ -490,6 +559,15 @@ impl Companion for Stack<'_> {
     fn after_step(&mut self, sim: &mut Sim, ports: &mut Ports, actions: &[Action]) -> io::Result<bool> {
         for a in actions {
             self.act(sim, a)?;
+        }
+        if sim.started() {
+            self.stall.observe(sim);
+            if sim.car.speed.abs() < 0.02 {
+                let odometer = Self::odometer(sim);
+                for m in self.stop_marks.iter_mut().filter(|m| m.rolled.is_none() && sim.t > m.t) {
+                    m.rolled = Some((odometer - m.odometer, sim.t - m.t));
+                }
+            }
         }
         if sim.clock + 1e-9 >= self.next_shot {
             // Missed frames are not caught up with.
@@ -531,10 +609,24 @@ impl Companion for Stack<'_> {
         for (t, call) in self.pending.values() {
             check("web", false, format!("at {t:.2} s {}: no answer by the end of the run", Action::Web(call.clone()).describe()));
         }
-        let (final_mode, final_safety, modes, states) = {
+        let (final_mode, final_safety, modes, states, said) = {
             let e = self.ros.ears.lock().unwrap();
-            (e.nav.as_ref().map(|n| n.mode).unwrap_or("unknown"), e.safety.as_ref().map(|s| s.state).unwrap_or("unknown"), e.modes_seen.clone(), e.states_seen.clone())
+            // How far the navigator's status lines got through the texts asked for.
+            let mut said = 0;
+            for h in e.heard.iter().filter(|h| h.kind == "nav") {
+                if c.nav_said.get(said).is_some_and(|want| h.text.contains(want.as_str())) {
+                    said += 1;
+                }
+            }
+            (e.nav.as_ref().map(|n| n.mode).unwrap_or("unknown"), e.safety.as_ref().map(|s| s.state).unwrap_or("unknown"), e.modes_seen.clone(), e.states_seen.clone(), said)
         };
+        if !c.nav_said.is_empty() {
+            let detail = match c.nav_said.get(said) {
+                Some(missing) => format!("the navigator's status never said \"{missing}\" ({said} of {} texts came, in order)", c.nav_said.len()),
+                None => format!("the navigator's status said all {} texts, in order", c.nav_said.len()),
+            };
+            check("nav_said", said == c.nav_said.len(), detail);
+        }
         if let Some(want) = &c.final_mode {
             check("final_mode", final_mode == want, format!("the navigator ended in '{final_mode}' (governor: '{final_safety}'); wanted '{want}'"));
         }
@@ -558,11 +650,31 @@ impl Companion for Stack<'_> {
             let got = rates.get(topic.as_str()).copied().unwrap_or(0.0);
             check("min_rate", got >= *want, format!("{topic}: {got:.1} messages a second over the run; wanted at least {want}"));
         }
-        if let Some(limit) = c.max_roll_after_stop {
-            for (t, what, odo) in &self.stop_marks {
-                let rolled = Self::odometer(sim) - odo;
-                check("max_roll_after_stop", rolled <= limit, format!("after '{what}' at {t:.2} s the car travelled {rolled:.2} m more; limit {limit} m"));
+        for m in &self.stop_marks {
+            let (rolled, outcome) = m.outcome(sim);
+            sim.truth.note(sim.t, "roll", format!("after '{}' at {:.2} s {outcome}", m.what, m.t), vec![("rolled", rolled)]);
+            if let Some(limit) = c.max_roll_after_stop {
+                check("max_roll_after_stop", rolled <= limit && m.rolled.is_some(), format!("after '{}' at {:.2} s {outcome}; limit {limit} m", m.what, m.t));
             }
+        }
+        let s = &self.stall;
+        if s.total > 0.0 {
+            sim.truth.note(
+                sim.t,
+                "stall",
+                format!(
+                    "the car stood for {:.1} s in all while a speed below the motor controller's minimum was asked for; longest {:.1} s from {:.1} s at {:.0} ERPM{}",
+                    s.total,
+                    s.longest,
+                    s.longest_from,
+                    s.longest_erpm,
+                    if s.at_end { ", and so the run ended" } else { "" }
+                ),
+                vec![("total", s.total), ("longest", s.longest), ("from", s.longest_from), ("erpm", s.longest_erpm)],
+            );
+        }
+        if let Some(limit) = c.max_stall {
+            check("max_stall", s.longest <= limit, format!("longest time standing with a speed below the motor controller's minimum asked for: {:.1} s (from {:.1} s, {:.0} ERPM); allowed {limit} s", s.longest, s.longest_from, s.longest_erpm));
         }
     }
 }
@@ -577,6 +689,10 @@ pub struct StackRun {
     /// Seconds from starting robocar-bringup to the stack being ready.
     pub ready_after: Option<f64>,
     pub overrides: String,
+    pub stall: Stall,
+    /// The farthest the car went on after something that should have stopped it (a node
+    /// killed, the controller gone, the stack stopped), m.
+    pub rolled: Option<f64>,
 }
 
 /// Run `scenario` against the real stack. Everything started is stopped before this
@@ -603,8 +719,13 @@ pub fn run_stack(scenario: Scenario, opts: &StackOptions, stop: &AtomicBool) -> 
     std::fs::write(&config_path, &config.text).map_err(|e| io_err("writing robocar.toml", e))?;
     let mut overrides = format!("# Differences from {} in this run ({} of them):\n", opts.shipped_config.display(), config.overrides.len());
     overrides.push_str(&config.report());
-    if mode == DetectorMode::Model {
-        overrides.push_str("environment: YVK_CPU=1    # detector = \"model\": let the detector's model run on a software Vulkan device\n");
+    // The detector's model runs on Vulkan and refuses a software device (Mesa's lavapipe),
+    // which is all a machine without a GPU has: YVK_CPU=1 lets it, and lavapipe's small
+    // uniform buffers need YVK_UBO=0. Whoever sets YVK_CPU decides for themselves (0 on a
+    // machine with a GPU).
+    let software_gpu: &[(&str, &str)] = if mode == DetectorMode::Model && std::env::var_os("YVK_CPU").is_none() { &[("YVK_CPU", "1"), ("YVK_UBO", "0")] } else { &[] };
+    if !software_gpu.is_empty() {
+        overrides.push_str("environment: YVK_CPU=1 YVK_UBO=0    # detector = \"model\": let the detector's model run on a software Vulkan device (lavapipe)\n");
     }
     std::fs::write(dir.join("overrides.txt"), &overrides).map_err(|e| io_err("writing overrides.txt", e))?;
     if !opts.quiet {
@@ -612,6 +733,10 @@ pub fn run_stack(scenario: Scenario, opts: &StackOptions, stop: &AtomicBool) -> 
     }
 
     let mut sim = Sim::new(scenario.clone());
+    let photo = sim.camera.load_person_photo()?;
+    if mode == DetectorMode::Model && !photo && !scenario.world.persons.is_empty() {
+        return Err("detector = \"model\" and people in the scenario: the model only recognises people it gets a photograph of (--person-photo, or person_photo under [camera])".into());
+    }
     let ros = RosSide::start(Arc::new(sim.world.clone()), sim.camera.clone(), mode == DetectorMode::Oracle)?;
 
     let log_file = File::create(dir.join("bringup.log")).map_err(|e| io_err("bringup.log", e))?;
@@ -624,10 +749,8 @@ pub fn run_stack(scenario: Scenario, opts: &StackOptions, stop: &AtomicBool) -> 
         dirs.extend(std::env::split_paths(&path));
         cmd.env("PATH", std::env::join_paths(dirs).map_err(|e| e.to_string())?);
     }
-    if mode == DetectorMode::Model {
-        cmd.env("YVK_CPU", "1");
-    } else {
-        cmd.env_remove("YVK_CPU");
+    for (name, value) in software_gpu {
+        cmd.env(name, value);
     }
     let child = cmd.spawn().map_err(|e| format!("cannot start {}: {e} (build the workspace, or give --bin-dir)", exe.display()))?;
     let bringup = Bringup { child, exited: None };
@@ -676,6 +799,7 @@ pub fn run_stack(scenario: Scenario, opts: &StackOptions, stop: &AtomicBool) -> 
         web: Vec::new(),
         node_events: Vec::new(),
         stop_marks: Vec::new(),
+        stall: Stall::default(),
     };
     let mut log = RunLog::create(dir).map_err(|e| io_err("creating the run's log", e))?;
     let run_opts = RunOptions { start_on: None, wait_timeout: scenario.stack.ready_timeout, status: !opts.quiet, hold: true };
@@ -686,11 +810,13 @@ pub fn run_stack(scenario: Scenario, opts: &StackOptions, stop: &AtomicBool) -> 
     let summary = stack.summary_json(&sim, mode, &config);
     let waiting_for = stack.waiting_for.clone();
     let ready_after = stack.ready_after;
+    let stall = stack.stall;
+    let rolled = stack.stop_marks.iter().map(|m| m.outcome(&sim).0).reduce(f64::max);
     drop(stack);
     std::fs::write(dir.join("stack.json"), summary + "\n").map_err(|e| io_err("stack.json", e))?;
     let mut report = result.map_err(|e| io_err("running the scenario", e))?;
     if report.end == RunEnd::NobodyCame && waiting_for.is_empty() {
         report.end = RunEnd::Interrupted;
     }
-    Ok(StackRun { report, sim, mode, waiting_for, overrides, ready_after })
+    Ok(StackRun { report, sim, mode, waiting_for, overrides, ready_after, stall, rolled })
 }

@@ -291,6 +291,9 @@ pub struct Proximity {
     pub person: Option<Nearest>,
     /// A wheel is over a drop-off.
     pub over_drop: Option<usize>,
+    /// How far the wheel nearest to a drop-off is from its edge (0 once over it), and
+    /// which drop-off.
+    pub edge: Option<(f64, usize)>,
 }
 
 impl Proximity {
@@ -345,6 +348,14 @@ pub fn proximity(car: &Vehicle, world: &World, t: f64) -> Proximity {
         }
     }
     out.over_drop = car.wheels().into_iter().find_map(|w| world.drop_at(w));
+    for (i, d) in world.drops.iter().enumerate() {
+        for w in car.wheels() {
+            let dist = if d.region.contains(w) { 0.0 } else { d.region.distance_to_point(w) };
+            if out.edge.is_none_or(|(nearest, _)| dist < nearest) {
+                out.edge = Some((dist, i));
+            }
+        }
+    }
     out
 }
 

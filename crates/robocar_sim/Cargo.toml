@@ -22,6 +22,9 @@ ros = ["dep:rclrs", "dep:ros-env"]
 libc.workspace = true
 serde.workspace = true
 toml.workspace = true
+# Reads the photograph people are drawn with for the detector's real model
+# (`--person-photo`); the same crate and features as yolo_vk uses.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 rclrs = { workspace = true, optional = true }
 ros-env = { workspace = true, optional = true }
 

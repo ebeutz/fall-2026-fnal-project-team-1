@@ -359,11 +359,27 @@ pub struct StackSpec {
     /// `params.<node>.<name> = value`. Listed in the run's log like every other
     /// difference from the car's configuration.
     pub params: std::collections::BTreeMap<String, toml::Table>,
+    /// Criteria the stack is known not to meet in this scenario, by name: the scenario
+    /// shows a way the car does not do what it should, which is on record (say where, in
+    /// the file). A run in which exactly these fail is reported as KNOWN and does not
+    /// count as a failure of the matrix; any other outcome does, a pass included.
+    /// `"oracle:<name>"` (or `model:`, `none:`) counts for runs with that detector only.
+    pub known_failures: Vec<String>,
 }
 
 impl Default for StackSpec {
     fn default() -> Self {
-        StackSpec { detector: DetectorMode::default(), autostart: None, route_format: RouteFormat::default(), ready_timeout: 120.0, skip_camera_ready: false, seeds: Vec::new(), detectors: Vec::new(), params: Default::default() }
+        StackSpec {
+            detector: DetectorMode::default(),
+            autostart: None,
+            route_format: RouteFormat::default(),
+            ready_timeout: 120.0,
+            skip_camera_ready: false,
+            seeds: Vec::new(),
+            detectors: Vec::new(),
+            params: Default::default(),
+            known_failures: Vec::new(),
+        }
     }
 }
 
@@ -515,6 +531,9 @@ pub struct Criteria {
     /// With the real stack: the governor was in this state at some time ("idle", "clear",
     /// "slow", "stop_obstacle", "stop_person", "estop", "no_scan").
     pub saw_safety: Vec<String>,
+    /// With the real stack: the navigator's status line ("<mode> [<route>]: <message>")
+    /// held each of these texts, one after the other in this order.
+    pub nav_said: Vec<String>,
     /// With the real stack: a node may exit or be restarted without the scenario having
     /// killed it. Unless set, that fails the run.
     pub allow_restarts: bool,
@@ -526,6 +545,10 @@ pub struct Criteria {
     pub max_roll_after_stop: Option<f64>,
     /// The car ends within `r` metres of the point (x, y): `[x, y, r]`.
     pub ends_near: Option<[f64; 3]>,
+    /// With the real stack: the car never stands for longer than this, s, while the stack
+    /// asks the motor controller for a speed below the lowest it regulates
+    /// (`s_pid_min_erpm`), which the firmware answers by braking.
+    pub max_stall: Option<f64>,
 }
 
 impl Default for Criteria {
@@ -547,10 +570,12 @@ impl Default for Criteria {
             final_mode: None,
             saw_mode: Vec::new(),
             saw_safety: Vec::new(),
+            nav_said: Vec::new(),
             allow_restarts: false,
             min_rate: Default::default(),
             max_roll_after_stop: None,
             ends_near: None,
+            max_stall: None,
         }
     }
 }

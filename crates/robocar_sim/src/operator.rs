@@ -321,7 +321,7 @@ pub fn children_of(parent: u32) -> Vec<(u32, Vec<String>)> {
 /// `-r __node:=<name>`.
 pub fn node_pid(bringup: u32, name: &str) -> Option<u32> {
     let wanted = format!("__node:={name}");
-    children_of(bringup).into_iter().find(|(_, argv)| argv.iter().any(|a| *a == wanted)).map(|(pid, _)| pid)
+    children_of(bringup).into_iter().find(|(_, argv)| argv.contains(&wanted)).map(|(pid, _)| pid)
 }
 
 /// The node names robocar-bringup is running, with their process ids.
