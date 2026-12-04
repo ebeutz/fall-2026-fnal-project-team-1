@@ -7,7 +7,8 @@
 //!
 //! * released (bridge off): only rolling drag slows the car, it COASTS;
 //! * a motor current: a force, forwards or backwards;
-//! * a brake current: a force against whichever way the car rolls, nothing at standstill;
+//! * a brake current: a force against whichever way the car rolls, never more than the
+//!   shorted motor would give at that speed, so it fades out and is nothing at standstill;
 //! * a duty cycle: the motor is tied to a voltage; 0 shorts the windings, which brakes
 //!   hard at speed and softly near standstill (the braking current is the back-EMF over
 //!   the winding resistance).
@@ -30,6 +31,10 @@ pub enum Drive {
     /// Torque control: motor current in A, positive pushes the car forwards.
     Current(f64),
     /// Brake current in A (the sign is ignored): opposes whichever way the motor turns.
+    /// The controller never brakes actively in this mode (mcpwm_foc.c: "Short all phases
+    /// (duty=0) the moment the direction or modulation changes sign. That will avoid active
+    /// braking or changing direction"), so the current is at most what the shorted motor
+    /// generates: back-EMF over resistance.
     Brake(f64),
     /// The bridge applies `duty` times the battery voltage, the current limited to
     /// `current_limit` A either way. Duty 0 shorts the windings.
@@ -94,7 +99,8 @@ impl Default for VehicleParams {
             // m/s (4614 ERPM / 2 pole pairs) pushes 0.66 N/A; the car weighs about 4 kg.
             accel_per_amp: 0.165,
             volts_per_mps: 0.66,
-            winding_ohm: 0.03,
+            // 12 mOhm per phase, seen from the DC side (times sqrt 3).
+            winding_ohm: 0.022,
             battery_v: 14.8,
             accel_max: 4.0,
             brake_max: 4.0,
@@ -187,7 +193,7 @@ impl Vehicle {
         let current = match drive {
             Drive::Released => 0.0,
             Drive::Current(i) => by_voltage(i),
-            Drive::Brake(i) if v != 0.0 => by_voltage(-v.signum() * i.abs()),
+            Drive::Brake(i) if v != 0.0 => -v.signum() * i.abs().min((bemf / r).abs()),
             Drive::Brake(_) => 0.0,
             Drive::Duty { duty, current_limit } => ((duty * p.battery_v - bemf) / r).clamp(-current_limit.abs(), current_limit.abs()),
         };
@@ -415,8 +421,9 @@ mod tests {
         let (coast, soft, hard) = (stop(0.0), stop(5.0), stop(20.0));
         assert!((coast - 1.0036).abs() < 0.005);
         assert!(soft < coast && hard < soft, "{coast} {soft} {hard}");
-        // 20 A is 3.3 m/s^2 plus drag: about v^2 / (2 * 4.0).
-        assert!((hard - 0.18).abs() < 0.02, "{hard}");
+        // 20 A is 3.3 m/s^2 plus drag, down to 0.67 m/s (0.12 m); below that the motor
+        // cannot generate 20 A any more (0.44 V into 0.022 ohm) and the brake fades (0.09 m).
+        assert!((hard - 0.21).abs() < 0.02, "{hard}");
         // The sign of a brake current does not matter, and going backwards it pushes forwards.
         let mut c = car();
         c.speed = -1.0;
@@ -434,15 +441,15 @@ mod tests {
         let mut c = car();
         c.speed = 3.0;
         c.step(DT, short, None);
-        // 3 m/s is 1.98 V of back-EMF into 0.03 ohm: 66 A, limited to 60 A, and that to the
+        // 3 m/s is 1.98 V of back-EMF into 0.022 ohm: 90 A, limited to 60 A, and that to the
         // 4 m/s^2 the tyres hold.
         assert!((c.accel + 4.0 + 0.6 + 0.45).abs() < 0.01, "{}", c.accel);
         let mut c = car();
         c.speed = 0.2;
         c.step(DT, short, None);
-        // 0.2 m/s: 0.132 V, 4.4 A, 0.73 m/s^2 plus drag.
-        assert!((c.motor_current + 4.4).abs() < 0.05, "{}", c.motor_current);
-        assert!((c.accel + 0.726 + 0.63).abs() < 0.02, "{}", c.accel);
+        // 0.2 m/s: 0.132 V, 6 A, 0.99 m/s^2 plus drag.
+        assert!((c.motor_current + 6.0).abs() < 0.05, "{}", c.motor_current);
+        assert!((c.accel + 0.99 + 0.63).abs() < 0.02, "{}", c.accel);
         // Altogether it stops far sooner than coasting.
         let mut c = car();
         c.speed = 1.2;
@@ -478,11 +485,11 @@ mod tests {
 
     #[test]
     fn duty_cycle_sets_the_speed() {
-        // 10 % of 14.8 V is 1.48 V: 2.24 m/s without load, 2.0 m/s against drag (which takes
-        // 4.5 A, and those drop 0.16 V in the windings).
+        // 10 % of 14.8 V is 1.48 V: 2.24 m/s without load, 2.06 m/s against drag (which takes
+        // 5.5 A, and those drop 0.12 V in the windings).
         let mut c = car();
         run(&mut c, 4.0, Drive::Duty { duty: 0.1, current_limit: 60.0 }, None);
-        assert!((c.speed - 1.995).abs() < 0.01, "{}", c.speed);
+        assert!((c.speed - 2.059).abs() < 0.01, "{}", c.speed);
         assert!((c.duty - 0.1).abs() < 0.005, "{}", c.duty);
         assert!((c.erpm() - c.speed * 4614.0).abs() < 1e-9);
     }
