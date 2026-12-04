@@ -205,6 +205,8 @@ fn main() -> Result<()> {
         let curvature = steer.tan() / wheelbase.get().max(0.05);
         let clearance = points.map(|p| lidar::clearance(p, &geo, range));
         let arc = points.map(|p| lidar::free_along_arc(p, curvature, &geo, range));
+        // Backing up, the car follows the same circle the other way.
+        let behind = points.map(|p| lidar::free_behind_arc(p, curvature, &geo, range));
 
         // Held until the camera shows the path clear for `person_hold`: a camera that
         // stops sending frames has not seen the person leave.
@@ -213,7 +215,7 @@ fn main() -> Result<()> {
         let person_unconfirmed = g.person.waiting_for_camera(now_s, CAMERA_QUIET);
         let situation = Situation {
             free_ahead: arc,
-            free_behind: clearance.map(|c| c.rear),
+            free_behind: behind,
             // Seen in the path and then not at all: they can be anywhere by now.
             person_in_path: if person_unconfirmed { Some(0.0) } else { person },
             estop: g.estop,
@@ -274,6 +276,8 @@ fn main() -> Result<()> {
                 person.unwrap_or(f64::NAN)
             ),
             st::STOP_PERSON => format!("person {:.1} m ahead in the path", person.unwrap_or(f64::NAN)),
+            st::STOP_OBSTACLE if requested < 0.0 => format!("obstacle {:.2} m behind", behind.unwrap_or(0.0)),
+            st::SLOW if requested < 0.0 => format!("obstacle {:.1} m behind: limited to {:.2} m/s", behind.unwrap_or(0.0), d.limit),
             st::STOP_OBSTACLE => format!("obstacle {:.2} m ahead", arc.unwrap_or(0.0)),
             st::SLOW if person.is_some() => {
                 format!("person {:.1} m and obstacle {:.1} m ahead: limited to {:.2} m/s", person.unwrap_or(f64::NAN), arc.unwrap_or(0.0), d.limit)

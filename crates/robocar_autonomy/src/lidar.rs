@@ -78,51 +78,92 @@ pub fn obstacle_points(x: f64, y: f64, radius: f64) -> Vec<(f64, f64)> {
     pts
 }
 
-/// Distance the front bumper can drive along a circle of `curvature` (1/m, positive =
-/// turning left; 0 = straight ahead) before an obstacle enters the swept band. Capped at
-/// `max_dist`. Points beside the car (already passed by the bumper) are ignored.
+/// Distance the car can drive along a circle of `curvature` (1/m, positive = turning
+/// left; 0 = straight ahead) before an obstacle enters the band it sweeps: its outline,
+/// `margin` wider on each side. Capped at `max_dist`. Points beside the car that it has
+/// passed, or that stay in the margin without the car turning into them, are ignored.
 pub fn free_along_arc(points: &[(f64, f64)], curvature: f64, g: &CarGeometry, max_dist: f64) -> f64 {
+    sweep(points, 1.0, curvature, g.front_x, g.rear_x, g, max_dist)
+}
+
+/// The same for reversing along that circle (the steering angle kept, the car backing
+/// up): the rear bumper leads, and the nose swings out behind it.
+pub fn free_behind_arc(points: &[(f64, f64)], curvature: f64, g: &CarGeometry, max_dist: f64) -> f64 {
+    // Seen front to back, reversing is driving forward with the bumpers swapped.
+    sweep(points, -1.0, curvature, g.rear_x, g.front_x, g, max_dist)
+}
+
+/// A point this far behind the leading bumper's line still counts as touching it, m.
+const BUMPER_TOLERANCE: f64 = 0.05;
+
+/// `free_along_arc` for a car whose leading bumper is `lead` ahead of the rear axle and
+/// whose other end is `tail` behind it, with every point's x multiplied by `flip`.
+fn sweep(points: &[(f64, f64)], flip: f64, curvature: f64, lead: f64, tail: f64, g: &CarGeometry, max_dist: f64) -> f64 {
     let band = g.band();
     let mut free = max_dist;
     if curvature.abs() < 1e-3 {
         for &(x, y) in points {
-            if y.abs() <= band && x > g.front_x - 0.05 {
-                free = free.min((x - g.front_x).max(0.0));
+            let x = flip * x;
+            if y.abs() <= band && x > lead - BUMPER_TOLERANCE {
+                free = free.min((x - lead).max(0.0));
             }
         }
         return free;
     }
-    let r = 1.0 / curvature;
-    // The turning centre is at (0, r); the car starts at angle -pi/2 (left turn, r > 0)
-    // or +pi/2 (right turn) as seen from it, and sweeps counter-clockwise or clockwise.
-    let start = if r > 0.0 { -PI / 2.0 } else { PI / 2.0 };
+    // Mirrored into a left turn: the turning centre is at (0, r), and seen from the car
+    // every point moves clockwise around it, at a constant distance d from it.
+    let r = 1.0 / curvature.abs();
+    let side = curvature.signum();
     for &(x, y) in points {
-        let (dx, dy) = (x, y - r);
+        let (dx, dy) = (flip * x, side * y - r);
         let d = dx.hypot(dy);
-        if (d - r.abs()).abs() > band {
-            continue;
+        // How far round the circle the point is ahead of the rear axle's line, rad.
+        let mut at = (dy.atan2(dx) + PI / 2.0).rem_euclid(TAU);
+        if at > 1.5 * PI {
+            at -= TAU; // up to a quarter turn behind that line
         }
-        let phi = dy.atan2(dx);
-        let swept = if r > 0.0 { phi - start } else { start - phi }.rem_euclid(TAU);
-        if swept > PI {
-            continue; // behind the car
+        if let Some(enter) = entry(d, r, band, lead, tail) {
+            let ahead = r * (at - enter);
+            if ahead >= -BUMPER_TOLERANCE {
+                free = free.min(ahead.max(0.0));
+                continue;
+            }
         }
-        let s = r.abs() * swept;
-        if s > g.front_x - 0.05 {
-            free = free.min((s - g.front_x).max(0.0));
+        // Beside the car, inside the margin. Driving straight it would stay there; on a
+        // circle the inner side, and the tail on the outside, can swing into it.
+        if let Some(touch) = entry(d, r, g.half_width, lead, tail) {
+            let ahead = r * (at - touch);
+            if ahead >= 0.0 {
+                free = free.min(ahead);
+            }
         }
     }
     free
 }
 
+/// Where a point at distance `d` from the centre of a left turn of radius `r` meets a car
+/// `half` wide either side of its axis, reaching from `tail` behind the rear axle to
+/// `lead` ahead of it: the angle round the turning centre, from the rear axle's line, at
+/// which the point crosses into that outline as the car drives on. None if it never does.
+fn entry(d: f64, r: f64, half: f64, lead: f64, tail: f64) -> Option<f64> {
+    let inner = (r - half).max(0.0);
+    let outer = r + half;
+    if d < inner {
+        None // inside the turn
+    } else if d < lead.hypot(inner) {
+        Some((inner / d).min(1.0).acos()) // into the inner side
+    } else if d <= lead.hypot(outer) {
+        Some((lead / d).min(1.0).asin()) // into the leading bumper
+    } else if d <= tail.hypot(outer) {
+        Some(-(outer / d).min(1.0).acos()) // into the outer side, behind the axle: the tail swings out
+    } else {
+        None // outside the turn
+    }
+}
+
 /// Distance the rear bumper can back up in a straight line.
 pub fn free_behind(points: &[(f64, f64)], g: &CarGeometry, max_dist: f64) -> f64 {
-    let band = g.band();
-    points
-        .iter()
-        .filter(|&&(x, y)| y.abs() <= band && x < -g.rear_x + 0.05)
-        .map(|&(x, _)| (-g.rear_x - x).max(0.0))
-        .fold(max_dist, f64::min)
+    free_behind_arc(points, 0.0, g, max_dist)
 }
 
 /// A summary of the space around the car (what robocar-safety publishes as `clearance`).
@@ -259,6 +300,114 @@ mod tests {
         assert!(f < 1.0, "{f}");
         // Turning right instead: clear.
         assert_eq!(free_along_arc(&p, -0.5, &g(), 10.0), 10.0);
+    }
+
+    /// Where the point is in the car's frame after the car has driven `s` m (negative:
+    /// backed up) along a circle of `curvature`.
+    fn seen_after(p: (f64, f64), curvature: f64, s: f64) -> (f64, f64) {
+        let th = s * curvature;
+        let (cx, cy) = if curvature == 0.0 { (s, 0.0) } else { (th.sin() / curvature, (1.0 - th.cos()) / curvature) };
+        let (dx, dy) = (p.0 - cx, p.1 - cy);
+        (dx * th.cos() + dy * th.sin(), -dx * th.sin() + dy * th.cos())
+    }
+
+    /// The distance driven (in 1 mm steps, up to `max`) at which the point is first inside
+    /// the car's outline widened by `pad` each side.
+    fn first_inside(p: (f64, f64), curvature: f64, direction: f64, pad: f64, max: f64) -> Option<f64> {
+        let g = g();
+        (0..=(max * 1000.0) as usize).map(|k| k as f64 * 0.001).find(|s| {
+            let (x, y) = seen_after(p, curvature, direction * s);
+            x >= -g.rear_x && x <= g.front_x && y.abs() <= g.half_width + pad
+        })
+    }
+
+    /// `free_along_arc` and `free_behind_arc` against the car's outline moved along the
+    /// circle step by step, for points all around it and turns up to full lock (and
+    /// beyond: a curvature of 1.6 is a steering angle of 0.49 rad).
+    #[test]
+    fn arcs_agree_with_the_outline_swept_step_by_step() {
+        let g = g();
+        let mut seed = 0x2545F4914F6CDD1Du64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let max = 2.0;
+        let mut checked = 0;
+        for _ in 0..4000 {
+            let p = (-2.0 + 4.0 * rnd(), -2.0 + 4.0 * rnd());
+            let curvature = [-1.6, -1.28, -0.7, -0.2, 0.0, 0.2, 0.7, 1.28, 1.6][(rnd() * 9.0) as usize % 9];
+            for direction in [1.0, -1.0] {
+                let got = if direction > 0.0 { free_along_arc(&[p], curvature, &g, max) } else { free_behind_arc(&[p], curvature, &g, max) };
+                let enters = |pad: f64| first_inside(p, curvature, direction, pad, max);
+                if enters(0.0) == Some(0.0) {
+                    continue; // inside the car: never a scan point
+                }
+                // A point that only grazes a corner is in or out by a hair, and the steps
+                // are 1 mm: compare with outlines 4 mm wider and narrower.
+                let (wide, narrow) = (enters(g.margin + 0.004), enters(g.margin - 0.004));
+                if wide == Some(0.0) {
+                    // Starts in the margin beside the car (or within the tolerance behind
+                    // the bumper's line): what counts is whether the car turns into it.
+                    if let Some(hit) = enters(-0.004) {
+                        assert!(got <= hit + 0.01, "{p:?} k={curvature} dir={direction}: the car touches it after {hit} m, free says {got}");
+                    }
+                } else {
+                    let (early, late) = (wide.unwrap_or(max), narrow.unwrap_or(max));
+                    assert!(got >= early - 0.01 && got <= late + 0.01, "{p:?} k={curvature} dir={direction}: enters the band after {early} to {late} m, free says {got}");
+                }
+                checked += 1;
+            }
+        }
+        assert!(checked > 7800, "{checked}");
+    }
+
+    /// The old band was `half_width + margin` either side of the rear axle's circle, with
+    /// the distance measured along that circle. At full lock (curvature 1.28) that missed
+    /// what the bumper's outer corner runs into, and the inside of the turn cutting in.
+    #[test]
+    fn full_lock_sees_what_the_corners_hit() {
+        let g = g();
+        // 5 cm ahead of the bumper, in front of its right half, turning hard left: the
+        // right corner sweeps through it. The old code called it "beside the car".
+        let f = free_along_arc(&[(0.50, -0.12)], 1.28, &g, 10.0);
+        assert!(f < 0.10, "{f}");
+        assert_eq!(first_inside((0.50, -0.12), 1.28, 1.0, 0.0, 2.0).map(|s| s < 0.10), Some(true));
+        // 5 cm off the left side by the front wheel, turning hard left: the side comes
+        // round into it within 20 cm.
+        let f = free_along_arc(&[(0.30, 0.20)], 1.28, &g, 10.0);
+        assert!(f < 0.20, "{f}");
+        assert!(first_inside((0.30, 0.20), 1.28, 1.0, 0.0, 2.0).is_some());
+        // The same point is no reason to stop when driving straight, or turning away.
+        assert_eq!(free_along_arc(&[(0.30, 0.20)], 0.0, &g, 10.0), 10.0);
+        assert_eq!(free_along_arc(&[(0.30, 0.20)], -1.28, &g, 10.0), 10.0);
+    }
+
+    /// Reversing used to look straight behind only, whatever the steering.
+    #[test]
+    fn reversing_follows_the_steering() {
+        let g = g();
+        // Behind and to the left: clear straight back, in the way when backing up with
+        // the wheels turned left (the rear swings left).
+        let p = [(-0.8, 0.5)];
+        assert_eq!(free_behind_arc(&p, 0.0, &g, 10.0), 10.0);
+        let f = free_behind_arc(&p, 1.28, &g, 10.0);
+        assert!(f < 1.0, "{f}");
+        assert!((f - first_inside(p[0], 1.28, -1.0, g.margin, 2.0).unwrap()).abs() < 0.01);
+        assert_eq!(free_behind_arc(&p, -1.28, &g, 10.0), 10.0);
+        // Straight back is what it was.
+        assert_eq!(free_behind_arc(&[(-1.0, 0.1)], 0.0, &g, 10.0), free_behind(&[(-1.0, 0.1)], &g, 10.0));
+        assert!((free_behind(&[(-1.0, 0.1)], &g, 10.0) - 0.9).abs() < 1e-9);
+        // 2 cm off the right side by the nose, backing up with the wheels turned left: the
+        // nose swings right into it within 10 cm.
+        let f = free_behind_arc(&[(0.40, -0.17)], 1.28, &g, 10.0);
+        assert!(f < 0.10, "{f}");
+        assert!(first_inside((0.40, -0.17), 1.28, -1.0, 0.0, 2.0).is_some_and(|s| s < 0.10));
+        // Backing up straight, or with the wheels the other way, it stays beside the car.
+        assert_eq!(free_behind_arc(&[(0.40, -0.17)], 0.0, &g, 10.0), 10.0);
+        assert_eq!(free_behind_arc(&[(0.40, -0.17)], -1.28, &g, 10.0), 10.0);
     }
 
     #[test]
