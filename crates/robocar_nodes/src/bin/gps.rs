@@ -100,6 +100,11 @@ fn main() -> Result<()> {
                                 if last_quality != Some(g.quality) || last_status_log.elapsed() > Duration::from_secs(30) {
                                     if g.quality == 0 {
                                         log::info!("no fix yet, {} satellites (the antenna needs a view of the sky)", g.satellites);
+                                    } else if !g.is_fix() {
+                                        log::warn!(
+                                            "GGA quality {} is not a position from satellites (6 = dead reckoning): published as no fix",
+                                            g.quality
+                                        );
                                     } else {
                                         log::info!("fix quality {}, {} satellites, HDOP {:?}", g.quality, g.satellites, g.hdop);
                                     }
