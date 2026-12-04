@@ -341,12 +341,13 @@ then skips `[nodes.oakd]` with a warning.
 
 ## Images
 
-| Target | Contents | Size (x86_64 test build) |
+| Target | Contents | Size |
 |---|---|---|
 | `ros-build` | Build stage only: compilers, Python venv, colcon, ROS sources | ~2 GB |
 | `dev` (`:dev`) | Rocky 10 minimal, ROS 2 Jazzy core (with headers and Rust message crates), rustc/cargo/clippy/rustfmt 1.97 from Rocky AppStream | 839 MB |
-| `runtime` (`:latest`) | Rocky 10 minimal, ROS 2 runtime libraries, robocar binaries | 172 MB without OAK-D |
-| `oakd-build` | Build stage only: clang, vcpkg, DepthAI-Core, OpenCV; produces `robocar-oakd` | large |
+| `runtime` (`:latest`) | Rocky 10 minimal, ROS 2 runtime libraries, robocar binaries, `robocar-oakd` with its FFmpeg/libusb libraries | 405 MB (arm64) |
+| `runtime` (`:no-oakd`) | The same without the OAK-D node | 185 MB (arm64) |
+| `oakd-deps`, `oakd-build` | Build stages only: clang, vcpkg, DepthAI-Core, OpenCV; produce `robocar-oakd` | several GB |
 
 Besides Rocky's minimal base, the runtime needs only glibc, libstdc++, libgcc, libatomic,
 openssl-libs, zlib, libyaml, tinyxml2, spdlog and fmt. The build computes this list from
@@ -357,9 +358,10 @@ security. Adding a ROS package: `scripts/regen-ros-repos.sh <package>`, then reb
 
 ## How this was tested
 
-No robocar hardware was available, so the arm64 image has not been built yet and nothing has
-run on the Pi. What was done, on x86_64 with the same Containerfile (Rocky publishes the
-same packages for both architectures):
+No robocar hardware was available, so nothing has run on the Pi or against real devices.
+The arm64 images are built and smoke-tested by CI on GitHub's arm64 runners (see
+[Prebuilt images](#prebuilt-images)). Before that, on x86_64 with the same Containerfile
+(Rocky publishes the same packages for both architectures):
 
 * `podman build` of every stage, from scratch: ROS 2 Jazzy (94 packages, about 7 min on 4
   cores), the `dev` image, the `runtime` image.
@@ -375,20 +377,20 @@ same packages for both architectures):
   these nodes.
 
 * OAK-D node: type-checked and clippy-clean against the real `depthai` 0.1.3 API, with unit
-  tests for the frame conversion, using depthai-sys's `no-native` mode. **The native
-  DepthAI-Core build itself could not run here.** `podman build --target oakd-build-1` got
-  through the toolchain install, the `--locked` dependency resolution, the DepthAI-Core
-  v3.6.1 clone and the vcpkg bootstrap. Then the test sandbox's proxy refused the first
-  GitHub archive download (`argparse`, HTTP 403); vcpkg fetches all 98 of its ports that
-  way. The rest of that stage, and the node against a real camera, are untested. A
-  `WITH_OAKD=0` build was run in full: bringup skips `oakd` with one warning.
+  tests for the frame conversion. On x86_64 this used depthai-sys's `no-native` mode,
+  because the test sandbox could not download vcpkg's sources. The stub-dependency split
+  (`oakd-deps` / `oakd-build`) was checked there too: after a code change only the robocar
+  crates rebuild.
+* CI on GitHub's arm64 runner: the full native build works. DepthAI-Core v3.6.1, its vcpkg
+  dependencies (OpenCV, FFmpeg, libusb, ...) and the autocxx bindings build, and so does
+  `robocar-oakd`. The first build of the dependencies took about 50 minutes. With
+  `cache-oakd-<key>` published, a code change rebuilt and published all three images in
+  17 minutes. The smoke test runs every image on the runner. In `:latest`, `robocar-oakd`
+  loads its libraries, starts and waits for the camera. No real camera has been tried.
 
-* CI workflow: its checkout step and the smoke-test and push scripts were run here against
-  the real repository and a locally built image. The arm64 runs themselves happen on GitHub
-  (see the Actions tab).
-
-Still to check on the car: the arm64 build itself (including the `oakd-build` stage), real devices (`scripts/run.sh probe`), the
-VESC and steering calibration, and the Xbox controller's axis mapping.
+Still to check on the car: the images on the Pi, real devices (`scripts/run.sh probe`), the
+OAK-D node with the camera, the VESC and steering calibration, and the Xbox controller's
+axis mapping.
 
 ## Development
 
