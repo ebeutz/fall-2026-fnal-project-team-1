@@ -230,6 +230,13 @@ max_route_distance = 500.0
 # than the nearest it has been since 'start' or 'resume', for 2 s, the route is paused.
 # 0: never.
 off_route_distance = 10.0
+# A route waits while nobody looks for people: while robocar-detector's model has not
+# seen a frame for 1 s (it has not loaded yet, it failed, or the camera stopped). To the
+# lidar a person is an obstacle like a cone, and the car would be steered around them as
+# closely as around one. The status says why, and the route goes on by itself when the
+# model looks again. Driving with the controller is not affected.
+# false: drive routes without the camera, by lidar and depth alone.
+require_people_check = true
 # Going around obstacles (traffic cones) found on the path within avoid_distance (m).
 avoid_distance = 2.0
 avoid_speed = 0.6

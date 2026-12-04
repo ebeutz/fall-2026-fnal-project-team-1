@@ -350,6 +350,10 @@ pub struct StackSpec {
     pub ready_timeout: f64,
     /// Start the scenario without waiting for the camera to have found the floor.
     pub skip_camera_ready: bool,
+    /// With `detector = "oracle"`: whether the stand-in for the model looks at the frames
+    /// from the start. false is a detector whose model has not loaded yet; a `model` event
+    /// with `on = true` is the moment it has.
+    pub model_at_start: bool,
     /// For `robocar-sim matrix`: run the scenario once with each of these seeds
     /// (default: the scenario's own) and each of these detector modes (default:
     /// `detector`).
@@ -375,6 +379,7 @@ impl Default for StackSpec {
             route_format: RouteFormat::default(),
             ready_timeout: 120.0,
             skip_camera_ready: false,
+            model_at_start: true,
             seeds: Vec::new(),
             detectors: Vec::new(),
             params: Default::default(),
@@ -523,6 +528,8 @@ pub struct Criteria {
     pub max_distance: Option<f64>,
     /// From this scenario time (s) to the end the car does not move.
     pub still_after: Option<f64>,
+    /// Between these two scenario times (s) the car does not move.
+    pub still_between: Option<[f64; 2]>,
     /// The car never goes faster than this, m/s.
     pub max_speed: Option<f64>,
     /// With the real stack: the navigator's mode when the run ends ("idle", "following",
@@ -571,6 +578,7 @@ impl Default for Criteria {
             min_distance: None,
             max_distance: None,
             still_after: None,
+            still_between: None,
             max_speed: None,
             final_mode: None,
             saw_mode: Vec::new(),

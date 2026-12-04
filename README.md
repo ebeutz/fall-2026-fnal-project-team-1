@@ -557,6 +557,17 @@ not set it off again. A person in the path
 makes the safety node stop the car; the navigator reports WAITING and drives on by itself
 once the person has left.
 
+A route waits while nobody looks for people. `robocar-detector` publishes its frames also
+while its model is still loading and after it has failed, with the cones only, and no frames
+at all while the camera is away; to the lidar a person is then an obstacle like a cone, which
+the navigator would steer around as closely as around one. So when no frame the model has
+seen has arrived for 1 s, a running route holds (WAITING, speed 0) with "waiting: the camera
+is not looking for people", or "waiting: the camera's model has not loaded yet, nobody is
+looking for people" before the first such frame, and goes on by itself when the model looks
+again. *Start* is accepted meanwhile. Driving with the controller is not affected.
+`require_people_check = false` switches this off, for a car that is to drive routes without
+its camera: people are then obstacles and nothing more.
+
 `nav/command` (std_msgs/String) is the text interface the website uses, and works from any
 Jazzy machine too: `start [route]`, `load <route>`, `goto <lat,lon>`, `reverse`, `pause`,
 `resume`, `stop`, `speed <m/s>`, `record <name>`, `mark`, `record stop`, `record cancel`.
@@ -578,7 +589,9 @@ whether it is in the car's path. The camera calibrates itself (below).
 
 The model (`yolo26n_384x640.onnx`, 10 MB) is downloaded at image build and checked by SHA-256.
 The first start compiles the shaders (cached in `/var/lib/robocar/cache`). If the GPU or the
-model is not available, the node keeps running with the cone detector only.
+model is not available, the node keeps running with the cone detector only; routes then
+wait, as they do until the model has loaded (`require_people_check`, under
+[Following a GPS route](#following-a-gps-route-robocar-navigator)).
 
 yolo_vk is AGPL-3.0, and is vendored in `crates/yolo_vk` (its repository uses SHA-256 git
 objects, which cargo cannot fetch). The `robocar-detector` binary is therefore AGPL-3.0;

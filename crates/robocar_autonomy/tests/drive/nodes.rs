@@ -18,7 +18,7 @@ use robocar_autonomy::geo::{LatLon, LocalFrame};
 use robocar_autonomy::lidar::{self, CarGeometry, Scan};
 use robocar_autonomy::pursuit::{filter_position, gain_over, HeadingEstimator, Path, PursuitParams, Tracker};
 use robocar_autonomy::route::Route;
-use robocar_autonomy::watch::Leaving;
+use robocar_autonomy::watch::{Leaving, PeopleWatch};
 use robocar_autonomy::safety::{govern, Decision, PersonLatch, SafetyParams, Situation};
 use std::collections::HashMap;
 
@@ -287,6 +287,7 @@ pub struct NavConfig {
     pub avoid_min_free: f64,
     pub avoid_max_offset: f64,
     pub off_route_distance: f64,
+    pub require_people_check: bool,
     pub cone_radius: f64,
     pub geo: CarGeometry,
 }
@@ -316,6 +317,7 @@ impl Default for NavConfig {
             avoid_min_free: 1.0,
             avoid_max_offset: 2.0,
             off_route_distance: 10.0,
+            require_people_check: true,
             cone_radius: 0.2,
             geo: CarGeometry { half_width: 0.15, margin: 0.15, lidar_x: 0.25, front_x: 0.45, rear_x: 0.10 },
         }
@@ -358,6 +360,10 @@ pub struct NavNode {
     pub cross_track: f64,
     /// Whether the car is going away from the route instead of along it.
     leaving: Leaving,
+    /// Whether the detector's model is looking for people in the camera's frames.
+    people: PeopleWatch,
+    /// The route is held because it is not.
+    unwatched: bool,
 }
 
 impl NavNode {
@@ -392,6 +398,8 @@ impl NavNode {
             remaining: f64::NAN,
             cross_track: f64::NAN,
             leaving: Leaving::default(),
+            people: PeopleWatch::default(),
+            unwatched: false,
         }
     }
 
@@ -498,8 +506,9 @@ impl NavNode {
         self.depth_points = Some((pts, now));
     }
 
-    /// `detections` subscription.
-    pub fn on_detections(&mut self, d: &[DetectionMsg], now: f64) {
+    /// `detections` subscription. `inference_ms` is 0 on a frame the model did not see.
+    pub fn on_detections(&mut self, d: &[DetectionMsg], inference_ms: f32, now: f64) {
+        self.people.frame(inference_ms, now);
         self.cones.retain(|c| now - c.2 < 0.6);
         for o in d {
             if (o.class_name == "traffic cone" || o.class_name == "cone") && o.x.is_finite() && o.y.is_finite() && o.distance < 8.0 {
@@ -649,8 +658,17 @@ impl NavNode {
         } else if !fix_ok || self.pos.is_none() {
             self.mode = mode::NO_FIX;
             Some((0.0, 0.0))
+        } else if c.require_people_check && !self.people.looking(now) {
+            // Nobody is looking for people: a route waits until somebody does.
+            self.mode = mode::WAITING;
+            self.unwatched = true;
+            self.message = self.people.why_not().into();
+            self.acquire_since = None;
+            // Keep the wheels where they are: the car may still be rolling.
+            Some((0.0, self.last_cmd.1))
         } else {
-            if self.mode == mode::NO_FIX {
+            let watched_again = std::mem::take(&mut self.unwatched);
+            if self.mode == mode::NO_FIX || (watched_again && self.mode == mode::WAITING) {
                 self.mode = mode::FOLLOWING;
             }
             let geo = c.geo;

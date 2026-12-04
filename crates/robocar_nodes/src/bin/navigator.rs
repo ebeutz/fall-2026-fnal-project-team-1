@@ -30,7 +30,9 @@
 //! open steering circle nearest the route's at `avoid_speed`, no further than
 //! `avoid_max_offset` from the route, and rejoins the
 //! route once the way to it is clear. People are not driven around: robocar-safety holds
-//! the car while a person is in the path, and the route resumes when they leave.
+//! the car while a person is in the path, and the route resumes when they leave. While
+//! nobody looks for people (`detections` without a frame the model saw for a second) a
+//! route waits, unless `require_people_check` is off.
 
 use anyhow::Result;
 use rclrs::*;
@@ -40,7 +42,7 @@ use robocar_autonomy::geo::{yaw_to_course, LatLon, LocalFrame};
 use robocar_autonomy::lidar::{self, CarGeometry, Scan};
 use robocar_autonomy::pursuit::{filter_position, gain_over, HeadingEstimator, Path, PursuitParams, Tracker};
 use robocar_autonomy::route::{self, Route};
-use robocar_autonomy::watch::Leaving;
+use robocar_autonomy::watch::{Leaving, PeopleWatch};
 use robocar_nodes::{header, init_logging, params};
 use ros_env::geometry_msgs::msg::{Twist, TwistStamped};
 use ros_env::nav_msgs::msg::Odometry;
@@ -102,6 +104,10 @@ struct Nav {
     held_up: bool,
     /// Whether the car is going away from the route instead of along it.
     leaving: Leaving,
+    /// Whether the detector's model is looking for people in the camera's frames.
+    people: PeopleWatch,
+    /// The route is held because it is not.
+    unwatched: bool,
     remaining: f64,
     cross_track: f64,
 }
@@ -137,6 +143,8 @@ impl Nav {
             message: String::new(),
             held_up: false,
             leaving: Leaving::default(),
+            people: PeopleWatch::default(),
+            unwatched: false,
             remaining: f64::NAN,
             cross_track: f64::NAN,
         }
@@ -254,6 +262,7 @@ fn main() -> Result<()> {
     let acquire_speed = params::declare(&node, "acquire_speed", 0.7, "speed while driving straight to find the heading (m/s)")?;
     let max_route_distance = params::declare(&node, "max_route_distance", 500.0, "do not drive to a route or a point further away than this (m): the wrong file, or latitude and longitude swapped")?;
     let off_route_distance = params::declare(&node, "off_route_distance", 10.0, "pause the route when the car is this much further from it than the nearest it has been since the start (m; 0: never)")?;
+    let require_people_check = params::declare(&node, "require_people_check", true, "hold a route while the detector's model is not looking for people (not loaded yet, failed, camera stopped)")?;
     let avoid_distance = params::declare(&node, "avoid_distance", 2.0, "start going around obstacles this close on the path (m)")?;
     let avoid_speed = params::declare(&node, "avoid_speed", 0.6, "speed while going around (m/s)")?;
     let avoid_max_offset = params::declare(&node, "avoid_max_offset", 2.0, "a detour goes no further from the route than this (m, by GPS)")?;
@@ -285,6 +294,9 @@ fn main() -> Result<()> {
         let (half_width, margin, lidar_x, front_x, rear_x) = (half_width.clone(), margin.clone(), lidar_x.clone(), front_x.clone(), rear_x.clone());
         move || CarGeometry { half_width: half_width.get(), margin: margin.get(), lidar_x: lidar_x.get(), front_x: front_x.get(), rear_x: rear_x.get() }
     };
+
+    // The clock of the two watches (robocar_autonomy::watch).
+    let started = Instant::now();
 
     let _fix = {
         let nav = nav.clone();
@@ -382,6 +394,9 @@ fn main() -> Result<()> {
         node.create_subscription("detections", move |d: Detections| {
             let now = Instant::now();
             let mut n = nav.lock().unwrap();
+            // `inference_ms` is 0 on a frame the model did not see: nobody looked for
+            // people in it.
+            n.people.frame(d.inference_ms, now.duration_since(started).as_secs_f64());
             n.cones.retain(|c| now.duration_since(c.2) < Duration::from_millis(600));
             for o in &d.detections {
                 if (o.class_name == "traffic cone" || o.class_name == "cone") && o.x.is_finite() && o.y.is_finite() && o.distance < 8.0 {
@@ -416,7 +431,6 @@ fn main() -> Result<()> {
         })?
     };
 
-    let started = Instant::now();
     let mut last_status = Instant::now() - Duration::from_secs(1);
     let _timer = node.create_timer_repeating(Duration::from_millis(50), move || {
         let now = Instant::now();
@@ -470,8 +484,21 @@ fn main() -> Result<()> {
             n.mode = mode::NO_FIX;
             n.hold_up("no GPS fix: waiting for one");
             Some((0.0, 0.0))
+        } else if require_people_check.get() && !n.people.looking(now.duration_since(started).as_secs_f64()) {
+            // Nobody is looking for people: the detector's model has not loaded yet, or
+            // has failed, or the camera has stopped. robocar-safety holds for a person the
+            // camera reports; one it cannot report would be an obstacle like a cone, to
+            // be driven around as closely as one. A route waits until somebody looks again.
+            n.mode = mode::WAITING;
+            n.unwatched = true;
+            let why = n.people.why_not();
+            n.hold_up(why);
+            n.acquire_since = None;
+            // Keep the wheels where they are: the car may still be rolling.
+            Some((0.0, n.last_cmd.1))
         } else {
-            if n.mode == mode::NO_FIX {
+            let watched_again = std::mem::take(&mut n.unwatched);
+            if n.mode == mode::NO_FIX || (watched_again && n.mode == mode::WAITING) {
                 n.mode = mode::FOLLOWING;
             }
             let geo = geometry();

@@ -1,0 +1,46 @@
+# Matrix row 5 (people): Start is pressed before the detector's model has seen its first
+# frame. The first start after an update compiles the model's shaders, and every start
+# loads it: for that long the detector publishes frames with the cones only
+# (`inference_ms = 0`), and a person on the route would be an obstacle to steer around.
+# The route is accepted and waits (the navigator's require_people_check), saying that the
+# model has not loaded yet; with the first frame the model sees, 15 s later, it sets off,
+# stops for the person standing on the route, and goes on when they have left.
+name = "person-model-loads-late"
+description = "Start 15 s before the detector's model sees its first frame; a person stands on the route until 45 s"
+duration = 90.0
+
+[[world.persons]]
+name = "pedestrian"
+path = [[0.0, 20.0, 0.0], [45.0, 20.0, 0.0], [49.0, 20.0, 4.0]]
+
+# Accurate fixes (as with RTK), so that the person on the route is in the car's path.
+[gnss]
+bias_m = 0.05
+noise_m = 0.03
+
+[route]
+points = [
+    [32.8812000, -117.2354000],
+    [32.8812000, -117.2350794],    # 30 m east
+]
+
+[[events]]
+t = 15.0
+action = "model"
+on = true
+
+[stack]
+detector = "oracle"
+model_at_start = false
+
+[criteria]
+no_collision = true
+still_between = [0.0, 15.0]
+person_min_distance = 2.0      # held at person_stop_distance (3 m) less the braking
+stop_for_person_within = 4.0
+reach_goal_within = 3.5
+stopped_at_end = true
+saw_mode = ["waiting"]
+saw_safety = ["stop_person"]
+final_mode = "arrived"
+nav_said = ["waiting: the camera's model has not loaded yet, nobody is looking for people", "waiting: person in the path"]

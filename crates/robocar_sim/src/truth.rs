@@ -526,6 +526,13 @@ impl Truth {
                 None => check("still_after", false, format!("the run ended before {from} s")),
             }
         }
+        if let Some([from, until]) = c.still_between {
+            let at = |t: f64| self.track.iter().find(|(s, _)| *s >= t).map(|(_, d)| *d);
+            match (at(from), at(until)) {
+                (Some(a), Some(b)) => check("still_between", b - a <= 0.05, format!("moved {:.2} m between {from} s and {until} s; 0.05 m allowed", b - a)),
+                _ => check("still_between", false, format!("the run ended before {until} s")),
+            }
+        }
         if let Some(max) = c.max_speed {
             check("max_speed", self.max_speed.value <= max, format!("fastest {:.2} m/s at {:.2} s, allowed {max} m/s", self.max_speed.value, self.max_speed.t));
         }

@@ -292,11 +292,14 @@ fn cone_on_the_route() {
 /// The camera stops (robocar-oakd restarting, its cable) with a cone in view. The navigator
 /// must forget the cone with the camera: a cone it keeps stays 3 m ahead of the car
 /// wherever the car goes, and the car weaves around it at avoid_speed for the rest of the
-/// route. The lidar still sees this cone, so the car goes around it once.
+/// route. The lidar still sees this cone, so the car goes around it once. (With
+/// `require_people_check` off: as shipped the car waits for the camera, see
+/// nobody_looks_for_people.)
 #[test]
 fn camera_stops_with_a_cone_in_view() {
     for seed in 1..=3 {
         let mut setup = on_straight(seed);
+        setup.nav.require_people_check = false;
         setup.obstacles = vec![Obstacle::cone((20.0, 0.0), 0.15)];
         let mut sim = Sim::new(setup.clone());
         sim.run_to_arrival(120.0);
@@ -343,6 +346,83 @@ fn camera_stops_with_a_person_in_the_path() {
     println!("camera off 16-40 s, person gone at 20 s: moved {crept:.2} m until the camera was back, arrived at {:?}", sim.out.arrived_at);
     assert!(crept < 0.05, "moved {crept} m with nobody looking");
     assert!(sim.out.arrived_at.is_some_and(|t| t > 40.0));
+}
+
+/// Nobody looks for people: the detector's model has not loaded yet, or has failed (the
+/// frames go on, with the cones found by their colour), or the camera has stopped. To
+/// the lidar a person is an obstacle like a cone, and the navigator would drive around
+/// them as closely as around one. A route waits instead, and goes on by itself when the
+/// model looks again.
+#[test]
+fn nobody_looks_for_people() {
+    let person = || vec![Obstacle::person((20.0, 0.0), 0.0, 1e9)];
+    let never = f64::INFINITY;
+
+    // Started before the model has loaded: not a centimetre until it has.
+    for (label, ready) in [("ready after 14 s", 14.0), ("never ready", never)] {
+        let mut setup = on_straight(1);
+        setup.obstacles = person();
+        setup.model_off = vec![(0.0, ready)];
+        let mut sim = Sim::new(setup);
+        sim.run_until(ready.min(60.0));
+        let before = moved(&sim, 0.0, ready.min(60.0));
+        let said = sim.nav.message.clone();
+        sim.run_until(90.0);
+        println!("route started without the model, {label}: moved {before:.2} m before, \"{said}\"; then stood {:.2} m from the person", sim.gap());
+        assert!(before < 0.01, "{label}: moved {before} m with nobody looking");
+        assert!(sim.out.trace.iter().filter(|s| s.t > 1.5 && s.t < ready.min(60.0)).all(|s| s.nav_mode == mode::WAITING), "{label}");
+        assert!(said.contains("has not loaded yet"), "{label}: {said}");
+        if ready.is_finite() {
+            // Then to the person, and no nearer than for any other person.
+            assert!(sim.out.contact_speed.is_none() && (2.0..3.5).contains(&sim.gap()), "{label}: stands {:.2} m from the person", sim.gap());
+            assert_eq!(sim.nav.message, "waiting: person in the path");
+        } else {
+            assert!(moved(&sim, 0.0, 90.0) < 0.01, "{label}");
+        }
+    }
+
+    // The model or the camera stops on the way, at 1.2 m/s, with the person 9 m ahead.
+    for (label, camera) in [("model stops", false), ("camera stops", true)] {
+        for back in [30.0, never] {
+            let mut setup = on_straight(1);
+            setup.obstacles = person();
+            let mut sim = Sim::new(setup.clone());
+            sim.run_until(60.0);
+            let off = sim.out.trace.iter().find(|s| s.pose.x > 10.0).map(|s| s.t).expect("the car comes by");
+            if camera {
+                setup.camera_off = vec![(off, back)];
+            } else {
+                setup.model_off = vec![(off, back)];
+            }
+            let mut sim = Sim::new(setup);
+            sim.run_until(back.min(60.0));
+            let stood = sim.out.trace.iter().find(|s| s.t > off && s.v < 0.02).map(|s| (s.t - off, s.pose.x - 10.0)).expect("the car stops");
+            let said = sim.nav.message.clone();
+            let crept = moved(&sim, off + stood.0, back.min(60.0));
+            sim.run_until(back.min(60.0) + 30.0);
+            println!("{label} at {off:.1} s, back at {back} s: standing {:.1} s and {:.2} m later, moved {crept:.2} m after that, \"{said}\"; in the end {:.2} m from the person", stood.0, stood.1, sim.gap());
+            assert!(stood.0 < 2.5 && stood.1 < 2.5, "{label}: {stood:?}");
+            assert!(crept < 0.02, "{label}: moved {crept} m with nobody looking");
+            assert_eq!(said, "waiting: the camera is not looking for people", "{label}");
+            assert!(sim.out.contact_speed.is_none(), "{label}");
+            if back.is_finite() {
+                assert!((2.0..3.5).contains(&sim.gap()), "{label}: stands {:.2} m from the person", sim.gap());
+                assert_eq!(sim.nav.message, "waiting: person in the path");
+            }
+        }
+    }
+
+    // `require_people_check` off is what the car did before: on by lidar alone, around
+    // the person as around a cone.
+    let mut setup = on_straight(1);
+    setup.nav.require_people_check = false;
+    setup.obstacles = person();
+    setup.model_off = vec![(0.0, never)];
+    let mut sim = Sim::new(setup);
+    sim.run_to_arrival(120.0);
+    println!("no model and require_people_check off: passed the person at {:.2} m, arrived at {:?}", sim.out.min_gap, sim.out.arrived_at);
+    assert!(sim.out.contact_speed.is_none() && sim.out.arrived_at.is_some());
+    assert!(sim.out.min_gap < 1.0, "this is the run that shows why the check is on: {:.2} m", sim.out.min_gap);
 }
 
 // ------------------------------------------------------------------------------------

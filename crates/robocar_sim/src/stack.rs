@@ -747,6 +747,7 @@ pub fn run_stack(scenario: Scenario, opts: &StackOptions, stop: &AtomicBool) -> 
         return Err("detector = \"model\" and people in the scenario: the model only recognises people it gets a photograph of (--person-photo, or person_photo under [camera])".into());
     }
     let ros = RosSide::start(Arc::new(sim.world.clone()), sim.camera.clone(), mode == DetectorMode::Oracle)?;
+    ros.model_on.store(scenario.stack.model_at_start, Ordering::Relaxed);
 
     let log_file = File::create(dir.join("bringup.log")).map_err(|e| io_err("bringup.log", e))?;
     let exe = opts.bin_dir.as_ref().map(|d| d.join("robocar-bringup")).unwrap_or_else(|| PathBuf::from("robocar-bringup"));

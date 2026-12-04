@@ -160,6 +160,9 @@ pub struct Setup {
     pub lidar_off: Vec<(f64, f64)>,
     pub gnss_off: Vec<(f64, f64)>,
     pub camera_off: Vec<(f64, f64)>,
+    /// Windows in which the detector's model does not see the frames (not loaded yet,
+    /// failed): the cones are still found, by their colour, and nobody looks for people.
+    pub model_off: Vec<(f64, f64)>,
     /// The joystick: Some((speed, steering)) while the dead-man button is held.
     pub teleop: Option<fn(f64) -> Option<(f64, f64)>>,
 }
@@ -182,6 +185,7 @@ impl Default for Setup {
             lidar_off: Vec::new(),
             gnss_off: Vec::new(),
             camera_off: Vec::new(),
+            model_off: Vec::new(),
             teleop: None,
         }
     }
@@ -226,7 +230,8 @@ enum Msg {
     Odom(f64, f64),
     Scan(LaserScanMsg),
     DepthScan(LaserScanMsg),
-    Detections(Vec<DetectionMsg>),
+    /// The frame's detections, and whether the model saw the frame.
+    Detections(Vec<DetectionMsg>, bool),
     NavCmd(f64, f64),
     TeleopCmd(f64, f64),
     CmdVel(f64, f64),
@@ -415,9 +420,12 @@ impl Sim {
                     self.nav.on_depth_scan(&s, now);
                     self.safety.on_depth_scan(&s, now);
                 }
-                Msg::Detections(d) => {
-                    self.nav.on_detections(&d, now);
-                    self.safety.on_detections(&d, now);
+                Msg::Detections(d, seen) => {
+                    self.nav.on_detections(&d, if seen { 30.0 } else { 0.0 }, now);
+                    // As the node: a frame the model did not see is no frame for the person latch.
+                    if seen {
+                        self.safety.on_detections(&d, now);
+                    }
                 }
                 Msg::NavCmd(v, s) => self.safety.on_nav((v, s), now),
                 Msg::TeleopCmd(v, s) => self.safety.on_teleop((v, s), now),
@@ -621,9 +629,11 @@ impl Sim {
         let delay = (c.latency / DT).round() as u64;
         let pose = self.pose;
 
-        // robocar-detector: one Detection per person and cone in view.
+        // robocar-detector: one Detection per person and cone in view. Without its model
+        // it finds the cones only.
+        let seen = !within(&self.setup.model_off, now);
         let mut dets = Vec::new();
-        for o in self.setup.obstacles.iter().filter(|o| o.active(t) && o.kind != Kind::Wall) {
+        for o in self.setup.obstacles.iter().filter(|o| o.active(t) && o.kind != Kind::Wall && (seen || o.kind != Kind::Person)) {
             let (cx, cy) = pose.to_car(o.centre());
             let fwd = cx - car.camera_x;
             if fwd < 0.3 || (cy.atan2(fwd)).abs() > half_fov || fwd.hypot(cy) > 8.0 || self.rng.uniform() < c.miss {
@@ -639,7 +649,7 @@ impl Sim {
             let in_path = vision::in_path(fwd, (cy.abs() - o.radius()).max(0.0), band, 4.0);
             dets.push(DetectionMsg { class_name: if person { "person" } else { "traffic cone" }, distance: fwd.hypot(cy) as f32, x: cx as f32, y: cy as f32, in_path });
         }
-        self.send(delay, Msg::Detections(dets));
+        self.send(delay, Msg::Detections(dets, seen));
 
         // scan/depth: 1 degree sectors from the rear axle, -90..90 degrees, for whatever
         // the stereo depth sees (tall or low) inside its field of view and range.

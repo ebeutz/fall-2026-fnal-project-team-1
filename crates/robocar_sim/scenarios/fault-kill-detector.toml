@@ -1,6 +1,7 @@
 # Matrix row 7 (faults): the detector dies while the car is held for a person in its
 # path. No detections arrive until robocar-bringup has restarted it: the person must stay
-# "there" for the governor. Afterwards the person leaves and the car goes on by itself.
+# "there" for the governor, and the navigator says that nobody is looking for people.
+# Afterwards the person leaves and the car goes on by itself.
 name = "fault-kill-detector"
 description = "robocar-detector is killed (SIGKILL) while the car is held for a person; bringup restarts it"
 duration = 120.0
@@ -35,4 +36,5 @@ stop_for_person_within = 4.0
 reach_goal_within = 3.5
 stopped_at_end = true
 saw_safety = ["stop_person"]
+nav_said = ["waiting: person in the path", "waiting: the camera is not looking for people"]
 final_mode = "arrived"

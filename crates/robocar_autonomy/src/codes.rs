@@ -15,7 +15,9 @@ pub mod nav {
         match mode {
             IDLE => "idle",
             FOLLOWING => "following route",
-            WAITING => "waiting (path blocked)",
+            // For a person in the path, or for somebody to look for people: the status
+            // message says which.
+            WAITING => "waiting",
             AVOIDING => "going around an obstacle",
             ARRIVED => "arrived",
             NO_FIX => "waiting for GPS fix",

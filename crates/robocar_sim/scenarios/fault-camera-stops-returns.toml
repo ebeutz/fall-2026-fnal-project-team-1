@@ -1,6 +1,7 @@
 # Matrix row 7 (faults): the camera's stream stops for ten seconds in the middle of a
-# drive past two cones, and comes back. While it is away the car has only its lidar; the
-# cones it saw last must not stay "in front of it" for good.
+# drive past two cones, and comes back. While it is away nobody looks for people, and the
+# route waits (the navigator's require_people_check); the cones the camera saw last must
+# not stay "in front of the car" when it goes on.
 name = "fault-camera-stops-returns"
 description = "camera frames stop from 6 s to 16 s on a route with two cones beside it"
 duration = 90.0
@@ -22,7 +23,11 @@ until = 16.0
 
 [criteria]
 no_collision = true
+# One second without a frame, then the brake.
+still_between = [9.0, 16.0]
 reach_goal_within = 3.5
 max_cross_track = 3.0
 stopped_at_end = true
+saw_mode = ["waiting"]
 final_mode = "arrived"
+nav_said = ["waiting: the camera is not looking for people"]
