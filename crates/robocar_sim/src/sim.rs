@@ -481,4 +481,69 @@ mod tests {
         assert!(sim.car.pos.x > 0.8, "the drive event came 0.5 s after the start: {:?}", sim.car.pos);
         assert!((sim.truth.last.unwrap().t - 2.0).abs() < 1e-9);
     }
+
+    /// The scenario files that come with the crate. All of them read. The `bench-`
+    /// ones drive the car themselves and come out as their comments say: several fail,
+    /// and that is their point (each shows a way the car does not do what the stack
+    /// assumes). The `drive-` ones wait for the real stack.
+    #[test]
+    fn the_scenarios_that_come_with_the_crate() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scenarios");
+        let mut names: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).filter(|n| n.ends_with(".toml")).map(|n| n.trim_end_matches(".toml").to_string()).collect();
+        names.sort();
+        let load = |name: &str| Scenario::load(&dir.join(format!("{name}.toml"))).unwrap_or_else(|e| panic!("{e}"));
+        let failed = |s: Scenario| {
+            let mut sim = Sim::new(s);
+            let verdict = sim.run_to_end();
+            (verdict.checks.iter().filter(|c| !c.passed).map(|c| c.name).collect::<Vec<_>>(), sim)
+        };
+        let expected: &[(&str, &[&str])] = &[
+            ("bench-creep-below-min-erpm", &["min_distance"]),
+            ("bench-estop-at-full-speed", &["max_stop_distance"]),
+            ("bench-node-dies-default-firmware", &["no_collision"]),
+            ("bench-node-dies-tuned-timeout", &[]),
+            ("bench-servo-output-disabled", &["max_cross_track"]),
+            ("bench-stop-as-the-node-does", &["max_stop_distance"]),
+            ("bench-stop-by-speed-command", &[]),
+            ("bench-tightest-left-turn", &["max_cross_track"]),
+        ];
+        let bench: Vec<&str> = names.iter().map(String::as_str).filter(|n| n.starts_with("bench-")).collect();
+        assert_eq!(bench, expected.iter().map(|e| e.0).collect::<Vec<_>>());
+        for (name, fails) in expected {
+            let s = load(name);
+            assert_eq!(&s.name, name);
+            let (failed, _) = failed(s);
+            assert_eq!(&failed, fails, "{name}");
+        }
+        // The numbers the failures stand for.
+        let (_, sim) = failed(load("bench-estop-at-full-speed"));
+        assert!((sim.truth.stops[0].distance - 5.1).abs() < 0.3, "{:?}", sim.truth.stops);
+        let (_, sim) = failed(load("bench-node-dies-default-firmware"));
+        assert!((sim.truth.collisions[0].speed - 0.6).abs() < 0.15, "{:?}", sim.truth.collisions);
+        let (_, sim) = failed(load("bench-tightest-left-turn"));
+        assert!((sim.car.steer - 0.3135).abs() < 0.002, "the servo clamp leaves {} rad of the 0.4 asked for", sim.car.steer);
+        // With the servo output enabled the arc is followed, so the failure of
+        // bench-servo-output-disabled is the firmware setting's and nothing else's.
+        let mut enabled = load("bench-servo-output-disabled");
+        enabled.vesc.servo_out_enable = true;
+        assert!(failed(enabled).0.is_empty());
+
+        // The others are for the stack: a route, no scripted driver, and a start pose
+        // that is clear of everything and at the route's first point.
+        let drive: Vec<&String> = names.iter().filter(|n| n.starts_with("drive-")).collect();
+        assert!(drive.len() >= 12 && drive.len() + bench.len() == names.len(), "{names:?}");
+        for name in drive {
+            let s = load(name);
+            assert_eq!(&s.name, name);
+            assert!(!s.events.iter().any(|e| matches!(e, crate::scenario::Event::Drive { .. })), "{name}");
+            let route = s.route_local();
+            assert!(route.len() >= 2 && route[0].dist(v2(s.start.x, s.start.y)) < 0.5, "{name}: {route:?}");
+            let mut sim = Sim::new(s);
+            for _ in 0..200 {
+                sim.step();
+            }
+            assert!(sim.truth.collisions.is_empty() && sim.car.speed == 0.0, "{name}");
+            assert!(sim.truth.min_clearance.as_ref().is_none_or(|e| e.value > 1.0), "{name}: {:?}", sim.truth.min_clearance);
+        }
+    }
 }

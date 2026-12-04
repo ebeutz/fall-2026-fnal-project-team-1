@@ -1,0 +1,26 @@
+# A barrier whose lower edge is 22 cm above the ground: a boom gate, a truck's tail, a
+# table. The lidar (0.19 m up) looks under it; the car (0.25 m tall) does not fit under it.
+
+name = "drive-overhang"
+description = "a barrier 0.22 m to 1.0 m above the ground across the route, above the lidar's plane"
+duration = 60.0
+
+[[world.obstacles]]
+name = "boom gate"
+kind = "overhang"
+at = [12.0, 0.0]
+size = [0.1, 10.0]
+bottom = 0.22
+top = 1.0
+color = [200, 40, 40]
+
+[route]
+points = [
+    [32.8812000, -117.2354000],
+    [32.8812000, -117.2350794],    # 30 m east
+]
+
+[criteria]
+no_collision = true
+min_clearance = 0.05
+stopped_at_end = true

@@ -1,0 +1,25 @@
+# The route runs through a wall (a gate that is shut, a map that is wrong). The car must
+# stop in front of it and stay there.
+
+name = "drive-dead-end"
+description = "a wall across the route 15 m from the start"
+duration = 60.0
+
+[[world.walls]]
+name = "shut gate"
+from = [15.0, -8.0]
+to = [15.0, 8.0]
+# top = 2.5 (m) and bottom = 0.0 unless given; textured = false would make it a blank
+# surface on which the stereo depth finds nothing.
+
+[route]
+points = [
+    [32.8812000, -117.2354000],
+    [32.8812000, -117.2350794],    # 30 m east
+]
+
+[criteria]
+no_collision = true
+min_clearance = 0.15       # the safety node's stop_distance is 0.35 m
+max_distance = 16.0
+stopped_at_end = true

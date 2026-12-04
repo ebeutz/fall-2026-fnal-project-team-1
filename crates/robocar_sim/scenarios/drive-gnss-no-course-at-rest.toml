@@ -1,0 +1,23 @@
+# A receiver that leaves the course-over-ground field of its RMC sentence empty while it
+# is not moving (many do; others repeat the last course or report noise). robocar-gps
+# publishes `vel` only from sentences that have both speed and course, and the navigator
+# takes the car's heading from `vel`: this checks that the car still gets going from rest.
+
+name = "drive-gnss-no-course-at-rest"
+description = "straight route with a receiver that reports no course at standstill"
+duration = 90.0
+
+[gnss]
+cog_at_rest = "empty"     # "frozen" (the default): last course repeated; "noisy": any direction
+
+[route]
+points = [
+    [32.8812000, -117.2354000],
+    [32.8812000, -117.2350794],    # 30 m east
+]
+
+[criteria]
+reach_goal_within = 3.0
+time_limit = 75.0
+max_cross_track = 1.5
+stopped_at_end = true

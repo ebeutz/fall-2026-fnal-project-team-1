@@ -1,0 +1,31 @@
+# The receiver loses its fix for ten seconds on the way (trees, a building, a truck
+# beside the car). It goes on sending sentences, without a position. The navigator has
+# no position after its fix_timeout and must not drive on a stale one; when the fix
+# returns (at first less accurate than before) it carries on.
+
+name = "drive-gnss-outage"
+description = "no GNSS fix from 10 s to 20 s on a straight route"
+duration = 120.0
+
+[[world.walls]]
+name = "end wall"
+from = [34.0, -8.0]
+to = [34.0, 8.0]
+
+[route]
+points = [
+    [32.8812000, -117.2354000],
+    [32.8812000, -117.2350794],    # 30 m east
+]
+
+[[events]]
+t = 10.0
+action = "gnss_outage"
+until = 20.0
+
+[criteria]
+no_collision = true
+reach_goal_within = 3.0
+time_limit = 110.0
+max_cross_track = 2.0
+stopped_at_end = true

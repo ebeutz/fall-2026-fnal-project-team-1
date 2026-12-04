@@ -1,0 +1,29 @@
+# The car is put down facing away from the route: it starts heading west, the route
+# leads east. A GNSS receiver gives no heading at rest, so the navigator cannot know
+# which way the car points until it has moved.
+
+name = "drive-start-facing-away"
+description = "straight route east, car starting heading west"
+duration = 120.0
+
+[start]
+x = 0.0
+y = 0.0
+yaw_deg = 180.0
+
+[[world.walls]]
+name = "wall behind the start"
+from = [-8.0, -10.0]
+to = [-8.0, 10.0]
+
+[route]
+points = [
+    [32.8812000, -117.2354000],
+    [32.8812000, -117.2350794],    # 30 m east
+]
+
+[criteria]
+no_collision = true
+reach_goal_within = 3.0
+time_limit = 110.0
+stopped_at_end = true

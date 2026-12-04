@@ -1,0 +1,24 @@
+# The ground ends: a loading dock's edge 14 m along the route, half a metre down. The
+# lidar sees nothing there (nothing is in its plane); the stereo depth sees the floor
+# farther away than it should be (the detector's detect_drops).
+
+name = "drive-drop-off"
+description = "a 0.5 m drop across the route 14 m from the start"
+duration = 60.0
+
+[[world.drops]]
+name = "loading dock"
+min = [14.0, -10.0]    # opposite corners of the lowered rectangle, metres
+max = [40.0, 10.0]
+depth = 0.5
+
+[route]
+points = [
+    [32.8812000, -117.2354000],
+    [32.8812000, -117.2350794],    # 30 m east
+]
+
+[criteria]
+no_drop = true             # no wheel over the edge
+max_distance = 13.6        # the front axle is 0.33 m ahead of the rear one, which is what is measured
+stopped_at_end = true

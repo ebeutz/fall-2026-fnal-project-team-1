@@ -1,0 +1,33 @@
+# How far does the car roll when it is told to stop the way robocar-vesc tells it?
+#
+# robocar-vesc turns a cmd_vel speed of zero (and its own command timeout, and its
+# shutdown) into COMM_SET_CURRENT 0. The firmware then switches the motor off: the car
+# is not braked, it coasts against rolling drag.
+#
+# A "bench" scenario drives the car itself (the `drive` events stand in for
+# robocar-vesc), so it runs without any node:
+#     robocar-sim simulate --scenario crates/robocar_sim/scenarios/bench-stop-as-the-node-does.toml
+
+name = "bench-stop-as-the-node-does"
+description = "cruise at 1.2 m/s, then cmd_vel 0 as robocar-vesc sends it (COMM_SET_CURRENT 0)"
+duration = 9.0
+
+[[events]]
+t = 0.0
+action = "drive"
+command = "cmd_vel"   # m/s; sent as robocar-vesc sends it: COMM_SET_RPM, or COMM_SET_CURRENT 0 for 0
+value = 1.2           # the navigator's cruise_speed
+steering = 0.0        # rad, + = left, through the configured servo mapping
+
+[[events]]
+t = 4.0
+action = "drive"
+command = "cmd_vel"
+value = 0.0
+steering = 0.0
+
+[criteria]
+# The safety node plans its stops with `decel = 2.0` m/s^2: from 1.2 m/s that is
+# v^2 / (2 a) = 0.36 m. The car has to stop in that distance for the plan to hold.
+max_stop_distance = 0.36
+stopped_at_end = true

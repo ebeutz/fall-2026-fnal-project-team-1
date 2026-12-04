@@ -1,0 +1,26 @@
+# The same stop as bench-stop-as-the-node-does, commanded as COMM_SET_RPM 0 instead of
+# COMM_SET_CURRENT 0. The firmware's speed loop then brakes the motor (below its minimum
+# ERPM it shorts the motor until the car stands), and the car stops within the distance
+# the safety node plans with.
+
+name = "bench-stop-by-speed-command"
+description = "cruise at 1.2 m/s, then COMM_SET_RPM 0: the speed loop brakes"
+duration = 9.0
+
+[[events]]
+t = 0.0
+action = "drive"
+command = "cmd_vel"
+value = 1.2
+steering = 0.0
+
+[[events]]
+t = 4.0
+action = "drive"
+command = "rpm"       # COMM_SET_RPM with this electrical RPM
+value = 0.0
+steering = 0.0
+
+[criteria]
+max_stop_distance = 0.36   # v^2 / (2 * decel) for 1.2 m/s and the safety node's decel = 2.0
+stopped_at_end = true

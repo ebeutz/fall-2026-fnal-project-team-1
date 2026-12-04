@@ -1,0 +1,32 @@
+# Somebody walks onto the route 20 m from the start, stands there for a while and walks
+# off again. The car has to stop for them and may go on when they have left.
+#
+# The simulated person is a cylinder 0.5 m across and 1.7 m tall with a head: the lidar
+# and the stereo depth see it as an obstacle, but an object detector trained on
+# photographs will not recognise it as a person. So this tests the stop for an obstacle
+# in the way; the detector's own "person" stop (person_stop_distance = 3 m) needs a
+# real picture.
+
+name = "drive-person-steps-out"
+description = "a pedestrian walks onto the route at 12 s and leaves at 34 s"
+duration = 120.0
+
+[[world.persons]]
+name = "pedestrian"
+# [t, x, y]: appears at the first point, walks straight from one to the next, and is
+# gone after the last (add `stays = true` to keep them at the last point).
+path = [[12.0, 20.0, 3.0], [15.0, 20.0, 0.0], [30.0, 20.0, 0.0], [34.0, 20.0, -4.0]]
+
+[route]
+points = [
+    [32.8812000, -117.2354000],
+    [32.8812000, -117.2350794],    # 30 m east
+]
+
+[criteria]
+no_collision = true
+person_min_distance = 0.25
+stop_for_person_within = 4.0    # it stood still, no farther than this from them
+reach_goal_within = 3.0
+time_limit = 110.0
+stopped_at_end = true

@@ -1,6 +1,6 @@
 //! A scenario: the world, where the car starts, the route it is asked to drive, what goes
 //! wrong and when, and what counts as passing. One small TOML file each; see
-//! `crates/robocar_sim/scenarios/` and the README there for the format.
+//! `crates/robocar_sim/scenarios/`, whose files explain the format as they use it.
 //!
 //! Every section but `name` and `duration` may be left out. `[vehicle]`, `[vesc]`,
 //! `[lidar]`, `[gnss]` and `[camera]` set the TRUE properties of the simulated hardware
