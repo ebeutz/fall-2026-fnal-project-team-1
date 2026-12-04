@@ -292,7 +292,7 @@ fn main() {
     }
 
     say(&format!("website on http://{listen} (user 'car'), scene '{scene_name}', routes in {}", routes_dir.display()));
-    let app = web::App { audio, drive, token, routes_dir };
+    let app = web::App { audio, drive, token, routes_dir, estop_taps: Default::default() };
     if let Err(e) = web::serve(app, &listen, 4) {
         eprintln!("website: {e}");
         std::process::exit(1);

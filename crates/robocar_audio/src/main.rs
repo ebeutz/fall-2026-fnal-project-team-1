@@ -278,7 +278,7 @@ fn main() -> Result<()> {
         })?
     };
 
-    let app = web::App { audio, drive, token, routes_dir };
+    let app = web::App { audio, drive, token, routes_dir, estop_taps: Default::default() };
     let addr = listen.get().to_string();
     std::thread::Builder::new().name("web".into()).spawn(move || {
         log::info!("phone website on http://{addr} (user 'car')");

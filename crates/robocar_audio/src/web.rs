@@ -13,8 +13,9 @@ use std::error::Error;
 use std::fmt::Write as _;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -48,10 +49,11 @@ pub enum DriveOutcome {
     BadRequest,
     Failed,
     Recalibrating,
+    ReleaseTooSoon,
 }
 
 impl DriveOutcome {
-    const ALL: [DriveOutcome; 11] = [
+    const ALL: [DriveOutcome; 12] = [
         DriveOutcome::Sent,
         DriveOutcome::EStopOn,
         DriveOutcome::EStopOff,
@@ -63,6 +65,7 @@ impl DriveOutcome {
         DriveOutcome::BadRequest,
         DriveOutcome::Failed,
         DriveOutcome::Recalibrating,
+        DriveOutcome::ReleaseTooSoon,
     ];
 
     pub fn code(self) -> &'static str {
@@ -78,6 +81,7 @@ impl DriveOutcome {
             DriveOutcome::BadRequest => "bad-request",
             DriveOutcome::Failed => "failed",
             DriveOutcome::Recalibrating => "recalibrating",
+            DriveOutcome::ReleaseTooSoon => "wait",
         }
     }
 
@@ -98,6 +102,7 @@ impl DriveOutcome {
             DriveOutcome::BadRequest => "Invalid request",
             DriveOutcome::Failed => "The car's ROS 2 link failed",
             DriveOutcome::Recalibrating => "Camera calibration restarted: put the car on the ground and let people or cones pass in front of it at different angles",
+            DriveOutcome::ReleaseTooSoon => "EMERGENCY STOP still engaged: wait 3 seconds after the last tap, then release it",
         }
     }
 
@@ -105,9 +110,37 @@ impl DriveOutcome {
         match self {
             DriveOutcome::Sent | DriveOutcome::EStopOn | DriveOutcome::EStopOff | DriveOutcome::RouteSaved | DriveOutcome::RouteDeleted | DriveOutcome::Recalibrating => 200,
             DriveOutcome::UnknownRoute => 404,
+            DriveOutcome::ReleaseTooSoon => 409,
             DriveOutcome::Failed => 500,
             _ => 400,
         }
+    }
+}
+
+/// A release of the emergency stop is refused this long after the last tap on either
+/// emergency stop button.
+pub const ESTOP_RELEASE_HOLD: Duration = Duration::from_secs(3);
+
+/// Keeps a hurried second tap from undoing the emergency stop. Once the stop is engaged
+/// the page comes back with "Release emergency stop" where the stop button was, so
+/// someone tapping the stop twice (or hammering it) would release it again. A release
+/// only goes through after `ESTOP_RELEASE_HOLD` without a tap on either button; a
+/// refused release counts as a tap.
+#[derive(Debug, Default)]
+pub struct EstopTaps(Mutex<Option<Instant>>);
+
+impl EstopTaps {
+    fn engaged(&self, now: Instant) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(now);
+    }
+
+    fn may_release(&self, now: Instant) -> bool {
+        let mut last = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if last.is_some_and(|t| now.saturating_duration_since(t) < ESTOP_RELEASE_HOLD) {
+            *last = Some(now);
+            return false;
+        }
+        true
     }
 }
 
@@ -116,6 +149,7 @@ pub struct App {
     pub drive: Arc<dyn Drive>,
     pub token: String,
     pub routes_dir: PathBuf,
+    pub estop_taps: EstopTaps,
 }
 
 /// Serve requests on `addr` with `workers` threads. Blocks forever.
@@ -593,7 +627,7 @@ impl App {
                 let get = |k| form_field(&body, k);
                 let outcome = self.drive_action(&get("action").unwrap_or_default(), get("route").as_deref(), get("speed").as_deref(), get("target").as_deref());
                 let anchor = match outcome {
-                    DriveOutcome::EStopOn | DriveOutcome::EStopOff => "top",
+                    DriveOutcome::EStopOn | DriveOutcome::EStopOff | DriveOutcome::ReleaseTooSoon => "top",
                     DriveOutcome::Recalibrating => "camera",
                     _ => "drive",
                 };
@@ -665,11 +699,19 @@ impl App {
     }
 
     fn drive_action(&self, action: &str, route_name: Option<&str>, speed: Option<&str>, target: Option<&str>) -> DriveOutcome {
+        self.drive_action_at(Instant::now(), action, route_name, speed, target)
+    }
+
+    fn drive_action_at(&self, now: Instant, action: &str, route_name: Option<&str>, speed: Option<&str>, target: Option<&str>) -> DriveOutcome {
         match action {
-            "estop" => match self.drive.set_estop(true) {
-                Ok(()) => DriveOutcome::EStopOn,
-                Err(_) => DriveOutcome::Failed,
-            },
+            "estop" => {
+                self.estop_taps.engaged(now);
+                match self.drive.set_estop(true) {
+                    Ok(()) => DriveOutcome::EStopOn,
+                    Err(_) => DriveOutcome::Failed,
+                }
+            }
+            "release" if !self.estop_taps.may_release(now) => DriveOutcome::ReleaseTooSoon,
             "release" => match self.drive.set_estop(false) {
                 Ok(()) => DriveOutcome::EStopOff,
                 Err(_) => DriveOutcome::Failed,
@@ -841,7 +883,7 @@ fn render_page(status: &Status, d: &DriveSnapshot, routes_dir: &Path, outcome: O
     let volume = ((status.volume * 100.0).round() as u32).to_string();
 
     let estop_block = if d.estop {
-        "<form method=\"post\" action=\"/drive\"><p class=\"estop-on\">EMERGENCY STOP ENGAGED</p><button class=\"release\" name=\"action\" value=\"release\">Release emergency stop</button></form>"
+        "<form method=\"post\" action=\"/drive\"><p class=\"estop-on\">EMERGENCY STOP ENGAGED</p><button class=\"release\" name=\"action\" value=\"release\">Release emergency stop</button><p>Releasing works 3 seconds after the last tap.</p></form>"
     } else {
         "<form method=\"post\" action=\"/drive\"><button class=\"estop\" name=\"action\" value=\"estop\">EMERGENCY STOP</button></form>"
     };
@@ -1020,7 +1062,7 @@ mod tests {
         save_route(&dir, Some("loop"), None, "32.88,-117.23\n32.881,-117.231").unwrap();
         let drive = Arc::new(FakeDrive(Mutex::new(Vec::new())));
         let audio = Arc::new(Audio::new(None, dir.clone(), Default::default(), 0.5, true, true));
-        let app = App { audio, drive: drive.clone(), token: "x".repeat(12), routes_dir: dir.clone() };
+        let app = App { audio, drive: drive.clone(), token: "x".repeat(12), routes_dir: dir.clone(), estop_taps: Default::default() };
         assert_eq!(app.drive_action("start", Some("loop"), None, None), DriveOutcome::Sent);
         assert_eq!(app.drive_action("start", Some("nope"), None, None), DriveOutcome::UnknownRoute);
         assert_eq!(app.drive_action("estop", None, None, None), DriveOutcome::EStopOn);
@@ -1037,6 +1079,47 @@ mod tests {
         let html = render_page(&app.audio.status(), &app.drive.snapshot(), &dir, None, Some(DriveOutcome::Sent));
         assert!(html.contains("EMERGENCY STOP") && html.contains("<option value=\"loop\">loop</option>") && !html.contains("{{"));
         assert!(html.contains("recalibrate_camera") && html.contains("<b>Calibration</b>"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An App on a fake car, with its own empty routes folder.
+    fn test_app(tag: &str) -> (App, Arc<FakeDrive>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("robocar-web-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let drive = Arc::new(FakeDrive(Mutex::new(Vec::new())));
+        let audio = Arc::new(Audio::new(None, dir.clone(), Default::default(), 0.5, true, true));
+        let app = App { audio, drive: drive.clone(), token: "x".repeat(12), routes_dir: dir.clone(), estop_taps: Default::default() };
+        (app, drive, dir)
+    }
+
+    #[test]
+    fn a_second_tap_does_not_release_the_emergency_stop() {
+        let (app, drive, dir) = test_app("estop-taps");
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let tap = |ms: u64, action: &str| app.drive_action_at(at(ms), action, None, None, None);
+        // The page reloads with the release button under the same finger.
+        assert_eq!(tap(0, "estop"), DriveOutcome::EStopOn);
+        assert_eq!(tap(400, "release"), DriveOutcome::ReleaseTooSoon);
+        // Hammering the button keeps the stop engaged, however long it goes on.
+        for ms in [1_000, 2_500, 4_000, 5_500, 7_000] {
+            assert_eq!(tap(ms, "release"), DriveOutcome::ReleaseTooSoon, "tap at {ms} ms");
+        }
+        assert_eq!(*drive.0.lock().unwrap(), vec!["estop true"]);
+        // A deliberate release, after a pause, goes through.
+        assert_eq!(tap(10_100, "release"), DriveOutcome::EStopOff);
+        assert_eq!(*drive.0.lock().unwrap(), vec!["estop true", "estop false"]);
+        // Stopping again re-arms the hold, also from a second phone's stale page.
+        assert_eq!(tap(20_000, "estop"), DriveOutcome::EStopOn);
+        assert_eq!(tap(21_000, "estop"), DriveOutcome::EStopOn);
+        assert_eq!(tap(23_500, "release"), DriveOutcome::ReleaseTooSoon);
+        assert_eq!(tap(26_600, "release"), DriveOutcome::EStopOff);
+        // The engaged page says how to release, and the refusal is shown at the top.
+        let engaged = DriveSnapshot { estop: true, ..Default::default() };
+        let html = render_page(&app.audio.status(), &engaged, &dir, None, Some(DriveOutcome::ReleaseTooSoon));
+        assert!(html.contains("EMERGENCY STOP ENGAGED") && html.contains("value=\"release\"") && html.contains("still engaged: wait 3 seconds"));
+        assert_eq!(DriveOutcome::from_code("wait"), Some(DriveOutcome::ReleaseTooSoon));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
