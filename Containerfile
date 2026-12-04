@@ -187,10 +187,14 @@ RUN microdnf -y --setopt=install_weak_deps=0 --enablerepo=crb install \
 # vcpkg has no prebuilt tools for arm64 Linux: use the system cmake/ninja/git/curl.
 # Dynamic calibration (a prebuilt closed library) and the events manager (cloud upload)
 # are not needed on the car.
+# Rocky 10's clang (22) rejects libnop's headers, which GCC accepts:
+# "a template argument list is expected after a name prefixed by the template keyword".
+# Downgrade that check for the bindgen (libclang) parse of the DepthAI headers.
 ENV VCPKG_FORCE_SYSTEM_BINARIES=1 \
     VCPKG_MAX_CONCURRENCY=${BUILD_JOBS} \
     DEPTHAI_DYNAMIC_CALIBRATION_SUPPORT=0 \
     DEPTHAI_ENABLE_EVENTS_MANAGER=0 \
+    BINDGEN_EXTRA_CLANG_ARGS="-Wno-missing-template-arg-list-after-template-kw" \
     CARGO_TARGET_DIR=/src/target
 WORKDIR /src
 COPY --from=oakd-skeleton /src/ /src/
