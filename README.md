@@ -67,8 +67,11 @@ sudo systemctl start robocar
 ```
 
 To build the images on the Pi instead of pulling them, skip the `export` and `pull` above
-and run the build (several hours the first time with the OAK-D node; `WITH_OAKD=0` leaves
-it out, `BUILD_JOBS=2` on a 4 GB Pi):
+and run the build. `WITH_OAKD=0` leaves the OAK-D node out, and on a 4 GB Pi use
+`BUILD_JOBS=2`. With the OAK-D node, the build first pulls the OAK-D dependencies CI
+compiled for the same `Containerfile` and `Cargo.lock` (`cache-oakd-<key>`, see
+[Prebuilt images](#prebuilt-images)), so only the robocar code is compiled on the Pi.
+`OAKD_DEPS=build` compiles DepthAI-Core and OpenCV locally instead, which takes hours:
 
 ```bash
 scripts/build-image.sh
@@ -94,6 +97,24 @@ without hardware before it is published to GitHub Container Registry:
 Every image also gets a tag pinned to its commit: `latest-<commit>`, `no-oakd-<commit>` and
 `dev-<commit>`, with the first 12 characters of the commit hash. A `v1.2` tag also
 publishes `:v1.2`, `:v1.2-no-oakd` and `:v1.2-dev`. The images are arm64 only.
+
+`cache-oakd-<key>` tags are internal, a build cache rather than something to run. Each holds
+the compiled dependencies of `robocar-oakd` (DepthAI-Core, OpenCV, FFmpeg, rclrs; the
+`oakd-deps` stage). The key, from `scripts/oakd-deps-key.sh`, is a hash of what goes into
+that image:
+
+* the Containerfile up to that stage;
+* the Cargo manifests and `Cargo.lock`;
+* the ROS 2 sources list;
+* the custom interfaces.
+
+A code change keeps the key. CI then pulls the cached dependencies and compiles only the
+robocar crates, which takes minutes instead of hours. A new dependency, a different
+`depthai` version or a Containerfile change before that stage makes a new key, and that one
+run rebuilds the dependencies and publishes them. To rebuild them anyway, run the workflow
+by hand with *Rebuild the cached OAK-D dependencies*, or bump `EPOCH` in
+`scripts/oakd-deps-key.sh`. Old `cache-oakd-*` tags can be deleted from the package page
+when they are no longer needed.
 
 **Using them.** `scripts/run.sh` takes the image from `IMAGE`. It runs `$IMAGE:latest`,
 and `$IMAGE:dev` for `scripts/run.sh dev`:
@@ -304,9 +325,12 @@ Limitations of the binding (0.1.3):
 
 **Building.** depthai-sys compiles DepthAI-Core and, through vcpkg, its C++ dependencies
 (OpenCV, FFmpeg, libusb, ...) from source. It needs clang and network access to GitHub. That
-happens in the `oakd-build` image stage. Expect hours and about 15 GB of disk on a Pi 5, and
-add swap on a 4 GB board. The stage cache-mounts its target directory, so an interrupted
-build resumes.
+happens in the `oakd-deps` image stage. It compiles all of `robocar-oakd`'s dependencies
+against stub sources, so its layer is reused as long as the Cargo manifests and lockfile
+don't change. `oakd-build` then compiles only the robocar crates on top of it. Compiling
+the dependencies takes hours and about 15 GB of disk on a Pi 5; add swap on a 4 GB board.
+CI publishes them (`cache-oakd-<key>`), and `scripts/build-image.sh` pulls them instead of
+compiling when a matching copy exists.
 
 The binary and the two shared libraries depthai-sys links dynamically (FFmpeg, libusb, built
 without udev) go to `/opt/robocar/oakd`. The few system RPMs they need are added to the

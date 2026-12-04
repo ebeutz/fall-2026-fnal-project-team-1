@@ -5,6 +5,9 @@
 #   :no-oakd    runtime image without the OAK-D node (published before the long OAK-D build)
 #   :latest     runtime image with the OAK-D node (robocar-oakd)
 #   :<tag>-<commit>  the same images pinned to a commit; version tags (v*) also get :<version>
+#   :cache-oakd-<key>  internal: robocar-oakd's compiled dependencies (DepthAI-Core, OpenCV,
+#                      FFmpeg, ...). Built once per key (scripts/oakd-deps-key.sh) and reused,
+#                      so a code change rebuilds only the robocar crates, not DepthAI-Core.
 #
 # Pull requests build :dev and :no-oakd to check them, and publish nothing.
 name: container
@@ -22,10 +25,16 @@ on:
         description: "Also build :latest with the OAK-D node (adds hours)"
         type: boolean
         default: true
+      rebuild_oakd_deps:
+        description: "Rebuild the cached OAK-D dependencies even if a cached copy exists"
+        type: boolean
+        default: false
 
+# A newer push waits for the running build instead of cancelling it, so the OAK-D
+# dependencies (hours) always finish and get cached. Pull request builds are cancelled.
 concurrency:
   group: container-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -104,8 +113,17 @@ jobs:
             scripts/ci-push.sh "${{ steps.meta.outputs.image }}" "$t" "${{ steps.meta.outputs.short }}" "${{ steps.meta.outputs.version }}"
           done
 
+      - name: OAK-D dependencies (cached on ghcr.io)
+        id: oakd_deps
+        if: env.WITH_OAKD == 'true'
+        env:
+          REBUILD: ${{ github.event_name == 'workflow_dispatch' && inputs.rebuild_oakd_deps }}
+        run: echo "ref=$(scripts/ci-oakd-deps.sh "${{ steps.meta.outputs.image }}")" >> "$GITHUB_OUTPUT"
+
       - name: Build runtime with OAK-D
         if: env.WITH_OAKD == 'true'
+        env:
+          OAKD_DEPS: ${{ steps.oakd_deps.outputs.ref }}
         run: scripts/ci-build.sh runtime "${{ steps.meta.outputs.image }}:latest" 1
 
       - name: Test runtime with OAK-D

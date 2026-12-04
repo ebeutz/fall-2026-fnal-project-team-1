@@ -13,7 +13,8 @@
 #                  cargo, rustfmt, clippy). Use it to develop and build rclrs nodes with plain
 #                  `cargo build`.
 #   nodes-build    Builds this repository's Rust workspace.
-#   oakd-build     Builds robocar-oakd on the experimental `depthai` crate, which compiles
+#   oakd-deps      Build robocar-oakd (oakd-deps: its dependencies, cached; oakd-build: the
+#   oakd-build     node itself) on the experimental `depthai` crate, which compiles
 #                  DepthAI-Core v3 and its C++ dependencies (OpenCV, FFmpeg, libusb, ...)
 #                  from source through vcpkg. Slow (hours on a Pi 5) and needs network
 #                  access to GitHub. Build-time only; skip it with --build-arg WITH_OAKD=0.
@@ -23,6 +24,9 @@ ARG ROCKY_IMAGE=docker.io/rockylinux/rockylinux:10
 ARG ROCKY_MINIMAL_IMAGE=docker.io/rockylinux/rockylinux:10-minimal
 # 1: build robocar-oakd (OAK-D Lite camera node); 0: leave it out of the image.
 ARG WITH_OAKD=1
+# Image with robocar-oakd's dependencies already compiled: the oakd-deps stage by default,
+# or a published copy (CI uses ghcr.io/<repo>:cache-oakd-<key>).
+ARG OAKD_DEPS=oakd-deps
 
 ###############################################################################
 FROM ${ROCKY_IMAGE} AS ros-build
@@ -155,32 +159,58 @@ RUN --mount=type=cache,target=/root/.cargo/registry \
  && find target/release -maxdepth 1 -type f -executable -name 'robocar*' -exec cp {} /opt/robocar/bin/ \;
 
 ###############################################################################
-FROM dev AS oakd-build-1
+# The OAK-D build is split so that DepthAI-Core is not rebuilt for every code change:
+#   oakd-skeleton  the workspace with every .rs file replaced by a stub: it changes only
+#                  when a Cargo.toml, Cargo.lock or the set of files changes
+#   oakd-deps      compiles all of robocar-oakd's dependencies (DepthAI-Core, OpenCV,
+#                  FFmpeg, rclrs, ...) against the skeleton. Hours, but cached as a layer;
+#                  CI also publishes it to ghcr.io and passes it back in with
+#                  --build-arg OAKD_DEPS=<image> (see .github/workflows/container.yml).
+#   oakd-build-1   copies the real sources onto it and compiles only the robocar crates.
+FROM base AS oakd-skeleton
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates/ crates/
+RUN find crates -name '*.rs' -exec sh -c 'echo "fn main() {}" > "$1"' _ {} \;
+
+FROM dev AS oakd-deps
 
 ARG BUILD_JOBS=4
 # Build tools for DepthAI-Core and vcpkg. Python and perl are needed by some vcpkg ports
-# (OpenCV, OpenSSL); they stay in this stage. libclang is for autocxx (the C++ bindings).
+# (OpenCV, OpenSSL); they stay in the build stages. libclang is for autocxx.
 RUN microdnf -y --setopt=install_weak_deps=0 --enablerepo=crb install \
       clang clang-devel gcc-c++ make cmake ninja-build curl zip unzip perl python3 nasm \
       autoconf automake autoconf-archive libtool openssl-devel kernel-headers patch \
       bison flex findutils \
  && microdnf clean all
-WORKDIR /src
-COPY Cargo.toml Cargo.lock ./
-COPY crates/ crates/
 # vcpkg has no prebuilt tools for arm64 Linux: use the system cmake/ninja/git/curl.
 # Dynamic calibration (a prebuilt closed library) and the events manager (cloud upload)
 # are not needed on the car.
 ENV VCPKG_FORCE_SYSTEM_BINARIES=1 \
     VCPKG_MAX_CONCURRENCY=${BUILD_JOBS} \
     DEPTHAI_DYNAMIC_CALIBRATION_SUPPORT=0 \
-    DEPTHAI_ENABLE_EVENTS_MANAGER=0
-# The target dir is a cache mount, so a failed or repeated build resumes instead of
-# rebuilding DepthAI-Core and OpenCV from scratch.
-RUN --mount=type=cache,target=/root/.cargo/registry \
-    --mount=type=cache,target=/root/.cache/vcpkg \
-    --mount=type=cache,target=/src/target,id=robocar-oakd-target \
-    CARGO_TARGET_DIR=/src/target cargo build --release --locked -p robocar_oakd -j ${BUILD_JOBS} \
+    DEPTHAI_ENABLE_EVENTS_MANAGER=0 \
+    CARGO_TARGET_DIR=/src/target
+WORKDIR /src
+COPY --from=oakd-skeleton /src/ /src/
+# The target dir and the cargo registry stay in this layer (no cache mounts): oakd-build-1
+# needs both to find the dependencies up to date. vcpkg's intermediate build trees are
+# deleted to keep the layer small; the installed libraries and DepthAI-Core stay.
+RUN --mount=type=cache,target=/root/.cache/vcpkg \
+    cargo build --release --locked -p robocar_oakd -j ${BUILD_JOBS} \
+ && rm -rf target/dai-build/*/vcpkg/buildtrees target/dai-build/*/vcpkg/downloads \
+           target/dai-build/*/vcpkg/packages \
+ && du -sh target /root/.cargo/registry
+
+# OAKD_DEPS is the oakd-deps stage, or a published copy of it.
+FROM ${OAKD_DEPS} AS oakd-build-1
+
+ARG BUILD_JOBS=4
+COPY crates/ crates/
+# COPY keeps the files' own (checkout) times, which can be older than the stub build:
+# touch them so cargo rebuilds the robocar crates.
+RUN find crates -name '*.rs' -exec touch {} + \
+ && cargo build --release --locked -p robocar_oakd -j ${BUILD_JOBS} \
  && mkdir -p /out/oakd \
  && cp target/release/robocar-oakd /out/oakd/ \
  && find target/release -maxdepth 1 -name '*.so*' -exec cp -P {} /out/oakd/ \;
@@ -189,7 +219,8 @@ RUN --mount=type=cache,target=/root/.cargo/registry \
 RUN ldd /out/oakd/* | awk '$3 ~ "^/" {print $3}' | grep -v -e '^/out/' -e '^/opt/ros/' | sort -u \
       | xargs -r rpm -qf --qf '%{NAME}\n' | sort -u > /out/oakd-rpms \
  && echo "robocar-oakd runtime RPMs:" && cat /out/oakd-rpms \
- && ! grep -q '^python' /out/oakd-rpms
+ && ! grep -q '^python' /out/oakd-rpms \
+ && { grep -aq 'no OAK-D on USB' /out/oakd/robocar-oakd || { echo "robocar-oakd is the stub build" >&2; exit 1; }; }
 
 FROM base AS oakd-build-0
 RUN mkdir -p /out/oakd && : > /out/oakd-rpms
