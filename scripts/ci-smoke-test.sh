@@ -41,6 +41,8 @@ grep -q "WEBSITE OK" <<<"$out" || fail "the website did not answer /api/status"
 grep -q "PAGE OK" <<<"$out" || fail "the website page is broken"
 grep -q "unauthenticated: 401" <<<"$out" || fail "the website answers without a password"
 grep -q "panicked" <<<"$out" && fail "a node panicked"
+# Without its device a node waits; one that exits is restarted for ever on the car.
+grep " exited: " <<<"$out" && fail "a node exited instead of running"
 
 echo "--- robocar-oakd"
 if [ "$with_oakd" = 1 ]; then

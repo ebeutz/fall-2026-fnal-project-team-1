@@ -15,7 +15,7 @@
 #   change rebuilds only the robocar crates, an interfaces change only the interfaces, and
 #   the OAK-D dependencies do not depend on ROS.
 #
-# Pull requests build :dev and :no-oakd to check them, and publish nothing.
+# Pull requests build :dev and :no-oakd, run the tests and the smoke test, and publish nothing.
 name: container
 
 on:
@@ -115,6 +115,10 @@ jobs:
 
       - name: Build dev
         run: scripts/ci-build.sh dev "${{ steps.meta.outputs.image }}:dev" 0
+
+      # The image builds below only compile the nodes; nothing is published if a test fails.
+      - name: Unit tests (in the dev image)
+        run: scripts/ci-test.sh "${{ steps.meta.outputs.image }}:dev"
 
       - name: Build runtime without OAK-D
         run: scripts/ci-build.sh runtime "${{ steps.meta.outputs.image }}:no-oakd" 0

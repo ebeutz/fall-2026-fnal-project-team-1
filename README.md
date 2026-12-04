@@ -210,7 +210,8 @@ Without `IMAGE`, `scripts/run.sh` and `install-host.sh` use the locally built
 GitHub Actions builds the images natively on an arm64 runner
 ([`.github/workflows/container.yml`](.github/workflows/container.yml)). It runs on every
 push to `main` (changes to Markdown files alone do not trigger it), on `v*` tags, and on
-demand from the Actions tab (*container* → *Run workflow*). Each image is smoke-tested
+demand from the Actions tab (*container* → *Run workflow*). The workspace tests run in the
+`dev` image (`scripts/ci-test.sh`), and each runtime image is smoke-tested
 without hardware before it is published to GitHub Container Registry:
 
 | Image | Contents |
