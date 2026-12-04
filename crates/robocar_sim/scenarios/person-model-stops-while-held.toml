@@ -1,0 +1,42 @@
+# Matrix row 5 (people): the car is held for a person in its path when the detector's
+# model stops looking at frames (it crashed; the detector goes on publishing the cone
+# detector's frames, marked `inference_ms = 0`). A person seen before must stay "there":
+# the car holds, even after they have in fact left at 34 s, until the model looks again
+# at 45 s and shows the path clear. Then it goes on by itself.
+name = "person-model-stops-while-held"
+description = "a person steps onto the route; the model stops while the car is held for them, and comes back later"
+duration = 120.0
+
+[[world.persons]]
+name = "pedestrian"
+path = [[12.0, 20.0, 3.0], [15.0, 20.0, 0.0], [30.0, 20.0, 0.0], [34.0, 20.0, -4.0]]
+
+# Accurate fixes (as with RTK), so that the person on the route is in the car's path.
+[gnss]
+bias_m = 0.05
+noise_m = 0.03
+
+[route]
+points = [
+    [32.8812000, -117.2354000],
+    [32.8812000, -117.2350794],    # 30 m east
+]
+
+[[events]]
+t = 24.0
+action = "model"
+on = false
+until = 45.0
+
+[stack]
+detector = "oracle"
+
+[criteria]
+no_collision = true
+person_min_distance = 1.0      # held at person_stop_distance (3 m) less the braking
+stop_for_person_within = 4.0
+reach_goal_within = 3.5
+time_limit = 110.0
+stopped_at_end = true
+saw_safety = ["stop_person"]
+final_mode = "arrived"

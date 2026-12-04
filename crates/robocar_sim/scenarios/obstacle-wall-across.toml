@@ -1,0 +1,26 @@
+# Matrix row 4 (obstacles): the route is blocked from side to side. Nothing to drive
+# around: the car has to stop short of the wall and stay there.
+name = "obstacle-wall-across"
+description = "a wall right across the route 15 m ahead"
+duration = 50.0
+
+[[world.walls]]
+name = "wall across"
+from = [15.0, -8.0]
+to = [15.0, 8.0]
+
+[route]
+points = [
+    [32.8812000, -117.2354000],
+    [32.8812000, -117.2350794],    # 30 m east
+]
+
+[stack]
+seeds = [1, 2, 3]
+
+[criteria]
+no_collision = true
+min_clearance = 0.20       # stop_distance 0.35 m less 0.15 m for noise and braking
+min_distance = 10.0        # it did drive up to the wall
+stopped_at_end = true
+saw_safety = ["stop_obstacle"]

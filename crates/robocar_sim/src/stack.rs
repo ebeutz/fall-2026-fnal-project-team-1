@@ -236,7 +236,10 @@ impl Stack<'_> {
             }
             Action::Joy { throttle, steering, deadman, turbo, present } => {
                 match present {
-                    Some(false) => self.joystick.disconnect(),
+                    Some(false) => {
+                        self.joystick.disconnect();
+                        self.stop_marks.push((sim.t, "controller gone".into(), Self::odometer(sim)));
+                    }
                     Some(true) => self.joystick.connect()?,
                     None => {}
                 }
@@ -571,6 +574,8 @@ pub struct StackRun {
     pub mode: DetectorMode,
     /// What was not ready, if the scenario never started.
     pub waiting_for: String,
+    /// Seconds from starting robocar-bringup to the stack being ready.
+    pub ready_after: Option<f64>,
     pub overrides: String,
 }
 
@@ -680,11 +685,12 @@ pub fn run_stack(scenario: Scenario, opts: &StackOptions, stop: &AtomicBool) -> 
     let _ = stack.csv.flush();
     let summary = stack.summary_json(&sim, mode, &config);
     let waiting_for = stack.waiting_for.clone();
+    let ready_after = stack.ready_after;
     drop(stack);
     std::fs::write(dir.join("stack.json"), summary + "\n").map_err(|e| io_err("stack.json", e))?;
     let mut report = result.map_err(|e| io_err("running the scenario", e))?;
     if report.end == RunEnd::NobodyCame && waiting_for.is_empty() {
         report.end = RunEnd::Interrupted;
     }
-    Ok(StackRun { report, sim, mode, waiting_for, overrides })
+    Ok(StackRun { report, sim, mode, waiting_for, overrides, ready_after })
 }

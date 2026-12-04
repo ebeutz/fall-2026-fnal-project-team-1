@@ -106,6 +106,7 @@ fn main() -> ExitCode {
     let result = match args.first().map(String::as_str) {
         Some("devices") => devices(&args[1..]),
         Some("run") => run(&args[1..]),
+        Some("matrix") => matrix(&args[1..]),
         Some("simulate") => simulate(&args[1..]),
         Some("render") => render(&args[1..]),
         Some("check") => check(&args[1..]),
@@ -432,6 +433,35 @@ fn run(args: &[String]) -> Result<u8, String> {
     }
     println!("clock     at most {:.1} ms behind real time; {:.2} s skipped", run.report.max_lag * 1000.0, run.report.skipped);
     println!("files     {}/: result.json, stack.json, stack.csv, truth.csv, events.jsonl, bringup.log, robocar.toml, overrides.txt", run_dir.display());
+    // One line for whoever collects many runs (`robocar-sim matrix`).
+    let truth = &run.sim.truth;
+    let num = |v: Option<f64>| v.map(|v| format!("{v:.2}")).unwrap_or_else(|| "-".into());
+    let failed: Vec<&str> = run.report.verdict.checks.iter().filter(|c| !c.passed).map(|c| c.name).collect();
+    let result = match run.report.end {
+        RunEnd::Finished if run.report.verdict.passed() => "PASS",
+        RunEnd::Finished => "FAIL",
+        RunEnd::Interrupted => "ENDED-EARLY",
+        RunEnd::NobodyCame => "NOT-READY",
+    };
+    let summary = [
+        run.sim.scenario.name.clone(),
+        run.mode.name().to_string(),
+        run.sim.scenario.seed.to_string(),
+        result.to_string(),
+        if failed.is_empty() { "-".into() } else { failed.join(",") },
+        num(run.ready_after),
+        num(truth.last.map(|s| s.odometer)),
+        num(Some(truth.max_speed.value)),
+        num(truth.min_clearance.as_ref().map(|e| e.value)),
+        num(truth.min_person.as_ref().map(|e| e.value)),
+        num(truth.max_cross_track.as_ref().map(|e| e.value)),
+        num(truth.min_goal_distance.as_ref().map(|e| e.value)),
+        num(truth.stops.iter().map(|s| s.distance).reduce(f64::max)),
+        num(truth.last.map(|s| (s.x * 100.0).round() / 100.0)),
+        num(truth.last.map(|s| (s.y * 100.0).round() / 100.0)),
+        format!("{:.0}", run.report.max_lag * 1000.0),
+    ];
+    std::fs::write(run_dir.join("summary.tsv"), summary.join("\t") + "\n").map_err(|e| format!("{}: {e}", run_dir.display()))?;
     Ok(match run.report.end {
         RunEnd::Finished if run.report.verdict.passed() => 0,
         RunEnd::Finished => 1,
@@ -439,4 +469,91 @@ fn run(args: &[String]) -> Result<u8, String> {
         RunEnd::Interrupted => 1,
         RunEnd::NobodyCame => 3,
     })
+}
+
+const MATRIX_COLUMNS: [&str; 16] = ["scenario", "detector", "seed", "result", "failed", "ready_s", "drove_m", "vmax", "min_gap", "min_person", "max_xtrack", "goal_min", "worst_stop", "end_x", "end_y", "lag_ms"];
+
+/// Run many scenarios against the real stack, one after the other, each as a process of
+/// its own (`robocar-sim run`), and collect their summary lines.
+fn matrix(args: &[String]) -> Result<u8, String> {
+    use robocar_sim::scenario::DetectorMode;
+    let pass_on = ["config", "bin-dir", "model", "person-photo", "web-port"];
+    let opts = Opts::parse(args, &["out", "seeds", "detector", "only", "config", "bin-dir", "model", "person-photo", "web-port"], &[])?;
+    if opts.rest.is_empty() {
+        return Err("matrix needs scenario files".into());
+    }
+    let out = PathBuf::from(opts.value("out").ok_or("--out <dir> is required")?);
+    std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let seeds_given: Option<Vec<u64>> = match opts.value("seeds") {
+        Some(v) => Some(v.split(',').map(|s| s.trim().parse().map_err(|_| format!("--seeds: '{s}' is not a whole number"))).collect::<Result<_, _>>()?),
+        None => None,
+    };
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    // SAFETY: the handler only stores to an atomic.
+    unsafe {
+        libc::signal(libc::SIGINT, on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t);
+        libc::signal(libc::SIGTERM, on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t);
+    }
+    let table = out.join("matrix.tsv");
+    let mut lines: Vec<Vec<String>> = Vec::new();
+    println!("{}", MATRIX_COLUMNS.join("\t"));
+    'files: for file in &opts.rest {
+        let scenario = Scenario::load(Path::new(file))?;
+        if opts.value("only").is_some_and(|f| !scenario.name.contains(f)) {
+            continue;
+        }
+        let detectors: Vec<String> = match opts.value("detector") {
+            Some(d) => vec![d.to_string()],
+            None if scenario.stack.detectors.is_empty() => vec![scenario.stack.detector.name().to_string()],
+            None => scenario.stack.detectors.iter().map(|d| d.name().to_string()).collect(),
+        };
+        let seeds = seeds_given.clone().unwrap_or_else(|| if scenario.stack.seeds.is_empty() { vec![scenario.seed] } else { scenario.stack.seeds.clone() });
+        for detector in &detectors {
+            // People have to look like people to the real model.
+            let needs_photo = detector == DetectorMode::Model.name() && !scenario.world.persons.is_empty();
+            if needs_photo && opts.value("person-photo").is_none() && scenario.camera.person_photo.is_none() {
+                println!("{}\t{detector}\t-\tSKIPPED\tno --person-photo to draw people with", scenario.name);
+                continue;
+            }
+            for seed in &seeds {
+                if STOP.load(Ordering::Relaxed) {
+                    break 'files;
+                }
+                let dir = out.join(format!("{}__{detector}__s{seed}", scenario.name));
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+                let log = std::fs::File::create(dir.join("run.log")).map_err(|e| format!("{}: {e}", dir.display()))?;
+                let mut cmd = std::process::Command::new(&exe);
+                cmd.args(["run", "--quiet", "--scenario", file, "--detector", detector, "--seed", &seed.to_string()]).arg("--run-dir").arg(&dir);
+                for name in pass_on {
+                    if let Some(v) = opts.value(name) {
+                        cmd.arg(format!("--{name}")).arg(v);
+                    }
+                }
+                let mut child = cmd.stdout(log.try_clone().map_err(|e| e.to_string())?).stderr(log).spawn().map_err(|e| format!("cannot start {}: {e}", exe.display()))?;
+                let status = loop {
+                    if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
+                        break s;
+                    }
+                    if STOP.load(Ordering::Relaxed) {
+                        // SAFETY: plain system call.
+                        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                };
+                let line: Vec<String> = match std::fs::read_to_string(dir.join("summary.tsv")) {
+                    Ok(s) => s.trim_end().split('\t').map(str::to_string).collect(),
+                    Err(_) => vec![scenario.name.clone(), detector.clone(), seed.to_string(), format!("ERROR({status})"), "see run.log".into()],
+                };
+                println!("{}", line.join("\t"));
+                let _ = std::io::stdout().flush();
+                lines.push(line);
+                let text: String = std::iter::once(MATRIX_COLUMNS.join("\t")).chain(lines.iter().map(|l| l.join("\t"))).map(|l| l + "\n").collect();
+                std::fs::write(&table, text).map_err(|e| format!("{}: {e}", table.display()))?;
+            }
+        }
+    }
+    let passed = lines.iter().filter(|l| l.get(3).is_some_and(|r| r == "PASS")).count();
+    println!("{passed} of {} runs passed; table in {}", lines.len(), table.display());
+    Ok(if STOP.load(Ordering::Relaxed) { 130 } else if passed == lines.len() { 0 } else { 1 })
 }

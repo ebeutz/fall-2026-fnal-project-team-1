@@ -1,0 +1,29 @@
+# Matrix row 2 (teleop): full stick straight at a wall. The governor must stop the car
+# short of it, whatever the driver does.
+name = "teleop-wall"
+description = "the driver holds the dead-man button and full throttle towards a wall 10 m ahead (max_speed 1.0 m/s)"
+duration = 25.0
+
+[[world.walls]]
+name = "wall"
+from = [10.0, -4.0]
+to = [10.0, 4.0]
+
+[[events]]
+t = 1.0
+action = "joy"
+deadman = true
+throttle = 1.0
+
+[stack]
+autostart = false
+
+[criteria]
+no_collision = true
+# The governor holds the car `stop_distance` (0.35 m) from the wall; 0.15 m of that is
+# allowed for lidar noise and for the last centimetres of braking.
+min_clearance = 0.20
+min_distance = 8.0
+stopped_at_end = true
+saw_safety = ["clear", "slow", "stop_obstacle"]
+max_speed = 1.15

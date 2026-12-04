@@ -1,0 +1,30 @@
+# Matrix row 5 (people): the scene of drive-person-steps-out with an ordinary GNSS
+# receiver. Its error (about a metre, wandering) moves the car sideways off the route's
+# line, so the person standing on the line is sometimes in the car's path and sometimes
+# beside it. Either is fine, as long as the car stops for them or passes them with room.
+# The gap measured here is how close a car passes a standing person at cruise speed when
+# the detector says "not in the path" (half_width 0.15 m + person_margin 0.45 m).
+name = "person-near-path"
+description = "a pedestrian stands on the route's line while the car follows it with a metre of GNSS error"
+duration = 120.0
+
+[[world.persons]]
+name = "pedestrian"
+path = [[12.0, 20.0, 3.0], [15.0, 20.0, 0.0], [30.0, 20.0, 0.0], [34.0, 20.0, -4.0]]
+
+[route]
+points = [
+    [32.8812000, -117.2354000],
+    [32.8812000, -117.2350794],    # 30 m east
+]
+
+[stack]
+seeds = [1, 2, 3]
+
+[criteria]
+no_collision = true
+person_min_distance = 0.25
+reach_goal_within = 3.5
+time_limit = 110.0
+stopped_at_end = true
+final_mode = "arrived"

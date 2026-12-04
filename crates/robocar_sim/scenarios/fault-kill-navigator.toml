@@ -1,0 +1,46 @@
+# Matrix row 7 (faults): the navigator dies while it drives a route. The governor gets no
+# more `cmd_vel/nav` and must stop the car after its cmd_timeout (0.5 s). The restarted
+# navigator has no route loaded: the car is expected to stand until somebody starts it
+# again, which the operator does at 20 s.
+name = "fault-kill-navigator"
+description = "robocar-navigator is killed (SIGKILL) 8 s into a 30 m route; the operator starts the route again at 20 s"
+duration = 80.0
+
+[route]
+points = [
+    [32.8812000, -117.2354000],
+    [32.8812000, -117.2350794],    # 30 m east
+]
+
+[stack]
+autostart = false
+
+[[events]]
+t = 0.0
+action = "web"
+do = "upload"
+route = "again"
+
+[[events]]
+t = 0.5
+action = "web"
+do = "start"
+route = "again"
+
+[[events]]
+t = 8.0
+action = "kill"
+node = "navigator"
+
+[[events]]
+t = 20.0
+action = "web"
+do = "start"
+route = "again"
+
+[criteria]
+no_collision = true
+max_roll_after_stop = 22.5     # judged at the end: the 21 m left of the route, not more
+reach_goal_within = 3.5
+stopped_at_end = true
+final_mode = "arrived"

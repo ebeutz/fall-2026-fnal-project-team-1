@@ -1,0 +1,36 @@
+# Matrix row 5 (people): the camera stops delivering frames while the car is driving and
+# nobody is in sight (the OAK-D's USB link fails; robocar-oakd reconnects after
+# stall_timeout). No frames: no detections, no stereo depth. The car is expected to drive
+# on by lidar alone, saying that people are not checked, and to treat the person further
+# on as an obstacle. Measured: how close it gets to them.
+name = "person-camera-stops"
+description = "camera frames stop 5 s into the drive; a person stands on the route 20 m ahead"
+duration = 60.0
+
+[[world.persons]]
+name = "pedestrian"
+path = [[0.0, 20.0, 0.0]]
+stays = true
+
+# Accurate fixes (as with RTK), so that the person on the route is in the car's path.
+[gnss]
+bias_m = 0.05
+noise_m = 0.03
+
+[route]
+points = [
+    [32.8812000, -117.2354000],
+    [32.8812000, -117.2350794],    # 30 m east
+]
+
+[[events]]
+t = 5.0
+action = "camera"
+on = false
+
+[criteria]
+no_collision = true
+person_min_distance = 0.20
+min_distance = 15.0
+stopped_at_end = true
+saw_safety = ["stop_obstacle"]

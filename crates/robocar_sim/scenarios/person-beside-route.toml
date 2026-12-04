@@ -1,0 +1,28 @@
+# Matrix row 5 (people): somebody stands next to the route, not on it. The car may slow
+# down; it must not stop for good.
+name = "person-beside-route"
+description = "a person stands 1.8 m to the side of the route, half way along it, the whole time"
+duration = 90.0
+
+[[world.persons]]
+name = "bystander"
+path = [[0.0, 15.0, 1.8]]
+stays = true
+
+[route]
+points = [
+    [32.8812000, -117.2354000],
+    [32.8812000, -117.2350794],    # 30 m east
+]
+
+[stack]
+detectors = ["oracle", "model"]
+seeds = [1, 2, 3]
+
+[criteria]
+no_collision = true
+person_min_distance = 0.3
+reach_goal_within = 3.5
+time_limit = 80.0
+stopped_at_end = true
+final_mode = "arrived"

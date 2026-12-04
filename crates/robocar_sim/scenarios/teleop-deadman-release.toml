@@ -1,0 +1,26 @@
+# Matrix row 2 (teleop): letting go of the dead-man button at turbo speed.
+name = "teleop-deadman-release"
+description = "at 2.5 m/s the driver lets go of the dead-man button: how far does the car go?"
+duration = 14.0
+
+[stack]
+autostart = false
+
+[[events]]
+t = 1.0
+action = "joy"
+deadman = true
+turbo = true
+throttle = 1.0
+
+[[events]]
+t = 6.0
+action = "joy"
+deadman = false
+
+[criteria]
+min_distance = 8.0
+stopped_at_end = true
+# What the governor itself assumes the car needs from 2.5 m/s at decel = 1.0 m/s^2
+# (v^2 / 2a): the real stop must not be longer than the one the safety logic plans with.
+max_stop_distance = 3.2

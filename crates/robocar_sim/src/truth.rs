@@ -511,6 +511,13 @@ impl Truth {
         if let Some(max) = c.max_speed {
             check("max_speed", self.max_speed.value <= max, format!("fastest {:.2} m/s at {:.2} s, allowed {max} m/s", self.max_speed.value, self.max_speed.t));
         }
+        if let Some([x, y, r]) = c.ends_near {
+            let (d, at) = match last {
+                Some(s) => ((s.x - x).hypot(s.y - y), format!("({:.2}, {:.2})", s.x, s.y)),
+                None => (f64::INFINITY, "nowhere".into()),
+            };
+            check("ends_near", d <= r, format!("ended at {at}, {d:.2} m from ({x}, {y}); allowed {r} m"));
+        }
         Verdict { checks }
     }
 

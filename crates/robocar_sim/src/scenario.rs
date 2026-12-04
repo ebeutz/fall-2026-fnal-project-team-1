@@ -350,6 +350,11 @@ pub struct StackSpec {
     pub ready_timeout: f64,
     /// Start the scenario without waiting for the camera to have found the floor.
     pub skip_camera_ready: bool,
+    /// For `robocar-sim matrix`: run the scenario once with each of these seeds
+    /// (default: the scenario's own) and each of these detector modes (default:
+    /// `detector`).
+    pub seeds: Vec<u64>,
+    pub detectors: Vec<DetectorMode>,
     /// Parameters that differ from the shipped configuration for this scenario:
     /// `params.<node>.<name> = value`. Listed in the run's log like every other
     /// difference from the car's configuration.
@@ -358,7 +363,7 @@ pub struct StackSpec {
 
 impl Default for StackSpec {
     fn default() -> Self {
-        StackSpec { detector: DetectorMode::default(), autostart: None, route_format: RouteFormat::default(), ready_timeout: 120.0, skip_camera_ready: false, params: Default::default() }
+        StackSpec { detector: DetectorMode::default(), autostart: None, route_format: RouteFormat::default(), ready_timeout: 120.0, skip_camera_ready: false, seeds: Vec::new(), detectors: Vec::new(), params: Default::default() }
     }
 }
 
@@ -519,6 +524,8 @@ pub struct Criteria {
     /// After `stop_stack`, or a kill of the node that commands the motor, the car rolls
     /// no further than this, m.
     pub max_roll_after_stop: Option<f64>,
+    /// The car ends within `r` metres of the point (x, y): `[x, y, r]`.
+    pub ends_near: Option<[f64; 3]>,
 }
 
 impl Default for Criteria {
@@ -543,6 +550,7 @@ impl Default for Criteria {
             allow_restarts: false,
             min_rate: Default::default(),
             max_roll_after_stop: None,
+            ends_near: None,
         }
     }
 }

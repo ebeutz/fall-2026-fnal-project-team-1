@@ -1,0 +1,24 @@
+# Matrix row 6 (website): "drive to this point", given as a Google Maps link to a place
+# 20 m east of the car.
+name = "web-goto"
+description = "Go to a point 20 m east, pasted into the website as a Google Maps link"
+duration = 60.0
+
+[route]
+local = [[0.0, 0.0], [20.0, 0.0]]      # only for judging: the car is sent with `goto`
+
+[stack]
+autostart = false
+
+[[events]]
+t = 0.0
+action = "web"
+do = "goto"
+target = "https://www.google.com/maps/@32.8812000,-117.2351863,19z"
+
+[criteria]
+no_collision = true
+reach_goal_within = 3.5
+time_limit = 50.0
+stopped_at_end = true
+final_mode = "arrived"

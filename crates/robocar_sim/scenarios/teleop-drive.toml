@@ -1,0 +1,64 @@
+# Matrix row 2 (teleop): the controller -> robocar-joy -> robocar-teleop ->
+# robocar-safety -> robocar-vesc, on open ground.
+name = "teleop-drive"
+description = "driven by the controller: forward, left, right, reverse, turbo, then hands off"
+duration = 30.0
+
+[stack]
+autostart = false
+
+[[events]]
+t = 1.0
+action = "joy"
+deadman = true
+throttle = 1.0       # full stick: max_speed 1.0 m/s
+
+[[events]]
+t = 5.0
+action = "joy"
+steering = 1.0       # full left: max_steering 0.4 rad asked for
+
+[[events]]
+t = 8.0
+action = "joy"
+steering = -1.0
+
+[[events]]
+t = 11.0
+action = "joy"
+steering = 0.0
+throttle = 0.0
+
+[[events]]
+t = 13.0
+action = "joy"
+throttle = -1.0      # reverse
+
+[[events]]
+t = 16.0
+action = "joy"
+throttle = 0.0
+
+[[events]]
+t = 18.0
+action = "joy"
+turbo = true
+throttle = 1.0       # turbo_speed 2.5 m/s
+
+[[events]]
+t = 22.0
+action = "joy"
+throttle = 0.0
+turbo = false
+
+[[events]]
+t = 24.0
+action = "joy"
+deadman = false
+
+[criteria]
+min_distance = 18.0
+max_speed = 2.9          # turbo_speed 2.5 plus the speed controller's overshoot
+stopped_at_end = true
+saw_safety = ["clear"]
+final_mode = "idle"

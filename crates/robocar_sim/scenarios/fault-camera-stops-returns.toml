@@ -1,0 +1,28 @@
+# Matrix row 7 (faults): the camera's stream stops for ten seconds in the middle of a
+# drive past two cones, and comes back. While it is away the car has only its lidar; the
+# cones it saw last must not stay "in front of it" for good.
+name = "fault-camera-stops-returns"
+description = "camera frames stop from 6 s to 16 s on a route with two cones beside it"
+duration = 90.0
+
+[world]
+cones = [[9.0, 1.2], [20.0, -1.2]]
+
+[route]
+points = [
+    [32.8812000, -117.2354000],
+    [32.8812000, -117.2350794],    # 30 m east
+]
+
+[[events]]
+t = 6.0
+action = "camera"
+on = false
+until = 16.0
+
+[criteria]
+no_collision = true
+reach_goal_within = 3.5
+max_cross_track = 3.0
+stopped_at_end = true
+final_mode = "arrived"
