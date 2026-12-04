@@ -222,7 +222,10 @@ RUN find crates -name '*.rs' -exec touch {} + \
  && cargo build --release --locked -p robocar_oakd -j ${BUILD_JOBS} \
  && mkdir -p /out/oakd \
  && cp target/release/robocar-oakd /out/oakd/ \
- && find target/release -maxdepth 1 -name '*.so*' -exec cp -P {} /out/oakd/ \;
+ && find target/release -maxdepth 1 -name '*.so*' -exec cp -P {} /out/oakd/ \; \
+ && ls -l /out/oakd \
+ && if ldd /out/oakd/robocar-oakd | grep 'not found'; then \
+      echo "robocar-oakd cannot find the libraries above" >&2; exit 1; fi
 # depthai-sys links FFmpeg and libusb dynamically, next to the binary ($ORIGIN rpath).
 # Record which system RPMs the binary and those libraries need at runtime.
 RUN ldd /out/oakd/* | awk '$3 ~ "^/" {print $3}' | grep -v -e '^/out/' -e '^/opt/ros/' | sort -u \
