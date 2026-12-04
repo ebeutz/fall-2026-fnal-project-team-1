@@ -96,6 +96,9 @@ struct Nav {
     last_cmd: (f64, f64),
     sent_stop: bool,
     message: String,
+    /// `message` tells of something that holds the car up for now (no heading yet, no
+    /// fix, a person, no way around): it has to go when that is over.
+    held_up: bool,
     remaining: f64,
     cross_track: f64,
 }
@@ -129,6 +132,7 @@ impl Nav {
             last_cmd: (0.0, 0.0),
             sent_stop: true,
             message: String::new(),
+            held_up: false,
             remaining: f64::NAN,
             cross_track: f64::NAN,
         }
@@ -136,6 +140,25 @@ impl Nav {
 
     fn active(&self) -> bool {
         matches!(self.mode, mode::FOLLOWING | mode::WAITING | mode::AVOIDING | mode::NO_FIX)
+    }
+
+    /// Say what holds the car up for now.
+    fn hold_up(&mut self, why: &str) {
+        if self.message != why {
+            self.message = why.into();
+        }
+        self.held_up = true;
+    }
+
+    /// The car drives again. True if the message still tells of what held it up: it has
+    /// to be replaced, or the status goes on saying "waiting: person in the path" all the
+    /// way to the end of the route.
+    fn under_way(&mut self) -> bool {
+        std::mem::take(&mut self.held_up)
+    }
+
+    fn following(&self) -> String {
+        format!("following '{}'", self.route.as_ref().map(|r| r.name.as_str()).unwrap_or(""))
     }
 
     fn set_route(&mut self, r: Route) {
@@ -161,6 +184,7 @@ impl Nav {
         }
         self.idle_travel = 0.0;
         self.acquire_since = None;
+        self.held_up = false;
         self.check_distance = true;
         self.set_route(r);
         self.mode = mode::FOLLOWING;
@@ -436,6 +460,7 @@ fn main() -> Result<()> {
             None
         } else if !fix_ok || n.pos.is_none() {
             n.mode = mode::NO_FIX;
+            n.hold_up("no GPS fix: waiting for one");
             Some((0.0, 0.0))
         } else {
             if n.mode == mode::NO_FIX {
@@ -464,12 +489,9 @@ fn main() -> Result<()> {
             match n.heading.yaw() {
                 None => {
                     // Heading unknown: drive straight until GPS shows which way the car points.
-                    n.message = "finding the heading: driving straight ahead".into();
                     let free = lidar::free_along_arc(&points, 0.0, &geo, 10.0);
                     let speed = if free > avoid_distance.get() { acquire_speed.get() } else { 0.0 };
-                    if speed == 0.0 {
-                        n.message = "finding the heading: blocked ahead, waiting".into();
-                    }
+                    n.hold_up(if speed == 0.0 { "finding the heading: blocked ahead, waiting" } else { "finding the heading: driving straight ahead" });
                     // Not for ever: without a GPS course or without odometry no heading
                     // comes, and the car would drive straight on until something stops it.
                     if speed == 0.0 || stopped {
@@ -507,6 +529,7 @@ fn main() -> Result<()> {
                                 if now.duration_since(since) > Duration::from_secs(1) {
                                     n.mode = mode::FOLLOWING;
                                     n.message = "back on the route".into();
+                                    n.held_up = false;
                                 }
                             } else {
                                 n.avoid_clear_since = None;
@@ -517,11 +540,12 @@ fn main() -> Result<()> {
                             n.avoid_far = false;
                             n.avoid_clear_since = None;
                             n.message = format!("obstacle {free_path:.1} m ahead: going around");
+                            n.held_up = false;
                             log::info!("{}", n.message);
                         }
                         if held {
                             n.mode = mode::WAITING;
-                            n.message = "waiting: person in the path".into();
+                            n.hold_up("waiting: person in the path");
                             Some((pp.min_speed, c.steer))
                         } else if n.mode == mode::AVOIDING {
                             // A detour stays near the route. This far from it the car waits
@@ -540,12 +564,15 @@ fn main() -> Result<()> {
                             };
                             match choice {
                                 Some(s) => {
+                                    if n.under_way() {
+                                        n.message = "going around an obstacle".into();
+                                    }
                                     n.avoid_steer = Some(s.angle);
                                     Some((avoid_speed.get(), s.angle))
                                 }
                                 None => {
                                     n.avoid_steer = None;
-                                    n.message = "blocked: no way around near the route, waiting".into();
+                                    n.hold_up("blocked: no way around near the route, waiting");
                                     // Keep the wheels where they are: the car is still rolling.
                                     Some((0.0, n.last_cmd.1))
                                 }
@@ -553,6 +580,9 @@ fn main() -> Result<()> {
                         } else {
                             if n.mode == mode::WAITING {
                                 n.mode = mode::FOLLOWING;
+                            }
+                            if n.under_way() {
+                                n.message = n.following();
                             }
                             Some((c.speed, c.steer))
                         }
