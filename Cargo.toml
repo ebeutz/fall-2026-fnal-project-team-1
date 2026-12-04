@@ -9,6 +9,7 @@ members = [
     "crates/robocar_oakd",
     "crates/robocar_vision",
     "crates/robocar_audio",
+    "crates/robocar_sim",
     "crates/yolo_vk",
 ]
 # robocar_oakd builds DepthAI-Core from source (a long C++ build that needs clang and
@@ -22,6 +23,7 @@ default-members = [
     "crates/robocar_nodes",
     "crates/robocar_vision",
     "crates/robocar_audio",
+    "crates/robocar_sim",
     "crates/yolo_vk",
 ]
 

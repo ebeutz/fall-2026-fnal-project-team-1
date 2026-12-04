@@ -1,0 +1,35 @@
+[package]
+name = "robocar_sim"
+description = "robocar-sim: hardware-in-the-loop style simulator. A simulated car in a simulated world behind emulated devices (VESC, LD06 and GNSS on ptys, the OAK-D as images), so the real, unmodified robocar nodes can be run against it."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "robocar-sim"
+path = "src/main.rs"
+
+[features]
+# Everything that needs ROS 2 (the camera publishers and the scenario runner that starts
+# the real nodes). Without it (`--no-default-features`) the world, the vehicle, the device
+# emulators and the `devices` mode build and run on any machine:
+# `cargo test -p robocar_sim --no-default-features`.
+default = ["ros"]
+ros = ["dep:rclrs", "dep:ros-env"]
+
+[dependencies]
+libc.workspace = true
+serde.workspace = true
+toml.workspace = true
+rclrs = { workspace = true, optional = true }
+ros-env = { workspace = true, optional = true }
+
+# The repo's own drivers and autonomy code are used ONLY by tests, to cross-check the
+# emulators (written from the vendors' documentation) against what the nodes expect.
+# Keeping them out of [dependencies] guarantees that no emulator can borrow the repo's
+# encoders or decoders, and with them its misunderstandings.
+[dev-dependencies]
+robocar_hw.workspace = true
+robocar_autonomy.workspace = true
+tempfile.workspace = true
