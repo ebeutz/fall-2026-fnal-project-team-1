@@ -210,6 +210,7 @@ struct Stack<'a> {
     node_events: Vec<NodeEvent>,
     stop_marks: Vec<StopMark>,
     stall: Stall,
+    wait_for_model: bool,
 }
 
 /// Something was done to the stack that should stop the car: how far did it still go?
@@ -448,6 +449,11 @@ impl Stack<'_> {
             }
             if !self.scenario.stack.skip_camera_ready && !e.calibration.as_deref().is_some_and(|c| c.contains("(from the floor)")) {
                 missing.push("the camera has not found the floor".into());
+            }
+            // The rest of the stack is up seconds before the model is: the first start
+            // compiles its GPU kernels. A run with the model is about the model.
+            if self.wait_for_model && e.detections.3 <= 0.0 {
+                missing.push("the detector's model has not looked at a frame".into());
             }
         }
         if !self.web_up {
@@ -800,6 +806,7 @@ pub fn run_stack(scenario: Scenario, opts: &StackOptions, stop: &AtomicBool) -> 
         node_events: Vec::new(),
         stop_marks: Vec::new(),
         stall: Stall::default(),
+        wait_for_model: mode == DetectorMode::Model,
     };
     let mut log = RunLog::create(dir).map_err(|e| io_err("creating the run's log", e))?;
     let run_opts = RunOptions { start_on: None, wait_timeout: scenario.stack.ready_timeout, status: !opts.quiet, hold: true };
