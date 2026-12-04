@@ -156,6 +156,11 @@ lidar_x = 0.25
 front_x = 0.45
 rear_x = 0.10
 wheelbase = 0.33
+# The steering angle the servo reaches at full lock (rad). From [nodes.vesc.params]:
+# (0.5304 - 0.15) / 1.2135 = 0.31 to the left, (0.85 - 0.5304) / 1.2135 = 0.26 to the
+# right. A command beyond it is also checked on the circle the car will really drive.
+# Measure the turning radius at full lock (wheelbase / tan(angle)) and correct this.
+max_steering = 0.26
 # Always keep this much room (m); brake at decel (m/s^2) after reaction_time (s) plus the
 # age of the scan. Cautious until measured on the car: decel must not be more than the car
 # really brakes at when its speed command drops, and reaction_time covers the governor's
@@ -183,7 +188,9 @@ route = ""
 cruise_speed = 1.2
 min_speed = 0.4
 wheelbase = 0.33
-max_steering = 0.4
+# Not more than the servo reaches (see max_steering of the governor): planning with 0.4
+# asked for turns of 0.78 m radius from a car that turns in 1.0 to 1.2 m.
+max_steering = 0.26
 lookahead_min = 2.0
 lookahead_gain = 1.0
 lookahead_max = 6.0

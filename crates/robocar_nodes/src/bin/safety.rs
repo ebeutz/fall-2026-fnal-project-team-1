@@ -71,6 +71,7 @@ fn main() -> Result<()> {
     let front_x = params::declare(&node, "front_x", 0.45, "front bumper ahead of the rear axle (m)")?;
     let rear_x = params::declare(&node, "rear_x", 0.10, "rear bumper behind the rear axle (m)")?;
     let wheelbase = params::declare(&node, "wheelbase", 0.33, "wheelbase (m), for the steering arc")?;
+    let max_steering = params::declare(&node, "max_steering", 0.26, "steering angle the servo reaches at full lock (rad); 0 = not known")?;
     let stop_distance = params::declare(&node, "stop_distance", 0.35, "distance always kept to obstacles (m)")?;
     let decel = params::declare(&node, "decel", 1.0, "braking deceleration assumed (m/s^2)")?;
     let reaction = params::declare(&node, "reaction_time", 0.5, "delay before braking, on top of the age of the scan (s)")?;
@@ -202,11 +203,13 @@ fn main() -> Result<()> {
         let since = |at: Instant| now.duration_since(at).as_secs_f64();
         let age = g.points.as_ref().map_or(0.0, |(_, at)| since(*at) + g.scan_time).max(depth_fresh.map_or(0.0, |(_, at)| since(*at)));
         let steer = cmd.as_ref().map(|c| c.angular.z).unwrap_or(0.0);
-        let curvature = steer.tan() / wheelbase.get().max(0.05);
+        // The circle asked for, and the one the car will drive if the servo cannot turn
+        // that far: free on both, or not free.
+        let circles = lidar::curvatures(steer, max_steering.get(), wheelbase.get());
         let clearance = points.map(|p| lidar::clearance(p, &geo, range));
-        let arc = points.map(|p| lidar::free_along_arc(p, curvature, &geo, range));
+        let arc = points.map(|p| circles.iter().map(|&k| lidar::free_along_arc(p, k, &geo, range)).fold(range, f64::min));
         // Backing up, the car follows the same circle the other way.
-        let behind = points.map(|p| lidar::free_behind_arc(p, curvature, &geo, range));
+        let behind = points.map(|p| circles.iter().map(|&k| lidar::free_behind_arc(p, k, &geo, range)).fold(range, f64::min));
 
         // Held until the camera shows the path clear for `person_hold`: a camera that
         // stops sending frames has not seen the person leave.

@@ -78,6 +78,19 @@ pub fn obstacle_points(x: f64, y: f64, radius: f64) -> Vec<(f64, f64)> {
     pts
 }
 
+/// The circles to check for a steering command of `steer` rad on a car that reaches
+/// `lock` rad at full lock: the commanded one, and the one the car will drive if the
+/// command is beyond the lock (the servo stops there, so the car turns wider than asked).
+/// Curvatures in 1/m, positive = left. A `lock` that is not a positive number means it is
+/// not known: only the commanded circle.
+pub fn curvatures(steer: f64, lock: f64, wheelbase: f64) -> [f64; 2] {
+    let l = wheelbase.max(0.05);
+    // tan() changes sign past a quarter turn: no steering angle is anywhere near that.
+    let asked = steer.clamp(-1.3, 1.3);
+    let reached = if lock > 0.0 { asked.clamp(-lock, lock) } else { asked };
+    [asked.tan() / l, reached.tan() / l]
+}
+
 /// Distance the car can drive along a circle of `curvature` (1/m, positive = turning
 /// left; 0 = straight ahead) before an obstacle enters the band it sweeps: its outline,
 /// `margin` wider on each side. Capped at `max_dist`. Points beside the car that it has
@@ -383,6 +396,30 @@ mod tests {
         // The same point is no reason to stop when driving straight, or turning away.
         assert_eq!(free_along_arc(&[(0.30, 0.20)], 0.0, &g, 10.0), 10.0);
         assert_eq!(free_along_arc(&[(0.30, 0.20)], -1.28, &g, 10.0), 10.0);
+    }
+
+    /// config/robocar.toml lets the navigator and the controller ask for 0.4 rad, and its
+    /// servo limits stop the wheels at 0.31 rad left and 0.26 rad right. The governor
+    /// checked the 0.4 rad circle (radius 0.78 m) while the car drove a 1.2 m one.
+    #[test]
+    fn a_command_beyond_the_lock_is_checked_where_the_car_will_go() {
+        let g = g();
+        let [asked, reached] = curvatures(-0.4, 0.26, 0.33);
+        assert!((asked - (-0.4f64).tan() / 0.33).abs() < 1e-12);
+        assert!((reached - (-0.26f64).tan() / 0.33).abs() < 1e-12);
+        // A post the 0.4 rad circle swings clear of, on the circle the car really drives.
+        let post = [(1.2, -0.3)];
+        assert_eq!(free_along_arc(&post, asked, &g, 10.0), 10.0);
+        assert!(free_along_arc(&post, reached, &g, 10.0) < 1.0);
+        // Within the lock both are the command.
+        assert_eq!(curvatures(0.2, 0.26, 0.33)[0], curvatures(0.2, 0.26, 0.33)[1]);
+        // Lock unknown or nonsense: the command alone. Never a NaN, never a flipped sign.
+        for lock in [0.0, -1.0, f64::NAN] {
+            let c = curvatures(0.4, lock, 0.33);
+            assert_eq!(c[0], c[1]);
+        }
+        assert!(curvatures(2.0, 0.26, 0.33)[0] > 0.0, "tan(2.0) is negative");
+        assert!(curvatures(-2.0, f64::NAN, 0.33)[1] < 0.0);
     }
 
     /// Reversing used to look straight behind only, whatever the steering.
