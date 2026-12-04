@@ -202,8 +202,13 @@ scripts/build-image.sh
 
 The images can also be cross-built on an x86_64 machine with `qemu-user-static`
 (`PLATFORM=linux/arm64 scripts/build-image.sh`), then moved with `podman save` / `podman load`.
-Without `IMAGE`, `scripts/run.sh` and `install-host.sh` use the locally built
-`localhost/robocar-ros2-rust:latest`.
+Without `IMAGE`, `scripts/run.sh` and `install-host.sh` use the image of the installed unit,
+or the locally built `localhost/robocar-ros2-rust:latest` if no unit is installed. To move
+a car from the prebuilt image to your own build:
+
+```bash
+sudo IMAGE=localhost/robocar-ros2-rust scripts/install-host.sh
+```
 
 ## Prebuilt images
 
@@ -791,6 +796,16 @@ The arm64 images are built and smoke-tested by CI on GitHub's arm64 runners (see
   YOLO model, espeak-ng and the Pi's Vulkan driver are installed, and checks the website
   answers and refuses requests without the password. YOLO on the GPU, the speaker, GPS
   route driving and the stop-for-people behaviour have not run on the car.
+
+* Deployment: the published arm64 `:latest` and `:no-oakd` images were run under QEMU with
+  rootful podman and the unit's options (`--privileged --network host -v /dev:/dev`).
+  `robocar-bringup` is PID 1, `podman stop` stops every node in under a second, and a
+  killed node comes back after the growing delay. The Quadlet unit was dry-run with podman
+  4.9's generator and its keys checked against the podman 5.4 manual (the version in
+  Raspberry Pi OS trixie). `install-host.sh`, `run.sh` and the entrypoint ran in a container
+  with stand-ins for systemctl, udevadm and podman. Image delivery over DDS, a network
+  interface that comes up late, and who can open a serial port a driver holds were tried
+  with small rclrs programs and the real nodes on ptys. None of it on the Pi.
 
 Still to check on the car: the images on the Pi, real devices (`scripts/run.sh probe`), the
 OAK-D node with the camera, the VESC and steering calibration, the Xbox controller's axis
