@@ -79,7 +79,8 @@ Done. Next:
 Phone website: http://$(hostname -I 2>/dev/null | cut -d" " -f1):8000  (user: car, password: sudo cat /etc/robocar/web-token)
 The unit starts at boot (WantedBy=multi-user.target in the Quadlet file).
 
-Only one process can own each serial port: stop any driver for the same devices in the
-robocar_team1 container first, or this container's nodes will report the port as busy and
-keep retrying.
+Stop the old robocar_team1 container first (sudo podman stop robocar_team1): its drivers
+can open the same serial ports (the lock on them only keeps other robocar programs out),
+and what it publishes on /cmd_vel in ROS_DOMAIN_ID=1 drives the motor around the safety
+governor.
 MSG

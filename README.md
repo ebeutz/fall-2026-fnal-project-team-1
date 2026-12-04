@@ -79,7 +79,22 @@ image without the OAK-D node under the same name:
 sudo podman pull $IMAGE:no-oakd && sudo podman tag $IMAGE:no-oakd $IMAGE:latest
 ```
 
-**3. Check the devices** (optional, but useful the first time):
+**3. Stop the old ROS container**, if it is running (`robocar_team1`, see
+[HARDWARE.md](HARDWARE.md)):
+
+```bash
+sudo podman stop robocar_team1
+```
+
+The lock these nodes take on a serial port keeps other robocar programs out, but not a
+driver that does not ask for it: both containers are privileged and run as root, so the old
+drivers can open the VESC's port next to the new ones, and both would command the motor.
+The old stack also uses `ROS_DOMAIN_ID=1`, and whatever it publishes on `/cmd_vel` reaches
+the VESC node directly, around the safety governor and the E-STOP. Start it again only to
+look at topics (`ros2 topic echo`), with none of its launch files running.
+
+**Check the devices** (optional, but useful the first time; do it before the service
+runs: `probe` cannot open a port that a driver holds):
 
 ```bash
 scripts/run.sh ports              # which device is which
@@ -339,16 +354,21 @@ Notes from HARDWARE.md that this handles:
   when depthai boots it.
 * **LD06 echo hang.** Ports are opened in raw mode with an exclusive lock as part of `open()`,
   so echo is never on. Do not run `stty` on the lidar port.
-* **Stale `ld06.yaml` (`/dev/ttyUSB1`, which is the GPS).** Not used here. If the
-  `robocar_team1` container is still running its own drivers, stop them first: the lock only
-  keeps out programs that take it too (these nodes and `robocar-ports`, which report the port
-  as busy and keep retrying). A driver that just opens the port gets it as well, and the two
-  then take bytes from each other: both see garbage, and both command the VESC.
+* **Stale `ld06.yaml` (`/dev/ttyUSB1`, which is the GPS).** Not used here. Stop the
+  `robocar_team1` container before this one starts. The port lock (`flock`) only keeps out
+  programs that take it too (these nodes and `robocar-ports`, which report the port as busy
+  and keep retrying). A driver that just opens the port gets it as well: the tty's exclusive
+  mode (TIOCEXCL) does not apply to root with `CAP_SYS_ADMIN`, that is, to anything in a
+  privileged container. The two then take bytes from each other: both see garbage, and both
+  command the VESC.
 
 ## Nodes and topics
 
 All nodes run in `ROS_DOMAIN_ID=1` with Fast DDS (the Jazzy default), so the existing Jazzy
-container and any Jazzy machine on the network see the topics.
+container and any Jazzy machine on the network see the topics. They can publish too:
+`robocar-vesc` obeys any `cmd_vel` or `commands/...` message on the domain, whoever sends it.
+Only `robocar-safety` may publish those, so never run another stack's teleop or driving
+nodes on domain 1 while the car is on the ground.
 
 | Node (executable) | Publishes | Subscribes |
 |---|---|---|
@@ -625,7 +645,8 @@ area with someone at the controller.
   static `ENV` instead.
 * **Consequence:** the Python CLI tools (`ros2 topic echo`, `ros2 launch`, rviz) are not in
   these images. `robocar-bringup` replaces launch. For introspection, run `ros2` from the
-  existing `robocar_team1` Jazzy container or a laptop on the same domain. The topics are
+  existing `robocar_team1` Jazzy container (with none of its own nodes or launch files
+  running, see Quick start, step 3) or a laptop on the same domain. The topics are
   visible there because Fast DDS here is set to UDP (shared-memory transport only works
   between containers that share `/dev/shm`).
 
