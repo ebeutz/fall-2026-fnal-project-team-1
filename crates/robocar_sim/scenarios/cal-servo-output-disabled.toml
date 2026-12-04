@@ -3,6 +3,11 @@
 # COMM_SET_SERVO_POS is accepted and ignored. The car then cannot steer, and nothing on
 # the wire says so. The car starts 20 degrees off the route's direction: what does the
 # stack do when its steering has no effect?
+#
+# It cannot follow the route, and it must not drive on regardless. The navigator pauses
+# the route when the car is off_route_distance (10 m) further from it than the nearest
+# it has been, for 2 s. (Before the navigator had that parameter the car drove on at full
+# lock for the rest of the minute: 72 m, 45 m from the route and still going.)
 name = "cal-servo-output-disabled"
 description = "the VESC ignores steering commands; the car starts 20 degrees off a 30 m route"
 duration = 60.0
@@ -23,13 +28,10 @@ points = [
 
 [criteria]
 no_collision = true
-# A car that cannot steer cannot follow the route. What it should not do is drive on
-# regardless: either it stays near the route or it stops.
-max_cross_track = 5.0
+# off_route_distance and what the car covers sideways in the 2 s (1.2 m/s at up to 45
+# degrees to the route by then), the stop, and the receiver's error (1 m) twice: once in
+# the nearest the navigator believes it was, once in where it believes it is.
+max_cross_track = 14.5
 stopped_at_end = true
-
-[stack]
-# It does drive on: full lock commanded for the rest of the minute at cruise speed, the
-# distance from the route growing by a metre a second (45 m in the end), and nothing
-# stops it: the navigator has no limit on how far from the route it goes on trying.
-known_failures = ["max_cross_track", "stopped_at_end"]
+final_mode = "paused"
+nav_said = ["following 'cal_servo_output_disabled'", "from the route and getting no nearer (does the steering work?"]

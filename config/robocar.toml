@@ -225,6 +225,11 @@ position_filter = 1.5
 # 'start' and 'goto' are refused when the route or the point is further from the car than
 # this (m): the wrong file, or latitude and longitude the wrong way round.
 max_route_distance = 500.0
+# A car that goes away from its route instead of along it cannot steer (the VESC's servo
+# output is off, a linkage is loose): when it is this much further from the route (m)
+# than the nearest it has been since 'start' or 'resume', for 2 s, the route is paused.
+# 0: never.
+off_route_distance = 10.0
 # Going around obstacles (traffic cones) found on the path within avoid_distance (m).
 avoid_distance = 2.0
 avoid_speed = 0.6

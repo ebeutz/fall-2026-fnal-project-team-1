@@ -539,6 +539,13 @@ each fix pulls it over with the time constant `position_filter` (1.5 s), so the 
 single fixes does not swing the steering. The website shows the route on a map
 (with the car) and links it to Google Maps.
 
+A car that goes away from the route instead of along it is not steering: the VESC's servo
+output is switched off, or the linkage is loose. When the car has been `off_route_distance`
+(10 m) further from the route than the nearest it has been since *Start* or *Resume*, for
+2 s, the navigator pauses the route and says how far off the car is. *Resume* gives it the
+same distance again from where it stands. (The measure is relative because *Start* may begin
+far from the route, and a car that starts facing away swings 3.5 m out before it is round.)
+
 Obstacles: a traffic cone or any other lidar return in the path within `avoid_distance` makes
 the navigator leave the route (AVOIDING, at `avoid_speed`): it drives the steering circle that
 is free for longest and turns least from the route, goes no further than `avoid_max_offset`

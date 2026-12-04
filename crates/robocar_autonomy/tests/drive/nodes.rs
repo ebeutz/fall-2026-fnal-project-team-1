@@ -18,6 +18,7 @@ use robocar_autonomy::geo::{LatLon, LocalFrame};
 use robocar_autonomy::lidar::{self, CarGeometry, Scan};
 use robocar_autonomy::pursuit::{filter_position, gain_over, HeadingEstimator, Path, PursuitParams, Tracker};
 use robocar_autonomy::route::Route;
+use robocar_autonomy::watch::Leaving;
 use robocar_autonomy::safety::{govern, Decision, PersonLatch, SafetyParams, Situation};
 use std::collections::HashMap;
 
@@ -285,6 +286,7 @@ pub struct NavConfig {
     pub avoid_horizon: f64,
     pub avoid_min_free: f64,
     pub avoid_max_offset: f64,
+    pub off_route_distance: f64,
     pub cone_radius: f64,
     pub geo: CarGeometry,
 }
@@ -313,6 +315,7 @@ impl Default for NavConfig {
             avoid_horizon: 4.0,
             avoid_min_free: 1.0,
             avoid_max_offset: 2.0,
+            off_route_distance: 10.0,
             cone_radius: 0.2,
             geo: CarGeometry { half_width: 0.15, margin: 0.15, lidar_x: 0.25, front_x: 0.45, rear_x: 0.10 },
         }
@@ -353,6 +356,8 @@ pub struct NavNode {
     pub message: String,
     pub remaining: f64,
     pub cross_track: f64,
+    /// Whether the car is going away from the route instead of along it.
+    leaving: Leaving,
 }
 
 impl NavNode {
@@ -386,6 +391,7 @@ impl NavNode {
             message: String::new(),
             remaining: f64::NAN,
             cross_track: f64::NAN,
+            leaving: Leaving::default(),
         }
     }
 
@@ -418,6 +424,7 @@ impl NavNode {
         self.idle_travel = 0.0;
         self.acquire_since = None;
         self.check_distance = true;
+        self.leaving.reset();
         self.set_route(r);
         self.mode = mode::FOLLOWING;
         self.avoid_clear_since = None;
@@ -579,6 +586,7 @@ impl NavNode {
                 }
                 self.idle_travel = 0.0;
                 self.acquire_since = None;
+                self.leaving.reset();
                 self.mode = mode::FOLLOWING;
                 Ok("resumed".into())
             }
@@ -684,9 +692,16 @@ impl NavNode {
                     let pc = self.tracker.as_mut().unwrap().update(pos, yaw, speed_now, &pp);
                     self.remaining = pc.remaining;
                     self.cross_track = pc.cross_track;
+                    // Going away from the route instead of along it: the steering does not
+                    // answer. Only while the navigator drives (not held for a person).
+                    let left = if matches!(self.mode, mode::FOLLOWING | mode::AVOIDING) { self.leaving.update(pc.cross_track, c.off_route_distance, now) } else { None };
                     if pc.arrived {
                         self.mode = mode::ARRIVED;
                         self.message = "arrived".into();
+                        Some((0.0, 0.0))
+                    } else if let Some(off) = left {
+                        self.mode = mode::PAUSED;
+                        self.message = format!("paused: the car is {off:.0} m from the route and getting no nearer (does the steering work? 'resume' to go on)");
                         Some((0.0, 0.0))
                     } else {
                         let k = pc.steer.tan() / pp.wheelbase.max(0.05);

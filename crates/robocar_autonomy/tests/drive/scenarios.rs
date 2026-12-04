@@ -202,6 +202,34 @@ fn arrives_and_stays() {
     }
 }
 
+/// The wheels stay straight whatever is asked of them: the VESC's servo output is off
+/// (the firmware's default), or a linkage has come loose. The car used to drive on at full
+/// lock for as long as the route's length allowed, tens of metres from the route.
+#[test]
+fn steering_that_does_not_answer() {
+    for (gname, gnss) in [("perfect", GnssModel::perfect()), ("default", GnssModel::default())] {
+        let car = CarModel { steer_rate: 0.0, ..CarModel::default() };
+        let setup = Setup { car, gnss, routes: vec![("l", l_shape())], events: vec![(1.0, Event::Command("start l"))], ..Default::default() };
+        let mut sim = Sim::new(setup);
+        sim.run_until(90.0);
+        // Straight on past the corner at (25, 0), where the route turns left.
+        let past = sim.dist_to((25.0, 0.0));
+        println!("no steering ({gname} GPS): paused {past:.1} m past the corner after {:.1} m, \"{}\"", sim.out.distance, sim.nav.message);
+        assert_eq!(sim.nav.mode, mode::PAUSED, "{}", sim.nav.message);
+        assert!(sim.nav.message.contains("from the route") && sim.nav.message.contains("steering"), "{}", sim.nav.message);
+        // 10 m further from the route than the nearest it was, 2 s at cruise speed, and the stop.
+        assert!((9.0..17.0).contains(&past) && sim.v == 0.0, "{past}");
+        // 'resume' gives it the same again from where it stands, not more.
+        let at = sim.pose;
+        let _ = sim.nav.on_command("resume");
+        sim.run_until(150.0);
+        let more = sim.dist_to((at.x, at.y));
+        println!("    resumed: paused again after {more:.1} m");
+        assert_eq!(sim.nav.mode, mode::PAUSED);
+        assert!((9.0..17.0).contains(&more) && sim.v == 0.0, "{more}");
+    }
+}
+
 // ------------------------------------------------------------------------------------
 // Obstacles on the route.
 

@@ -40,6 +40,7 @@ use robocar_autonomy::geo::{yaw_to_course, LatLon, LocalFrame};
 use robocar_autonomy::lidar::{self, CarGeometry, Scan};
 use robocar_autonomy::pursuit::{filter_position, gain_over, HeadingEstimator, Path, PursuitParams, Tracker};
 use robocar_autonomy::route::{self, Route};
+use robocar_autonomy::watch::Leaving;
 use robocar_nodes::{header, init_logging, params};
 use ros_env::geometry_msgs::msg::{Twist, TwistStamped};
 use ros_env::nav_msgs::msg::Odometry;
@@ -99,6 +100,8 @@ struct Nav {
     /// `message` tells of something that holds the car up for now (no heading yet, no
     /// fix, a person, no way around): it has to go when that is over.
     held_up: bool,
+    /// Whether the car is going away from the route instead of along it.
+    leaving: Leaving,
     remaining: f64,
     cross_track: f64,
 }
@@ -133,6 +136,7 @@ impl Nav {
             sent_stop: true,
             message: String::new(),
             held_up: false,
+            leaving: Leaving::default(),
             remaining: f64::NAN,
             cross_track: f64::NAN,
         }
@@ -186,6 +190,7 @@ impl Nav {
         self.acquire_since = None;
         self.held_up = false;
         self.check_distance = true;
+        self.leaving.reset();
         self.set_route(r);
         self.mode = mode::FOLLOWING;
         self.avoid_clear_since = None;
@@ -247,6 +252,7 @@ fn main() -> Result<()> {
     let position_filter = params::declare(&node, "position_filter", 1.5, "time constant with which a GPS fix corrects the dead-reckoned position (s; 0: jump to each fix)")?;
     let acquire_speed = params::declare(&node, "acquire_speed", 0.7, "speed while driving straight to find the heading (m/s)")?;
     let max_route_distance = params::declare(&node, "max_route_distance", 500.0, "do not drive to a route or a point further away than this (m): the wrong file, or latitude and longitude swapped")?;
+    let off_route_distance = params::declare(&node, "off_route_distance", 10.0, "pause the route when the car is this much further from it than the nearest it has been since the start (m; 0: never)")?;
     let avoid_distance = params::declare(&node, "avoid_distance", 2.0, "start going around obstacles this close on the path (m)")?;
     let avoid_speed = params::declare(&node, "avoid_speed", 0.6, "speed while going around (m/s)")?;
     let avoid_max_offset = params::declare(&node, "avoid_max_offset", 2.0, "a detour goes no further from the route than this (m, by GPS)")?;
@@ -409,6 +415,7 @@ fn main() -> Result<()> {
         })?
     };
 
+    let started = Instant::now();
     let mut last_status = Instant::now() - Duration::from_secs(1);
     let _timer = node.create_timer_repeating(Duration::from_millis(50), move || {
         let now = Instant::now();
@@ -513,10 +520,18 @@ fn main() -> Result<()> {
                     let c = n.tracker.as_mut().unwrap().update(pos, yaw, speed_now, &pp);
                     n.remaining = c.remaining;
                     n.cross_track = c.cross_track;
+                    // Going away from the route instead of along it: the steering does not
+                    // answer. Only while the navigator drives (not held for a person).
+                    let left = if matches!(n.mode, mode::FOLLOWING | mode::AVOIDING) { n.leaving.update(c.cross_track, off_route_distance.get(), now.duration_since(started).as_secs_f64()) } else { None };
                     if c.arrived {
                         n.mode = mode::ARRIVED;
                         n.message = format!("arrived at the end of '{}'", n.route.as_ref().map(|r| r.name.as_str()).unwrap_or(""));
                         log::info!("{}", n.message);
+                        Some((0.0, 0.0))
+                    } else if let Some(off) = left {
+                        n.mode = mode::PAUSED;
+                        n.message = format!("paused: the car is {off:.0} m from the route and getting no nearer (does the steering work? 'resume' to go on)");
+                        log::warn!("{}", n.message);
                         Some((0.0, 0.0))
                     } else {
                         let k = c.steer.tan() / pp.wheelbase.max(0.05);
@@ -703,6 +718,7 @@ fn handle(n: &mut Nav, c: NavCommand, dir: &FsPath) -> Result<String, String> {
             }
             n.idle_travel = 0.0;
             n.acquire_since = None;
+            n.leaving.reset();
             n.mode = mode::FOLLOWING;
             Ok("resumed".into())
         }
