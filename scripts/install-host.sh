@@ -3,6 +3,7 @@
 #   * udev rules: /dev/robocar/{vesc,lidar,gps,gps_rtcm,joystick} symlinks and permissions
 #     (generated from the same device table the container uses: `robocar-ports udev-rules`)
 #   * /etc/robocar/{robocar.toml,fastdds.xml} (an existing robocar.toml is kept)
+#   * /etc/sysctl.d/90-robocar.conf: socket buffers large enough for camera images over DDS
 #   * /etc/robocar/web-token: a random password for the phone website (kept if present)
 #   * /var/lib/robocar/{routes,music/<situation>,calibration,cache}: data that outlives the container
 #   * Quadlet unit /etc/containers/systemd/robocar.container -> `systemctl start robocar`
@@ -31,6 +32,17 @@ else
     install -m 0644 "$REPO/config/robocar.toml" /etc/robocar/robocar.toml
 fi
 install -m 0644 "$REPO/config/fastdds.xml" /etc/robocar/fastdds.xml
+# The profile asks for socket receive buffers that hold a camera frame (see the file); the
+# kernel grants at most net.core.rmem_max. Never lower a limit that is already higher.
+rmem=$(sed -n 's|.*<receiveBufferSize>\([0-9]*\)</receiveBufferSize>.*|\1|p' "$REPO/config/fastdds.xml" | head -n 1)
+if [ -n "$rmem" ] && [ "$(sysctl -n net.core.rmem_max)" -lt "$rmem" ]; then
+    install -d /etc/sysctl.d
+    printf '%s\n' "# Written by scripts/install-host.sh: room for a camera frame in the DDS" \
+        "# sockets (receiveBufferSize in /etc/robocar/fastdds.xml)." \
+        "net.core.rmem_max = $rmem" > /etc/sysctl.d/90-robocar.conf
+    sysctl -q -p /etc/sysctl.d/90-robocar.conf
+    echo "net.core.rmem_max raised to $rmem (/etc/sysctl.d/90-robocar.conf)"
+fi
 if [ ! -s /etc/robocar/web-token ]; then
     head -c 18 /dev/urandom | base64 | tr -d "/+=" > /etc/robocar/web-token
     echo "Website password generated in /etc/robocar/web-token"

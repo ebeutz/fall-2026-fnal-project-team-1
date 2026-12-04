@@ -91,7 +91,9 @@ scripts/run.sh probe              # does each device answer with the right proto
 
 **4. Install it to start at boot.** This installs the udev rules,
 `/etc/robocar/robocar.toml`, the website password (`/etc/robocar/web-token`), the data
-folders in `/var/lib/robocar` and the systemd (Quadlet) unit. On a Pi that had an older
+folders in `/var/lib/robocar`, a kernel setting for the camera images
+(`/etc/sysctl.d/90-robocar.conf`, see [Camera images over DDS](#camera-images-over-dds))
+and the systemd (Quadlet) unit. On a Pi that had an older
 version, `--force` replaces `robocar.toml` (the old one is kept as a backup; copy your
 calibration values back into the new one):
 
@@ -359,6 +361,26 @@ sits between every driver and the VESC: see [Autonomy](#autonomy).
 Parameters can be changed live with `ros2 param set` from any Jazzy machine on the domain. The
 joystick axis numbers depend on the Bluetooth driver (xpadneo or hid-microsoft), so check them
 with `robocar-ports joy-test`.
+
+### Camera images over DDS
+
+The camera node and the detector are two processes, and Fast DDS is set to UDP only
+(`config/fastdds.xml`), so every frame crosses the loopback interface: a 768 kB colour image
+and a 512 kB depth image, each cut into 64 kB datagrams and sent as one burst, 15 times a
+second. Linux gives a UDP socket 208 kB of receive buffer by default. In a test between two
+nodes on one machine (x86_64, not the Pi) that dropped about half of the datagrams on
+arrival: the colour image took about 12 ms, after resends, and 13 to 22 % of the depth
+images never arrived. `fastdds.xml` therefore asks for a 4 MB receive buffer, with which
+nothing was lost and both images arrived in about 1 ms. The kernel only grants what
+`net.core.rmem_max` allows: `scripts/install-host.sh` raises it
+(`/etc/sysctl.d/90-robocar.conf`), and the container prints a warning at start if it is
+too low.
+
+The nodes on the car find each other through the loopback interface, with or without
+Wi-Fi. A laptop only sees nodes that were started while the Pi's network interface was
+up: Fast DDS looks at the interfaces once, when a node starts. If the
+Wi-Fi came up after the service did, `sudo systemctl restart robocar` (with the car
+stopped) makes the topics visible to the laptop.
 
 ## Autonomy
 

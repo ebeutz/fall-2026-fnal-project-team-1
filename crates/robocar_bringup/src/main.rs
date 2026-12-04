@@ -399,6 +399,51 @@ mod tests {
         assert!(bad("[nodes.x]\nexecutable = \"x\"\nparams = { t = 1979-05-27 }").contains("[nodes.x] parameter t"));
     }
 
+    /// `config/fastdds.xml` is read by Fast DDS in every node, and no crate here parses XML.
+    /// Check what a typo would break: comments without "--" (not well-formed otherwise),
+    /// balanced elements, UDP as the only transport, and a receive buffer that holds camera
+    /// frames (`scripts/install-host.sh` raises the kernel's limit to the same number).
+    #[test]
+    fn shipped_dds_profile_is_well_formed() {
+        let xml = include_str!("../../../config/fastdds.xml");
+        let mut body = String::new();
+        let mut rest = xml;
+        while let Some(start) = rest.find("<!--") {
+            body.push_str(&rest[..start]);
+            let comment = &rest[start + 4..];
+            let end = comment.find("-->").expect("unterminated comment");
+            assert!(!comment[..end].contains("--"), "\"--\" inside a comment: {}", &comment[..end]);
+            rest = &comment[end + 3..];
+        }
+        body.push_str(rest);
+
+        let mut open = Vec::new();
+        for tag in body.split('<').skip(1) {
+            let tag = &tag[..tag.find('>').expect("unterminated tag")];
+            if tag.starts_with('?') || tag.ends_with('/') {
+                continue;
+            }
+            let name = tag.trim_start_matches('/').split_whitespace().next().unwrap();
+            if tag.starts_with('/') {
+                assert_eq!(open.pop(), Some(name), "</{name}> closes another element");
+            } else {
+                open.push(name);
+            }
+        }
+        assert!(open.is_empty(), "not closed: {open:?}");
+
+        assert!(body.contains("<type>UDPv4</type>"));
+        assert!(body.contains("<useBuiltinTransports>false</useBuiltinTransports>"));
+        assert!(body.contains(r#"is_default_profile="true""#));
+        let size = body.split("<receiveBufferSize>").nth(1).and_then(|s| s.split('<').next()).expect("receiveBufferSize");
+        let size: u64 = size.parse().unwrap();
+        // Two bursts of a 640x400 colour and a depth image.
+        assert!(size >= 2 * (640 * 400 * 3 + 640 * 400 * 2), "receiveBufferSize {size}");
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let install = std::fs::read_to_string(repo.join("scripts/install-host.sh")).unwrap();
+        assert!(install.contains("<receiveBufferSize>") && install.contains("net.core.rmem_max"), "install-host.sh");
+    }
+
     /// The parameters a node source declares with `params::declare` / `params::string`, as
     /// (name, default as a TOML value of the declared type).
     fn declared_params(source: &str) -> Vec<(String, toml::Value)> {
