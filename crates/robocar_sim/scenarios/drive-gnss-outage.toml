@@ -31,7 +31,9 @@ reach_goal_within = 4.5
 time_limit = 110.0
 saw_mode = ["no_fix"]
 final_mode = "arrived"
-max_cross_track = 2.0
+# The car follows the position it is given: after the outage that is off by 1.5 to 3.7 m
+# for a while (nine runs), and the car was 0.4 to 2.0 m from the route then.
+max_cross_track = 3.0
 stopped_at_end = true
 # The line the website shows under the mode names what holds the car up while it does,
 # and no longer.
