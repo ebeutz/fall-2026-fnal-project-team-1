@@ -60,8 +60,24 @@ pub struct DriveState {
     pub manual: bool,
 }
 
+/// The navigator is driving a route (or held on it by something in the way).
+fn on_route(nav_mode: u8) -> bool {
+    matches!(nav_mode, nav::FOLLOWING | nav::WAITING | nav::AVOIDING)
+}
+
+/// The safety state as far as music and announcements go. While nobody drives, the
+/// governor reports what would block a start: a parked car with someone standing in
+/// front of it reports "stopped: person in path" all the time. That is not a stop.
+fn held_state(safety_state: u8, driving: bool) -> u8 {
+    match safety_state {
+        safety::STOP_PERSON | safety::STOP_OBSTACLE if !driving => safety::IDLE,
+        s => s,
+    }
+}
+
 pub fn mood(s: &DriveState) -> Mood {
-    if safety::is_stop(s.safety_state) || s.nav_mode == nav::WAITING {
+    let held = held_state(s.safety_state, s.manual || on_route(s.nav_mode));
+    if safety::is_stop(held) || s.nav_mode == nav::WAITING {
         return Mood::Stopped;
     }
     if s.nav_mode == nav::ARRIVED {
@@ -84,7 +100,14 @@ pub fn mood(s: &DriveState) -> Mood {
 pub struct MoodTracker {
     current: Option<Mood>,
     candidate: Option<(Mood, Instant)>,
+    /// Since when the situation has been another than `current`.
+    away_since: Option<Instant>,
 }
+
+/// The music changes at the latest when it has not fitted the situation for this long,
+/// also if no other situation lasted long enough to settle (driving past obstacles
+/// alternates between cruise and caution every second or two).
+const UNSETTLED_FOR: Duration = Duration::from_secs(6);
 
 impl MoodTracker {
     pub fn current(&self) -> Option<Mood> {
@@ -95,17 +118,22 @@ impl MoodTracker {
     pub fn update(&mut self, now: Instant, m: Mood) -> Option<Mood> {
         if self.current == Some(m) {
             self.candidate = None;
+            self.away_since = None;
             return None;
         }
-        match self.candidate {
-            Some((c, since)) if c == m => {
-                if now.duration_since(since) >= m.settle_time() {
-                    self.current = Some(m);
-                    self.candidate = None;
-                    return Some(m);
-                }
+        let away_since = *self.away_since.get_or_insert(now);
+        let since = match self.candidate {
+            Some((c, since)) if c == m => since,
+            _ => {
+                self.candidate = Some((m, now));
+                now
             }
-            _ => self.candidate = Some((m, now)),
+        };
+        if now.duration_since(since) >= m.settle_time() || now.duration_since(away_since) >= UNSETTLED_FOR {
+            self.current = Some(m);
+            self.candidate = None;
+            self.away_since = None;
+            return Some(m);
         }
         None
     }
@@ -146,10 +174,19 @@ impl Announcer {
     }
 
     /// Announcements for changes of the navigator's mode and the safety state.
-    pub fn on_status(&mut self, now: Instant, nav_mode: u8, safety_state: u8, route: &str) -> Vec<String> {
+    ///
+    /// `nav_mode` and `safety_state` are `None` while there is no recent status from
+    /// that node (it is starting, restarting or gone). Nothing is said about a state
+    /// that is not known: a safety node that went quiet has not released the emergency
+    /// stop. `commanded` says that a speed is being asked for
+    /// (`SafetyStatus.requested_speed` is not zero): someone is driving.
+    pub fn on_status(&mut self, now: Instant, nav_mode: Option<u8>, safety_state: Option<u8>, commanded: bool, route: &str) -> Vec<String> {
         let mut out = Vec::new();
         let short = Duration::from_secs(3);
         let (pn, ps) = (self.prev_nav, self.prev_safety);
+        let nav_mode = nav_mode.unwrap_or(pn);
+        let driving = commanded || on_route(nav_mode);
+        let safety_state = safety_state.map_or(ps, |s| held_state(s, driving));
         self.prev_nav = nav_mode;
         self.prev_safety = safety_state;
 
@@ -165,7 +202,9 @@ impl Announcer {
             if ps == safety::ESTOP && safety_state != safety::ESTOP {
                 self.say(now, "estop_release", Duration::ZERO, "Emergency stop released.".into(), &mut out);
             }
-            if ps == safety::STOP_PERSON && !safety::is_stop(safety_state) {
+            // "Resuming" only if the car is going to: not when the route was stopped or
+            // ended while the person stood there.
+            if ps == safety::STOP_PERSON && !safety::is_stop(safety_state) && driving {
                 self.say(now, "person_clear", short, "Thank you. The path is clear. Resuming.".into(), &mut out);
             }
         }
@@ -253,14 +292,139 @@ mod tests {
     fn announcements() {
         let t0 = Instant::now();
         let mut a = Announcer::default();
-        assert_eq!(a.on_status(t0, nav::FOLLOWING, safety::CLEAR, "geisel_library"), vec!["Starting the route to geisel library."]);
-        assert_eq!(a.on_status(t0, nav::WAITING, safety::STOP_PERSON, ""), vec!["Person ahead. Stopping."]);
-        let s = a.on_status(t0 + Duration::from_secs(5), nav::FOLLOWING, safety::CLEAR, "");
-        assert_eq!(s, vec!["Thank you. The path is clear. Resuming."]);
-        assert!(a.on_status(t0 + Duration::from_secs(6), nav::FOLLOWING, safety::CLEAR, "").is_empty());
-        assert_eq!(a.on_status(t0 + Duration::from_secs(7), nav::ARRIVED, safety::IDLE, ""), vec!["We have arrived at the destination."]);
-        assert_eq!(a.on_status(t0 + Duration::from_secs(8), nav::ARRIVED, safety::ESTOP, ""), vec!["Emergency stop."]);
-        assert_eq!(a.on_status(t0 + Duration::from_secs(9), nav::ARRIVED, safety::IDLE, ""), vec!["Emergency stop released."]);
+        let mut on = |s: u64, nav_mode: u8, safety_state: u8, route: &str| {
+            a.on_status(t0 + Duration::from_secs(s), Some(nav_mode), Some(safety_state), false, route)
+        };
+        assert_eq!(on(0, nav::FOLLOWING, safety::CLEAR, "geisel_library"), vec!["Starting the route to geisel library."]);
+        assert_eq!(on(0, nav::WAITING, safety::STOP_PERSON, ""), vec!["Person ahead. Stopping."]);
+        assert_eq!(on(5, nav::FOLLOWING, safety::CLEAR, ""), vec!["Thank you. The path is clear. Resuming."]);
+        assert!(on(6, nav::FOLLOWING, safety::CLEAR, "").is_empty());
+        assert_eq!(on(7, nav::ARRIVED, safety::IDLE, ""), vec!["We have arrived at the destination."]);
+        assert_eq!(on(8, nav::ARRIVED, safety::ESTOP, ""), vec!["Emergency stop."]);
+        assert_eq!(on(9, nav::ARRIVED, safety::IDLE, ""), vec!["Emergency stop released."]);
+    }
+
+    #[test]
+    fn a_node_that_went_quiet_has_not_changed_state() {
+        let t0 = Instant::now();
+        let mut a = Announcer::default();
+        let mut on = |s: u64, nav_mode: Option<u8>, safety_state: Option<u8>| a.on_status(t0 + Duration::from_secs(s), nav_mode, safety_state, false, "loop");
+        // Nothing heard yet at start: nothing to say.
+        assert!(on(0, None, None).is_empty());
+        assert_eq!(on(1, Some(nav::FOLLOWING), Some(safety::CLEAR)), vec!["Starting the route to loop."]);
+        assert_eq!(on(2, Some(nav::FOLLOWING), Some(safety::ESTOP)), vec!["Emergency stop."]);
+        // robocar-safety is restarted: no status for a few seconds. The emergency stop
+        // was not released (the website repeats it to the new node), so do not say so.
+        assert!(on(5, Some(nav::FOLLOWING), None).is_empty());
+        assert!(on(8, Some(nav::FOLLOWING), Some(safety::ESTOP)).is_empty());
+        // The navigator is restarted: the route has not been "stopped" until it says so.
+        assert!(on(10, None, Some(safety::ESTOP)).is_empty());
+        assert_eq!(on(13, Some(nav::IDLE), Some(safety::ESTOP)), vec!["Route stopped."]);
+        // A safety node that comes back without the stop did release it.
+        assert!(on(15, Some(nav::IDLE), None).is_empty());
+        assert_eq!(on(18, Some(nav::IDLE), Some(safety::IDLE)), vec!["Emergency stop released."]);
+    }
+
+    #[test]
+    fn a_parked_car_does_not_announce_the_people_around_it() {
+        use crate::safety::{govern, SafetyParams, Situation};
+        // What robocar-safety reports while nobody drives and somebody stands 2 m in
+        // front of the car, or the car is parked facing a wall: what would block a start.
+        let params = SafetyParams::default();
+        let open = Situation { free_ahead: Some(10.0), free_behind: Some(5.0), ..Default::default() };
+        let person = govern(0.0, &Situation { person_in_path: Some(2.0), ..open }, &params, 3.0).state;
+        let wall = govern(0.0, &Situation { free_ahead: Some(0.2), ..open }, &params, 3.0).state;
+        let clear = govern(0.0, &open, &params, 3.0).state;
+        assert_eq!((person, wall, clear), (safety::STOP_PERSON, safety::STOP_OBSTACLE, safety::IDLE));
+
+        let t0 = Instant::now();
+        let mut a = Announcer::default();
+        let mut on = |s: u64, nav_mode: u8, safety_state: u8, commanded: bool| a.on_status(t0 + Duration::from_secs(s), Some(nav_mode), Some(safety_state), commanded, "loop");
+        // Parked, people walk past, for a minute: silence, and the parked music.
+        for s in 0..60 {
+            let state = [clear, person, person, clear, wall][s as usize % 5];
+            for nav_mode in [nav::IDLE, nav::ARRIVED, nav::PAUSED, nav::NO_FIX] {
+                assert_ne!(mood(&DriveState { nav_mode, safety_state: state, manual: false }), Mood::Stopped);
+            }
+            assert_eq!(on(s, nav::IDLE, state, false), Vec::<String>::new(), "second {s}");
+        }
+        // The route is started while somebody still stands there: now it is a stop.
+        assert_eq!(on(60, nav::IDLE, person, false), Vec::<String>::new());
+        assert_eq!(on(61, nav::FOLLOWING, person, false), vec!["Person ahead. Stopping.", "Starting the route to loop."]);
+        assert_eq!(mood(&DriveState { nav_mode: nav::FOLLOWING, safety_state: person, manual: false }), Mood::Stopped);
+        assert_eq!(on(70, nav::FOLLOWING, safety::CLEAR, true), vec!["Thank you. The path is clear. Resuming."]);
+        // Stopped for a person again, and the route is stopped from the phone while the
+        // person is still there: the car is not "resuming".
+        assert_eq!(on(80, nav::WAITING, safety::STOP_PERSON, false), vec!["Person ahead. Stopping."]);
+        assert_eq!(on(85, nav::IDLE, person, false), vec!["Route stopped."]);
+        assert_eq!(on(90, nav::IDLE, clear, false), Vec::<String>::new());
+        // Driving with the controller towards somebody is a stop as well.
+        assert_eq!(on(100, nav::IDLE, safety::STOP_PERSON, true), vec!["Person ahead. Stopping."]);
+        assert_eq!(on(105, nav::IDLE, safety::CLEAR, true), vec!["Thank you. The path is clear. Resuming."]);
+    }
+
+    #[test]
+    fn every_mood_and_every_announcement_can_happen() {
+        let navs = [nav::IDLE, nav::FOLLOWING, nav::WAITING, nav::AVOIDING, nav::ARRIVED, nav::NO_FIX, nav::PAUSED];
+        let safeties = [safety::IDLE, safety::CLEAR, safety::SLOW, safety::STOP_OBSTACLE, safety::STOP_PERSON, safety::ESTOP, safety::NO_SCAN];
+        let mut moods = std::collections::HashSet::new();
+        let mut said = std::collections::BTreeSet::new();
+        let t0 = Instant::now();
+        for (n1, s1, c1) in navs.iter().flat_map(|n| safeties.iter().flat_map(move |s| [false, true].map(|c| (*n, *s, c)))) {
+            moods.insert(mood(&DriveState { nav_mode: n1, safety_state: s1, manual: c1 }));
+            // Every change from one published state to another.
+            for (n2, s2, c2) in navs.iter().flat_map(|n| safeties.iter().flat_map(move |s| [false, true].map(|c| (*n, *s, c)))) {
+                let mut a = Announcer::default();
+                a.on_status(t0, Some(n1), Some(s1), c1, "");
+                said.extend(a.on_status(t0 + Duration::from_secs(60), Some(n2), Some(s2), c2, ""));
+            }
+        }
+        assert_eq!(moods.len(), Mood::ALL.len(), "{moods:?}");
+        let expected = [
+            "Emergency stop released.",
+            "Emergency stop.",
+            "Obstacle ahead. Going around it.",
+            "Obstacle too close. Stopping.",
+            "Person ahead. Stopping.",
+            "Resuming the route.",
+            "Route paused.",
+            "Route stopped.",
+            "Starting the route to the destination.",
+            "Thank you. The path is clear. Resuming.",
+            "Waiting for a GPS fix.",
+            "We have arrived at the destination.",
+        ];
+        assert_eq!(said.iter().map(String::as_str).collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn music_follows_a_situation_that_never_settles() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut m = MoodTracker::default();
+        m.update(at(0), Mood::Stopped);
+        assert_eq!(m.update(at(600), Mood::Stopped), Some(Mood::Stopped));
+        // The person leaves and the car drives on past obstacles: clear for a second or
+        // two, slowed for a second or two, and so on. Neither lasts 3 s, but the
+        // "stopped" music must not go on for the rest of the drive.
+        let mut changes = Vec::new();
+        for step in 0..300u64 {
+            let ms = 1_000 + step * 200;
+            let situation = if (ms / 2_000) % 2 == 0 { Mood::Cruise } else { Mood::Caution };
+            if let Some(new) = m.update(at(ms), situation) {
+                changes.push((ms, new));
+            }
+        }
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        assert!(changes[0].0 <= 1_000 + 6_000, "{changes:?}");
+        assert_ne!(m.current(), Some(Mood::Stopped));
+        // A blip shorter than its settle time still changes nothing.
+        let now = 100_000;
+        let before = m.current().unwrap();
+        m.update(at(now), before);
+        assert_eq!(m.update(at(now + 200), Mood::Stopped), None);
+        assert_eq!(m.update(at(now + 400), before), None);
+        assert_eq!(m.current(), Some(before));
     }
 
     #[test]

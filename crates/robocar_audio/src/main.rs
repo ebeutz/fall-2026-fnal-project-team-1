@@ -21,6 +21,7 @@ use robocar_audio::audio::{Audio, Voice};
 use robocar_audio::drive::{Drive, DriveSnapshot, SeenObject};
 use robocar_audio::web;
 use robocar_autonomy::audio_policy::{self, Announcer, DriveState, MoodTracker, Seen};
+use robocar_autonomy::codes::safety as safety_code;
 use robocar_nodes::{init_logging, params};
 use ros_env::robocar_interfaces::msg::{Detections, NavStatus, SafetyStatus};
 use ros_env::std_msgs::msg::{Bool, String as StringMsg};
@@ -250,21 +251,27 @@ fn main() -> Result<()> {
         let (d, audio) = (drive.clone(), audio.clone());
         node.create_timer_repeating(Duration::from_millis(200), move || {
             let now = Instant::now();
-            let (state, route, estop_held) = {
+            let (state, heard, route, estop_held) = {
                 let l = d.latest.lock().unwrap();
                 let nav = l.nav.as_ref().filter(|(_, t)| fresh(*t, 2.0)).map(|(n, _)| n);
                 let safety = l.safety.as_ref().filter(|(_, t)| fresh(*t, 2.0)).map(|(s, _)| s);
+                // For the announcements a node that went quiet is unknown, not idle: a
+                // restarting robocar-safety has not released the emergency stop. Nor has
+                // one that does not report the stop while the website holds it: it has
+                // restarted and gets the stop again within half a second (below).
+                let safety_heard = safety.filter(|s| !(l.estop_held && s.state != safety_code::ESTOP)).map(|s| s.state);
                 (
                     DriveState {
                         nav_mode: nav.map(|n| n.mode).unwrap_or(0),
                         safety_state: safety.map(|s| s.state).unwrap_or(0),
                         manual: safety.is_some_and(|s| s.source == "teleop"),
                     },
+                    (nav.map(|n| n.mode), safety_heard, safety.is_some_and(|s| s.requested_speed != 0.0)),
                     nav.map(|n| n.route.clone()).unwrap_or_default(),
                     l.estop_held,
                 )
             };
-            for line in announcer.lock().unwrap().on_status(now, state.nav_mode, state.safety_state, &route) {
+            for line in announcer.lock().unwrap().on_status(now, heard.0, heard.1, heard.2, &route) {
                 audio.announce(&line);
             }
             if let Some(m) = moods.update(now, audio_policy::mood(&state)) {
