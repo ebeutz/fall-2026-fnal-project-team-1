@@ -75,9 +75,13 @@ impl Pty {
     }
 
     /// Make the slave a clean raw port again after its user has gone: no exclusive lock
-    /// left behind (a killed node cannot give it back, and on a pty the lock then stays,
-    /// because the master keeps the terminal alive; it would lock out a node restarted
-    /// without root rights), no echo or translation, nothing queued in either direction.
+    /// left behind, no echo or translation, nothing queued in either direction.
+    ///
+    /// A killed node cannot give its lock (TIOCEXCL) back, and on a pty the lock then
+    /// stays, because the master keeps the terminal alive. Only a process with
+    /// CAP_SYS_ADMIN may open a locked terminal: root on a host and in a `--privileged`
+    /// container (the car's), but not in a container with docker's default capabilities.
+    /// There this fails with EBUSY, and the caller has to replace the pty.
     pub fn reset_slave(&self) -> io::Result<()> {
         let path = CString::new(self.slave.as_os_str().as_bytes())?;
         // SAFETY: libc calls on a descriptor opened and closed here; `tio` is filled by
@@ -97,12 +101,18 @@ impl Pty {
         Ok(())
     }
 
-    /// Whether the slave's exclusive lock (TIOCEXCL) is set.
+    /// Whether the slave's exclusive lock (TIOCEXCL) is set. Being refused the open with
+    /// EBUSY is itself the answer: that is what the lock does to a process without
+    /// CAP_SYS_ADMIN (see `reset_slave`).
     pub fn slave_exclusive(&self) -> io::Result<bool> {
         let path = CString::new(self.slave.as_os_str().as_bytes())?;
         // SAFETY: as in `reset_slave`.
         unsafe {
-            let fd = OwnedFd::from_raw_fd(cvt(libc::open(path.as_ptr(), libc::O_RDWR | libc::O_NOCTTY | libc::O_NONBLOCK | libc::O_CLOEXEC))?);
+            let fd = match cvt(libc::open(path.as_ptr(), libc::O_RDWR | libc::O_NOCTTY | libc::O_NONBLOCK | libc::O_CLOEXEC)) {
+                Ok(fd) => OwnedFd::from_raw_fd(fd),
+                Err(e) if e.raw_os_error() == Some(libc::EBUSY) => return Ok(true),
+                Err(e) => return Err(e),
+            };
             let mut excl: libc::c_int = 0;
             cvt(libc::ioctl(fd.as_raw_fd(), libc::TIOCGEXCL, &mut excl))?;
             Ok(excl != 0)
@@ -530,9 +540,20 @@ mod tests {
             }
         }
         assert!(link.pty.as_ref().unwrap().slave_exclusive().unwrap(), "the kernel keeps the lock while the master lives");
+        // Whether this process may open a locked terminal (CAP_SYS_ADMIN: root on a host,
+        // any process in the car's privileged container) or not (docker's default).
+        let path = CString::new(device.as_os_str().as_bytes()).unwrap();
+        // SAFETY: a descriptor opened and closed here.
+        let may_open_locked = unsafe {
+            let fd = libc::open(path.as_ptr(), libc::O_RDWR | libc::O_NOCTTY | libc::O_NONBLOCK);
+            fd >= 0 && libc::close(fd) == 0
+        };
         link.pump(0.001);
-        // Same pty, lock gone, nothing left from the last session in either direction.
-        assert_eq!(link.device().unwrap(), device);
+        // With that right: the same pty with the lock taken off. Without it: a new pty
+        // under the same name. Either way the next node finds an unlocked port with
+        // nothing left from the last session in either direction.
+        assert_eq!(link.device().unwrap() == device, may_open_locked);
+        assert_eq!(std::fs::read_link(link.path()).unwrap(), link.device().unwrap());
         assert!(!link.pty.as_ref().unwrap().slave_exclusive().unwrap());
         assert!(link.receive().is_empty());
         let mut port = serial::open(link.path(), 115_200, Duration::from_millis(2)).unwrap();
