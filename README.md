@@ -349,7 +349,7 @@ then skips `[nodes.oakd]` with a warning.
 | Target | Contents | Size |
 |---|---|---|
 | `ros-build` | Build stage only: compilers, Python venv, colcon, ROS sources | ~2 GB |
-| `ros-artifacts` | Build stage only: just the installed ROS 2 tree from `ros-build`; published as `cache-ros-<key>` | ~200 MB |
+| `ros-artifacts` | Build stage only: just the installed ROS 2 tree from `ros-build`; published as `cache-ros-<key>` | ~115 MB |
 | `dev` (`:dev`) | Rocky 10 minimal, ROS 2 Jazzy core (with headers and Rust message crates), rustc/cargo/clippy/rustfmt 1.97 from Rocky AppStream | 839 MB |
 | `runtime` (`:latest`) | Rocky 10 minimal, ROS 2 runtime libraries, robocar binaries, `robocar-oakd` with its FFmpeg/libusb libraries | 405 MB (arm64) |
 | `runtime` (`:no-oakd`) | The same without the OAK-D node | 185 MB (arm64) |
