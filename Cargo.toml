@@ -58,3 +58,10 @@ ros-env = "0.3"
 opt-level = 3
 lto = "thin"
 strip = true
+
+# The simulator renders camera frames and steps the world in real time while the nodes
+# under test run beside it: unoptimised it needs 70 ms a frame, more than a frame period.
+# Optimising this one package keeps a debug build of the workspace usable for simulation
+# without a release build of everything.
+[profile.dev.package.robocar_sim]
+opt-level = 2
