@@ -106,7 +106,7 @@ scripts/run.sh probe              # does each device answer with the right proto
 ```
 
 **4. Install it to start at boot.** This installs the udev rules,
-`/etc/robocar/robocar.toml`, the website password (`/etc/robocar/web-token`), the data
+`/etc/robocar/robocar.toml`, the data
 folders in `/var/lib/robocar`, a kernel setting for the camera images
 (`/etc/sysctl.d/90-robocar.conf`, see [Camera images over DDS](#camera-images-over-dds))
 and the systemd (Quadlet) unit. On a Pi that had an older
@@ -134,13 +134,9 @@ scripts/run.sh
 
 `scripts/run.sh` uses `$IMAGE` if it is set, else the image of the installed unit.
 
-**5. Open the website** on a phone on the same network: **http://\<pi-address\>:8000**,
-user `car`. The password is in `/etc/robocar/web-token` (`scripts/run.sh` without
-`install-host.sh` generates one in `/var/lib/robocar/web-token` and prints it):
-
-```bash
-sudo cat /etc/robocar/web-token
-```
+**5. Open the website** on a phone on the same network: **http://\<pi-address\>:8000**.
+It asks for no password: anyone who can reach the Pi on that network can use it, the
+route controls and the E-STOP included. Use a network only the team is on.
 
 **6. Sound.** The Pi 5 has no headphone jack: use a USB speaker or DAC, or HDMI. Find
 its name with `aplay -l` inside the container:
@@ -165,8 +161,8 @@ root: `sudo cp`). They are picked up without a restart.
 [Automatic camera calibration](#automatic-camera-calibration)). The website's Camera
 section shows its progress.
 
-**Updating** after a new build on `main`. `install-host.sh` keeps your `robocar.toml`, the
-password and the unit's image, and refreshes the udev rules, `fastdds.xml` and the unit:
+**Updating** after a new build on `main`. `install-host.sh` keeps your `robocar.toml` and the
+unit's image, and refreshes the udev rules, `fastdds.xml` and the unit:
 
 ```bash
 cd ~/robocar && git pull && sudo scripts/install-host.sh
@@ -655,10 +651,10 @@ The lidar is the reference: the camera is aligned to it, so `lidar_x` in `roboca
 ### Sound and the phone website (`robocar-audio`)
 
 Grown from [Autonomous-Robocar-Sound](https://github.com/ebeutz/Autonomous-Robocar-Sound)
-(same Rust web server, password and request checks, music player and espeak-ng speech), with
-the driving controls added. Open **http://\<pi\>:8000** on a phone on the same network, user
-`car`, password in `/etc/robocar/web-token` (`scripts/install-host.sh` creates it; or set
-`CAR_TOKEN`). The page has:
+(same Rust web server and request checks, music player and espeak-ng speech), with
+the driving controls added. Open **http://\<pi\>:8000** on a phone on the same network. There
+is no password: anyone on the network can use the page. Only the page itself can send
+commands, so a web page from another site open on the phone cannot. The page has:
 
 - a large **E-STOP** button (and release, which works 3 seconds after the last tap on either
   button: the release button appears where the E-STOP button was, and a double tap must not
@@ -686,7 +682,7 @@ The Pi 5 has no headphone jack: use a USB speaker or DAC, or HDMI audio, and set
 `/var/lib/robocar` is mounted into the container: `routes/`, `music/<situation>/`,
 `calibration/` (the camera's) and `cache/`. Upgrading from an older install: run
 `sudo scripts/install-host.sh --force` once to get the new `robocar.toml` (the old one is saved
-next to it with the date), the website password and these folders, and copy your calibration
+next to it with the date) and these folders, and copy your calibration
 values back into it.
 
 **Calibrate and test step by step**: car outline (`half_width`, `front_x`, `lidar_x`, ...) and
@@ -855,7 +851,7 @@ The arm64 images are built and smoke-tested by CI on GitHub's arm64 runners (see
   outliers), music and announcement choices, the website's forms and route storage, and the
   node command handling. The `runtime` image smoke test starts every node, checks the
   YOLO model, espeak-ng and the Pi's Vulkan driver are installed, and checks the website
-  answers and refuses requests without the password. YOLO on the GPU, the speaker, GPS
+  answers and refuses a command posted from another site's page. YOLO on the GPU, the speaker, GPS
   route driving and the stop-for-people behaviour have not run on the car.
 
 * Deployment: the published arm64 `:latest` and `:no-oakd` images were run under QEMU with
@@ -891,7 +887,7 @@ The arm64 images are built and smoke-tested by CI on GitHub's arm64 runners (see
   the detector falls back to f32 there. A GPU that is missing, fails while loading or fails
   mid-run leaves cones and `scan/depth` running.
 * Website: every control was pressed in Chromium at a phone's screen size, and 101
-  requests were checked with curl (password, forged origins, oversized and stalled
+  requests were checked with curl (forged origins, oversized and stalled
   requests, route formats), with a stub car behind the website and with the real
   `robocar-safety`, `robocar-navigator` and `robocar-audio`. On the loopback interface
   the E-STOP answered within 16 ms with 200 stalled connections open.
@@ -942,8 +938,7 @@ drives the car.
   still sends nothing either, so it is off until tried with the real controller (step 9
   below).
 * **The website is not a dead-man's switch.** A phone that loses the Wi-Fi does not stop
-  a route. The password travels as HTTP Basic, in clear text: anyone on the same network
-  can read it.
+  a route. And it has no password: anyone on the same network can drive the car from it.
 * **Anything on ROS domain 1 that publishes `cmd_vel` drives the motor** past the safety
   governor, the old `robocar_team1` container included.
 * **A person next to the path.** The car stops for people within 0.60 m of its path
@@ -1008,7 +1003,7 @@ it passed. Keep the wheels off the ground until stage 3.
     `sudo podman exec robocar_rust pkill -KILL robocar-vesc` (stop within the VESC's
     timeout, node back after 2 s); pull the VESC's USB cable (stop within a second, and
     nothing moves when it is plugged in again).
-11. **Website.** Without the password it answers 401. E-STOP stops the wheels; a second tap
+11. **Website.** E-STOP stops the wheels; a second tap
     does not release it; Release works 3 s later; a route goes on only after Resume.
 12. **Lidar direction.** Something 1 m ahead is at angle 0 in `scan`, something on the right
     at -90°; `clearance` agrees with hands held around the car. In open space

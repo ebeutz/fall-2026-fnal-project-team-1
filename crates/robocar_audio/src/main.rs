@@ -12,10 +12,10 @@
 //! - `nav/command` (std_msgs/String), `safety/estop` (std_msgs/Bool) and
 //!   `camera/calibration/reset` (std_msgs/String) from the website
 //!
-//! Website: http://<car>:8000, user `car`, password from `$CAR_TOKEN` or `token_file`
-//! (at least 12 characters). Keep it on a trusted network: it can drive the car.
+//! Website: http://<car>:8000, without a password. Keep it on a trusted network: anyone
+//! who can reach it can drive the car.
 
-use anyhow::{bail, Context as _, Result};
+use anyhow::Result;
 use rclrs::*;
 use robocar_audio::audio::{Audio, Voice};
 use robocar_audio::drive::{Drive, DriveSnapshot, SeenObject};
@@ -28,8 +28,6 @@ use ros_env::std_msgs::msg::{Bool, String as StringMsg};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-
-const MIN_TOKEN_CHARS: usize = 12;
 
 #[derive(Default)]
 struct Latest {
@@ -124,26 +122,6 @@ impl Drive for RosDrive {
     }
 }
 
-/// Where scripts/run.sh keeps a generated password when there is no other.
-const FALLBACK_TOKEN_FILE: &str = "/var/lib/robocar/web-token";
-
-fn read_token(token_file: &str) -> Result<String> {
-    let token = match std::env::var("CAR_TOKEN") {
-        Ok(t) if !t.is_empty() => t,
-        _ => std::fs::read_to_string(token_file)
-            .or_else(|_| std::fs::read_to_string(FALLBACK_TOKEN_FILE))
-            .with_context(|| {
-                format!("set CAR_TOKEN, or put the website password in {token_file} (scripts/install-host.sh creates it)")
-            })?
-            .trim()
-            .to_string(),
-    };
-    if token.chars().count() < MIN_TOKEN_CHARS {
-        bail!("the website password must have at least {MIN_TOKEN_CHARS} characters");
-    }
-    Ok(token)
-}
-
 fn main() -> Result<()> {
     init_logging();
     let context = Context::default_from_env()?;
@@ -152,7 +130,6 @@ fn main() -> Result<()> {
 
     let music_dir = params::string(&node, "music_dir", "/var/lib/robocar/music", "music folder, with one subfolder per driving situation")?;
     let routes_dir = params::string(&node, "routes_dir", "/var/lib/robocar/routes", "route files (shared with robocar-navigator)")?;
-    let token_file = params::string(&node, "token_file", "/etc/robocar/web-token", "website password file, if $CAR_TOKEN is not set")?;
     let listen = params::string(&node, "listen", "0.0.0.0:8000", "website address")?;
     let volume = params::declare(&node, "volume", 0.6, "start volume (0..1)")?;
     let auto_music = params::declare(&node, "auto_music", true, "play music by driving situation at start")?;
@@ -162,7 +139,6 @@ fn main() -> Result<()> {
     let rate = params::declare(&node, "speech_rate", 165i64, "speech speed, words per minute")?;
     let alsa_card = params::string(&node, "alsa_card", "", "ALSA card for the speaker (name or number, see `aplay -l`); empty = system default")?;
 
-    let token = read_token(&token_file.get())?;
     let card = alsa_card.get().to_string();
     if !card.is_empty() {
         // alsa-lib's default device reads ALSA_CARD. Set before any audio thread starts.
@@ -297,7 +273,7 @@ fn main() -> Result<()> {
         })?
     };
 
-    let app = web::App { audio, drive, token, routes_dir, estop_taps: Default::default() };
+    let app = web::App { audio, drive, routes_dir, estop_taps: Default::default() };
     let addr = listen.get().to_string();
     std::thread::Builder::new().name("web".into()).spawn(move || {
         log::info!("phone website on http://{addr} (user 'car')");

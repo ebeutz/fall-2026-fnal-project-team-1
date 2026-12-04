@@ -13,23 +13,6 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub fn base64(data: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for chunk in data.chunks(3) {
-        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
-        let n = (b[0] as u32) << 16 | (b[1] as u32) << 8 | b[2] as u32;
-        for i in 0..4 {
-            if i <= chunk.len() {
-                out.push(T[(n >> (18 - 6 * i) & 63) as usize] as char);
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
-}
-
 /// The answer to one request.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Reply {
@@ -37,18 +20,17 @@ pub struct Reply {
     pub body: String,
 }
 
-/// A browser logged in to the car's website.
+/// A browser on the car's website.
 #[derive(Debug, Clone)]
 pub struct Web {
     addr: String,
-    auth: String,
     pub timeout: Duration,
 }
 
 impl Web {
-    /// `addr`: "host:port" of robocar-audio's `listen`; the user is always "car".
-    pub fn new(addr: &str, token: &str) -> Web {
-        Web { addr: addr.to_string(), auth: base64(format!("car:{token}").as_bytes()), timeout: Duration::from_secs(4) }
+    /// `addr`: "host:port" of robocar-audio's `listen`.
+    pub fn new(addr: &str) -> Web {
+        Web { addr: addr.to_string(), timeout: Duration::from_secs(4) }
     }
 
     pub fn request(&self, method: &str, path: &str, content_type: &str, body: &[u8]) -> io::Result<Reply> {
@@ -56,7 +38,7 @@ impl Web {
         let mut s = TcpStream::connect_timeout(&addr, self.timeout)?;
         s.set_read_timeout(Some(self.timeout))?;
         s.set_write_timeout(Some(self.timeout))?;
-        let mut head = format!("{method} {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Basic {}\r\nConnection: close\r\n", self.addr, self.auth);
+        let mut head = format!("{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n", self.addr);
         if method == "POST" {
             // What the page's own scripts send; the site refuses a POST without it
             // (a form on another site cannot set it).
@@ -346,13 +328,6 @@ mod tests {
     use super::*;
     use std::net::TcpListener;
 
-    #[test]
-    fn base64_is_the_standard_one() {
-        for (plain, coded) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foob", "Zm9vYg=="), ("car:secret-token", "Y2FyOnNlY3JldC10b2tlbg==")] {
-            assert_eq!(base64(plain.as_bytes()), coded);
-        }
-    }
-
     /// Serve one canned reply; return what the client sent.
     fn serve_once(reply: &'static str) -> (String, std::thread::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -381,9 +356,9 @@ mod tests {
     }
 
     #[test]
-    fn requests_carry_the_login_and_the_header_the_site_demands_of_a_post() {
+    fn a_post_carries_the_header_the_site_demands() {
         let (addr, server) = serve_once("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 52\r\n\r\n{\"ok\":true,\"result\":\"Command sent to the car (...)\"}\n");
-        let web = Web::new(&addr, "secret-token");
+        let web = Web::new(&addr);
         let reply = web.drive("start", Some("loop"), None, None).unwrap();
         assert_eq!(reply.status, 200);
         assert!(reply.body.contains(result_text("sent").unwrap()));
@@ -391,11 +366,11 @@ mod tests {
         assert_eq!(json_field(&reply.body, "ok").as_deref(), Some("true"));
         let sent = server.join().unwrap();
         assert!(sent.starts_with("POST /api/drive HTTP/1.1\r\n"), "{sent}");
-        assert!(sent.contains("Authorization: Basic Y2FyOnNlY3JldC10b2tlbg==\r\n") && sent.contains("X-Car-Request: 1\r\n"));
+        assert!(sent.contains("X-Car-Request: 1\r\n") && !sent.contains("Authorization"), "{sent}");
         assert!(sent.ends_with("\r\n\r\n{\"action\":\"start\",\"route\":\"loop\"}"), "{sent}");
 
         let (addr, server) = serve_once("HTTP/1.1 409 Conflict\r\nTransfer-Encoding: chunked\r\n\r\n8\r\n{\"error\"\r\n9\r\n:\"wait\"}\n\r\n0\r\n\r\n");
-        let reply = Web::new(&addr, "secret-token").status().unwrap();
+        let reply = Web::new(&addr).status().unwrap();
         assert_eq!(reply, Reply { status: 409, body: "{\"error\":\"wait\"}\n".into() });
         let sent = server.join().unwrap();
         assert!(sent.starts_with("GET /api/status HTTP/1.1\r\n") && !sent.contains("X-Car-Request"));

@@ -15,9 +15,7 @@
 # website on port 8000.
 #
 # Data: $DATA_DIR (default /var/lib/robocar) holds routes/, music/<situation>/, the camera
-# calibration and the GPU kernel cache, and survives the container. The website password
-# is $CAR_TOKEN, else $CONFIG_DIR/web-token, else $DATA_DIR/web-token (generated here on
-# first use).
+# calibration and the GPU kernel cache, and survives the container.
 set -euo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 # The image: $IMAGE, else the one the installed unit runs (scripts/install-host.sh), else
@@ -35,21 +33,12 @@ if [ ! -d "$DATA_DIR/routes" ]; then
     $SUDO mkdir -p "$DATA_DIR/routes" "$DATA_DIR/cache"
     for m in idle manual cruise caution stopped arrived; do $SUDO mkdir -p "$DATA_DIR/music/$m"; done
 fi
-TOKEN_ENV=()
-if [ -n "${CAR_TOKEN:-}" ]; then
-    TOKEN_ENV=(-e "CAR_TOKEN=$CAR_TOKEN")   # explicit: sudo drops the environment
-elif [ ! -f "$CONFIG_DIR/web-token" ] && ! $SUDO test -f "$DATA_DIR/web-token"; then
-    head -c 18 /dev/urandom | base64 | tr -d "/+=" | $SUDO tee "$DATA_DIR/web-token" >/dev/null
-    $SUDO chmod 600 "$DATA_DIR/web-token"
-    echo "Website password (user 'car') generated in $DATA_DIR/web-token: $($SUDO cat "$DATA_DIR/web-token")" >&2
-fi
 
 COMMON=(
     --rm --privileged --network host
     -v /dev:/dev
     -v "$CONFIG_DIR":/etc/robocar:ro
     -v "$DATA_DIR":/var/lib/robocar
-    "${TOKEN_ENV[@]}"
     -e ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-1}"
     -e RUST_LOG="${RUST_LOG:-info}"
 )

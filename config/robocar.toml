@@ -317,14 +317,13 @@ annotate = false
 
 [nodes.audio]
 # Music by driving situation, voice announcements and the phone website
-# (http://<pi>:8000, user "car", password in /etc/robocar/web-token or $CAR_TOKEN).
+# (http://<pi>:8000, no password: anyone who can reach it can drive the car).
 executable = "robocar-audio"
 [nodes.audio.params]
 # Music: <music_dir>/<situation>/*.mp3|ogg|wav|flac for idle, manual, cruise, caution,
 # stopped and arrived; files directly in music_dir are used when a folder is empty.
 music_dir = "/var/lib/robocar/music"
 routes_dir = "/var/lib/robocar/routes"
-token_file = "/etc/robocar/web-token"
 listen = "0.0.0.0:8000"
 volume = 0.6
 auto_music = true

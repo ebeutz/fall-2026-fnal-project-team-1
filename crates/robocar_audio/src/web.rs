@@ -1,4 +1,7 @@
-//! Password-protected phone website: a script-free HTML page plus a JSON API.
+//! Phone website: a script-free HTML page plus a JSON API. It asks for no password:
+//! anyone who can reach port 8000 can use it, the emergency stop and the route controls
+//! included. Only the car's own page (or a client that sends `X-Car-Request: 1`) can
+//! post to it, so a web page from elsewhere open on the phone cannot.
 //!
 //! Ported from github.com/ebeutz/Autonomous-Robocar-Sound (src/web.rs) and extended with
 //! driving: the emergency stop, starting / pausing / stopping a route, uploading routes
@@ -17,8 +20,6 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use base64::engine::general_purpose::STANDARD as BASE64;
-use base64::Engine;
 use robocar_autonomy::codes::{nav as nav_mode, safety as safety_state};
 use robocar_autonomy::geo::{LatLon, LocalFrame};
 use robocar_autonomy::route::{self, Route};
@@ -28,7 +29,6 @@ use tiny_http::{Header, Method, Request, Response, Server};
 use crate::audio::{Audio, Outcome, Status};
 use crate::drive::{Drive, DriveSnapshot};
 
-const USERNAME: &[u8] = b"car";
 const MAX_BODY_BYTES: u64 = 16 * 1024;
 const MAX_UPLOAD_BYTES: u64 = 4 * 1024 * 1024;
 /// Requests announcing a larger body than this are refused unread (see `App::handle`).
@@ -152,7 +152,6 @@ impl EstopTaps {
 pub struct App {
     pub audio: Arc<Audio>,
     pub drive: Arc<dyn Drive>,
-    pub token: String,
     pub routes_dir: PathBuf,
     pub estop_taps: EstopTaps,
 }
@@ -162,7 +161,7 @@ pub struct App {
 ///
 /// Every request is answered on a thread of its own. Reading a request body can block
 /// for as long as the client likes (a route upload over bad Wi-Fi, or anyone on the
-/// network announcing a body and never sending it, password or not), and with a fixed
+/// network announcing a body and never sending it), and with a fixed
 /// set of threads a handful of those held up every other request, the emergency stop
 /// included.
 pub fn serve(app: App, addr: &str, workers: usize) -> Result<(), Box<dyn Error + Send + Sync>> {
@@ -236,11 +235,6 @@ fn redirect_drive(outcome: DriveOutcome, anchor: &str) -> Reply {
 
 fn request_header<'a>(request: &'a Request, name: &'static str) -> Option<&'a str> {
     request.headers().iter().find(|h| h.field.equiv(name)).map(|h| h.value.as_str())
-}
-
-/// Compare two byte strings without stopping at the first difference.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 /// True if the request is a form submission from this server's own page.
@@ -604,32 +598,12 @@ fn json_volume(value: Option<&Value>) -> Option<f64> {
 }
 
 impl App {
-    fn authorized(&self, request: &Request) -> bool {
-        let Some(value) = request_header(request, "Authorization") else {
-            return false;
-        };
-        let Some((scheme, encoded)) = value.split_once(' ') else {
-            return false;
-        };
-        if !scheme.eq_ignore_ascii_case("basic") {
-            return false;
-        }
-        let Ok(decoded) = BASE64.decode(encoded.trim()) else {
-            return false;
-        };
-        let Some(colon) = decoded.iter().position(|&b| b == b':') else {
-            return false;
-        };
-        let (user, password) = (&decoded[..colon], &decoded[colon + 1..]);
-        user == USERNAME && constant_time_eq(password, self.token.as_bytes())
-    }
-
     fn handle(&self, mut request: Request) {
         if request.body_length().is_some_and(|n| n > MAX_ANNOUNCED_BODY) {
             // tiny_http reads what is left of a body when the request is dropped, into one
             // buffer as large as the client announced. With "Content-Length:
             // 1000000000000" that allocation fails and aborts the whole process, before
-            // the password is even looked at. Answer, then never drop the request: this
+            // the request is even looked at. Answer, then never drop the request: this
             // leaks the connection (a thread and a socket until the node restarts), which
             // is the lesser evil.
             log::warn!("website: refused a request announcing a {} byte body from {:?}", request.body_length().unwrap_or(0), request.remote_addr());
@@ -641,9 +615,6 @@ impl App {
     }
 
     fn route(&self, request: &mut Request) -> Reply {
-        if !self.authorized(request) {
-            return text(401, "Authentication required").with_header(header("WWW-Authenticate", "Basic realm=\"Robocar\""));
-        }
         let is_post = *request.method() == Method::Post;
         if is_post && request_header(request, "X-Car-Request") != Some("1") && !same_origin(request) {
             return text(403, "Forbidden");
@@ -1057,13 +1028,6 @@ mod tests {
     }
 
     #[test]
-    fn constant_time_eq_matches_equality() {
-        assert!(constant_time_eq(b"abc", b"abc"));
-        assert!(!constant_time_eq(b"abc", b"abd"));
-        assert!(!constant_time_eq(b"abc", b"abcd"));
-    }
-
-    #[test]
     fn json_volume_accepts_numbers_and_numeric_strings() {
         assert_eq!(json_volume(Some(&json!(0.25))), Some(0.25));
         assert_eq!(json_volume(Some(&json!("1"))), Some(1.0));
@@ -1127,7 +1091,7 @@ mod tests {
         save_route(&dir, Some("loop"), None, "32.88,-117.23\n32.881,-117.231").unwrap();
         let drive = Arc::new(FakeDrive(Mutex::new(Vec::new())));
         let audio = Arc::new(Audio::new(None, dir.clone(), Default::default(), 0.5, true, true));
-        let app = App { audio, drive: drive.clone(), token: "x".repeat(12), routes_dir: dir.clone(), estop_taps: Default::default() };
+        let app = App { audio, drive: drive.clone(), routes_dir: dir.clone(), estop_taps: Default::default() };
         assert_eq!(app.drive_action("start", Some("loop"), None, None), DriveOutcome::Sent);
         assert_eq!(app.drive_action("start", Some("nope"), None, None), DriveOutcome::UnknownRoute);
         assert_eq!(app.drive_action("estop", None, None, None), DriveOutcome::EStopOn);
@@ -1154,7 +1118,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let drive = Arc::new(FakeDrive(Mutex::new(Vec::new())));
         let audio = Arc::new(Audio::new(None, dir.clone(), Default::default(), 0.5, true, true));
-        let app = App { audio, drive: drive.clone(), token: "x".repeat(12), routes_dir: dir.clone(), estop_taps: Default::default() };
+        let app = App { audio, drive: drive.clone(), routes_dir: dir.clone(), estop_taps: Default::default() };
         (app, drive, dir)
     }
 
@@ -1300,15 +1264,36 @@ mod tests {
         Ok(String::from_utf8_lossy(&reply[..n]).lines().next().unwrap_or_default().to_string())
     }
 
+    /// There is no password: the page and the status answer anyone, and what keeps a web
+    /// page from another site (open on the same phone) from driving the car is that only
+    /// the car's own page may post.
+    #[test]
+    fn anyone_may_look_and_only_the_page_itself_may_command() {
+        let (app, drive, dir) = test_app("origin");
+        let port = serve_test_app(app);
+        let wait = Duration::from_secs(5);
+        assert_eq!(raw_request(port, "GET / HTTP/1.1\r\nHost: car:8000\r\nConnection: close\r\n\r\n", wait).unwrap(), "HTTP/1.1 200 OK");
+        assert_eq!(raw_request(port, "GET /api/status HTTP/1.1\r\nHost: car:8000\r\nConnection: close\r\n\r\n", wait).unwrap(), "HTTP/1.1 200 OK");
+        let post = |headers: &str| {
+            let r = format!("POST /drive HTTP/1.1\r\nHost: car:8000\r\n{headers}Content-Type: application/x-www-form-urlencoded\r\nContent-Length: 12\r\nConnection: close\r\n\r\naction=estop");
+            raw_request(port, &r, wait).unwrap()
+        };
+        for foreign in ["Origin: http://elsewhere.example\r\n", "Origin: http://car:8000.elsewhere.example\r\n", "Referer: http://elsewhere.example/car:8000/\r\n", "Sec-Fetch-Site: cross-site\r\n", ""] {
+            assert_eq!(post(foreign), "HTTP/1.1 403 Forbidden", "{foreign:?}");
+        }
+        assert!(drive.0.lock().unwrap().is_empty());
+        assert_eq!(post("Origin: http://car:8000\r\n"), "HTTP/1.1 303 See Other");
+        assert_eq!(post("Referer: http://car:8000/?drive=sent\r\n"), "HTTP/1.1 303 See Other");
+        assert_eq!(*drive.0.lock().unwrap(), vec!["estop true", "estop true"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn stalled_and_oversized_requests_do_not_hold_up_the_emergency_stop() {
         let (app, drive, dir) = test_app("serve");
-        let auth = BASE64.encode(format!("car:{}", app.token));
         let port = serve_test_app(app);
-        let estop = format!(
-            "POST /api/drive HTTP/1.1\r\nHost: car\r\nAuthorization: Basic {auth}\r\nX-Car-Request: 1\r\nContent-Length: 18\r\nConnection: close\r\n\r\n{{\"action\":\"estop\"}}"
-        );
-        // Eight clients without the password announce a body and never send it. Each
+        let estop = "POST /api/drive HTTP/1.1\r\nHost: car\r\nX-Car-Request: 1\r\nContent-Length: 18\r\nConnection: close\r\n\r\n{\"action\":\"estop\"}";
+        // Eight clients announce a body and never send it. Each
         // used to occupy one of the server's request threads until it hung up.
         let stalled: Vec<TcpStream> = (0..8)
             .map(|_| {
@@ -1319,7 +1304,7 @@ mod tests {
             .collect();
         thread::sleep(Duration::from_millis(300));
         let asked = Instant::now();
-        assert_eq!(raw_request(port, &estop, Duration::from_secs(5)).unwrap(), "HTTP/1.1 200 OK");
+        assert_eq!(raw_request(port, estop, Duration::from_secs(5)).unwrap(), "HTTP/1.1 200 OK");
         assert!(asked.elapsed() < Duration::from_secs(1), "the emergency stop took {:?}", asked.elapsed());
         assert_eq!(*drive.0.lock().unwrap(), vec!["estop true"]);
 
@@ -1327,7 +1312,7 @@ mod tests {
         // the request was dropped ("memory allocation of 1000000000000 bytes failed").
         let huge = "POST / HTTP/1.1\r\nHost: car\r\nContent-Length: 1000000000000\r\n\r\n";
         assert!(raw_request(port, huge, Duration::from_secs(5)).unwrap().starts_with("HTTP/1.1 413"));
-        assert_eq!(raw_request(port, &estop, Duration::from_secs(5)).unwrap(), "HTTP/1.1 200 OK");
+        assert_eq!(raw_request(port, estop, Duration::from_secs(5)).unwrap(), "HTTP/1.1 200 OK");
         assert_eq!(drive.0.lock().unwrap().len(), 2);
         drop(stalled);
         let _ = std::fs::remove_dir_all(&dir);

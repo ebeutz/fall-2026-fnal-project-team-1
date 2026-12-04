@@ -2,7 +2,7 @@
 //! from a laptop with curl or a browser:
 //!
 //! ```text
-//! CAR_TOKEN=a-long-test-password cargo run -p robocar_audio --no-default-features --example web_stub
+//! cargo run -p robocar_audio --no-default-features --example web_stub
 //! ```
 //!
 //! The real `web::serve` and `Audio` run against a stand-in for the ROS side. Every
@@ -18,7 +18,6 @@
 //! does, so "accepted" means the navigator would take that exact text.
 //!
 //! Environment:
-//! - `CAR_TOKEN`: the website password (at least 12 characters), required
 //! - `LISTEN`: address, default `127.0.0.1:8000`
 //! - `ROUTES_DIR`, `MUSIC_DIR`: default to folders under the system temp directory
 //! - `SOUND`: `none` (default: no sound device, as in CI), `default` (the machine's
@@ -252,7 +251,6 @@ fn main() {
     let _ = log::set_logger(&PrintLog);
     log::set_max_level(log::LevelFilter::Info);
     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-    let token = env("CAR_TOKEN").filter(|t| t.chars().count() >= 12).expect("set CAR_TOKEN to a password of at least 12 characters");
     let listen = env("LISTEN").unwrap_or_else(|| "127.0.0.1:8000".into());
     let tmp = std::env::temp_dir().join("robocar-web-stub");
     let routes_dir = env("ROUTES_DIR").map(PathBuf::from).unwrap_or_else(|| tmp.join("routes"));
@@ -305,7 +303,7 @@ fn main() {
     }
 
     say(&format!("website on http://{listen} (user 'car'), scene '{scene_name}', routes in {}", routes_dir.display()));
-    let app = web::App { audio, drive, token, routes_dir, estop_taps: Default::default() };
+    let app = web::App { audio, drive, routes_dir, estop_taps: Default::default() };
     if let Err(e) = web::serve(app, &listen, 4) {
         eprintln!("website: {e}");
         std::process::exit(1);
