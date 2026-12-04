@@ -24,16 +24,24 @@ OAK-D Lite, Xbox controller over Bluetooth).
 | `config/fastdds.xml` | Fast DDS profile (UDP only, so other containers on the Pi can see the topics) |
 | `udev/99-robocar.rules` | Host udev rules: `/dev/robocar/<role>` symlinks and permissions |
 | `deploy/robocar.container` | Quadlet unit: start at boot with systemd |
-| `scripts/` | `build-image.sh`, `run.sh`, `install-host.sh`, `regen-ros-repos.sh` |
+| `scripts/` | `build-image.sh`, `run.sh`, `install-host.sh`, `regen-ros-repos.sh`; `ci-*.sh` for the CI build |
+| `.github/workflows/container.yml` | Builds and publishes the arm64 images to ghcr.io (see [Prebuilt images](#prebuilt-images)) |
 
 ## Quick start (on the Pi)
 
+The fastest way is to use the prebuilt images (see [Prebuilt images](#prebuilt-images)).
+The repository is still needed for the scripts, udev rules and configuration:
+
 ```bash
-git clone <this repo> ~/robocar-ros2-rust && cd ~/robocar-ros2-rust
+git clone https://github.com/ebeutz/fall-2026-fnal-project-team-1.git ~/robocar && cd ~/robocar
 ```
 
 ```bash
-scripts/build-image.sh            # ~1-2 h the first time on a Pi 5; BUILD_JOBS=2 on a 4 GB Pi
+export IMAGE=ghcr.io/ebeutz/fall-2026-fnal-project-team-1
+```
+
+```bash
+sudo podman pull $IMAGE:latest
 ```
 
 ```bash
@@ -51,15 +59,91 @@ scripts/run.sh                    # start every node (Ctrl-C stops them; the mot
 To start the nodes at boot instead:
 
 ```bash
-sudo scripts/install-host.sh      # udev rules, /etc/robocar config, Quadlet unit
+sudo IMAGE=$IMAGE scripts/install-host.sh   # udev rules, /etc/robocar config, Quadlet unit
 ```
 
 ```bash
 sudo systemctl start robocar
 ```
 
+To build the images on the Pi instead of pulling them, skip the `export` and `pull` above
+and run the build (several hours the first time with the OAK-D node; `WITH_OAKD=0` leaves
+it out, `BUILD_JOBS=2` on a 4 GB Pi):
+
+```bash
+scripts/build-image.sh
+```
+
 The images can also be cross-built on an x86_64 machine with `qemu-user-static`
 (`PLATFORM=linux/arm64 scripts/build-image.sh`), then moved with `podman save` / `podman load`.
+
+## Prebuilt images
+
+GitHub Actions builds the images natively on an arm64 runner
+([`.github/workflows/container.yml`](.github/workflows/container.yml)). It runs on every
+push to `main` (changes to Markdown files alone do not trigger it), on `v*` tags, and on
+demand from the Actions tab (*container* → *Run workflow*). Each image is smoke-tested
+without hardware before it is published to GitHub Container Registry:
+
+| Image | Contents |
+|---|---|
+| `ghcr.io/ebeutz/fall-2026-fnal-project-team-1:latest` | Runtime image with every node, including `robocar-oakd` |
+| `ghcr.io/ebeutz/fall-2026-fnal-project-team-1:no-oakd` | Runtime image without the OAK-D node. Published first, so it is there even if the long OAK-D build fails |
+| `ghcr.io/ebeutz/fall-2026-fnal-project-team-1:dev` | Development image: Rust toolchain, ROS 2 headers and message crates |
+
+Every image also gets a tag pinned to its commit: `latest-<commit>`, `no-oakd-<commit>` and
+`dev-<commit>`, with the first 12 characters of the commit hash. A `v1.2` tag also
+publishes `:v1.2`, `:v1.2-no-oakd` and `:v1.2-dev`. The images are arm64 only.
+
+**Using them.** `scripts/run.sh` takes the image from `IMAGE`. It runs `$IMAGE:latest`,
+and `$IMAGE:dev` for `scripts/run.sh dev`:
+
+```bash
+export IMAGE=ghcr.io/ebeutz/fall-2026-fnal-project-team-1
+```
+
+```bash
+sudo podman pull $IMAGE:latest
+```
+
+```bash
+sudo podman pull $IMAGE:dev
+```
+
+```bash
+scripts/run.sh probe
+```
+
+To run without the OAK-D node, tag `no-oakd` as `latest` locally. `robocar-bringup` then
+skips `[nodes.oakd]` with a warning:
+
+```bash
+sudo podman pull $IMAGE:no-oakd && sudo podman tag $IMAGE:no-oakd $IMAGE:latest
+```
+
+**At boot.** `sudo IMAGE=$IMAGE scripts/install-host.sh` writes `Image=$IMAGE:latest`
+into the Quadlet unit. Without `IMAGE` the unit runs the locally built
+`localhost/robocar-ros2-rust:latest`. To update the car to the newest build:
+
+```bash
+sudo podman pull $IMAGE:latest && sudo systemctl restart robocar
+```
+
+To go back to a known-good build, pull its commit tag, tag it `latest` and restart:
+
+```bash
+sudo podman pull $IMAGE:latest-<commit> && sudo podman tag $IMAGE:latest-<commit> $IMAGE:latest
+```
+
+**Access.** The repository is public, but GitHub may create the container package as
+private on its first publish. If so, `podman pull` answers `unauthorized` until the owner
+makes it public, once, under *Danger Zone → Change visibility* in the package settings:
+https://github.com/users/ebeutz/packages/container/fall-2026-fnal-project-team-1/settings. As a stopgap, log in
+with a personal access token (classic) that has the `read:packages` scope:
+
+```bash
+sudo podman login ghcr.io -u <github-user>
+```
 
 ## Port auto-configuration
 
@@ -274,6 +358,10 @@ same packages for both architectures):
   GitHub archive download (`argparse`, HTTP 403); vcpkg fetches all 98 of its ports that
   way. The rest of that stage, and the node against a real camera, are untested. A
   `WITH_OAKD=0` build was run in full: bringup skips `oakd` with one warning.
+
+* CI workflow: its checkout step and the smoke-test and push scripts were run here against
+  the real repository and a locally built image. The arm64 runs themselves happen on GitHub
+  (see the Actions tab).
 
 Still to check on the car: the arm64 build itself (including the `oakd-build` stage), real devices (`scripts/run.sh probe`), the
 VESC and steering calibration, and the Xbox controller's axis mapping.

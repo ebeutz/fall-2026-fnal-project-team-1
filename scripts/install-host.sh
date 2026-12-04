@@ -4,6 +4,10 @@
 #     (generated from the same device table the container uses: `robocar-ports udev-rules`)
 #   * /etc/robocar/{robocar.toml,fastdds.xml} (an existing robocar.toml is kept)
 #   * Quadlet unit /etc/containers/systemd/robocar.container -> `systemctl start robocar`
+#
+# The unit runs $IMAGE:latest (default localhost/robocar-ros2-rust, the locally built
+# image). For the prebuilt image from GitHub:
+#   sudo IMAGE=ghcr.io/ebeutz/fall-2026-fnal-project-team-1 scripts/install-host.sh
 set -euo pipefail
 [ "$(id -u)" -eq 0 ] || { echo "run as root: sudo $0" >&2; exit 1; }
 REPO=$(cd "$(dirname "$0")/.." && pwd)
@@ -21,7 +25,12 @@ else
 fi
 install -m 0644 "$REPO/config/fastdds.xml" /etc/robocar/fastdds.xml
 
-install -D -m 0644 "$REPO/deploy/robocar.container" /etc/containers/systemd/robocar.container
+IMAGE=${IMAGE:-localhost/robocar-ros2-rust}
+install -d /etc/containers/systemd
+sed "s|^Image=.*|Image=$IMAGE:latest|" "$REPO/deploy/robocar.container" \
+    > /etc/containers/systemd/robocar.container
+chmod 0644 /etc/containers/systemd/robocar.container
+echo "Quadlet unit installed, running $IMAGE:latest"
 systemctl daemon-reload
 cat <<MSG
 
