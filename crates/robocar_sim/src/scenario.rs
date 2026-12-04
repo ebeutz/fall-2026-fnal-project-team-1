@@ -367,7 +367,8 @@ pub struct StackSpec {
     /// shows a way the car does not do what it should, which is on record (say where, in
     /// the file). A run in which exactly these fail is reported as KNOWN and does not
     /// count as a failure of the matrix; any other outcome does, a pass included.
-    /// `"oracle:<name>"` (or `model:`, `none:`) counts for runs with that detector only.
+    /// `"oracle:<name>"` (or `model:`, `none:`) counts for runs with that detector only,
+    /// `"seed3:<name>"` for runs with that seed only.
     pub known_failures: Vec<String>,
 }
 

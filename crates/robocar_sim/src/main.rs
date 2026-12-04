@@ -484,6 +484,7 @@ fn run(args: &[String]) -> Result<u8, String> {
     failed.dedup();
     // What the scenario file says the stack does not manage here.
     let detector = run.mode.name();
+    let seed = format!("seed{}", run.sim.scenario.seed);
     let mut known: Vec<&str> = run
         .sim
         .scenario
@@ -491,7 +492,7 @@ fn run(args: &[String]) -> Result<u8, String> {
         .known_failures
         .iter()
         .filter_map(|entry| match entry.split_once(':') {
-            Some((only, name)) => (only == detector).then_some(name),
+            Some((only, name)) => (only == detector || only == seed).then_some(name),
             None => Some(entry.as_str()),
         })
         .collect();
