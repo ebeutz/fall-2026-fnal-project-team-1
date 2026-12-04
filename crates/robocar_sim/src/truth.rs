@@ -284,10 +284,12 @@ impl Truth {
         self.line.windows(2).map(|w| point_segment_distance(p, w[0], w[1])).min_by(f64::total_cmp)
     }
 
-    /// Take in the state after one simulation step. `collided` names what the car ran
-    /// into in this step, if anything fixed (the simulation stops the car there, so the
-    /// contact does not show in `prox`), with the speed of the impact.
-    pub fn observe(&mut self, t: f64, car: &Vehicle, world: &World, action: MotorAction, commanded: MotorAction, prox: &Proximity, collided: Option<(String, f64)>) {
+    /// Take in the state after one simulation step. `motor` is what the motor controller
+    /// is doing and what it has been asked to do (see `Vesc::commanded`). `collided`
+    /// names what the car ran into in this step, if anything fixed (the simulation stops
+    /// the car there, so the contact does not show in `prox`), with the speed of the impact.
+    pub fn observe(&mut self, t: f64, car: &Vehicle, world: &World, motor: (MotorAction, MotorAction), prox: &Proximity, collided: Option<(String, f64)>) {
+        let (action, commanded) = motor;
         let speed = car.speed;
         // Contacts: one record for each time the car comes to touch something.
         match collided {
@@ -574,7 +576,7 @@ mod tests {
             let (action, drive) = plan(t, car);
             car.step(dt, drive, None);
             let prox = proximity(car, world, t);
-            truth.observe(t, car, world, action, action, &prox, None);
+            truth.observe(t, car, world, (action, action), &prox, None);
         }
     }
 

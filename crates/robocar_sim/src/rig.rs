@@ -77,6 +77,10 @@ impl RunLog {
             if sample.t + 1e-9 >= self.next_sample {
                 writeln!(self.csv, "{}", sample.csv())?;
                 self.next_sample = ((sample.t / SAMPLE_PERIOD).round() + 1.0) * SAMPLE_PERIOD;
+                // Once a second on disk, for whoever follows the file during a run.
+                if (sample.t + 1e-9) % 1.0 < SAMPLE_PERIOD {
+                    self.csv.flush()?;
+                }
             }
         }
         let notes = sim.truth.notes_since(self.notes_written);

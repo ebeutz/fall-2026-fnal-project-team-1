@@ -408,13 +408,9 @@ fn stereo_depth(cfg: &CameraConfig, depth: &[f64], textured: &[bool], seed: u64)
             let jump = disparity[u] - disparity[u - 1];
             let strip = (jump.abs() / 2.0).round() as usize;
             if jump >= 1.0 {
-                for x in u.saturating_sub(strip)..u {
-                    hidden[x] = true;
-                }
+                hidden[u.saturating_sub(strip)..u].fill(true);
             } else if jump <= -1.0 {
-                for x in u..(u + strip).min(w) {
-                    hidden[x] = true;
-                }
+                hidden[u..(u + strip).min(w)].fill(true);
             }
         }
         for u in 0..w {
@@ -616,7 +612,7 @@ mod tests {
         let curb = World { obstacles: vec![Obstacle::boxed("curb", "curb", v2(1.6, 0.0), 0.2, 4.0, 0.0, 0.0, 0.10, CONCRETE)], ..Default::default() };
         let scan = scan_of(&curb);
         for deg in [-20.0, 0.0, 20.0] {
-            let want = 1.5 / (deg as f64).to_radians().cos();
+            let want = 1.5 / f64::to_radians(deg).cos();
             let got = range_at(&scan, deg) as f64;
             // Depth comes in steps of 5 cm at 1.1 m from the camera.
             assert!((got - want).abs() < 0.12, "curb at {deg} degrees: {got} instead of {want}");

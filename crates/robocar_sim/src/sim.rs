@@ -263,7 +263,7 @@ impl Sim {
 
         if self.started() {
             self.truth.set_gnss_error(self.gnss.last_epoch().filter(|e| e.has_fix).map(|e| e.reported.dist(e.truth)));
-            self.truth.observe(self.t, &self.car, &self.world, self.vesc.action(), self.vesc.commanded(), &prox, collided);
+            self.truth.observe(self.t, &self.car, &self.world, (self.vesc.action(), self.vesc.commanded()), &prox, collided);
         }
         out
     }

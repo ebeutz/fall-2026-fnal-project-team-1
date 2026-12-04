@@ -955,7 +955,7 @@ mod tests {
             for i in 0..n {
                 if i % 10 == 0 {
                     if let Some(c) = &c {
-                        self.send(c.clone());
+                        self.send(*c);
                     }
                 }
                 self.step();
@@ -969,7 +969,7 @@ mod tests {
             for i in 0..10_000 {
                 if i % 10 == 0 {
                     if let Some(c) = &c {
-                        self.send(c.clone());
+                        self.send(*c);
                     }
                 }
                 self.step();

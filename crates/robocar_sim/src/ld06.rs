@@ -420,7 +420,7 @@ mod tests {
         assert!((range_at(&l, scan, -FRAC_PI_2) - 5.0).abs() < 0.01, "right: {}", range_at(&l, scan, -FRAC_PI_2));
         assert!((range_at(&l, scan, 3.13) - 4.0).abs() < 0.01, "behind: {}", range_at(&l, scan, 3.13));
         // 45 degrees to the left: the left wall at 2 * sqrt 2.
-        assert!((range_at(&l, scan, 0.7854) - 2.828).abs() < 0.06);
+        assert!((range_at(&l, scan, std::f64::consts::FRAC_PI_4) - 2.828).abs() < 0.06);
         // A full turn fills (nearly) every one of the 450 beams.
         let filled = scan.iter().filter(|r| r.is_finite()).count();
         assert!(filled >= 440, "{filled}");
