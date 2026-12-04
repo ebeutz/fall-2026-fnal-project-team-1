@@ -85,6 +85,21 @@ struct Running {
     started: Instant,
 }
 
+/// Look `exe` up like execvp does: as a path if it contains a slash, else in $PATH.
+fn find_executable(exe: &str) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let is_exe = |p: &std::path::Path| {
+        p.metadata().map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0).unwrap_or(false)
+    };
+    if exe.contains('/') {
+        let p = std::path::PathBuf::from(exe);
+        return is_exe(&p).then_some(p);
+    }
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|d| d.join(exe))
+        .find(|p| is_exe(p))
+}
+
 fn spawn(spec: &NodeSpec) -> Option<Child> {
     match Command::new(&spec.argv[0]).args(&spec.argv[1..]).spawn() {
         Ok(c) => {
@@ -118,7 +133,7 @@ fn main() -> Result<()> {
     // The nodes resolve `port = "auto"` with the same file.
     std::env::set_var(robocar_hw::config::CONFIG_ENV, &path);
 
-    let specs = node_specs(&cfg, &cli.only)?;
+    let mut specs = node_specs(&cfg, &cli.only)?;
     if specs.is_empty() {
         bail!("no nodes enabled in {}", path.display());
     }
@@ -127,6 +142,23 @@ fn main() -> Result<()> {
             println!("{}", s.argv.join(" "));
         }
         return Ok(());
+    }
+    // A node whose executable is not in this image (robocar-oakd in an image built with
+    // WITH_OAKD=0) is skipped instead of failing to start forever.
+    specs.retain(|s| {
+        let found = find_executable(&s.argv[0]).is_some();
+        if !found {
+            log::warn!(
+                "{}: '{}' is not installed in this image; not starting it (set enabled = false in [nodes.{}] to silence this)",
+                s.name,
+                s.argv[0],
+                s.name
+            );
+        }
+        found
+    });
+    if specs.is_empty() {
+        bail!("none of the enabled nodes is installed in this image");
     }
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -238,11 +270,19 @@ mod tests {
     }
 
     #[test]
+    fn finds_executables() {
+        assert!(find_executable("sh").is_some());
+        assert!(find_executable("/bin/sh").is_some());
+        assert!(find_executable("robocar-no-such-node").is_none());
+        assert!(find_executable("/nonexistent/sh").is_none());
+    }
+
+    #[test]
     fn shipped_config_is_valid() {
         let cfg = RobocarConfig::parse(include_str!("../../../config/robocar.toml")).unwrap();
         let specs = node_specs(&cfg, &[]).unwrap();
         let names: Vec<_> = specs.iter().map(|s| s.name.as_str()).collect();
-        for n in ["vesc", "lidar", "gps", "joy", "teleop"] {
+        for n in ["vesc", "lidar", "gps", "joy", "teleop", "oakd"] {
             assert!(names.contains(&n), "{n} missing from {names:?}");
         }
     }

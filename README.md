@@ -18,6 +18,7 @@ OAK-D Lite, Xbox controller over Bluetooth).
 | `crates/robocar_hw` | Hardware library, no ROS: sysfs port discovery, VESC / LD06 / NMEA / joystick protocols |
 | `crates/robocar_ports` | `robocar-ports`: list, resolve, probe devices; generate udev rules |
 | `crates/robocar_nodes` | rclrs nodes: `robocar-vesc`, `robocar-ld06`, `robocar-gps`, `robocar-joy`, `robocar-teleop` |
+| `crates/robocar_oakd` | `robocar-oakd`: OAK-D Lite node on the experimental `depthai` Rust crate (optional image stage) |
 | `crates/robocar_bringup` | `robocar-bringup`: starts and supervises the nodes from `robocar.toml` (stands in for `ros2 launch`) |
 | `config/robocar.toml` | Device rules and node parameters |
 | `config/fastdds.xml` | Fast DDS profile (UDP only, so other containers on the Pi can see the topics) |
@@ -125,6 +126,7 @@ container and any Jazzy machine on the network see the topics.
 | `gps` (`robocar-gps`) | `fix` (NavSatFix), `vel` (TwistStamped, ENU), `time_reference` | |
 | `joy` (`robocar-joy`) | `joy` (Joy) | |
 | `teleop` (`robocar-teleop`) | `cmd_vel` while the dead-man button (LB) is held | `joy` |
+| `oakd` (`robocar-oakd`) | `oakd/rgb/image_raw` (Image, `rgb8`), `oakd/stereo/depth` (Image, `16UC1` mm, aligned to rgb) | |
 
 Safety: `robocar-vesc` sets the motor current to zero if no motor command arrives for
 `cmd_timeout` (0.5 s), and on SIGINT/SIGTERM before it exits. `robocar-teleop` sends one zero
@@ -192,18 +194,42 @@ build time and used as `ros_env::<pkg>::msg::<Type>`.
 
 ## The OAK-D Lite camera
 
-Device access is set up: a udev rule (mode 0666 for vendor `03e7`), the live `/dev`
-mount that survives the USB re-enumeration when depthai boots the MyriadX, and detection in
-`robocar-ports`, which also shows the link speed (it is on a USB 2 port) and the power the
-device asks for.
+`robocar-oakd` (crate `crates/robocar_oakd`) drives the camera through **`depthai` 0.1.3**,
+the experimental Rust binding to DepthAI-Core v3 on crates.io. Luxonis itself ships only C++
+and Python. The node opens the camera, builds a pipeline and publishes:
 
-There is **no camera node yet**. Luxonis publishes depthai as C++ and Python only. The one
-Rust binding (`depthai` 0.1.3 on crates.io) is marked experimental, targets Ubuntu, and
-compiles all of DepthAI-Core from source through autocxx. It has not been tried on Rocky
-or tested here. The options are an rclrs node on that crate, or a small C ABI shim over
-depthai-core built in an extra image stage. Either way, mind the power warning in
-HARDWARE.md (`X_LINK_ERROR` together with USB over-current): use a powered hub or Y-cable
-before running heavier on-device models.
+* `oakd/rgb/image_raw`: colour camera (CAM_A), `rgb8`, frame `oakd_rgb_optical_frame`.
+* `oakd/stereo/depth`: stereo depth from CAM_B/CAM_C, `16UC1` in millimetres (0 = no
+  depth). It is aligned to the colour image by default (`align_depth`), so it shares that
+  image's size and frame.
+
+Defaults are 640x400 at 15 fps, because the camera is on a USB 2 port. The settings are in
+`[nodes.oakd]` in `robocar.toml`. They are applied when the camera is opened, so a
+`ros2 param set` takes effect at the next reconnect.
+
+The node waits quietly until a `03e7` device is on USB. It reconnects with back-off after an
+error or after `stall_timeout` (5 s) without frames, which is how it recovers from the
+`X_LINK_ERROR`/over-current resets in HARDWARE.md. A powered hub or Y-cable is still the real
+fix for those. On SIGINT/SIGTERM it closes the device, so the next process can open it.
+Only one process can use the camera, so stop any other depthai program first.
+
+Limitations of the binding (0.1.3):
+
+* Frames are stamped with host time on arrival. Device timestamps are not exposed.
+* No `camera_info` yet.
+
+**Building.** depthai-sys compiles DepthAI-Core and, through vcpkg, its C++ dependencies
+(OpenCV, FFmpeg, libusb, ...) from source. It needs clang and network access to GitHub. That
+happens in the `oakd-build` image stage. Expect hours and about 15 GB of disk on a Pi 5, and
+add swap on a 4 GB board. The stage cache-mounts its target directory, so an interrupted
+build resumes.
+
+The binary and the two shared libraries depthai-sys links dynamically (FFmpeg, libusb, built
+without udev) go to `/opt/robocar/oakd`. The few system RPMs they need are added to the
+runtime image from their `ldd` output, and the runtime image stays Python-free.
+
+To leave the camera node out, use `WITH_OAKD=0 scripts/build-image.sh`. `robocar-bringup`
+then skips `[nodes.oakd]` with a warning.
 
 ## Images
 
@@ -211,7 +237,8 @@ before running heavier on-device models.
 |---|---|---|
 | `ros-build` | Build stage only: compilers, Python venv, colcon, ROS sources | ~2 GB |
 | `dev` (`:dev`) | Rocky 10 minimal, ROS 2 Jazzy core (with headers and Rust message crates), rustc/cargo/clippy/rustfmt 1.97 from Rocky AppStream | 839 MB |
-| `runtime` (`:latest`) | Rocky 10 minimal, ROS 2 runtime libraries, robocar binaries | 172 MB |
+| `runtime` (`:latest`) | Rocky 10 minimal, ROS 2 runtime libraries, robocar binaries | 172 MB without OAK-D |
+| `oakd-build` | Build stage only: clang, vcpkg, DepthAI-Core, OpenCV; produces `robocar-oakd` | large |
 
 Besides Rocky's minimal base, the runtime needs only glibc, libstdc++, libgcc, libatomic,
 openssl-libs, zlib, libyaml, tinyxml2, spdlog and fmt. The build computes this list from
@@ -239,7 +266,16 @@ same packages for both architectures):
   (9.7 Hz), `ros2 topic echo /fix`, `ros2 node list`, `ros2 param get/set` all worked against
   these nodes.
 
-Still to check on the car: the arm64 build itself, real devices (`scripts/run.sh probe`), the
+* OAK-D node: type-checked and clippy-clean against the real `depthai` 0.1.3 API, with unit
+  tests for the frame conversion, using depthai-sys's `no-native` mode. **The native
+  DepthAI-Core build itself could not run here.** `podman build --target oakd-build-1` got
+  through the toolchain install, the `--locked` dependency resolution, the DepthAI-Core
+  v3.6.1 clone and the vcpkg bootstrap. Then the test sandbox's proxy refused the first
+  GitHub archive download (`argparse`, HTTP 403); vcpkg fetches all 98 of its ports that
+  way. The rest of that stage, and the node against a real camera, are untested. A
+  `WITH_OAKD=0` build was run in full: bringup skips `oakd` with one warning.
+
+Still to check on the car: the arm64 build itself (including the `oakd-build` stage), real devices (`scripts/run.sh probe`), the
 VESC and steering calibration, and the Xbox controller's axis mapping.
 
 ## Development

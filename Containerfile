@@ -13,10 +13,16 @@
 #                  cargo, rustfmt, clippy). Use it to develop and build rclrs nodes with plain
 #                  `cargo build`.
 #   nodes-build    Builds this repository's Rust workspace.
+#   oakd-build     Builds robocar-oakd on the experimental `depthai` crate, which compiles
+#                  DepthAI-Core v3 and its C++ dependencies (OpenCV, FFmpeg, libusb, ...)
+#                  from source through vcpkg. Slow (hours on a Pi 5) and needs network
+#                  access to GitHub. Build-time only; skip it with --build-arg WITH_OAKD=0.
 #   runtime        Python-free, no compiler: ROS libraries + the robocar binaries. Default target.
 
 ARG ROCKY_IMAGE=docker.io/rockylinux/rockylinux:10
 ARG ROCKY_MINIMAL_IMAGE=docker.io/rockylinux/rockylinux:10-minimal
+# 1: build robocar-oakd (OAK-D Lite camera node); 0: leave it out of the image.
+ARG WITH_OAKD=1
 
 ###############################################################################
 FROM ${ROCKY_IMAGE} AS ros-build
@@ -149,11 +155,64 @@ RUN --mount=type=cache,target=/root/.cargo/registry \
  && find target/release -maxdepth 1 -type f -executable -name 'robocar*' -exec cp {} /opt/robocar/bin/ \;
 
 ###############################################################################
+FROM dev AS oakd-build-1
+
+ARG BUILD_JOBS=4
+# Build tools for DepthAI-Core and vcpkg. Python and perl are needed by some vcpkg ports
+# (OpenCV, OpenSSL); they stay in this stage. libclang is for autocxx (the C++ bindings).
+RUN microdnf -y --setopt=install_weak_deps=0 --enablerepo=crb install \
+      clang clang-devel gcc-c++ make cmake ninja-build curl zip unzip perl python3 nasm \
+      autoconf automake autoconf-archive libtool openssl-devel kernel-headers patch \
+      bison flex findutils \
+ && microdnf clean all
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates/ crates/
+# vcpkg has no prebuilt tools for arm64 Linux: use the system cmake/ninja/git/curl.
+# Dynamic calibration (a prebuilt closed library) and the events manager (cloud upload)
+# are not needed on the car.
+ENV VCPKG_FORCE_SYSTEM_BINARIES=1 \
+    VCPKG_MAX_CONCURRENCY=${BUILD_JOBS} \
+    DEPTHAI_DYNAMIC_CALIBRATION_SUPPORT=0 \
+    DEPTHAI_ENABLE_EVENTS_MANAGER=0
+# The target dir is a cache mount, so a failed or repeated build resumes instead of
+# rebuilding DepthAI-Core and OpenCV from scratch.
+RUN --mount=type=cache,target=/root/.cargo/registry \
+    --mount=type=cache,target=/root/.cache/vcpkg \
+    --mount=type=cache,target=/src/target,id=robocar-oakd-target \
+    CARGO_TARGET_DIR=/src/target cargo build --release --locked -p robocar_oakd -j ${BUILD_JOBS} \
+ && mkdir -p /out/oakd \
+ && cp target/release/robocar-oakd /out/oakd/ \
+ && find target/release -maxdepth 1 -name '*.so*' -exec cp -P {} /out/oakd/ \;
+# depthai-sys links FFmpeg and libusb dynamically, next to the binary ($ORIGIN rpath).
+# Record which system RPMs the binary and those libraries need at runtime.
+RUN ldd /out/oakd/* | awk '$3 ~ "^/" {print $3}' | grep -v -e '^/out/' -e '^/opt/ros/' | sort -u \
+      | xargs -r rpm -qf --qf '%{NAME}\n' | sort -u > /out/oakd-rpms \
+ && echo "robocar-oakd runtime RPMs:" && cat /out/oakd-rpms \
+ && ! grep -q '^python' /out/oakd-rpms
+
+FROM base AS oakd-build-0
+RUN mkdir -p /out/oakd && : > /out/oakd-rpms
+
+FROM oakd-build-${WITH_OAKD} AS oakd-build
+
+###############################################################################
 FROM base AS runtime
 
 ARG ROS_DISTRO=jazzy
 COPY --from=ros-build /opt/ros-runtime /opt/ros/${ROS_DISTRO}
 COPY --from=nodes-build /opt/robocar/bin/ /opt/robocar/bin/
-RUN ! find /opt/ros/${ROS_DISTRO}/lib /opt/robocar/bin -type f \( -name '*.so*' -o -perm -u+x \) \
+COPY --from=oakd-build /out/ /tmp/oakd/
+RUN if [ -s /tmp/oakd/oakd-rpms ]; then \
+      microdnf -y --setopt=install_weak_deps=0 --enablerepo=crb install $(cat /tmp/oakd/oakd-rpms) \
+      && microdnf clean all; \
+    fi \
+ && if [ -e /tmp/oakd/oakd/robocar-oakd ]; then \
+      cp -a /tmp/oakd/oakd /opt/robocar/oakd \
+      && ln -s ../oakd/robocar-oakd /opt/robocar/bin/robocar-oakd; \
+    fi \
+ && rm -rf /tmp/oakd \
+ && ! rpm -q python3 python3-libs
+RUN ! find /opt/ros/${ROS_DISTRO}/lib /opt/robocar -type f \( -name '*.so*' -o -perm -u+x \) \
         -exec ldd {} + 2>/dev/null | grep 'not found'
-CMD ["robocar-bringup", "--config", "/etc/robocar/robocar.yaml"]
+CMD ["robocar-bringup", "--config", "/etc/robocar/robocar.toml"]

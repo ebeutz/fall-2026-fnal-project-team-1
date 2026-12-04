@@ -101,3 +101,27 @@ max_steering = 0.4
 invert_throttle = false
 invert_steering = false
 joy_timeout = 0.5
+
+[nodes.oakd]
+# OAK-D Lite on the experimental `depthai` crate. Only one process can open the camera:
+# stop any other depthai program (and other containers using it) first. Not in images
+# built with WITH_OAKD=0; bringup then skips it with a warning.
+executable = "robocar-oakd"
+[nodes.oakd.params]
+# The camera is on a USB 2 port (HARDWARE.md): keep the resolution and rate modest.
+# Changes take effect at the next reconnect (or restart the node).
+width = 640
+height = 400
+fps = 15.0
+rgb = true
+depth = true
+# Depth aligned to the colour camera: same size, and published in rgb_frame_id.
+align_depth = true
+stereo_preset = "robotics"
+lr_check = true
+subpixel = false
+extended_disparity = false
+rgb_frame_id = "oakd_rgb_optical_frame"
+depth_frame_id = "oakd_right_optical_frame"
+# Reconnect if no frame arrives for this long (s): recovers from X_LINK_ERROR.
+stall_timeout = 5.0

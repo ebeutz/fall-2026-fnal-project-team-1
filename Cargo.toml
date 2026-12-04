@@ -5,6 +5,16 @@ members = [
     "crates/robocar_ports",
     "crates/robocar_bringup",
     "crates/robocar_nodes",
+    "crates/robocar_oakd",
+]
+# robocar_oakd builds DepthAI-Core from source (a long C++ build that needs clang and
+# network access for vcpkg), so a plain `cargo build`/`cargo test` leaves it out. Build it
+# with `cargo build -p robocar_oakd` (the Containerfile's oakd-build stage does).
+default-members = [
+    "crates/robocar_hw",
+    "crates/robocar_ports",
+    "crates/robocar_bringup",
+    "crates/robocar_nodes",
 ]
 
 [workspace.package]

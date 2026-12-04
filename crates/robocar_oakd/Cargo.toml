@@ -1,0 +1,25 @@
+[package]
+name = "robocar_oakd"
+description = "OAK-D Lite ROS 2 node in Rust (rclrs + the experimental depthai crate)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "robocar-oakd"
+path = "src/main.rs"
+
+[dependencies]
+robocar_hw.workspace = true
+robocar_nodes = { path = "../robocar_nodes" }
+anyhow.workspace = true
+ctrlc.workspace = true
+log.workspace = true
+rclrs.workspace = true
+ros-env.workspace = true
+# Experimental Rust bindings to DepthAI-Core v3. depthai-sys builds DepthAI-Core (and,
+# through vcpkg, its C++ dependencies) from source: a long build that needs clang and a
+# C++ toolchain. Pinned exactly: the 0.x API changes between releases. The default
+# features add an OpenCV download that only applies to Windows.
+depthai = { version = "=0.1.3", default-features = false, features = ["native"] }
