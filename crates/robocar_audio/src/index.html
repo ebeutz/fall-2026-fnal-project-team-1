@@ -11,7 +11,7 @@ button.estop{width:100%;background:#d62828;border:3px solid #ff8787;font-size:22
 <section id="drive"><h2>Driving</h2>{{drive_status}}
 <form method="post" action="/drive"><select name="route" aria-label="Route">{{route_options}}</select>
 <button class="primary" name="action" value="start"{{drive_disabled}}>Start route</button>
-<div class="row"><button name="action" value="pause"{{drive_disabled}}>Pause</button><button name="action" value="resume"{{drive_disabled}}>Resume</button><button name="action" value="stop"{{drive_disabled}}>Stop</button></div>
+<div class="row"><button name="action" value="pause">Pause</button><button name="action" value="resume"{{drive_disabled}}>Resume</button><button name="action" value="stop">Stop</button></div>
 <button name="action" value="reverse"{{drive_disabled}}>Drive the route back to its start</button></form>
 {{route_map}}{{maps_link}}
 <form method="post" action="/drive"><div class="row"><input name="speed" type="number" min="0.1" max="10" step="0.1" placeholder="Cruise speed, m/s" aria-label="Cruise speed"><button name="action" value="speed"{{drive_disabled}}>Set speed</button></div></form>
@@ -27,7 +27,7 @@ button.estop{width:100%;background:#d62828;border:3px solid #ff8787;font-size:22
 <section id="camera"><h2>Camera sees</h2>{{seen}}{{camera_calibration}}
 <form method="post" action="/drive"><button name="action" value="recalibrate_camera">Recalibrate camera</button></form><p>The camera calibrates itself against the floor and the lidar while the car runs; recalibrate after moving the camera.</p></section>
 
-<section id="speech"><h2>Text to speech</h2><form method="post" action="/speak"><textarea name="text" rows="3" maxlength="300" placeholder="Type a message for the car…"></textarea><button class="primary"{{speak_disabled}}>Speak through car</button><button name="preset" value="Excuse me, please."{{speak_disabled}}>Excuse me</button> <button name="preset" value="Please move out of the way."{{speak_disabled}}>Clear path</button> <button name="preset" value="Thank you!"{{speak_disabled}}>Thank you</button> <button name="preset" value="Hello! I am an autonomous robocar."{{speak_disabled}}>Hello</button></form>
+<section id="speech"><h2>Text to speech</h2><form method="post" action="/speak"><textarea name="text" rows="3" maxlength="300" placeholder="Type a message for the car…"></textarea><button class="primary">Speak through car</button><button name="preset" value="Excuse me, please.">Excuse me</button> <button name="preset" value="Please move out of the way.">Clear path</button> <button name="preset" value="Thank you!">Thank you</button> <button name="preset" value="Hello! I am an autonomous robocar.">Hello</button></form>
 <form method="post" action="/auto">{{announce_toggle}}</form><p>Announcements: people in the path, obstacles, traffic cones, stop signs, arriving.</p></section>
 
 <section id="music"><h2>Music</h2>{{audio_warning}}<p>{{mood}}</p><form method="post" action="/auto">{{music_toggle}}</form>

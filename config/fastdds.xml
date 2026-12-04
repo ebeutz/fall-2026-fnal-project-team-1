@@ -5,13 +5,23 @@
   With shared memory on, two containers on the same host (for example this one and the
   existing robocar_team1 Jazzy container) discover each other but exchange no data unless
   they also share /dev/shm. UDP always works. To use shared memory instead, run every ROS
-  container with `--ipc host` and unset FASTRTPS_DEFAULT_PROFILES_FILE.
+  container in the host's IPC namespace (podman's "ipc host" option) and unset
+  FASTRTPS_DEFAULT_PROFILES_FILE.
+
+  receiveBufferSize: a camera frame is sent as one burst of 64 kB datagrams (colour 768 kB
+  and depth 512 kB, back to back, 15 times a second). The kernel's default socket buffer
+  holds 208 kB; with it, a test between two nodes on one machine lost about half of the
+  datagrams on arrival: the colour image came late, after resends, and one depth image in
+  five never came. With this buffer nothing was lost. The kernel grants at most
+  net.core.rmem_max, which scripts/install-host.sh raises to the same value
+  (/etc/sysctl.d/90-robocar.conf); the buffer is a limit, not memory that is set aside.
 -->
 <profiles xmlns="http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles">
   <transport_descriptors>
     <transport_descriptor>
       <transport_id>udp_only</transport_id>
       <type>UDPv4</type>
+      <receiveBufferSize>4194304</receiveBufferSize>
     </transport_descriptor>
   </transport_descriptors>
   <participant profile_name="udp_only_participant" is_default_profile="true">

@@ -17,6 +17,7 @@ pub mod pursuit;
 pub mod route;
 pub mod safety;
 pub mod vision;
+pub mod watch;
 
 /// Wrap an angle to (-pi, pi].
 pub fn wrap_pi(a: f64) -> f64 {

@@ -1,0 +1,40 @@
+# Matrix rows 2 and 8 (teleop, calibration reality): full stick straight at a wall. The
+# governor must stop the car short of it, whatever the driver does, and say that it did.
+#
+# The governor's limit falls with the room left before stop_distance (0.35 m). From 0.12 m
+# before that line it is below the 0.195 m/s (900 ERPM, the firmware's default
+# `s_pid_min_erpm`) from which the VESC regulates a speed at all: there the governor
+# stops the car (min_speed = 0.2) and reports "stop_obstacle". Before it had that
+# parameter the car stood in the same place because the firmware braked, with the
+# governor saying "slow: limited to 0.14 m/s" for as long as the stick was held.
+name = "teleop-wall"
+description = "the driver holds the dead-man button and full throttle towards a wall 10 m ahead (max_speed 1.0 m/s)"
+duration = 25.0
+
+[[world.walls]]
+name = "wall"
+from = [10.0, -4.0]
+to = [10.0, 4.0]
+
+[[events]]
+t = 1.0
+action = "joy"
+deadman = true
+throttle = 1.0
+
+[stack]
+autostart = false
+
+[criteria]
+no_collision = true
+# stop_distance (0.35 m) and the 0.12 m before it where the limit is a stop; 0.15 m of
+# that is allowed for lidar noise and for the last centimetres of braking.
+min_clearance = 0.30
+min_distance = 8.0
+stopped_at_end = true
+saw_safety = ["clear", "slow", "stop_obstacle"]
+final_safety = "stop_obstacle"
+max_speed = 1.15
+# A car that stands must have been told to: it never stands for longer than this while
+# a speed is asked for that the motor controller does not turn at.
+max_stall = 0.5

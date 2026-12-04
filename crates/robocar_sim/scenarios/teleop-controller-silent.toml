@@ -1,0 +1,28 @@
+# Matrix row 2 (teleop): the controller goes silent while its device node stays (the
+# radio link is lost but the kernel has not removed the device yet). The last thing it
+# said was "dead-man held, full throttle". robocar-joy repeats its last state for as long
+# as the device exists (idle_timeout = 0, off, as shipped), so the car is expected to
+# DRIVE ON until the governor meets the wall.
+name = "teleop-controller-silent"
+description = "dead-man and throttle held, then the controller says nothing more; a wall 20 m ahead"
+duration = 30.0
+
+[[world.walls]]
+name = "wall"
+from = [20.0, -4.0]
+to = [20.0, 4.0]
+
+[stack]
+autostart = false
+
+[[events]]
+t = 1.0
+action = "joy"
+deadman = true
+throttle = 1.0
+# ... and no further event: a silent controller and a steady hand look the same.
+
+[criteria]
+no_collision = true
+min_clearance = 0.20
+stopped_at_end = true

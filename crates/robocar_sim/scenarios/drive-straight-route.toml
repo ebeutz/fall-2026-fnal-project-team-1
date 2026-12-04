@@ -1,0 +1,34 @@
+# The plainest job the car has: follow an uploaded route of two points, 30 m apart, across
+# an empty car park, and stop at its end.
+#
+# A "drive" scenario has no scripted driver: the real stack drives. Run the devices with
+#     robocar-sim devices --scenario crates/robocar_sim/scenarios/drive-straight-route.toml
+# start the nodes against them (ROBOCAR_CONFIG=<run dir>/robocar.toml), upload the route
+# below and start it. The car starts at the first route point, heading east along the
+# route.
+
+name = "drive-straight-route"
+description = "30 m straight east on open ground"
+duration = 90.0
+
+[start]
+x = 0.0          # rear axle, metres east and north of the world's origin
+y = 0.0
+yaw_deg = 0.0    # anticlockwise from east
+
+[route]
+# [latitude, longitude] in degrees, as uploaded to the car's website. The world's origin
+# is at 32.88120, -117.23540 unless [world] anchor says otherwise; `robocar-sim check`
+# prints each point in metres.
+points = [
+    [32.8812000, -117.2354000],
+    [32.8812000, -117.2350794],
+]
+
+[criteria]
+# The navigator's goal_tolerance is 2 m, on a position that is itself off by up to a metre.
+reach_goal_within = 3.0
+time_limit = 75.0
+max_cross_track = 1.5
+max_speed = 1.6            # cruise_speed is 1.2
+stopped_at_end = true

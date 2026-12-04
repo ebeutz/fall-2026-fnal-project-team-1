@@ -1,0 +1,29 @@
+# A receiver that never fills in the course-over-ground field of its RMC sentence, moving
+# or not. robocar-gps publishes `vel` only from sentences that have both speed and course,
+# so the navigator gets no `vel` at all. It then takes the heading from successive fixes
+# 1.5 m apart instead, which is the worse measurement (each fix is off by a metre in its
+# own direction): this checks that the car finds its heading that way within the 15 s it
+# drives straight ahead for, and how well it then keeps to the route.
+name = "drive-gnss-never-a-course"
+description = "straight route with a receiver that never reports a course: heading from successive fixes"
+duration = 120.0
+
+[gnss]
+cog_at_rest = "empty"
+cog_min_speed = 1000.0    # m/s: "at rest" at any speed
+
+[route]
+points = [
+    [32.8812000, -117.2354000],
+    [32.8812000, -117.2350794],    # 30 m east
+]
+
+[stack]
+seeds = [1, 2, 3]
+
+[criteria]
+reach_goal_within = 3.5
+time_limit = 110.0
+max_cross_track = 3.0
+stopped_at_end = true
+final_mode = "arrived"

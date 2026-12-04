@@ -145,7 +145,7 @@ pub fn depth_scan(depth_le: &[u8], dw: usize, dh: usize, stride: usize, cal: &Ca
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const W: usize = 640;
@@ -157,7 +157,7 @@ mod tests {
 
     /// A box (car-frame x from `x0`, y in `y0..y1`, `bh` tall) on a floor that ends at
     /// `floor_end` (beyond it the ground is 0.5 m lower), rendered as a depth image.
-    fn scene(c: &CameraCalibration, obstacle: Option<(f64, f64, f64, f64)>, floor_end: f64) -> Vec<u8> {
+    pub(crate) fn scene(c: &CameraCalibration, obstacle: Option<(f64, f64, f64, f64)>, floor_end: f64) -> Vec<u8> {
         let f = c.focal_px(W as u32);
         let th = c.pitch_deg.to_radians();
         let mut out = vec![0u8; W * H * 2];
@@ -237,5 +237,88 @@ mod tests {
         }
         let s = depth_scan(&img, W, H, W, &c, &DepthScanParams::default()).unwrap();
         assert!(s.ranges.iter().all(|r| r.is_infinite()));
+    }
+
+    /// What an OAK-D Lite's stereo makes of an ideal depth image. Depth comes from a
+    /// disparity (focal length x baseline is about 32.5 px m at 640 px): it has matching
+    /// noise, is rounded to whole pixels (to eighths with `subpixel`), exists only between
+    /// 1 and 95 px (nothing nearer than 0.35 m), and `holes` of the pixels have no match.
+    pub(crate) fn stereo(img: &mut [u8], subpixel: bool, holes: f64, seed: u64) {
+        const FB: f64 = 32.5;
+        let mut rng = seed;
+        let mut random = || {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (rng >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let q = if subpixel { 8.0 } else { 1.0 };
+        for px in img.chunks_exact_mut(2) {
+            let mm = u16::from_le_bytes([px[0], px[1]]);
+            let mut out = 0u16;
+            if mm > 0 && random() >= holes {
+                let d = ((FB / (mm as f64 / 1000.0) + 0.6 * (random() - 0.5)) * q).round() / q;
+                if (1.0..=95.0).contains(&d) {
+                    out = (FB / d * 1000.0).min(65535.0) as u16;
+                }
+            }
+            px.copy_from_slice(&out.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn stereo_noise_and_holes_do_not_make_the_floor_an_obstacle() {
+        let c = cal();
+        for subpixel in [false, true] {
+            let mut img = scene(&c, None, 100.0);
+            stereo(&mut img, subpixel, 0.3, 11);
+            let s = depth_scan(&img, W, H, W, &c, &DepthScanParams::default()).unwrap();
+            assert!(s.ranges.iter().all(|r| r.is_infinite()), "subpixel {subpixel}: {} obstacle and {} drop points", s.obstacle_points, s.drop_points);
+        }
+    }
+
+    #[test]
+    fn sees_a_curb_and_a_drop_through_stereo_noise() {
+        let c = cal();
+        let mut img = scene(&c, Some((2.0, -0.6, 0.6, 0.10)), 100.0);
+        stereo(&mut img, false, 0.3, 12);
+        let s = depth_scan(&img, W, H, W, &c, &DepthScanParams::default()).unwrap();
+        let r = s.ranges[bin_of(0.0)];
+        assert!((r - 2.0).abs() < 0.15, "curb at {r}");
+        assert!(s.ranges[bin_of(25.0)].is_infinite());
+
+        let mut img = scene(&c, None, 2.5);
+        stereo(&mut img, false, 0.3, 13);
+        let s = depth_scan(&img, W, H, W, &c, &DepthScanParams::default()).unwrap();
+        let r = s.ranges[bin_of(0.0)];
+        assert!(r > 2.3 && r < 2.9, "drop at {r}");
+    }
+
+    #[test]
+    fn a_degree_of_pitch_does_not_raise_or_sink_the_floor() {
+        // Braking and accelerating tilt the car, while the calibration holds the tilt at
+        // rest. (At about 1.5° the far floor starts to look like an obstacle or a drop.)
+        let c = cal();
+        for tilt in [-1.0, 1.0] {
+            let tilted = CameraCalibration { pitch_deg: c.pitch_deg + tilt, ..c };
+            let s = depth_scan(&scene(&tilted, None, 100.0), W, H, W, &c, &DepthScanParams::default()).unwrap();
+            assert!(s.ranges.iter().all(|r| r.is_infinite()), "tilt {tilt}: {} obstacle and {} drop points", s.obstacle_points, s.drop_points);
+        }
+    }
+
+    #[test]
+    fn odd_images_and_values_are_refused_or_ignored() {
+        let c = cal();
+        let p = DepthScanParams::default();
+        assert!(depth_scan(&[], 0, 0, 0, &c, &p).is_none());
+        assert!(depth_scan(&[0; 100], W, H, W, &c, &p).is_none(), "fewer bytes than the size says");
+        assert!(depth_scan(&[0; 64], 8, 4, 4, &c, &p).is_none(), "rows shorter than the width");
+        // Padded rows, the largest values and a grid step of 0.
+        let s = depth_scan(&[0xff; 12 * 4 * 2], 8, 4, 12, &c, &DepthScanParams { step: 0, ..p }).unwrap();
+        assert!(s.ranges.iter().all(|r| r.is_infinite()));
+        // A calibration or limits that are not numbers: nothing is an obstacle, nothing panics.
+        let img = scene(&c, Some((2.0, -0.6, 0.6, 0.10)), 2.5);
+        let nan = CameraCalibration { hfov_deg: f64::NAN, height: f64::NAN, pitch_deg: f64::NAN, ..c };
+        assert!(depth_scan(&img, W, H, W, &nan, &p).unwrap().ranges.iter().all(|r| r.is_infinite()));
+        let odd = DepthScanParams { min_height: f64::NAN, max_range: f64::NAN, drop_depth: f64::NAN, min_points: 0, ..p };
+        assert!(depth_scan(&img, W, H, W, &c, &odd).is_some());
     }
 }

@@ -33,11 +33,12 @@ each one is met.
 | `crates/robocar_audio` | `robocar-audio`: situation music, voice announcements and the phone website; grown from [Autonomous-Robocar-Sound](https://github.com/ebeutz/Autonomous-Robocar-Sound) |
 | `crates/robocar_oakd` | `robocar-oakd`: OAK-D Lite node on the experimental `depthai` Rust crate (optional image stage) |
 | `crates/robocar_bringup` | `robocar-bringup`: starts and supervises the nodes from `robocar.toml` (stands in for `ros2 launch`) |
+| `crates/robocar_sim` | `robocar-sim`: a simulated car for testing. It emulates the VESC, the lidar, the GNSS receiver, the camera and the controller, the real nodes drive it through the scenarios in `crates/robocar_sim/scenarios`, and it judges what the car did. Not in the images |
 | `config/robocar.toml` | Device rules and node parameters |
 | `config/fastdds.xml` | Fast DDS profile (UDP only, so other containers on the Pi can see the topics) |
 | `udev/99-robocar.rules` | Host udev rules: `/dev/robocar/<role>` symlinks and permissions |
 | `deploy/robocar.container` | Quadlet unit: start at boot with systemd |
-| `scripts/` | `build-image.sh`, `run.sh`, `install-host.sh`, `regen-ros-repos.sh`; `ci-*.sh` for the CI build |
+| `scripts/` | `build-image.sh`, `run.sh`, `install-host.sh`, `regen-ros-repos.sh`; `ci-*.sh` for the CI build; `sim-matrix.sh` runs every simulator scenario |
 | `.github/workflows/container.yml` | Builds and publishes the arm64 images to ghcr.io (see [Prebuilt images](#prebuilt-images)) |
 
 ## Quick start (on the Pi)
@@ -79,7 +80,22 @@ image without the OAK-D node under the same name:
 sudo podman pull $IMAGE:no-oakd && sudo podman tag $IMAGE:no-oakd $IMAGE:latest
 ```
 
-**3. Check the devices** (optional, but useful the first time):
+**3. Stop the old ROS container**, if it is running (`robocar_team1`, see
+[HARDWARE.md](HARDWARE.md)):
+
+```bash
+sudo podman stop robocar_team1
+```
+
+The lock these nodes take on a serial port keeps other robocar programs out, but not a
+driver that does not ask for it: both containers are privileged and run as root, so the old
+drivers can open the VESC's port next to the new ones, and both would command the motor.
+The old stack also uses `ROS_DOMAIN_ID=1`, and whatever it publishes on `/cmd_vel` reaches
+the VESC node directly, around the safety governor and the E-STOP. Start it again only to
+look at topics (`ros2 topic echo`), with none of its launch files running.
+
+**Check the devices** (optional, but useful the first time; do it before the service
+runs: `probe` cannot open a port that a driver holds):
 
 ```bash
 scripts/run.sh ports              # which device is which
@@ -91,7 +107,9 @@ scripts/run.sh probe              # does each device answer with the right proto
 
 **4. Install it to start at boot.** This installs the udev rules,
 `/etc/robocar/robocar.toml`, the website password (`/etc/robocar/web-token`), the data
-folders in `/var/lib/robocar` and the systemd (Quadlet) unit. On a Pi that had an older
+folders in `/var/lib/robocar`, a kernel setting for the camera images
+(`/etc/sysctl.d/90-robocar.conf`, see [Camera images over DDS](#camera-images-over-dds))
+and the systemd (Quadlet) unit. On a Pi that had an older
 version, `--force` replaces `robocar.toml` (the old one is kept as a backup; copy your
 calibration values back into the new one):
 
@@ -107,11 +125,14 @@ sudo systemctl start robocar
 journalctl -u robocar -f          # the logs of every node
 ```
 
-To run in the foreground instead (Ctrl-C stops it; the motor is stopped first):
+To run in the foreground instead (Ctrl-C stops it; the motor is stopped first). Only one
+of the two can run, so stop the service first (`sudo systemctl stop robocar`):
 
 ```bash
-IMAGE=$IMAGE scripts/run.sh
+scripts/run.sh
 ```
+
+`scripts/run.sh` uses `$IMAGE` if it is set, else the image of the installed unit.
 
 **5. Open the website** on a phone on the same network: **http://\<pi-address\>:8000**,
 user `car`. The password is in `/etc/robocar/web-token` (`scripts/run.sh` without
@@ -128,7 +149,8 @@ its name with `aplay -l` inside the container:
 scripts/run.sh shell
 ```
 
-Put the name in `alsa_card` under `[nodes.audio.params]` in `/etc/robocar/robocar.toml`,
+Put the name or the card number in `alsa_card` under `[nodes.audio.params]` in
+`/etc/robocar/robocar.toml` (the file belongs to root: `sudoedit /etc/robocar/robocar.toml`),
 then restart:
 
 ```bash
@@ -136,17 +158,27 @@ sudo systemctl restart robocar
 ```
 
 **7. Music.** Copy mp3, ogg, wav or flac files into `/var/lib/robocar/music/<situation>/`
-for `idle`, `manual`, `cruise`, `caution`, `stopped` and `arrived`. They are picked up
-without a restart.
+for `idle`, `manual`, `cruise`, `caution`, `stopped` and `arrived` (the folders belong to
+root: `sudo cp`). They are picked up without a restart.
 
 **8. Camera.** Nothing to measure: the camera calibrates itself while the car runs (see
 [Automatic camera calibration](#automatic-camera-calibration)). The website's Camera
 section shows its progress.
 
-**Updating** after a new build on `main`:
+**Updating** after a new build on `main`. `install-host.sh` keeps your `robocar.toml`, the
+password and the unit's image, and refreshes the udev rules, `fastdds.xml` and the unit:
 
 ```bash
+cd ~/robocar && git pull && sudo scripts/install-host.sh
+```
+
+```bash
+export IMAGE=ghcr.io/ebeutz/fall-2026-fnal-project-team-1
 sudo podman pull $IMAGE:latest && sudo systemctl restart robocar
+```
+
+```bash
+sudo podman image prune -f        # delete the previous image (about 1 GB each)
 ```
 
 Before the first autonomous drive, read [Autonomy](#autonomy): test with the wheels off
@@ -171,15 +203,21 @@ scripts/build-image.sh
 
 The images can also be cross-built on an x86_64 machine with `qemu-user-static`
 (`PLATFORM=linux/arm64 scripts/build-image.sh`), then moved with `podman save` / `podman load`.
-Without `IMAGE`, `scripts/run.sh` and `install-host.sh` use the locally built
-`localhost/robocar-ros2-rust:latest`.
+Without `IMAGE`, `scripts/run.sh` and `install-host.sh` use the image of the installed unit,
+or the locally built `localhost/robocar-ros2-rust:latest` if no unit is installed. To move
+a car from the prebuilt image to your own build:
+
+```bash
+sudo IMAGE=localhost/robocar-ros2-rust scripts/install-host.sh
+```
 
 ## Prebuilt images
 
 GitHub Actions builds the images natively on an arm64 runner
 ([`.github/workflows/container.yml`](.github/workflows/container.yml)). It runs on every
 push to `main` (changes to Markdown files alone do not trigger it), on `v*` tags, and on
-demand from the Actions tab (*container* → *Run workflow*). Each image is smoke-tested
+demand from the Actions tab (*container* → *Run workflow*). The workspace tests run in the
+`dev` image (`scripts/ci-test.sh`), and each runtime image is smoke-tested
 without hardware before it is published to GitHub Container Registry:
 
 | Image | Contents |
@@ -249,6 +287,11 @@ skips `[nodes.oakd]` with a warning:
 ```bash
 sudo podman pull $IMAGE:no-oakd && sudo podman tag $IMAGE:no-oakd $IMAGE:latest
 ```
+
+Without a camera nobody looks for people, and a route waits ("waiting: the camera's model
+has not loaded yet, nobody is looking for people"). The controller drives as usual. To
+drive routes by lidar alone, set `require_people_check = false` under
+`[nodes.navigator.params]`: the car then steers around a person as it does around a cone.
 
 **At boot.** `sudo IMAGE=$IMAGE scripts/install-host.sh` writes `Image=$IMAGE:latest`
 into the Quadlet unit. Without `IMAGE` the unit runs the locally built
@@ -323,14 +366,21 @@ Notes from HARDWARE.md that this handles:
   when depthai boots it.
 * **LD06 echo hang.** Ports are opened in raw mode with an exclusive lock as part of `open()`,
   so echo is never on. Do not run `stty` on the lidar port.
-* **Stale `ld06.yaml` (`/dev/ttyUSB1`, which is the GPS).** Not used here. If the
-  `robocar_team1` container is still running its own drivers, only one process can own each
-  port. This container's nodes then report the port as busy and keep retrying until it is free.
+* **Stale `ld06.yaml` (`/dev/ttyUSB1`, which is the GPS).** Not used here. Stop the
+  `robocar_team1` container before this one starts. The port lock (`flock`) only keeps out
+  programs that take it too (these nodes and `robocar-ports`, which report the port as busy
+  and keep retrying). A driver that just opens the port gets it as well: the tty's exclusive
+  mode (TIOCEXCL) does not apply to root with `CAP_SYS_ADMIN`, that is, to anything in a
+  privileged container. The two then take bytes from each other: both see garbage, and both
+  command the VESC.
 
 ## Nodes and topics
 
 All nodes run in `ROS_DOMAIN_ID=1` with Fast DDS (the Jazzy default), so the existing Jazzy
-container and any Jazzy machine on the network see the topics.
+container and any Jazzy machine on the network see the topics. They can publish too:
+`robocar-vesc` obeys any `cmd_vel` or `commands/...` message on the domain, whoever sends it.
+Only `robocar-safety` may publish those, so never run another stack's teleop or driving
+nodes on domain 1 while the car is on the ground.
 
 | Node (executable) | Publishes | Subscribes |
 |---|---|---|
@@ -345,9 +395,18 @@ container and any Jazzy machine on the network see the topics.
 | `detector` (`robocar-detector`) | `detections` (Detections), `detections/image` (optional, annotated), `scan/depth` (LaserScan: obstacles from the stereo depth), `camera/calibration` (String) | `oakd/rgb/image_raw`, `oakd/stereo/depth`, `scan`, `odom`, `camera/calibration/reset` (String) |
 | `audio` (`robocar-audio`) | `nav/command`, `safety/estop`, `camera/calibration/reset` (from the website) | `nav/status`, `safety/status`, `detections`, `camera/calibration`, `announce`, `tts_request` (String) |
 
-Safety: `robocar-vesc` sets the motor current to zero if no motor command arrives for
-`cmd_timeout` (0.5 s), and on SIGINT/SIGTERM before it exits. `robocar-teleop` sends one zero
-command when LB is released or the controller drops out, then goes quiet. `robocar-safety`
+Safety: `robocar-vesc` turns a zero speed into a zero speed set-point, which makes the VESC
+brake (zero current would only release the motor and let the car coast). It sends the same
+stop if no motor command arrives for `cmd_timeout` (0.5 s), and on SIGINT/SIGTERM before it
+exits; the VESC releases the motor after its own timeout (1 s). `robocar-teleop` sends one zero
+command when LB is released or when `joy` goes quiet for `joy_timeout` (0.5 s), then goes quiet
+itself. `joy` goes quiet when the controller's device disappears, which is not when the radio
+link does: a Bluetooth controller that is switched off or out of range keeps its device for a
+while (with BlueZ 5.73 to 5.76 for good), `robocar-joy` goes on repeating its last state, LB and
+throttle included, and **the car drives on**. `idle_timeout` in `[nodes.joy.params]` stops the
+repeating after that long without an event from the controller; it is off (0) as shipped,
+because a controller held still sends no events either. Until it is set and tried on the car,
+the website's E-STOP is what stops a car whose controller is gone. `robocar-safety`
 sits between every driver and the VESC: see [Autonomy](#autonomy).
 
 **Calibrate before driving:** `speed_to_erpm_gain`, `steering_angle_to_servo_gain/offset` and
@@ -355,6 +414,26 @@ sits between every driver and the VESC: see [Autonomy](#autonomy).
 Parameters can be changed live with `ros2 param set` from any Jazzy machine on the domain. The
 joystick axis numbers depend on the Bluetooth driver (xpadneo or hid-microsoft), so check them
 with `robocar-ports joy-test`.
+
+### Camera images over DDS
+
+The camera node and the detector are two processes, and Fast DDS is set to UDP only
+(`config/fastdds.xml`), so every frame crosses the loopback interface: a 768 kB colour image
+and a 512 kB depth image, each cut into 64 kB datagrams and sent as one burst, 15 times a
+second. Linux gives a UDP socket 208 kB of receive buffer by default. In a test between two
+nodes on one machine (x86_64, not the Pi) that dropped about half of the datagrams on
+arrival: the colour image took about 12 ms, after resends, and 13 to 22 % of the depth
+images never arrived. `fastdds.xml` therefore asks for a 4 MB receive buffer, with which
+nothing was lost and both images arrived in about 1 ms. The kernel only grants what
+`net.core.rmem_max` allows: `scripts/install-host.sh` raises it
+(`/etc/sysctl.d/90-robocar.conf`), and the container prints a warning at start if it is
+too low.
+
+The nodes on the car find each other through the loopback interface, with or without
+Wi-Fi. A laptop only sees nodes that were started while the Pi's network interface was
+up: Fast DDS looks at the interfaces once, when a node starts. If the
+Wi-Fi came up after the service did, `sudo systemctl restart robocar` (with the car
+stopped) makes the topics visible to the laptop.
 
 ## Autonomy
 
@@ -385,10 +464,23 @@ while LB is held) or else the navigator's, and limits the speed:
   depth obstacles (see [below](#what-the-lidar-cannot-see-use-the-cameras-depth-too)), through a band as wide as the car plus `margin`. The speed
   is cut to what can still stop `stop_distance` short of the nearest point
   (`v·reaction_time + v²/(2·decel) = room`), so the car slows as it closes in and stops before
-  touching anything. Reversing is checked against the points behind the car.
-- **People**: a person the camera reports in the path within `person_stop_distance` stops the
-  car; it may continue `person_hold` s after they leave.
+  touching anything. The age of the points (a lidar revolution, plus the time since it
+  arrived) is added to `reaction_time`. Reversing is checked against the points behind the
+  car. `decel` and `reaction_time` are deliberately cautious: measure how the car really
+  brakes before raising `decel` or lowering `reaction_time`.
+- **The last decimetres**: the VESC regulates no speed below `s_pid_min_erpm` (900 by
+  default, 0.195 m/s with the shipped gain) and brakes when asked for less. A limit at or
+  below `min_speed` (0.2 m/s) is therefore a stop: the car stands about 0.12 m before
+  `stop_distance`, or that much before `person_stop_distance`, and the status says
+  STOP_OBSTACLE or STOP_PERSON. A slower command from the stick or the navigator is passed
+  on as it is when nothing limits it.
+- **People**: the car slows down for a person the camera reports in the path so as to be
+  standing `person_stop_distance` from them, and stays stopped until the camera has shown the
+  path clear for `person_hold` s. If the camera stops while a person is in the path the car
+  stays stopped: engage and release the E-stop (then *Resume* a route) to go on.
 - **E-stop**: `safety/estop` (the website's red button) holds the car at zero until released.
+  It also pauses the route: after the release the car stays where it is (the controller
+  works again) until *Resume*.
 - **No lidar**: if `scan` stops, speed is limited to `blind_speed` (0 by default: no driving).
 
 `safety/status` says what it is doing (CLEAR, SLOW, STOP_OBSTACLE, STOP_PERSON, ESTOP, NO_SCAN)
@@ -442,16 +534,48 @@ Routes live in `/var/lib/robocar/routes` (the website uploads there). Accepted f
   website; a waypoint is stored every `record_spacing` m and saved as GPX.
 
 *Start* drives the route from its nearest point; *Drive the route back* drives it in reverse
-order; *Go to* drives straight to one point. Steering is pure pursuit on a local metric frame,
+order; *Go to* drives straight to one point. A route or a point more than
+`max_route_distance` (500 m) from the car is refused: it is the wrong file, or latitude and
+longitude the wrong way round. Steering is pure pursuit on a local metric frame,
 with a lookahead that grows with speed. The heading comes from the GPS course over ground,
 carried between fixes by the odometry yaw rate; at start the car drives straight at
-`acquire_speed` for a few metres to learn its heading. The website shows the route on a map
+`acquire_speed` for a few metres to learn its heading (for 15 s at most: without a GPS course
+or without odometry it stops and says so). The position is carried by the odometry too, and
+each fix pulls it over with the time constant `position_filter` (1.5 s), so the scatter of
+single fixes does not swing the steering. The website shows the route on a map
 (with the car) and links it to Google Maps.
 
+A car that goes away from the route instead of along it is not steering: the VESC's servo
+output is switched off, or the linkage is loose. When the car has been `off_route_distance`
+(10 m) further from the route than the nearest it has been since *Start* or *Resume*, for
+2 s, the navigator pauses the route and says how far off the car is. *Resume* gives it the
+same distance again from where it stands. (The measure is relative because *Start* may begin
+far from the route, and a car that starts facing away swings 3.5 m out before it is round.)
+
 Obstacles: a traffic cone or any other lidar return in the path within `avoid_distance` makes
-the navigator steer to the widest free gap towards the route (AVOIDING), then rejoin the
-route. A person in the path makes the safety node stop the car; the navigator reports
-WAITING and drives on by itself once the person has left.
+the navigator leave the route (AVOIDING, at `avoid_speed`): it drives the steering circle that
+is free for longest and turns least from the route, goes no further than `avoid_max_offset`
+(2 m) from the route, and rejoins it once the way along it is clear. Something is in the way
+when it is within `margin` (0.15 m) of the car's side on the route; the detour keeps
+`avoid_margin` (0.30 m) beside the car, and the route counts as clear again with that much
+room. A detour that has gone
+that far is over: the car stands ("blocked: no way around near the route, waiting") until the
+scan shows the way along the route clear, or until *Stop*, *Pause* and *Resume*, or *Start*.
+The GPS position wanders by more than half a metre while the car stands, and that alone does
+not set it off again. A person in the path
+makes the safety node stop the car; the navigator reports WAITING and drives on by itself
+once the person has left.
+
+A route waits while nobody looks for people. `robocar-detector` publishes its frames also
+while its model is still loading and after it has failed, with the cones only, and no frames
+at all while the camera is away; to the lidar a person is then an obstacle like a cone, which
+the navigator would steer around as closely as around one. So when no frame the model has
+seen has arrived for 1 s, a running route holds (WAITING, speed 0) with "waiting: the camera
+is not looking for people", or "waiting: the camera's model has not loaded yet, nobody is
+looking for people" before the first such frame, and goes on by itself when the model looks
+again. The car says "Waiting for the camera." *Start* is accepted meanwhile. Driving with the controller is not affected.
+`require_people_check = false` switches this off, for a car that is to drive routes without
+its camera: people are then obstacles and nothing more.
 
 `nav/command` (std_msgs/String) is the text interface the website uses, and works from any
 Jazzy machine too: `start [route]`, `load <route>`, `goto <lat,lon>`, `reverse`, `pause`,
@@ -474,7 +598,9 @@ whether it is in the car's path. The camera calibrates itself (below).
 
 The model (`yolo26n_384x640.onnx`, 10 MB) is downloaded at image build and checked by SHA-256.
 The first start compiles the shaders (cached in `/var/lib/robocar/cache`). If the GPU or the
-model is not available, the node keeps running with the cone detector only.
+model is not available, the node keeps running with the cone detector only; routes then
+wait, as they do until the model has loaded (`require_people_check`, under
+[Following a GPS route](#following-a-gps-route-robocar-navigator)).
 
 yolo_vk is AGPL-3.0, and is vendored in `crates/yolo_vk` (its repository uses SHA-256 git
 objects, which cargo cannot fetch). The `robocar-detector` binary is therefore AGPL-3.0;
@@ -534,7 +660,9 @@ the driving controls added. Open **http://\<pi\>:8000** on a phone on the same n
 `car`, password in `/etc/robocar/web-token` (`scripts/install-host.sh` creates it; or set
 `CAR_TOKEN`). The page has:
 
-- a large **E-STOP** button (and release)
+- a large **E-STOP** button (and release, which works 3 seconds after the last tap on either
+  button: the release button appears where the E-STOP button was, and a double tap must not
+  undo the stop)
 - route start / pause / resume / stop / reverse, cruise speed, go-to point, a route map and a
   Google Maps link, route upload, recording and deleting
 - what the camera sees, with distances, and the camera calibration with a Recalibrate button
@@ -583,7 +711,8 @@ area with someone at the controller.
   static `ENV` instead.
 * **Consequence:** the Python CLI tools (`ros2 topic echo`, `ros2 launch`, rviz) are not in
   these images. `robocar-bringup` replaces launch. For introspection, run `ros2` from the
-  existing `robocar_team1` Jazzy container or a laptop on the same domain. The topics are
+  existing `robocar_team1` Jazzy container (with none of its own nodes or launch files
+  running, see Quick start, step 3) or a laptop on the same domain. The topics are
   visible there because Fast DDS here is set to UDP (shared-memory transport only works
   between containers that share `/dev/shm`).
 
@@ -670,13 +799,13 @@ then skips `[nodes.oakd]` with a warning.
 | `ros-tools`, `ros-core-build`, `ros-build` | Build stages only: compilers, Python venv, colcon, ROS sources; `ros-build` adds the custom interfaces | ~2 GB |
 | `ros-core`, `ros-artifacts` | Build stages only: the installed ROS 2 tree alone, without and with the interfaces; published as `cache-roscore-<key>` and `cache-ros-<key>` | ~115 MB |
 | `dev` (`:dev`) | Rocky 10 minimal, ROS 2 Jazzy core (with headers and Rust message crates), rustc/cargo/clippy/rustfmt 1.97 from Rocky AppStream | 839 MB |
-| `runtime` (`:latest`) | Rocky 10 minimal, ROS 2 runtime libraries, robocar binaries, `robocar-oakd` with its FFmpeg/libusb libraries, the YOLO model, espeak-ng, ALSA, the Vulkan loader and Mesa drivers | larger than before (was 405 MB before the autonomy nodes) |
-| `runtime` (`:no-oakd`) | The same without the OAK-D node (no camera, so the detector waits for images) | was 185 MB before the autonomy nodes |
+| `runtime` (`:latest`) | Rocky 10 minimal, ROS 2 runtime libraries, robocar binaries, `robocar-oakd` with its FFmpeg/libusb libraries, the YOLO model, espeak-ng, ALSA, the Vulkan loader and Mesa drivers | 1.05 GB |
+| `runtime` (`:no-oakd`) | The same without the OAK-D node (no camera, so the detector waits for images) | 703 MB |
 | `models` | Build stage only: downloads the YOLO26n model from yolo_vk and checks its SHA-256 | 10 MB |
 | `oakd-toolchain`, `oakd-deps`, `oakd-build` | Build stages only: clang, vcpkg, DepthAI-Core, OpenCV; produce `robocar-oakd` | several GB |
 
 Besides Rocky's minimal base, the runtime needs only glibc, libstdc++, libgcc, libatomic,
-openssl-libs, zlib, libyaml, tinyxml2, spdlog and fmt. The build computes this list from
+openssl-libs, zlib-ng-compat, libyaml, tinyxml2, spdlog and fmt. The build computes this list from
 the libraries' `ldd` output and checks that every ROS library and robocar binary loads. The
 autonomy nodes add alsa-lib, alsa-utils, espeak-ng, vulkan-loader and mesa-vulkan-drivers
 (none of them needs Python).
@@ -695,10 +824,11 @@ The arm64 images are built and smoke-tested by CI on GitHub's arm64 runners (see
   cores), the `dev` image, the `runtime` image.
 * Smoke test in the `runtime` image with emulated devices on ptys (an LD06 stream, NMEA with
   RTCM bytes mixed in, a VESC that answers COMM_GET_VALUES and COMM_FW_VERSION):
-  `robocar-bringup` started all five nodes.
+  `robocar-bringup` started all five nodes there were then (nine now).
   * `/scan` at 10 Hz, `/fix` and `/odom` all correct.
   * `cmd_vel` became SET_RPM and SET_SERVO_POS frames.
-  * The 0.5 s timeout and SIGTERM both zeroed the motor current.
+  * The 0.5 s timeout and SIGTERM both zeroed the motor current. (Since then the node stops
+    with COMM_SET_RPM 0, which brakes; `crates/robocar_nodes/tests/vesc_wire.rs` checks both on a pty.)
   * The joystick node waited for a controller.
 * Interop: from a stock Ubuntu `ros:jazzy` container on the same domain, `ros2 topic hz /scan`
   (9.7 Hz), `ros2 topic echo /fix`, `ros2 node list`, `ros2 param get/set` all worked against
@@ -728,11 +858,209 @@ The arm64 images are built and smoke-tested by CI on GitHub's arm64 runners (see
   answers and refuses requests without the password. YOLO on the GPU, the speaker, GPS
   route driving and the stop-for-people behaviour have not run on the car.
 
-Still to check on the car: the images on the Pi, real devices (`scripts/run.sh probe`), the
-OAK-D node with the camera, the VESC and steering calibration, the Xbox controller's axis
-mapping, YOLO on the Pi 5 GPU (speed, and the Mesa v3dv driver), the car outline, the
-camera self-calibration and the depth obstacles with real scenes, the speaker, and route
-following with the real GNSS accuracy.
+* Deployment: the published arm64 `:latest` and `:no-oakd` images were run under QEMU with
+  rootful podman and the unit's options (`--privileged --network host -v /dev:/dev`).
+  `robocar-bringup` is PID 1, `podman stop` stops every node in under a second, and a
+  killed node comes back after the growing delay. The Quadlet unit was dry-run with podman
+  4.9's generator and its keys checked against the podman 5.4 manual (the version in
+  Raspberry Pi OS trixie). `install-host.sh`, `run.sh` and the entrypoint ran in a container
+  with stand-ins for systemctl, udevadm and podman. Image delivery over DDS, a network
+  interface that comes up late, and who can open a serial port a driver holds were tried
+  with small rclrs programs and the real nodes on ptys. None of it on the Pi.
+
+* Drivers against emulated devices: `crates/robocar_nodes/tests` start the real
+  `robocar-vesc`, `robocar-ld06`, `robocar-gps`, `robocar-joy` and `robocar-teleop` binaries
+  against a VESC, a lidar and a GNSS receiver on ptys and a controller on a FIFO, and check
+  the bytes on the wire and the messages published: a stop is COMM_SET_RPM 0 (also after
+  the command timeout and on SIGTERM), nothing is replayed when the VESC reconnects, only
+  complete lidar revolutions are published, dead reckoning is not a fix, a removed
+  controller gives a zero command. The protocol code was read against the VESC firmware
+  (bldc 6.05), the LD06 vendor driver and the kernel's joystick interface, and the parsers
+  were fuzzed.
+* Navigation and safety in a closed loop: `crates/robocar_autonomy/tests/drive` drives a
+  simulated car (actuator lag, steering trim, odometry error) with a 10 Hz lidar, a late and
+  noisy GNSS at 1 and 10 Hz and a camera, through copies of the decision code of
+  `robocar-safety`, `robocar-navigator` and `robocar-vesc`. 27 scenarios assert on what the
+  car did: four route shapes under five kinds of GPS, a wall and cones on the route, a
+  person stepping in and out, each sensor or node stopping mid-drive, driving at walls and
+  people by hand with cars that brake worse than assumed, reversing, the emergency stop.
+* YOLO: the real model ran on Mesa's software Vulkan driver (lavapipe), in the engine alone
+  and through `robocar-detector` over ROS, on 18 photographs. f16 and f32 gave the same 88
+  detections. What the engine needs from the GPU was compared with the Pi's driver (v3dv)
+  in Mesa 26.1.1, the version in the image, from Mesa's source: it has no f16 shaders, so
+  the detector falls back to f32 there. A GPU that is missing, fails while loading or fails
+  mid-run leaves cones and `scan/depth` running.
+* Website: every control was pressed in Chromium at a phone's screen size, and 101
+  requests were checked with curl (password, forged origins, oversized and stalled
+  requests, route formats), with a stub car behind the website and with the real
+  `robocar-safety`, `robocar-navigator` and `robocar-audio`. On the loopback interface
+  the E-STOP answered within 16 ms with 200 stalled connections open.
+* The whole stack on a simulated car: `robocar-sim` (`crates/robocar_sim`) puts a VESC, an
+  LD06 and a GNSS receiver on ptys, publishes the OAK-D's colour and depth images in
+  `robocar-oakd`'s place, and plays the operator (the website's HTTP API, a controller
+  behind `robocar-joy`). `robocar-bringup` starts the real nodes with the shipped
+  `robocar.toml`, and each run is judged on where the simulated car really was. The
+  emulated VESC does what firmware 6.05 does where it matters: speed 0 brakes, there is no
+  speed below `s_pid_min_erpm`, the motor is released 1 s after the last command, and
+  nothing steers while the servo output is off. 52 scenarios: routes from every source;
+  cones, a kerb, a drop, an overhang, a wall and a dead end on the route; people stepping
+  out, standing on the route and beside it; each node killed and each cable pulled while
+  driving; GNSS outages and a receiver that never reports a course; the controller lost;
+  the E-STOP, pause and resume. Three of them also ran with the real YOLO model (on
+  lavapipe) finding a photographed person. The last matrix, each scenario with three
+  seeds, was 165 runs: 163 passed, and the other 2 are the bystander under
+  [Known limits](#known-limits). Nothing was touched in any run: the nearest obstacle was
+  0.30 m away, the nearest person 0.55 m.
+  * Measured there: the stack is ready 4 to 7 s after `robocar-bringup` starts. The car
+    stops in 0.27 m from 1.2 m/s and in 0.87 m from 2.5 m/s. A tap on the website's E-STOP
+    is a motor command 6 to 47 ms later. With a node other than `robocar-vesc` killed at
+    1.2 m/s the car stands 0.9 m further on. It stands 1.8 to 2.3 m from a person who
+    steps out 3 m ahead, and 2.8 m from one standing on the route.
+  * Five faults showed only here, and were fixed before the last matrix: the governor
+    asked for speeds the VESC cannot hold, and the car stood for up to 26 s reporting
+    "slow" (`min_speed`); a car whose servo output was off drove 45 m away from its route
+    (`off_route_distance`); without the model a person was steered around like a cone,
+    0.16 m away (`require_people_check`); detours passed walls and kerbs at 0.15 m
+    (`avoid_margin`); and a blocked car set off again when its GPS position wandered.
+  * `scripts/sim-matrix.sh <dev image>` runs it again: an hour and forty minutes, three
+    and a half hours with `--seeds 1,2,3`. The emulated devices are as good as what is
+    known about the real ones, no better: the car's braking, the GNSS error and the
+    lidar's returns outdoors are assumptions until measured.
+
+None of this ran on the car. What only the car can settle is listed, in order, in
+[First drive](#first-drive-what-only-the-car-can-settle).
+
+### Known limits
+
+What the tests showed and the software does not solve. Each is a decision for whoever
+drives the car.
+
+* **A silent controller is not a released controller.** If the controller stops sending
+  while its device is still there (out of range, before the link times out), the last
+  stick position stays in force: in the simulator the car drove 19 m on and was stopped
+  by the wall ahead. `idle_timeout` in `[nodes.joy.params]` ends this, but a stick held
+  still sends nothing either, so it is off until tried with the real controller (step 9
+  below).
+* **The website is not a dead-man's switch.** A phone that loses the Wi-Fi does not stop
+  a route. The password travels as HTTP Basic, in clear text: anyone on the same network
+  can read it.
+* **Anything on ROS domain 1 that publishes `cmd_vel` drives the motor** past the safety
+  governor, the old `robocar_team1` container included.
+* **A person next to the path.** The car stops for people within 0.60 m of its path
+  (`half_width` + `person_margin`). The route is where the GPS says it is, 1 to 2 m off:
+  a person standing on the drawn line was passed at 0.55 and 0.87 m in two of three
+  runs, and a bystander 1.8 m beside the line held the car for as long as they stood
+  there in one of three. The car does not drive around people.
+* **A VESC that hears nothing lets go.** If `robocar-vesc` dies or the USB cable comes
+  off, the firmware keeps the last command for its timeout (1 s by default) and then
+  releases the motor without braking: about 2 m at 1.2 m/s. A shorter timeout with a
+  brake current is set in VESC Tool (step 5). The same release leaves the car free to
+  roll on a slope after it has arrived.
+* **The lidar and the depth camera see what reflects.** Glass, black surfaces and direct
+  sunlight read as free space.
+* **Speeds above 2 m/s** rest on a braking distance nobody has measured (step 16), and the
+  VESC's speed controller overshot a 2.5 m/s command to 2.84 m/s in the simulator.
+
+## First drive: what only the car can settle
+
+Everything in [How this was tested](#how-this-was-tested) ran without the car. The steps
+below are what that cannot show, in the order to do them. Each stage assumes the one before
+it passed. Keep the wheels off the ground until stage 3.
+
+### 1. The Pi, before the service starts
+
+1. `grep VERSION_CODENAME /etc/os-release; podman --version`: Raspberry Pi OS trixie with
+   podman 5.4 or later. Older podman has no Quadlet, and the unit will not exist.
+2. Stop the old stack and keep it stopped: `sudo podman stop robocar_team1`, and check that
+   nothing restarts it at boot (`sudo podman inspect robocar_team1 --format
+   '{{.HostConfig.RestartPolicy.Name}}'`). While it runs, two programs read the same serial
+   ports and both command the VESC; whatever it publishes on `/cmd_vel` drives the motor
+   without passing the safety governor.
+3. `sudo podman pull $IMAGE:latest`, then `scripts/run.sh ports` and `scripts/run.sh probe`:
+   every device is found and answers.
+4. `sudo IMAGE=$IMAGE scripts/install-host.sh --force`, then `sudo systemctl start robocar`.
+   After 20 s: `journalctl -u robocar -b | grep -c ' exited: '` prints 0, and the journal
+   has no `WARNING: net.core.rmem_max`.
+
+### 2. On a stand: devices and stopping
+
+5. **VESC settings** (VESC Tool). The node logs the firmware version. *Enable Servo Output*
+   must be on (it is off by default in firmware 6: no steering at all without it). Note the
+   app timeout and its brake current (defaults: 1000 ms, 0 A: if `robocar-vesc` dies or the
+   USB cable comes off, the motor is released after 1 s and the car coasts; a shorter
+   timeout with a brake current stops it instead), and `s_pid_min_erpm` (default 900: no
+   speed below 0.195 m/s). `min_speed` under `[nodes.safety.params]` (0.2) has to be at
+   or just above `s_pid_min_erpm / speed_to_erpm_gain`: change it with either number.
+6. **Directions.** Positive speed turns the wheels forwards, positive steering turns them
+   left, and the servo does not bind at either end.
+7. **A stop is a brake.** From 1 m/s to zero, the wheels stop at once instead of spinning
+   down.
+8. **Controller.** `robocar-ports joy-test`: note the numbers of LB, RB, the left stick's
+   up/down axis and the right stick's left/right axis, and set `enable_button`,
+   `turbo_button`, `axis_throttle` and `axis_steering` under `[nodes.teleop.params]`. The
+   shipped numbers fit the xpadneo driver; the kernel's own driver numbers them
+   differently (LB 6, RB 7, right stick 2).
+9. **Controller lost.** Hold LB and the stick, switch the controller off, and time until
+   the wheels stop; repeat by walking out of range. If it takes more than a second, set
+   `idle_timeout = 1.0` under `[nodes.joy.params]` and check that a steady stick still
+   drives for 10 s.
+10. **Losing parts.** While the wheels turn: `sudo systemctl stop robocar` (stop at once);
+    `sudo podman exec robocar_rust pkill -KILL robocar-vesc` (stop within the VESC's
+    timeout, node back after 2 s); pull the VESC's USB cable (stop within a second, and
+    nothing moves when it is plugged in again).
+11. **Website.** Without the password it answers 401. E-STOP stops the wheels; a second tap
+    does not release it; Release works 3 s later; a route goes on only after Resume.
+12. **Lidar direction.** Something 1 m ahead is at angle 0 in `scan`, something on the right
+    at -90°; `clearance` agrees with hands held around the car. In open space
+    `safety/status` is CLEAR: if not, a part of the car is outside the outline in
+    `[nodes.safety.params]`.
+13. **Camera and YOLO.** The journal says `GPU model ready: V3D ... (Vulkan) f32` (not
+    llvmpipe) and, every 30 s, the model's time per frame (about 110 ms expected; routes
+    wait whenever it is more than a second, see `require_people_check`). Note how long
+    after boot the model is ready. `oakd` reports 15 fps for both streams after a minute.
+    Stand 2 m ahead: `detections` has a person, `in_path`, at the right distance. Unplug
+    and replug the camera: it comes back.
+14. **Speaker.** `aplay -l` in the container, set `alsa_card`, press a quick phrase.
+
+### 3. On the floor, by controller
+
+15. **Measure the car.** Outline (`half_width`, `front_x`, `rear_x`, `lidar_x`: the same
+    four numbers under safety, navigator and detector), turning
+    radius at full lock both ways (`max_steering = atan(wheelbase / radius)` of the wider
+    side), servo offset until it runs straight, and 5 m driven against `odom`
+    (`speed_to_erpm_gain`).
+16. **Braking.** From 1, 2 and 2.5 m/s to zero: measure the distance. `decel` must not be
+    more than the car really does, `reaction_time` not less than its delay. Until this is
+    measured keep `max_speed` and `turbo_speed` at 2.0 or below.
+17. **A wall.** Drive at a cardboard box at 0.5, 1 and 2 m/s with the stick held: the car
+    stops 0.4 to 0.5 m short and `safety/status` says STOP_OBSTACLE. The same backwards.
+18. **The floor and low things.** Standing on a flat floor for 10 s, `camera/calibration`
+    gives the lens height within 1 cm and `scan/depth` is empty; braking and accelerating
+    add no phantom obstacles. A 10 cm box at 1.5 to 2 m is in `scan/depth`. A real cone at
+    1, 2 and 4 m is a `traffic cone`; somebody in an orange top is not.
+19. **A person.** Walk into the path at 1 m/s: the car slows from about 4 m and stands
+    about 3 m away, and drives on by itself when the path is clear. With the camera
+    unplugged while somebody stands there, it stays. Then walk beside the path, 1 m and
+    2 m from it: note where the car stops for you and where it passes.
+
+### 4. Outdoors, on a route
+
+20. **GNSS.** Rate (1 or 10 Hz), fix quality, whether `vel` is published at 0.4 to 0.7 m/s.
+    At 1 Hz consider `fix_timeout = 3.0`.
+21. **Links.** Paste one real Google Maps directions link and one place link and check the
+    waypoints on the website's map before driving them.
+22. **First route** at 0.5 m/s in an open car park: the car first drives a few metres
+    straight to find its heading, then follows; it stops within `goal_tolerance` of the end.
+    Unplug the camera on the way: the car stands within 2 s ("waiting: the camera is not
+    looking for people") and goes on when it is back. If the steering does not answer,
+    the route is paused once the car is 10 m further from it than it has been.
+23. **E-STOP on the route**, then walk the phone out of Wi-Fi range while the car drives:
+    it keeps driving. The website is not a dead-man's switch; the controller's LB is.
+24. **Cone on the route, then a wall across it:** round the cone and back, about 0.3 m
+    from it; at the wall it turns along it, stops 2 to 3 m from the route, reports that it
+    is blocked, and stays there.
+25. **Sunlight, glass and black surfaces:** a lidar beam that does not come back reads as
+    free space. Watch `scan` there before trusting it.
 
 ## Development
 
@@ -745,3 +1073,17 @@ The hardware protocols are unit-tested against fixtures: the CRC-checked sample 
 LD06 manual, CRC-16/XMODEM check values for the VESC, NMEA with interleaved RTCM, and a fake
 sysfs laid out like the Pi's (including the lidar renumbering to `ttyUSB3`). The nodes need
 ROS to build; compile them inside `scripts/run.sh dev`.
+
+The simulator drives the real nodes on a simulated car (see
+[How this was tested](#how-this-was-tested)). It needs the `dev` image and no hardware:
+
+```bash
+scripts/sim-matrix.sh <dev image:tag> target/sim-runs/matrix --seeds 1          # every scenario once
+scripts/sim-matrix.sh <dev image:tag> target/sim-runs/wall --only teleop-wall   # the scenarios with that in their names
+```
+
+One line per run says PASS, KNOWN (only what the scenario lists as a known failure) or FAIL.
+Each run's directory has the nodes' log, the statuses over time and the car's true track. A
+scenario is a TOML file in `crates/robocar_sim/scenarios`: the world, the route, what the
+operator does and when, faults, and the criteria. Run the matrix after changing
+`robocar-safety`, `robocar-navigator` or the defaults in `robocar.toml`.

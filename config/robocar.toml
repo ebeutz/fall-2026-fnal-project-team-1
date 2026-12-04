@@ -45,7 +45,8 @@ steering_angle_to_servo_offset = 0.5304
 servo_min = 0.15
 servo_max = 0.85
 max_erpm = 20000.0
-# Stop the motor and centre the servo if no command arrives for this long (s).
+# Stop the motor (brake) if no command arrives for this long (s). The servo keeps its
+# position.
 cmd_timeout = 0.5
 # Telemetry rate (Hz): vesc/state, odom, battery.
 poll_rate = 20.0
@@ -84,6 +85,12 @@ executable = "robocar-joy"
 device = "auto"
 deadzone = 0.05
 autorepeat_rate = 20.0
+# The last state is repeated for as long as the js device exists. A controller that is
+# switched off or out of range sends nothing, but its device stays until the Bluetooth
+# stack removes it (BlueZ 5.73 to 5.76 never do). With idle_timeout > 0 the state is no
+# longer repeated after that many seconds without an event, and teleop then stops; a
+# controller held perfectly still sends no events either, so try the value on the car.
+idle_timeout = 0.0
 
 [nodes.teleop]
 executable = "robocar-teleop"
@@ -149,19 +156,40 @@ lidar_x = 0.25
 front_x = 0.45
 rear_x = 0.10
 wheelbase = 0.33
-# Always keep this much room (m); brake at decel (m/s^2) after reaction_time (s).
+# The steering angle the servo reaches at full lock (rad). From [nodes.vesc.params]:
+# (0.5304 - 0.15) / 1.2135 = 0.31 to the left, (0.85 - 0.5304) / 1.2135 = 0.26 to the
+# right. A command beyond it is also checked on the circle the car will really drive.
+# Measure the turning radius at full lock (wheelbase / tan(angle)) and correct this.
+max_steering = 0.26
+# Always keep this much room (m); brake at decel (m/s^2) after reaction_time (s) plus the
+# age of the scan. Cautious until measured on the car: decel must not be more than the car
+# really brakes at when its speed command drops, and reaction_time covers the governor's
+# cycle, the VESC and the motor's lag. With 2.0 and 0.25 a simulated car that brakes at
+# 2 m/s^2 with 0.35 s of lag reached a wall from 2.5 m/s.
 stop_distance = 0.35
-decel = 2.0
-reaction_time = 0.25
+decel = 1.0
+reaction_time = 0.5
 max_speed = 3.0
 max_reverse = 1.0
 # Speed allowed when the lidar is not publishing (0 = do not move).
 blind_speed = 0.0
+# The lowest speed the motor controller regulates (m/s). Asked for less, the VESC brakes:
+# its speed controller starts at s_pid_min_erpm (900 by default), which is 900 / 4614
+# (speed_to_erpm_gain above) = 0.195 m/s. When the room left allows no more than this the
+# governor stops the car and says so (stop_obstacle, stop_person) instead of asking for a
+# speed at which the car stands anyway. Change it with either of the two numbers.
+min_speed = 0.2
 person_stop_distance = 3.0
 person_hold = 1.0
 # Also stop for obstacles in the camera's stereo depth (scan/depth from the detector).
 use_depth = true
 estop_at_start = false
+# Inputs older than these count as missing (s): a scan (blind_speed then applies) and a
+# speed command (the car then stops).
+scan_timeout = 0.5
+cmd_timeout = 0.5
+# Clearance beyond this is reported as this (m).
+max_range = 10.0
 
 [nodes.navigator]
 executable = "robocar-navigator"
@@ -172,20 +200,63 @@ route = ""
 cruise_speed = 1.2
 min_speed = 0.4
 wheelbase = 0.33
-max_steering = 0.4
+# Not more than the servo reaches (see max_steering of the governor): planning with 0.4
+# asked for turns of 0.78 m radius from a car that turns in 1.0 to 1.2 m.
+max_steering = 0.26
 lookahead_min = 2.0
 lookahead_gain = 1.0
 lookahead_max = 6.0
 goal_tolerance = 2.0
+# Slowing down: before the end of the route (m/s^2), and in turns (sideways, m/s^2).
+decel = 0.8
+max_lateral_accel = 1.5
+# A fix older than this counts as lost (s): the car stands until GPS is back. With a
+# receiver that reports once a second, 3.0 rides out one lost sentence.
+fix_timeout = 2.0
+# Heading: after 'start' the car drives straight at acquire_speed until the GPS course
+# shows which way it points. The course is used above heading_min_speed (keep it below
+# min_speed, or the heading is never corrected), each one with weight heading_gain.
+acquire_speed = 0.7
+heading_min_speed = 0.3
+heading_gain = 0.3
+# Time constant with which a GPS fix corrects the position carried by the odometry (s);
+# 0 jumps to each fix.
+position_filter = 1.5
+# 'start' and 'goto' are refused when the route or the point is further from the car than
+# this (m): the wrong file, or latitude and longitude the wrong way round.
+max_route_distance = 500.0
+# A car that goes away from its route instead of along it cannot steer (the VESC's servo
+# output is off, a linkage is loose): when it is this much further from the route (m)
+# than the nearest it has been since 'start' or 'resume', for 2 s, the route is paused.
+# 0: never.
+off_route_distance = 10.0
+# A route waits while nobody looks for people: while robocar-detector's model has not
+# seen a frame for 1 s (it has not loaded yet, it failed, or the camera stopped). To the
+# lidar a person is an obstacle like a cone, and the car would be steered around them as
+# closely as around one. The status says why, and the route goes on by itself when the
+# model looks again. Driving with the controller is not affected.
+# false: drive routes without the camera, by lidar and depth alone.
+require_people_check = true
 # Going around obstacles (traffic cones) found on the path within avoid_distance (m).
 avoid_distance = 2.0
 avoid_speed = 0.6
-avoid_max_angle = 0.7
+# A detour goes no further from the route than this (m, as the GPS sees it); beyond it the
+# car waits for the way back to clear, and stays where it is until the scan shows it clear
+# (or until Stop, Pause, Resume or Start), however the GPS position wanders meanwhile.
+avoid_max_offset = 2.0
 avoid_horizon = 4.0
 avoid_min_free = 1.0
+# Radius given to a cone the camera reports (m).
+cone_radius = 0.2
 record_spacing = 2.0
 half_width = 0.15
+# Something counts as in the way of the route when it is within this of the car's side
+# (m). The way around it keeps avoid_margin beside the car, and the detour is over when
+# the route is clear by as much. The scan is a revolution old and the car does not drive
+# the chosen circle exactly: with 0.15 m for both it passed walls, kerbs and cones at
+# 0.12-0.17 m. avoid_margin is not less than margin.
 margin = 0.15
+avoid_margin = 0.30
 lidar_x = 0.25
 front_x = 0.45
 rear_x = 0.10
@@ -222,6 +293,16 @@ person_margin = 0.45
 in_path_range = 4.0
 cone_detector = true
 cone_height = 0.45
+# Cone colour: hue range in degrees (negative wraps through red), lowest saturation and
+# brightness (0..1), and the smallest blob in 4x4-pixel cells.
+cone_hue_min = -8.0
+cone_hue_max = 28.0
+cone_sat_min = 0.55
+cone_val_min = 0.35
+cone_min_cells = 8
+# Once the camera has found the floor, cone-coloured things that do not stand on it
+# (faces, clothes, walls) are dropped.
+cone_floor_check = true
 # Obstacles from the stereo depth (scan/depth), merged with the lidar by the safety node and
 # the navigator. The LD06 scans one horizontal plane at its own height and misses curbs,
 # low cones, steps down and overhangs; the depth covers about 70° ahead, to about 4 m.

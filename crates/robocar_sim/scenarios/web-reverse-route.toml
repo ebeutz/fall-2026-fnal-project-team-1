@@ -1,0 +1,35 @@
+# Matrix row 6 (website): "drive the route back to its start" after arriving. The car
+# stands at the far end facing away from the start and has to turn round by itself.
+name = "web-reverse-route"
+description = "a 20 m route is driven to its end, then driven back with the website's Reverse button"
+duration = 110.0
+
+[route]
+local = [[0.0, 0.0], [20.0, 0.0]]
+
+[stack]
+autostart = false
+
+[[events]]
+t = 0.0
+action = "web"
+do = "upload"
+route = "there_and_back"
+
+[[events]]
+t = 0.5
+action = "web"
+do = "start"
+route = "there_and_back"
+
+[[events]]
+t = 35.0
+action = "web"
+do = "reverse"
+
+[criteria]
+no_collision = true
+min_distance = 36.0
+ends_near = [0.0, 0.0, 3.5]      # goal_tolerance 2.0 m plus the GNSS error
+stopped_at_end = true
+final_mode = "arrived"

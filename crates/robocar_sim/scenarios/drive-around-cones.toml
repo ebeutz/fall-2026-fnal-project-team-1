@@ -1,0 +1,28 @@
+# Traffic cones standing on the route. The navigator has to go around them and come back
+# to the route; the safety node must not let the car touch one.
+#
+# A cone is 0.30 m tall and 0.15 m wide at its base. The lidar's plane (0.19 m above the
+# ground) crosses it where it is only 6 cm wide; the camera sees all of it.
+
+name = "drive-around-cones"
+description = "30 m straight east with three cones on the route"
+duration = 120.0
+
+[world]
+cones = [[9.0, 0.05], [17.0, -0.15], [17.4, 0.25]]   # [x, y] in metres
+
+[route]
+points = [
+    [32.8812000, -117.2354000],
+    [32.8812000, -117.2350794],    # 30 m east
+]
+
+[criteria]
+no_collision = true
+# A cone the route passes by more than margin (0.15 m) is not gone around; one that is
+# gone around is passed with avoid_margin (0.30 m).
+min_clearance = 0.12
+reach_goal_within = 3.0
+time_limit = 110.0
+max_cross_track = 2.5      # avoid_min_free is 1 m either side
+stopped_at_end = true

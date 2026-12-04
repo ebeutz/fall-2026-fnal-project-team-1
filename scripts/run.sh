@@ -20,6 +20,11 @@
 # first use).
 set -euo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)
+# The image: $IMAGE, else the one the installed unit runs (scripts/install-host.sh), else
+# the locally built one.
+if [ -z "${IMAGE:-}" ]; then
+    IMAGE=$(sed -n 's|^Image=\(.*\):latest$|\1|p' /etc/containers/systemd/robocar.container 2>/dev/null | head -n 1 || true)
+fi
 IMAGE=${IMAGE:-localhost/robocar-ros2-rust}
 CONFIG_DIR=${CONFIG_DIR:-$([ -f /etc/robocar/robocar.toml ] && echo /etc/robocar || echo "$REPO/config")}
 DATA_DIR=${DATA_DIR:-/var/lib/robocar}

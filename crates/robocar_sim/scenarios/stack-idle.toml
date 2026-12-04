@@ -1,0 +1,32 @@
+# Matrix row 1 (bring-up). Run with the real stack: `robocar-sim run --scenario <this file>`.
+name = "stack-idle"
+description = "the whole stack up for a minute with nobody driving: every node stays up, every topic at its rate"
+duration = 60.0
+
+# Something for the lidar and the camera to look at.
+[[world.walls]]
+name = "wall ahead"
+from = [6.0, -4.0]
+to = [6.0, 4.0]
+
+[stack]
+autostart = false      # no route: nobody presses anything
+
+[criteria]
+max_distance = 0.0
+final_mode = "idle"
+
+# Messages a second, averaged over the minute. The nominal rates: lidar 10 revolutions a
+# second, GNSS 10 Hz, VESC poll_rate 20 Hz, camera 15 frames a second (detections and
+# scan/depth once a frame), controller autorepeat_rate 20 Hz. The navigator sends its
+# status when 200 ms have passed, which it looks at every 50 ms: 4 to 5 a second (4.4
+# measured); whoever listens allows 500 ms.
+[criteria.min_rate]
+scan = 9.5
+fix = 9.5
+odom = 19.0
+detections = 14.0
+"scan/depth" = 14.0
+joy = 19.0
+"nav/status" = 4.0
+"safety/status" = 4.5

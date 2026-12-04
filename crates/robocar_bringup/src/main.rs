@@ -37,7 +37,26 @@ struct NodeSpec {
     restart: bool,
 }
 
+/// The configuration the image ships (`config/robocar.toml`). It gives every parameter of
+/// the robocar nodes with the type the node declares, which is how a value from the user's
+/// file is typed for ROS (see `params::coerce`).
+const BUILTIN_CONFIG: &str = include_str!("../../../config/robocar.toml");
+
+/// The built-in parameters of the node that `[nodes.<name>]` runs: the built-in node of the
+/// same name if it runs the same executable, else any built-in node that does.
+fn builtin_params<'a>(builtin: &'a RobocarConfig, name: &str, exe: &str) -> Option<&'a toml::Table> {
+    let runs_exe = |t: &&toml::Table| t.get("executable").and_then(|v| v.as_str()) == Some(exe);
+    builtin
+        .nodes
+        .get(name)
+        .filter(runs_exe)
+        .or_else(|| builtin.nodes.values().find(runs_exe))
+        .and_then(|t| t.get("params"))
+        .and_then(|v| v.as_table())
+}
+
 fn node_specs(cfg: &RobocarConfig, only: &[String]) -> Result<Vec<NodeSpec>> {
+    let builtin = RobocarConfig::parse(BUILTIN_CONFIG).unwrap_or_default();
     let mut specs = Vec::new();
     for (name, table) in &cfg.nodes {
         let enabled = table.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
@@ -64,7 +83,12 @@ fn node_specs(cfg: &RobocarConfig, only: &[String]) -> Result<Vec<NodeSpec>> {
             }
         }
         if let Some(p) = table.get("params").and_then(|v| v.as_table()) {
-            argv.extend(params::ros_param_args(p).map_err(|e| anyhow::anyhow!("[nodes.{name}] {e}"))?);
+            let (args, warnings) = params::ros_param_args(p, builtin_params(&builtin, name, exe))
+                .map_err(|e| anyhow::anyhow!("[nodes.{name}] {e}"))?;
+            for w in warnings {
+                log::warn!("[nodes.{name}.params] {w}: the node may refuse it and not start");
+            }
+            argv.extend(args);
         }
         let restart = table.get("restart").and_then(|v| v.as_bool()).unwrap_or(true);
         specs.push(NodeSpec { name: name.clone(), argv, restart });
@@ -279,11 +303,216 @@ mod tests {
 
     #[test]
     fn shipped_config_is_valid() {
-        let cfg = RobocarConfig::parse(include_str!("../../../config/robocar.toml")).unwrap();
+        let cfg = RobocarConfig::parse(BUILTIN_CONFIG).unwrap();
         let specs = node_specs(&cfg, &[]).unwrap();
         let names: Vec<_> = specs.iter().map(|s| s.name.as_str()).collect();
-        for n in ["vesc", "lidar", "gps", "joy", "teleop", "oakd"] {
+        for n in ["vesc", "lidar", "gps", "joy", "teleop", "oakd", "safety", "navigator", "detector", "audio"] {
             assert!(names.contains(&n), "{n} missing from {names:?}");
         }
+    }
+
+    /// Only the safety governor may publish `cmd_vel`, the topic the VESC node drives the
+    /// motor from: every other source of commands is remapped to one of its inputs.
+    #[test]
+    fn shipped_config_drives_the_vesc_through_safety_only() {
+        let cfg = RobocarConfig::parse(BUILTIN_CONFIG).unwrap();
+        let specs = node_specs(&cfg, &[]).unwrap();
+        let argv = |name: &str| specs.iter().find(|s| s.name == name).unwrap().argv.join(" ");
+        assert!(argv("teleop").contains("-r cmd_vel:=cmd_vel/teleop"), "{}", argv("teleop"));
+        for name in ["vesc", "safety"] {
+            assert!(!argv(name).contains("cmd_vel:="), "{name} must use cmd_vel itself: {}", argv(name));
+        }
+    }
+
+    #[test]
+    fn user_values_take_the_builtin_types() {
+        let cfg = RobocarConfig::parse(
+            r#"
+            [nodes.navigator]
+            executable = "robocar-navigator"
+            params = { cruise_speed = 1, route = "" }
+
+            [nodes.audio]
+            executable = "robocar-audio"
+            params = { alsa_card = 1, volume = 1, speech_rate = 165 }
+
+            # Another name for a built-in node: typed by its executable.
+            [nodes.front_lidar]
+            executable = "robocar-ld06"
+            params = { range_max = 8, beams = 450 }
+
+            # A built-in name with another program, and a program of the user's: as written.
+            [nodes.vesc]
+            executable = "my-vesc"
+            params = { max_erpm = 3000 }
+
+            [nodes.mine]
+            executable = "my-node"
+            params = { gain = 2 }
+            "#,
+        )
+        .unwrap();
+        let specs = node_specs(&cfg, &[]).unwrap();
+        let params = |name: &str| {
+            let argv = &specs.iter().find(|s| s.name == name).unwrap().argv;
+            argv[argv.iter().position(|a| a == "-p").unwrap()..].join(" ")
+        };
+        assert_eq!(params("navigator"), "-p cruise_speed:=1.0 -p route:=''");
+        assert_eq!(params("audio"), "-p alsa_card:='1' -p speech_rate:=165 -p volume:=1.0");
+        assert_eq!(params("front_lidar"), "-p beams:=450 -p range_max:=8.0");
+        assert_eq!(params("vesc"), "-p max_erpm:=3000");
+        assert_eq!(params("mine"), "-p gain:=2");
+    }
+
+    #[test]
+    fn remaps_args_and_switches() {
+        let cfg = RobocarConfig::parse(
+            r#"
+            [nodes.teleop]
+            executable = "robocar-teleop"
+            args = ["--verbose", 7]
+            restart = false
+            remap = { cmd_vel = "cmd_vel/teleop", joy = "/pad/joy" }
+
+            [nodes.off]
+            executable = "robocar-gps"
+            enabled = false
+            "#,
+        )
+        .unwrap();
+        let specs = node_specs(&cfg, &[]).unwrap();
+        assert_eq!(specs.len(), 1, "enabled = false is not started");
+        assert!(!specs[0].restart);
+        // Extra arguments come before --ros-args (non-strings are dropped); remaps after
+        // the node name.
+        assert_eq!(
+            specs[0].argv,
+            [
+                "robocar-teleop", "--verbose", "--ros-args", "-r", "__node:=teleop", "-r",
+                "cmd_vel:=cmd_vel/teleop", "-r", "joy:=/pad/joy"
+            ]
+        );
+
+        let bad = |text: &str| node_specs(&RobocarConfig::parse(text).unwrap(), &[]).unwrap_err().to_string();
+        assert!(bad("[nodes.x]\nremap = { a = 1 }\nexecutable = \"x\"").contains("[nodes.x.remap] a"));
+        assert!(bad("[nodes.x]\nenabled = true").contains("[nodes.x] needs `executable`"));
+        assert!(bad("[nodes.x]\nexecutable = \"x\"\nparams = { t = 1979-05-27 }").contains("[nodes.x] parameter t"));
+    }
+
+    /// `config/fastdds.xml` is read by Fast DDS in every node, and no crate here parses XML.
+    /// Check what a typo would break: comments without "--" (not well-formed otherwise),
+    /// balanced elements, UDP as the only transport, and a receive buffer that holds camera
+    /// frames (`scripts/install-host.sh` raises the kernel's limit to the same number).
+    #[test]
+    fn shipped_dds_profile_is_well_formed() {
+        let xml = include_str!("../../../config/fastdds.xml");
+        let mut body = String::new();
+        let mut rest = xml;
+        while let Some(start) = rest.find("<!--") {
+            body.push_str(&rest[..start]);
+            let comment = &rest[start + 4..];
+            let end = comment.find("-->").expect("unterminated comment");
+            assert!(!comment[..end].contains("--"), "\"--\" inside a comment: {}", &comment[..end]);
+            rest = &comment[end + 3..];
+        }
+        body.push_str(rest);
+
+        let mut open = Vec::new();
+        for tag in body.split('<').skip(1) {
+            let tag = &tag[..tag.find('>').expect("unterminated tag")];
+            if tag.starts_with('?') || tag.ends_with('/') {
+                continue;
+            }
+            let name = tag.trim_start_matches('/').split_whitespace().next().unwrap();
+            if tag.starts_with('/') {
+                assert_eq!(open.pop(), Some(name), "</{name}> closes another element");
+            } else {
+                open.push(name);
+            }
+        }
+        assert!(open.is_empty(), "not closed: {open:?}");
+
+        assert!(body.contains("<type>UDPv4</type>"));
+        assert!(body.contains("<useBuiltinTransports>false</useBuiltinTransports>"));
+        assert!(body.contains(r#"is_default_profile="true""#));
+        let size = body.split("<receiveBufferSize>").nth(1).and_then(|s| s.split('<').next()).expect("receiveBufferSize");
+        let size: u64 = size.parse().unwrap();
+        // Two bursts of a 640x400 colour and a depth image.
+        assert!(size >= 2 * (640 * 400 * 3 + 640 * 400 * 2), "receiveBufferSize {size}");
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let install = std::fs::read_to_string(repo.join("scripts/install-host.sh")).unwrap();
+        assert!(install.contains("<receiveBufferSize>") && install.contains("net.core.rmem_max"), "install-host.sh");
+    }
+
+    /// The parameters a node source declares with `params::declare` / `params::string`, as
+    /// (name, default as a TOML value of the declared type).
+    fn declared_params(source: &str) -> Vec<(String, toml::Value)> {
+        let mut found = Vec::new();
+        for (call, is_string) in [("params::declare(", false), ("params::string(", true)] {
+            for (at, _) in source.match_indices(call) {
+                // arguments: node, "name", default, "description"
+                let args = &source[at + call.len()..];
+                let after_node = &args[args.find(',').unwrap() + 1..];
+                let name_start = after_node.find('"').unwrap() + 1;
+                let name_len = after_node[name_start..].find('"').unwrap();
+                let name = &after_node[name_start..name_start + name_len];
+                let rest = after_node[name_start + name_len + 1..].trim_start().strip_prefix(',').unwrap();
+                let default = rest[..rest.find(',').unwrap()].trim().replace('_', "");
+                let value = if is_string {
+                    toml::Value::String(String::new())
+                } else if let Ok(b) = default.parse::<bool>() {
+                    toml::Value::Boolean(b)
+                } else if let Some(i) = default.strip_suffix("i64") {
+                    toml::Value::Integer(i.parse().unwrap())
+                } else if default.contains('.') {
+                    toml::Value::Float(default.parse().unwrap_or_else(|_| panic!("{name}: default {default}")))
+                } else {
+                    panic!("{name}: cannot tell the type of the default `{default}`");
+                };
+                found.push((name.to_string(), value));
+            }
+        }
+        found
+    }
+
+    /// rclrs refuses an override whose type differs from the declared one, and the node then
+    /// exits at start. So every parameter in the shipped configuration must be declared by
+    /// its node, with the same type; `params::coerce` relies on this as well.
+    #[test]
+    fn shipped_config_matches_the_declared_parameters() {
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let sources = [
+            ("robocar-vesc", "robocar_nodes/src/bin/vesc.rs"),
+            ("robocar-ld06", "robocar_nodes/src/bin/ld06.rs"),
+            ("robocar-gps", "robocar_nodes/src/bin/gps.rs"),
+            ("robocar-joy", "robocar_nodes/src/bin/joy.rs"),
+            ("robocar-teleop", "robocar_nodes/src/bin/teleop.rs"),
+            ("robocar-safety", "robocar_nodes/src/bin/safety.rs"),
+            ("robocar-navigator", "robocar_nodes/src/bin/navigator.rs"),
+            ("robocar-oakd", "robocar_oakd/src/main.rs"),
+            ("robocar-detector", "robocar_vision/src/main.rs"),
+            ("robocar-audio", "robocar_audio/src/main.rs"),
+        ];
+        let cfg = RobocarConfig::parse(BUILTIN_CONFIG).unwrap();
+        let mut checked = 0;
+        for (name, table) in &cfg.nodes {
+            let exe = table["executable"].as_str().unwrap();
+            let path = sources.iter().find(|(e, _)| *e == exe).unwrap_or_else(|| panic!("[nodes.{name}]: add {exe} to this test")).1;
+            let declared = declared_params(&std::fs::read_to_string(crates.join(path)).unwrap());
+            assert!(declared.len() >= 3, "{path}: found only {} parameter declarations", declared.len());
+            for (param, value) in table["params"].as_table().unwrap() {
+                let (_, default) = declared
+                    .iter()
+                    .find(|(n, _)| n == param)
+                    .unwrap_or_else(|| panic!("[nodes.{name}.params] {param}: {exe} declares no such parameter"));
+                assert_eq!(
+                    std::mem::discriminant(value),
+                    std::mem::discriminant(default),
+                    "[nodes.{name}.params] {param} = {value}: {exe} declares it like {default}"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 100, "only {checked} parameters checked");
     }
 }

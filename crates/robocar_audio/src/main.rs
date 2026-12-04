@@ -21,6 +21,7 @@ use robocar_audio::audio::{Audio, Voice};
 use robocar_audio::drive::{Drive, DriveSnapshot, SeenObject};
 use robocar_audio::web;
 use robocar_autonomy::audio_policy::{self, Announcer, DriveState, MoodTracker, Seen};
+use robocar_autonomy::codes::safety as safety_code;
 use robocar_nodes::{init_logging, params};
 use ros_env::robocar_interfaces::msg::{Detections, NavStatus, SafetyStatus};
 use ros_env::std_msgs::msg::{Bool, String as StringMsg};
@@ -78,15 +79,21 @@ impl Drive for RosDrive {
             d.safety_online = fresh(*t, 2.0);
             d.safety_state = s.state;
             d.safety_reason = s.reason.clone();
-            d.source = s.source.clone();
-            if let Some((c, t)) = &l.camera_cal {
-            if fresh(*t, 5.0) {
-                d.camera_calibration = c.clone();
+            d.estop = s.estop;
+            if d.safety_online {
+                d.source = s.source.clone();
+                d.speed = s.speed as f64;
             }
         }
-        d.estop = s.estop;
-            if d.safety_online {
-                d.speed = s.speed as f64;
+        if !d.nav_online && !d.safety_online {
+            // Nobody reports a speed: do not show the last one heard as the current one.
+            d.speed = 0.0;
+        }
+        // Independent of the safety status: the detector reports its calibration also
+        // while robocar-safety is not running.
+        if let Some((c, t)) = &l.camera_cal {
+            if fresh(*t, 5.0) {
+                d.camera_calibration = c.clone();
             }
         }
         d.estop |= l.estop_held;
@@ -250,21 +257,33 @@ fn main() -> Result<()> {
         let (d, audio) = (drive.clone(), audio.clone());
         node.create_timer_repeating(Duration::from_millis(200), move || {
             let now = Instant::now();
-            let (state, route, estop_held) = {
+            let (state, heard, route, estop_held, unwatched) = {
                 let l = d.latest.lock().unwrap();
                 let nav = l.nav.as_ref().filter(|(_, t)| fresh(*t, 2.0)).map(|(n, _)| n);
                 let safety = l.safety.as_ref().filter(|(_, t)| fresh(*t, 2.0)).map(|(s, _)| s);
+                // For the announcements a node that went quiet is unknown, not idle: a
+                // restarting robocar-safety has not released the emergency stop. Nor has
+                // one that does not report the stop while the website holds it: it has
+                // restarted and gets the stop again within half a second (below).
+                let safety_heard = safety.filter(|s| !(l.estop_held && s.state != safety_code::ESTOP)).map(|s| s.state);
                 (
                     DriveState {
                         nav_mode: nav.map(|n| n.mode).unwrap_or(0),
                         safety_state: safety.map(|s| s.state).unwrap_or(0),
                         manual: safety.is_some_and(|s| s.source == "teleop"),
                     },
+                    (nav.map(|n| n.mode), safety_heard, safety.is_some_and(|s| s.requested_speed != 0.0)),
                     nav.map(|n| n.route.clone()).unwrap_or_default(),
                     l.estop_held,
+                    nav.is_some_and(|n| robocar_autonomy::watch::nobody_looking(&n.message)),
                 )
             };
-            for line in announcer.lock().unwrap().on_status(now, state.nav_mode, state.safety_state, &route) {
+            let lines = {
+                let mut a = announcer.lock().unwrap();
+                a.unwatched = unwatched;
+                a.on_status(now, heard.0, heard.1, heard.2, &route)
+            };
+            for line in lines {
                 audio.announce(&line);
             }
             if let Some(m) = moods.update(now, audio_policy::mood(&state)) {
@@ -278,7 +297,7 @@ fn main() -> Result<()> {
         })?
     };
 
-    let app = web::App { audio, drive, token, routes_dir };
+    let app = web::App { audio, drive, token, routes_dir, estop_taps: Default::default() };
     let addr = listen.get().to_string();
     std::thread::Builder::new().name("web".into()).spawn(move || {
         log::info!("phone website on http://{addr} (user 'car')");

@@ -1,0 +1,42 @@
+# Matrix row 2 (teleop): the controller's device node disappears while the car is driven
+# (battery flat, out of Bluetooth range and the kernel removes /dev/input/js0).
+# robocar-joy's read ends; robocar-teleop stops after joy_timeout (0.5 s) without `joy`.
+name = "teleop-controller-gone"
+description = "the controller's device disappears at 1 m/s; later it is back and the driver goes on"
+duration = 22.0
+
+[stack]
+autostart = false
+
+[[events]]
+t = 1.0
+action = "joy"
+deadman = true
+throttle = 1.0
+
+[[events]]
+t = 5.0
+action = "joy"
+present = false
+
+[[events]]
+t = 11.0
+action = "joy"
+present = true
+
+[[events]]
+t = 13.0
+action = "joy"
+deadman = true
+throttle = 1.0
+
+[[events]]
+t = 18.0
+action = "joy"
+deadman = false
+
+[criteria]
+min_distance = 7.0       # it drove again after the controller came back
+stopped_at_end = true
+# joy_timeout 0.5 s at 1 m/s, a 20 Hz repeat period, and the braking itself.
+max_roll_after_stop = 1.2

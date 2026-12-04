@@ -97,6 +97,15 @@ impl Gga {
     pub fn altitude_ellipsoid(&self) -> Option<f64> {
         Some(self.altitude_msl? + self.geoid_separation.unwrap_or(0.0))
     }
+
+    /// Whether this is a position measured from satellites: quality 1 (GPS), 2
+    /// (differential/SBAS), 3 (PPS), 4 or 5 (RTK), or 9 (SBAS on some receivers), with a
+    /// latitude and a longitude. Quality 6 is dead reckoning (the receiver extrapolating
+    /// after it lost the satellites, drifting by the second), 7 a manually entered
+    /// position and 8 a simulator: none of them is where the antenna is.
+    pub fn is_fix(&self) -> bool {
+        matches!(self.quality, 1..=5 | 9) && self.latitude.is_some() && self.longitude.is_some()
+    }
 }
 
 /// RMC: recommended minimum data.
@@ -187,7 +196,9 @@ pub fn parse(sentence: &str) -> Option<Sentence> {
     };
     let f: Vec<&str> = body.split(',').collect();
     let kind = *f.first()?;
-    if kind.len() < 5 {
+    // NMEA is 7-bit ASCII. Bytes that only look like a sentence (RTCM on the same port)
+    // may not be, and `split_at` panics inside a multi-byte character.
+    if kind.len() < 5 || !kind.is_ascii() {
         return None;
     }
     let (talker, ty) = kind.split_at(kind.len() - 3);
@@ -257,6 +268,26 @@ mod tests {
         let Some(Sentence::Gga(g)) = parse(GGA_NOFIX) else { panic!() };
         assert_eq!((g.quality, g.satellites), (0, 0));
         assert_eq!(g.latitude, None);
+        assert!(!g.is_fix());
+    }
+
+    #[test]
+    fn only_satellite_positions_are_fixes() {
+        let gga = |quality: &str| {
+            let s = format!("GNGGA,203015.00,3252.70212,N,11714.10598,W,{quality},12,0.84,112.3,M,-34.5,M,,");
+            let Some(Sentence::Gga(g)) = parse(&s) else { panic!("{s}") };
+            g
+        };
+        for q in ["1", "2", "3", "4", "5", "9"] {
+            assert!(gga(q).is_fix(), "quality {q}");
+        }
+        // 6 dead reckoning, 7 manual input, 8 simulator; anything else is unknown.
+        for q in ["0", "6", "7", "8", "10", "255", ""] {
+            assert!(!gga(q).is_fix(), "quality {q:?}");
+        }
+        // A quality without a position (seen while a receiver starts) is not a fix either.
+        let Some(Sentence::Gga(g)) = parse("GNGGA,203015.00,,,,,1,04,2.5,,,,,,") else { panic!() };
+        assert!(!g.is_fix());
     }
 
     #[test]
@@ -283,5 +314,64 @@ mod tests {
             got.extend(f.push(c));
         }
         assert_eq!(got, vec![GGA.to_string(), RMC.to_string()]);
+    }
+
+    #[test]
+    fn non_ascii_sentence_type_does_not_panic() {
+        // In "GNéAA" the last three bytes do not start on a character boundary. Binary
+        // RTCM on port 0 can produce such a "sentence" with a matching checksum.
+        for kind in ["GN\u{e9}AA", "\u{e9}\u{e9}\u{e9}", "GNGG\u{20ac}", "\u{1f600}A"] {
+            let s = with_sum(&format!("{kind},1,2,3"));
+            assert!(checked_body(&s).is_some());
+            assert_eq!(parse(&s), None, "{kind}");
+            assert_eq!(parse(&format!("{kind},1,2,3")), None, "{kind}");
+        }
+    }
+
+    #[test]
+    fn fuzz_never_panics() {
+        use crate::fuzz::XorShift;
+        let mut rng = XorShift(0x6e6d_6561_3031_3833);
+        // Bytes that make up sentences, plus some that do not belong in one.
+        let alphabet: &[u8] =
+            b"$$$**,,,,..\r\n\r\nGNPRMCGAVSLB0123456789ABCDEFNSEWM-+\xD3\x00\xFF\xC3\xA9\xE2\x82";
+        let mut framer = Framer::default();
+        let mut sentences = 0usize;
+        for round in 0..4000 {
+            let len = rng.below(300);
+            let mut data = rng.bytes(len, if round % 3 == 0 { None } else { Some(alphabet) });
+            if round % 5 == 0 {
+                // A real sentence, sometimes with one byte damaged or cut short.
+                let mut s = [GGA, GGA_NOFIX, RMC][rng.below(3)].as_bytes().to_vec();
+                match rng.below(3) {
+                    0 => {
+                        let i = rng.below(s.len());
+                        s[i] = rng.byte();
+                    }
+                    1 => s.truncate(rng.below(s.len())),
+                    _ => {}
+                }
+                data.extend(s);
+                data.extend(b"\r\n");
+            }
+            for chunk in rng.chunks(&data, 40) {
+                for s in framer.push(chunk) {
+                    sentences += 1;
+                    assert!(checked_body(&s).is_some());
+                    let _ = parse(&s);
+                }
+                assert!(framer.buf.len() <= MAX_SENTENCE + 40, "buffer grows: {}", framer.buf.len());
+            }
+            // Every line, checksummed or not, goes through the field parsers.
+            let text = String::from_utf8_lossy(&data);
+            for line in text.split(['\r', '\n']) {
+                let _ = parse(line);
+                let _ = checked_body(line);
+                if let Some(Sentence::Rmc(r)) = parse(&with_sum(line.trim_start_matches('$'))) {
+                    let _ = (r.speed_mps(), r.unix_time());
+                }
+            }
+        }
+        assert!(sentences > 100, "the fuzz input should contain valid sentences: {sentences}");
     }
 }

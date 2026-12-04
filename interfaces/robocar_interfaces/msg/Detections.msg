@@ -3,5 +3,7 @@
 std_msgs/Header header
 uint32 image_width
 uint32 image_height
-float32 inference_ms      # time the GPU model took for this frame
+# Time the GPU model took for this frame (ms). 0: the model did not see the frame (still
+# loading, or failed): only the cone colours were looked at, nobody looked for people.
+float32 inference_ms
 robocar_interfaces/Detection[] detections

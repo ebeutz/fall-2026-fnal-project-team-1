@@ -33,10 +33,16 @@
 //! `calibration_file` and loaded at the next start. `hfov_deg`, `camera_x`,
 //! `camera_height` and `camera_pitch_deg` are only the starting values.
 //!
-//! If the GPU model cannot be loaded (no Vulkan device, missing model file) the node
-//! logs why and keeps publishing the cone detections.
+//! The GPU model never holds up the rest (see `gpu_model`): while it loads, if it cannot
+//! be loaded (no Vulkan device, missing model file) or if the GPU fails later, the node
+//! logs why, keeps publishing the cone detections and `scan/depth`, and tries the model
+//! again later. Without f16 shaders in the driver it runs the model in f32.
+//! `Detections.inference_ms` is 0 on every frame the model did not see.
+
+mod gpu_model;
 
 use anyhow::{Context as _, Result};
+use gpu_model::{Answer, GpuModel};
 use image::{Rgb, RgbImage};
 use rclrs::*;
 use robocar_autonomy::camera_calib::{self, AutoCalibrator, CameraCalibration, Sample, Update};
@@ -49,6 +55,7 @@ use ros_env::robocar_interfaces::msg::{Detection, Detections};
 use ros_env::sensor_msgs::msg::{Image, LaserScan};
 use ros_env::std_msgs::msg::String as StringMsg;
 use std::collections::HashSet;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -82,6 +89,9 @@ fn stands_on_ground(class: &str) -> bool {
 /// Lidar points in the car frame, shared between the scan callback and the worker.
 type Points = Arc<Vec<(f64, f64)>>;
 
+/// The YOLO model on the GPU.
+type Yolo = GpuModel<Engine, Vec<yolo_vk::detect::Det>>;
+
 /// The newest data, handed from the subscriptions to the worker thread.
 #[derive(Default)]
 struct Inbox {
@@ -102,6 +112,7 @@ struct Settings {
     cones: bool,
     cone: ConeParams,
     cone_height: f64,
+    cone_floor_check: bool,
     annotate: bool,
     max_depth_age: Duration,
     auto_calibrate: bool,
@@ -126,7 +137,7 @@ fn main() -> Result<()> {
 
     let model = params::string(&node, "model", "/opt/robocar/models/yolo26n_384x640.onnx", "ONNX model (YOLO with an [1, 4+classes, N] output); empty = no GPU model")?;
     let class_names = params::string(&node, "class_names", "", "file with one class name per line for a custom model; empty = the 80 COCO classes")?;
-    let f16 = params::declare(&node, "f16", true, "run the model in f16 (about 2x faster on the Pi 5 GPU)")?;
+    let f16 = params::declare(&node, "f16", true, "run the model in f16 (about 2x faster on the Pi 5 GPU); f32 is used if the driver has no f16 shaders")?;
     let conf = params::declare(&node, "conf", 0.35, "minimum score (0..1)")?;
     let classes = params::string(
         &node,
@@ -155,6 +166,7 @@ fn main() -> Result<()> {
     let cone_val_min = params::declare(&node, "cone_val_min", 0.35, "cone colour: lowest brightness (0..1)")?;
     let cone_min_cells = params::declare(&node, "cone_min_cells", 8i64, "smallest cone, in 4x4-pixel cells")?;
     let cone_height = params::declare(&node, "cone_height", 0.45, "cone height for size-based distance (m)")?;
+    let cone_floor_check = params::declare(&node, "cone_floor_check", true, "once the camera has found the floor, drop cone-coloured things that do not stand on it (faces, clothes, walls)")?;
     let annotate = params::declare(&node, "annotate", false, "also publish detections/image with the boxes drawn")?;
     let depth_obstacles = params::declare(&node, "depth_obstacles", true, "publish scan/depth: obstacles above and drops below the floor from the stereo depth, which the single-plane lidar misses")?;
     let depth_min_height = params::declare(&node, "depth_min_height", 0.05, "lowest obstacle above the floor (m), plus 1 cm per metre of distance")?;
@@ -226,6 +238,7 @@ fn main() -> Result<()> {
             ..ConeParams::default()
         },
         cone_height: cone_height.get(),
+        cone_floor_check: cone_floor_check.get(),
         annotate: annotate.get(),
         max_depth_age: Duration::from_millis(400),
         auto_calibrate: auto_calibrate.get(),
@@ -245,7 +258,13 @@ fn main() -> Result<()> {
     let half = f16.get();
     std::thread::Builder::new().name("detector".into()).spawn(move || {
         let names = load_names(&names_path);
-        let engine = load_engine(&model_path, half);
+        // The model loads and runs on its own thread: the cone detector and scan/depth
+        // start with the first frame and go on whatever the GPU does.
+        let mut model = (!model_path.is_empty())
+            .then(|| GpuModel::start(move || load_engine(&model_path, half), |e: &Engine, img: &RgbImage, conf| yolo_vk::detect::detect(e, img, conf)));
+        if model.is_none() {
+            log::info!("no model: cone colour detector only");
+        }
         let mut last = Instant::now() - Duration::from_secs(1);
         let mut stats = (0u32, 0f64, Instant::now());
         let mut last_ground = Instant::now() - Duration::from_secs(10);
@@ -253,7 +272,7 @@ fn main() -> Result<()> {
         let mut last_save: Option<Instant> = None;
         let mut unsaved = false;
         let mut last_cal_log = Instant::now();
-        loop {
+        let mut frame = move || {
             // Wait for a frame newer than the last one processed, then take it.
             let (rgb, depth, scan, odom) = {
                 let (m, cv) = &*inbox;
@@ -279,7 +298,7 @@ fn main() -> Result<()> {
                 let text = format!("{mode}: {}", calib.cal.summary());
                 let _ = cal_pub.publish(StringMsg { data: text });
             }
-            let Some(rgb) = rgb else { continue };
+            let Some(rgb) = rgb else { return };
 
             let min_period = Duration::from_secs_f64(1.0 / max_rate.get().clamp(0.5, 60.0));
             if last.elapsed() < min_period {
@@ -287,9 +306,9 @@ fn main() -> Result<()> {
             }
             last = Instant::now();
             let s = read();
-            let depth = depth.filter(|(d, at)| at.elapsed() < s.max_depth_age && d.encoding == "16UC1" && d.width > 0 && d.step >= d.width * 2);
+            let depth = depth.filter(|(d, at)| at.elapsed() < s.max_depth_age && usable_depth(d));
             let cal = calib.cal;
-            match process(&rgb, depth.as_ref().map(|(d, _)| d), engine.as_ref(), &names, &s, &cal) {
+            match process(&rgb, depth.as_ref().map(|(d, _)| d), model.as_mut(), &names, &s, &cal) {
                 Ok((msg, annotated, candidates)) => {
                     stats.0 += 1;
                     stats.1 += msg.inference_ms as f64;
@@ -381,6 +400,14 @@ fn main() -> Result<()> {
                 }
                 Err(e) => log::warn!("frame skipped: {e:#}"),
             }
+        };
+        loop {
+            // A panic on one odd frame must not end this thread: the node would stay up
+            // and publish nothing.
+            if let Err(p) = catch_unwind(AssertUnwindSafe(&mut frame)) {
+                log::error!("frame dropped after a panic: {}", gpu_model::panic_text(&*p));
+                std::thread::sleep(Duration::from_millis(200));
+            }
         }
     })?;
 
@@ -412,30 +439,52 @@ fn load_names(path: &str) -> Vec<String> {
     }
 }
 
+/// Load the model: in f16 if asked and the GPU can, else in f32. None, and why in the log,
+/// if neither works.
 fn load_engine(path: &str, half: bool) -> Option<Engine> {
-    if path.is_empty() {
-        log::info!("no model: cone colour detector only");
-        return None;
-    }
-    let t = Instant::now();
     log::info!("loading {path} (the first start compiles the GPU kernels: about 20 s)");
-    match Engine::load(path, &[], half).with_context(|| format!("load {path}")) {
-        Ok(e) => {
-            log::info!(
-                "GPU model ready: {} {}, input {:?}, {} dispatches, {:.1} s",
-                e.adapter,
-                if e.half { "f16" } else { "f32" },
-                e.input_shape,
-                e.num_dispatches(),
-                t.elapsed().as_secs_f64()
-            );
-            Some(e)
-        }
-        Err(e) => {
-            log::error!("{e:#}. Running without the GPU model (cone colour detector only). Check that /dev/dri is available and `f16` is supported.");
-            None
+    let modes: &[bool] = if half { &[true, false] } else { &[false] };
+    for (i, &half) in modes.iter().enumerate() {
+        let t = Instant::now();
+        match try_load(path, half) {
+            Ok(e) => {
+                log::info!(
+                    "GPU model ready: {} {}, input {:?}, {} dispatches, {:.1} s",
+                    e.adapter,
+                    if e.half { "f16" } else { "f32" },
+                    e.input_shape,
+                    e.num_dispatches(),
+                    t.elapsed().as_secs_f64()
+                );
+                return Some(e);
+            }
+            // f16 shaders need a recent driver (Mesa 26.2 for the Pi 5's v3dv). Every
+            // driver runs f32, about 2.5 times slower.
+            Err(e) if i + 1 < modes.len() => log::warn!("{e:#}. Trying f32, which is slower (about 110 ms per frame on a Pi 5 instead of 45)"),
+            Err(e) => log::error!("{e:#}. Running without the GPU model (cone colour detector only). Check that /dev/dri and a Vulkan driver are available."),
         }
     }
+    None
+}
+
+/// Load the model and run it once on an empty frame, so that a GPU that cannot run it
+/// fails here and not on the first camera frame. wgpu panics on validation and internal
+/// errors: that is an error here too.
+fn try_load(path: &str, half: bool) -> Result<Engine> {
+    let load = || -> Result<Engine> {
+        let e = Engine::load(path, &[], half)?;
+        yolo_vk::detect::detect(&e, &RgbImage::new(64, 64), 0.5)?;
+        Ok(e)
+    };
+    catch_unwind(AssertUnwindSafe(load))
+        .unwrap_or_else(|p| Err(anyhow::anyhow!("panic: {}", gpu_model::panic_text(&*p))))
+        .with_context(|| format!("load {path} in {}", if half { "f16" } else { "f32" }))
+}
+
+/// A depth image the node can read: 16UC1, with every row whole.
+fn usable_depth(d: &Image) -> bool {
+    let (w, h, step) = (d.width as usize, d.height as usize, d.step as usize);
+    d.encoding == "16UC1" && d.is_bigendian == 0 && w > 0 && h > 0 && step >= w * 2 && d.data.len() >= step * h
 }
 
 /// The colour image as RgbImage, whatever its byte order and row padding.
@@ -449,6 +498,7 @@ fn to_rgb(img: &Image) -> Result<RgbImage> {
         e => anyhow::bail!("unsupported encoding {e}"),
     };
     let step = img.step as usize;
+    anyhow::ensure!(w > 0 && h > 0, "empty image");
     anyhow::ensure!(step >= w * bpp && img.data.len() >= step * h, "image data too short");
     if bpp == 3 && order == [0, 1, 2] && step == w * 3 {
         return RgbImage::from_raw(w as u32, h as u32, img.data[..w * h * 3].to_vec()).context("image size");
@@ -474,22 +524,29 @@ struct Found {
 fn process(
     rgb: &Image,
     depth: Option<&Image>,
-    engine: Option<&Engine>,
+    model: Option<&mut Yolo>,
     names: &[String],
     s: &Settings,
     cal: &CameraCalibration,
 ) -> Result<(Detections, Option<Image>, Vec<Candidate>)> {
-    let img = to_rgb(rgb)?;
+    let img = Arc::new(to_rgb(rgb)?);
     let (w, h) = img.dimensions();
     let mut found = Vec::new();
+    // Stays 0 on a frame the model did not see (no model, still loading, failed).
     let mut inference_ms = 0.0;
-    if let Some(eng) = engine {
+    if let Some(model) = model {
         let t = Instant::now();
-        let dets = yolo_vk::detect::detect(eng, &img, s.conf)?;
-        inference_ms = t.elapsed().as_secs_f64() * 1e3;
-        for d in dets {
-            let class = names.get(d.cls).cloned().unwrap_or_else(|| format!("class{}", d.cls));
-            found.push(Found { class, class_id: d.cls as i32, score: d.score, bbox: BBox { x1: d.x1, y1: d.y1, x2: d.x2, y2: d.y2 }, source: "yolo" });
+        match model.detect(&img, s.conf) {
+            Answer::Done(dets) => {
+                inference_ms = t.elapsed().as_secs_f64() * 1e3;
+                for d in dets {
+                    let class = names.get(d.cls).cloned().unwrap_or_else(|| format!("class{}", d.cls));
+                    found.push(Found { class, class_id: d.cls as i32, score: d.score, bbox: BBox { x1: d.x1, y1: d.y1, x2: d.x2, y2: d.y2 }, source: "yolo" });
+                }
+            }
+            Answer::NotReady => {}
+            // The frame goes on without the model's objects.
+            Answer::Failed(e) => log::warn!("GPU model: {e}"),
         }
     }
     if s.cones {
@@ -511,6 +568,11 @@ fn process(
             let dw = (d.step / 2) as usize;
             vision::box_depth(&d.data, dw, d.height as usize, &f.bbox, d.width as f32 / w as f32)
         });
+        // Orange is a common colour, and the navigator steers round every cone: only what
+        // stands on the floor is one. Before the floor is known, every blob is kept.
+        if f.source == "color" && s.cone_floor_check && cal.ground_fits > 0 && !vision::cone_on_floor(&f.bbox, from_depth, cal, w, h) {
+            continue;
+        }
         // Without depth: where the box's bottom meets the ground (if it is in the image
         // and the camera knows its height and tilt), else the object's typical size.
         let (z, v) = match from_depth {
@@ -564,7 +626,7 @@ fn process(
         });
     }
 
-    let annotated = s.annotate.then(|| annotate(img, &out, rgb));
+    let annotated = s.annotate.then(|| annotate(Arc::try_unwrap(img).unwrap_or_else(|i| (*i).clone()), &out, rgb));
     Ok((out, annotated, candidates))
 }
 
@@ -603,4 +665,134 @@ fn summary(d: &Detections) -> String {
         })
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn image(encoding: &str, width: u32, height: u32, step: u32, data: Vec<u8>) -> Image {
+        Image { width, height, step, encoding: encoding.into(), data, ..Default::default() }
+    }
+
+    #[test]
+    fn reads_padded_rows_and_other_byte_orders() {
+        // 2x2 bgr8 with 2 bytes of padding per row.
+        let data = vec![3, 2, 1, 6, 5, 4, 0, 0, 9, 8, 7, 12, 11, 10, 0, 0];
+        let rgb = to_rgb(&image("bgr8", 2, 2, 8, data)).unwrap();
+        assert_eq!(rgb.as_raw(), &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+        let rgba = to_rgb(&image("rgba8", 1, 1, 4, vec![1, 2, 3, 255])).unwrap();
+        assert_eq!(rgba.as_raw(), &[1, 2, 3]);
+        // More bytes than the image needs are ignored.
+        assert_eq!(to_rgb(&image("rgb8", 1, 1, 3, vec![1, 2, 3, 4, 5])).unwrap().as_raw(), &[1, 2, 3]);
+    }
+
+    #[test]
+    fn rejects_images_it_cannot_read() {
+        assert!(to_rgb(&image("rgb8", 0, 0, 0, vec![])).is_err());
+        assert!(to_rgb(&image("rgb8", 4, 0, 12, vec![])).is_err());
+        assert!(to_rgb(&image("rgb8", 2, 2, 6, vec![0; 11])).is_err());
+        assert!(to_rgb(&image("rgb8", 2, 2, 5, vec![0; 12])).is_err(), "step shorter than a row");
+        assert!(to_rgb(&image("mono8", 2, 2, 2, vec![0; 4])).is_err());
+        assert!(to_rgb(&image("16UC1", 2, 2, 4, vec![0; 8])).is_err());
+    }
+
+    fn settings() -> Settings {
+        Settings {
+            conf: 0.35,
+            classes: None,
+            half_band: 0.3,
+            person_half_band: 0.6,
+            in_path_range: 4.0,
+            cones: true,
+            cone: ConeParams::default(),
+            cone_height: 0.45,
+            cone_floor_check: true,
+            annotate: true,
+            max_depth_age: Duration::from_millis(400),
+            auto_calibrate: true,
+        }
+    }
+
+    /// A 640x400 grey frame with an orange cone shape in the middle, and a depth image
+    /// (width, height, step, bytes) that is `mm` everywhere.
+    fn cone_frame(depth: (u32, u32, u32, usize), mm: u16) -> (Image, Image) {
+        let (w, h) = (640u32, 400u32);
+        let mut rgb = vec![90u8; (w * h * 3) as usize];
+        for y in 200..320u32 {
+            let half = (y - 200) as f32 / 120.0 * 30.0;
+            for x in 280..360u32 {
+                if (x as f32 + 0.5 - 320.0).abs() <= half.max(3.0) {
+                    let i = ((y * w + x) * 3) as usize;
+                    rgb[i..i + 3].copy_from_slice(&[250, 90, 10]);
+                }
+            }
+        }
+        let (dw, dh, step, len) = depth;
+        (image("rgb8", w, h, w * 3, rgb), image("16UC1", dw, dh, step, mm.to_le_bytes().repeat(len / 2)))
+    }
+
+    #[test]
+    fn a_cone_gets_its_distance_from_the_depth_in_its_box() {
+        let cal = CameraCalibration::configured(69.0, 0.40, 0.20, 0.0);
+        let (rgb, depth) = cone_frame((640, 400, 1280, 640 * 400 * 2), 2000);
+        let (msg, annotated, candidates) = process(&rgb, Some(&depth), None, &[], &settings(), &cal).unwrap();
+        assert_eq!(msg.detections.len(), 1, "{:?}", msg.detections);
+        let d = &msg.detections[0];
+        assert_eq!((d.class_name.as_str(), d.source.as_str(), d.class_id), ("traffic cone", "color", -1));
+        assert!(d.distance_from_depth && (d.distance - 2.0).abs() < 0.05 && d.bearing.abs() < 0.03, "{d:?}");
+        assert!((d.x - 2.4).abs() < 0.05 && d.y.abs() < 0.06 && d.in_path, "{d:?}");
+        assert_eq!(msg.inference_ms, 0.0);
+        assert!(annotated.is_some_and(|a| a.data.len() == 640 * 400 * 3) && candidates.len() == 1);
+        // The same through a half-size depth image with padded rows.
+        let (rgb, depth) = cone_frame((320, 200, 648, 648 * 200), 2000);
+        let (msg, ..) = process(&rgb, Some(&depth), None, &[], &settings(), &cal).unwrap();
+        assert!((msg.detections[0].distance - 2.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn once_the_floor_is_known_a_cone_must_stand_on_it() {
+        // The camera is 20 cm up and level, and has found the floor in the depth image.
+        let cal = CameraCalibration { ground_fits: 3, ..CameraCalibration::configured(69.0, 0.40, 0.20, 0.0) };
+        let cones = |mm: u16, s: &Settings, cal: &CameraCalibration| {
+            let (rgb, depth) = cone_frame((640, 400, 1280, 640 * 400 * 2), mm);
+            process(&rgb, Some(&depth), None, &[], s, cal).unwrap().0.detections.len()
+        };
+        // The blob's bottom is 120 rows below the middle: at 0.78 m that is the floor.
+        assert_eq!(cones(776, &settings(), &cal), 1);
+        // At 2 m the same blob would be 50 cm tall with its foot 30 cm under the floor,
+        // and at 0.3 m it hangs 12 cm above it: orange, but not a cone on the floor.
+        assert_eq!(cones(2000, &settings(), &cal), 0);
+        assert_eq!(cones(300, &settings(), &cal), 0);
+        // The check can be turned off, and does nothing before the floor is known.
+        assert_eq!(cones(2000, &Settings { cone_floor_check: false, ..settings() }, &cal), 1);
+        assert_eq!(cones(2000, &settings(), &CameraCalibration::configured(69.0, 0.40, 0.20, 0.0)), 1);
+        // Without depth the blob's bottom is taken to be on the floor (it is below the
+        // horizon): the cone is kept, 0.78 m ahead.
+        let (rgb, _) = cone_frame((640, 400, 1280, 640 * 400 * 2), 0);
+        let (msg, ..) = process(&rgb, None, None, &[], &settings(), &cal).unwrap();
+        assert!(msg.detections.len() == 1 && (msg.detections[0].x - 0.40 - 0.776).abs() < 0.03, "{:?}", msg.detections);
+    }
+
+    #[test]
+    fn a_depth_image_that_does_not_fit_is_not_used() {
+        let cal = CameraCalibration::configured(69.0, 0.40, 0.20, 0.0);
+        assert!(usable_depth(&cone_frame((640, 400, 1280, 640 * 400 * 2), 2000).1));
+        assert!(usable_depth(&cone_frame((320, 200, 648, 648 * 200), 2000).1));
+        // Fewer bytes than its size says, no rows, no columns, rows shorter than its width.
+        for depth in [(640, 400, 1280, 1000), (640, 0, 1280, 0), (0, 400, 0, 0), (640, 400, 2, 640 * 400 * 2)] {
+            let (rgb, depth) = cone_frame(depth, 2000);
+            assert!(!usable_depth(&depth), "{}x{} step {}", depth.width, depth.height, depth.step);
+            // Even if such an image got as far as the detections, nothing reads past its
+            // end: the distance then comes from the cone's size in the image.
+            if depth.step >= depth.width * 2 {
+                let (msg, ..) = process(&rgb, Some(&depth), None, &[], &settings(), &cal).unwrap();
+                let d = &msg.detections[0];
+                assert!(!d.distance_from_depth && d.distance.is_finite(), "{d:?}");
+            }
+        }
+        let mut other = cone_frame((640, 400, 1280, 640 * 400 * 2), 2000).1;
+        other.encoding = "mono16".into();
+        assert!(!usable_depth(&other));
+    }
 }

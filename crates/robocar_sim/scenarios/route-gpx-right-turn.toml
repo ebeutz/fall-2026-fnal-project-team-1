@@ -1,0 +1,19 @@
+# Matrix rows 3 and 8: a route uploaded as a GPX file, with a right turn. The servo's
+# travel is not symmetric (servo_min/servo_max around the steering offset give +0.31 rad
+# to the left and -0.26 rad to the right), so a right turn is the wider one.
+name = "route-gpx-right-turn"
+description = "an L-shaped route with a right turn, uploaded as GPX: 15 m east, then 15 m south"
+duration = 90.0
+
+[route]
+local = [[0.0, 0.0], [15.0, 0.0], [15.0, -15.0]]
+
+[stack]
+route_format = "gpx"
+
+[criteria]
+reach_goal_within = 3.5
+time_limit = 80.0
+max_cross_track = 3.0
+stopped_at_end = true
+final_mode = "arrived"

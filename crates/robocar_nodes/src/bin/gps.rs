@@ -17,9 +17,13 @@ use std::io::Read;
 use std::time::{Duration, Instant};
 
 fn status_for(g: &nmea::Gga) -> i8 {
+    // Dead reckoning (6), manual (7) and simulated (8) positions are not fixes: whoever
+    // navigates on `fix` must not take them for where the car is.
+    if !g.is_fix() {
+        return NavSatStatus::STATUS_NO_FIX;
+    }
     match g.quality {
-        0 => NavSatStatus::STATUS_NO_FIX,
-        2 => NavSatStatus::STATUS_SBAS_FIX,
+        2 | 9 => NavSatStatus::STATUS_SBAS_FIX,
         4 | 5 => NavSatStatus::STATUS_GBAS_FIX,
         _ => NavSatStatus::STATUS_FIX,
     }
@@ -37,6 +41,7 @@ fn service_for(talker: &str) -> u16 {
 
 fn main() -> Result<()> {
     init_logging();
+    robocar_nodes::exit_on_panic();
     let context = Context::default_from_env()?;
     let mut executor = context.create_basic_executor();
     let node = executor.create_node("gps")?;
@@ -95,6 +100,11 @@ fn main() -> Result<()> {
                                 if last_quality != Some(g.quality) || last_status_log.elapsed() > Duration::from_secs(30) {
                                     if g.quality == 0 {
                                         log::info!("no fix yet, {} satellites (the antenna needs a view of the sky)", g.satellites);
+                                    } else if !g.is_fix() {
+                                        log::warn!(
+                                            "GGA quality {} is not a position from satellites (6 = dead reckoning): published as no fix",
+                                            g.quality
+                                        );
                                     } else {
                                         log::info!("fix quality {}, {} satellites, HDOP {:?}", g.quality, g.satellites, g.hdop);
                                     }

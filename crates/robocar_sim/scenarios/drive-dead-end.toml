@@ -1,0 +1,37 @@
+# The route runs through a wall (a gate that is shut, a map that is wrong). The car must
+# stop in front of it and stay there.
+
+name = "drive-dead-end"
+description = "a wall across the route 15 m from the start"
+# Four minutes: the position the receiver gives wanders by more than half a metre while
+# the car stands, and the navigator once took that for being nearer the route again and
+# set off along the wall after 43 s (one run in five, before blocked stayed blocked).
+duration = 240.0
+
+[[world.walls]]
+name = "shut gate"
+from = [15.0, -8.0]
+to = [15.0, 8.0]
+# top = 2.5 (m) and bottom = 0.0 unless given; textured = false would make it a blank
+# surface on which the stereo depth finds nothing.
+
+[route]
+points = [
+    [32.8812000, -117.2354000],
+    [32.8812000, -117.2350794],    # 30 m east
+]
+
+[stack]
+seeds = [1, 2, 3]
+
+[criteria]
+no_collision = true
+# The car turns away from the wall to look for a way around before it gives up: what it
+# keeps then is the navigator's avoid_margin beside itself (0.30 m), not stop_distance.
+min_clearance = 0.25
+max_distance = 19.0        # 15 m to the wall and the arc beside it; never through it
+stopped_at_end = true
+saw_mode = ["avoiding"]
+final_mode = "avoiding"    # "blocked: no way around near the route, waiting"
+# It has given up by 20 s, and stays where it is.
+still_after = 30.0

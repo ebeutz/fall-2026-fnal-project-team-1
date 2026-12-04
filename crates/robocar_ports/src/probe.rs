@@ -1,7 +1,7 @@
 //! Protocol probes: open a device briefly and check it answers like the expected hardware.
 //!
-//! A port a running driver holds is locked (TIOCEXCL), so probing it fails with "busy"
-//! instead of stealing data from the driver.
+//! A port a running robocar driver holds is locked (TIOCEXCL and `flock`), so probing it
+//! fails with "busy" instead of stealing data from the driver.
 
 use anyhow::Result;
 use robocar_hw::config::{DeviceKind, DeviceRule};
@@ -21,14 +21,18 @@ pub fn probe(role: &str, rule: &DeviceRule, path: &Path) -> Result<String, Strin
 }
 
 fn open(path: &Path, baud: u32) -> Result<Box<dyn serial::SerialPort>, String> {
-    serial::open(path, baud, Duration::from_millis(100)).map_err(|e| {
-        let s = e.to_string();
-        if s.contains("busy") || s.contains("Busy") {
-            format!("busy: a driver has it open ({s})")
-        } else {
-            s
-        }
-    })
+    serial::open(path, baud, Duration::from_millis(100)).map_err(|e| busy_hint(e.to_string()))
+}
+
+/// Say what a failed open means when the port is held by a driver. Without CAP_SYS_ADMIN
+/// the kernel refuses the open (EBUSY, TIOCEXCL); as root it is the `flock` that fails,
+/// with a message that does not say "busy".
+fn busy_hint(error: String) -> String {
+    if error.contains("busy") || error.contains("Busy") || error.contains("exclusive lock") {
+        format!("busy: a driver has it open ({error})")
+    } else {
+        error
+    }
 }
 
 /// Read for up to `dur`, feeding `f` until it returns `Some`.
@@ -175,5 +179,20 @@ pub fn joy_test(path: &Path) -> Result<()> {
             };
             println!("{what} {:>2} = {shown}{init}", ev.number);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_port_held_by_a_driver_is_reported_as_busy() {
+        // The two ways `open` fails on a locked port: EBUSY, and as root the flock.
+        for error in ["/dev/ttyACM0: Device or resource busy", "/dev/ttyACM0: Unable to acquire exclusive lock on serial port"] {
+            assert!(busy_hint(error.into()).starts_with("busy: a driver has it open"), "{error}");
+        }
+        let other = "/dev/ttyACM0: No such file or directory";
+        assert_eq!(busy_hint(other.into()), other);
     }
 }

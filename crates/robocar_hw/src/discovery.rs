@@ -569,4 +569,41 @@ mod tests {
     fn natural_sort() {
         assert!(natural_key("ttyUSB2") < natural_key("ttyUSB10"));
     }
+
+    #[test]
+    fn fuzz_never_panics() {
+        // sysfs attributes come from the devices (a USB serial number or product name is
+        // whatever the device says, in any bytes): garbage in them must not stop a scan.
+        let tmp = tempfile::tempdir().unwrap();
+        let roots = fake::robocar(tmp.path());
+        let mut files = Vec::new();
+        let mut dirs = vec![tmp.path().join("sys/devices")];
+        while let Some(dir) = dirs.pop() {
+            for e in fs::read_dir(&dir).unwrap().flatten() {
+                match e.file_type().unwrap() {
+                    t if t.is_dir() => dirs.push(e.path()),
+                    t if t.is_file() => files.push(e.path()),
+                    _ => {}
+                }
+            }
+        }
+        assert!(files.len() > 20);
+        let rules = builtin_rules();
+        let mut rng = crate::fuzz::XorShift(0x5EED_0007);
+        for _ in 0..300 {
+            let len = rng.below(12);
+            fs::write(&files[rng.below(files.len())], rng.bytes(len, None)).unwrap();
+            let (ttys, joysticks, usb) = (scan_ttys(&roots), scan_joysticks(&roots), scan_usb(&roots));
+            assert!(ttys.len() <= 4 && joysticks.len() <= 1 && usb.len() <= 4);
+            for rule in rules.values() {
+                let _ = (resolve(rule, &roots), describe_rule(rule));
+            }
+        }
+        for _ in 0..20_000 {
+            let len = rng.below(12);
+            let name = String::from_utf8_lossy(&rng.bytes(len, Some(b"tyUSBjs019 \xc3\xa9\xf0\x9f\x9a\x97"))).into_owned();
+            let (prefix, _) = natural_key(&name);
+            assert!(name.starts_with(&prefix));
+        }
+    }
 }

@@ -74,7 +74,9 @@ impl JoyState {
     /// Axes scaled to -1..1 the way ROS `joy` does it: sign flipped (stick up / left is
     /// positive) and a dead zone around the centre, rescaled so output still reaches 1.
     pub fn axes_normalized(&self, deadzone: f32) -> Vec<f32> {
-        let dz = deadzone.clamp(0.0, 0.9);
+        // A NaN dead zone (a broken parameter) would make every axis NaN, and so the
+        // speed and steering commands computed from them.
+        let dz = if deadzone.is_nan() { 0.0 } else { deadzone.clamp(0.0, 0.9) };
         self.axes
             .iter()
             .map(|&v| {
@@ -134,5 +136,61 @@ mod tests {
         s.apply(&ev(1000, EVENT_AXIS, 0)); // inside the dead zone
         assert_eq!(s.axes_normalized(0.05)[0], 0.0);
         assert_eq!(ev(5, EVENT_AXIS, 0).time_ms, 1234);
+    }
+
+    #[test]
+    fn layout_matches_the_kernel_struct() {
+        // struct js_event { __u32 time; __s16 value; __u8 type; __u8 number; } and
+        // JS_EVENT_BUTTON 0x01, JS_EVENT_AXIS 0x02, JS_EVENT_INIT 0x80 (linux/joystick.h).
+        let mut b = [0u8; 8];
+        b[0..4].copy_from_slice(&0x0403_0201u32.to_ne_bytes());
+        b[4..6].copy_from_slice(&(-2i16).to_ne_bytes());
+        b[6] = 0x82;
+        b[7] = 5;
+        let e = JsEvent::from_bytes(b);
+        assert_eq!((e.time_ms, e.value, e.number), (0x0403_0201, -2, 5));
+        assert!(e.is_axis() && !e.is_button());
+        assert!(JsEvent::from_bytes([0, 0, 0, 0, 1, 0, 0x81, 0]).is_button());
+    }
+
+    #[test]
+    fn extreme_values_and_dead_zones_stay_in_range() {
+        let mut s = JoyState::default();
+        s.apply(&ev(i16::MIN, EVENT_AXIS, 0)); // the kernel sends -32767, but be sure
+        s.apply(&ev(i16::MAX, EVENT_AXIS, 1));
+        s.apply(&ev(0, EVENT_AXIS, 2));
+        for dz in [0.0, 0.05, 0.9, 1.0, 5.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let a = s.axes_normalized(dz);
+            assert_eq!(a, vec![1.0, -1.0, 0.0], "dead zone {dz}");
+        }
+    }
+
+    #[test]
+    fn fuzz_never_panics() {
+        let mut rng = crate::fuzz::XorShift(0x5EED_0004);
+        let mut s = JoyState::default();
+        for _ in 0..100_000 {
+            let mut b = [0u8; 8];
+            for x in &mut b {
+                *x = rng.byte();
+            }
+            let e = JsEvent::from_bytes(b);
+            let before = s.clone();
+            let changed = s.apply(&e);
+            // An event of an unknown type changes nothing; one that reports a change did.
+            if !e.is_axis() && !e.is_button() {
+                assert!(!changed);
+                assert_eq!(s, before);
+            }
+            if changed {
+                assert_ne!(s, before);
+            }
+            // The event number is one byte: the state cannot grow without bound.
+            assert!(s.axes.len() <= 256 && s.buttons.len() <= 256);
+            if rng.below(64) == 0 {
+                let dz = f32::from_bits(rng.next() as u32);
+                assert!(s.axes_normalized(dz).iter().all(|a| (-1.0..=1.0).contains(a)), "dead zone {dz}");
+            }
+        }
     }
 }

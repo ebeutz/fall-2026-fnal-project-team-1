@@ -13,8 +13,9 @@ use std::error::Error;
 use std::fmt::Write as _;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -30,9 +31,14 @@ use crate::drive::{Drive, DriveSnapshot};
 const USERNAME: &[u8] = b"car";
 const MAX_BODY_BYTES: u64 = 16 * 1024;
 const MAX_UPLOAD_BYTES: u64 = 4 * 1024 * 1024;
+/// Requests announcing a larger body than this are refused unread (see `App::handle`).
+/// Well above the largest upload accepted, far below the memory of any Pi.
+const MAX_ANNOUNCED_BODY: usize = 64 * 1024 * 1024;
 const PAGE_TEMPLATE: &str = include_str!("index.html");
 const PAGE_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 const ROUTE_EXTENSIONS: [&str; 7] = ["gpx", "kml", "geojson", "json", "csv", "txt", "url"];
+/// Words the navigator reads as a command after "record" (`robocar_autonomy::commands`).
+const RESERVED_RECORD_NAMES: [&str; 4] = ["stop", "save", "cancel", "mark"];
 
 /// Results of driving actions, shown on the page after the redirect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,10 +54,11 @@ pub enum DriveOutcome {
     BadRequest,
     Failed,
     Recalibrating,
+    ReleaseTooSoon,
 }
 
 impl DriveOutcome {
-    const ALL: [DriveOutcome; 11] = [
+    const ALL: [DriveOutcome; 12] = [
         DriveOutcome::Sent,
         DriveOutcome::EStopOn,
         DriveOutcome::EStopOff,
@@ -63,6 +70,7 @@ impl DriveOutcome {
         DriveOutcome::BadRequest,
         DriveOutcome::Failed,
         DriveOutcome::Recalibrating,
+        DriveOutcome::ReleaseTooSoon,
     ];
 
     pub fn code(self) -> &'static str {
@@ -78,6 +86,7 @@ impl DriveOutcome {
             DriveOutcome::BadRequest => "bad-request",
             DriveOutcome::Failed => "failed",
             DriveOutcome::Recalibrating => "recalibrating",
+            DriveOutcome::ReleaseTooSoon => "wait",
         }
     }
 
@@ -98,6 +107,7 @@ impl DriveOutcome {
             DriveOutcome::BadRequest => "Invalid request",
             DriveOutcome::Failed => "The car's ROS 2 link failed",
             DriveOutcome::Recalibrating => "Camera calibration restarted: put the car on the ground and let people or cones pass in front of it at different angles",
+            DriveOutcome::ReleaseTooSoon => "EMERGENCY STOP still engaged: wait 3 seconds after the last tap, then release it",
         }
     }
 
@@ -105,9 +115,37 @@ impl DriveOutcome {
         match self {
             DriveOutcome::Sent | DriveOutcome::EStopOn | DriveOutcome::EStopOff | DriveOutcome::RouteSaved | DriveOutcome::RouteDeleted | DriveOutcome::Recalibrating => 200,
             DriveOutcome::UnknownRoute => 404,
+            DriveOutcome::ReleaseTooSoon => 409,
             DriveOutcome::Failed => 500,
             _ => 400,
         }
+    }
+}
+
+/// A release of the emergency stop is refused this long after the last tap on either
+/// emergency stop button.
+pub const ESTOP_RELEASE_HOLD: Duration = Duration::from_secs(3);
+
+/// Keeps a hurried second tap from undoing the emergency stop. Once the stop is engaged
+/// the page comes back with "Release emergency stop" where the stop button was, so
+/// someone tapping the stop twice (or hammering it) would release it again. A release
+/// only goes through after `ESTOP_RELEASE_HOLD` without a tap on either button; a
+/// refused release counts as a tap.
+#[derive(Debug, Default)]
+pub struct EstopTaps(Mutex<Option<Instant>>);
+
+impl EstopTaps {
+    fn engaged(&self, now: Instant) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(now);
+    }
+
+    fn may_release(&self, now: Instant) -> bool {
+        let mut last = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if last.is_some_and(|t| now.saturating_duration_since(t) < ESTOP_RELEASE_HOLD) {
+            *last = Some(now);
+            return false;
+        }
+        true
     }
 }
 
@@ -116,9 +154,17 @@ pub struct App {
     pub drive: Arc<dyn Drive>,
     pub token: String,
     pub routes_dir: PathBuf,
+    pub estop_taps: EstopTaps,
 }
 
-/// Serve requests on `addr` with `workers` threads. Blocks forever.
+/// Serve requests on `addr`, taking them off the listener with `workers` threads. Blocks
+/// forever.
+///
+/// Every request is answered on a thread of its own. Reading a request body can block
+/// for as long as the client likes (a route upload over bad Wi-Fi, or anyone on the
+/// network announcing a body and never sending it, password or not), and with a fixed
+/// set of threads a handful of those held up every other request, the emergency stop
+/// included.
 pub fn serve(app: App, addr: &str, workers: usize) -> Result<(), Box<dyn Error + Send + Sync>> {
     let server = Arc::new(Server::http(addr)?);
     let app = Arc::new(app);
@@ -128,7 +174,11 @@ pub fn serve(app: App, addr: &str, workers: usize) -> Result<(), Box<dyn Error +
             let app = Arc::clone(&app);
             thread::spawn(move || {
                 for request in server.incoming_requests() {
-                    app.handle(request);
+                    let app = Arc::clone(&app);
+                    // If no thread can be started the request is dropped, which answers 500.
+                    if let Err(e) = thread::Builder::new().name("web-request".into()).spawn(move || app.handle(request)) {
+                        log::error!("website: cannot start a thread for a request: {e}");
+                    }
                 }
             })
         })
@@ -344,15 +394,43 @@ pub fn list_routes(dir: &Path) -> Vec<String> {
     names
 }
 
+/// The files of the route `name`: the ones `list_routes` lists it for (so also
+/// "Campus.KML", copied to the car by hand), in the order robocar-navigator looks for a
+/// route file. The first one is the route the navigator drives.
+fn route_files(dir: &Path, name: &str) -> Vec<PathBuf> {
+    let (Some(stem), Ok(entries)) = (route::sanitize_name(name), std::fs::read_dir(dir)) else {
+        return Vec::new();
+    };
+    let mut found: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.file_stem().and_then(|s| s.to_str()) == Some(stem.as_str()))
+        .filter(|p| p.extension().and_then(|e| e.to_str()).is_some_and(|e| ROUTE_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str())))
+        .collect();
+    found.sort();
+    found
+}
+
 fn route_path(dir: &Path, name: &str) -> Option<PathBuf> {
-    let stem = route::sanitize_name(name)?;
-    ROUTE_EXTENSIONS.iter().map(|e| dir.join(format!("{stem}.{e}"))).find(|p| p.is_file())
+    route_files(dir, name).into_iter().next()
 }
 
 pub fn load_route(dir: &Path, name: &str) -> Option<Route> {
     let path = route_path(dir, name)?;
     let text = std::fs::read_to_string(path).ok()?;
     route::parse(&text, name).ok()
+}
+
+/// What `Route::reversed` appends to the name of a route.
+const REVERSED_SUFFIX: &str = " (reversed)";
+
+/// The route the navigator reports by `name`: a stored one, or a stored one driven
+/// backwards ("loop (reversed)" after "Drive the route back to its start").
+fn load_named_route(dir: &Path, name: &str) -> Option<Route> {
+    match name.strip_suffix(REVERSED_SUFFIX) {
+        Some(forward) => load_named_route(dir, forward).map(|r| r.reversed()),
+        None => load_route(dir, name),
+    }
 }
 
 /// Parse `text` as a route and store it as `<dir>/<name>.gpx`, replacing any route of
@@ -366,8 +444,8 @@ pub fn save_route(dir: &Path, name: Option<&str>, filename: Option<&str>, text: 
     let wanted = name.filter(|n| !n.trim().is_empty()).map(str::to_string).or_else(|| filename.map(|_| fallback.to_string())).unwrap_or_else(|| r.name.clone());
     let stem = route::sanitize_name(&wanted).ok_or(DriveOutcome::BadName)?;
     std::fs::create_dir_all(dir).map_err(|_| DriveOutcome::Failed)?;
-    for e in ROUTE_EXTENSIONS {
-        let _ = std::fs::remove_file(dir.join(format!("{stem}.{e}")));
+    for old in route_files(dir, &stem) {
+        let _ = std::fs::remove_file(old);
     }
     r.name = stem.clone();
     std::fs::write(dir.join(format!("{stem}.gpx")), r.to_gpx()).map_err(|_| DriveOutcome::Failed)?;
@@ -376,12 +454,12 @@ pub fn save_route(dir: &Path, name: Option<&str>, filename: Option<&str>, text: 
 }
 
 fn delete_route(dir: &Path, name: &str) -> DriveOutcome {
-    let Some(stem) = route::sanitize_name(name) else {
+    if route::sanitize_name(name).is_none() {
         return DriveOutcome::BadName;
-    };
+    }
     let mut any = false;
-    for e in ROUTE_EXTENSIONS {
-        any |= std::fs::remove_file(dir.join(format!("{stem}.{e}"))).is_ok();
+    for file in route_files(dir, name) {
+        any |= std::fs::remove_file(file).is_ok();
     }
     if any { DriveOutcome::RouteDeleted } else { DriveOutcome::UnknownRoute }
 }
@@ -547,6 +625,17 @@ impl App {
     }
 
     fn handle(&self, mut request: Request) {
+        if request.body_length().is_some_and(|n| n > MAX_ANNOUNCED_BODY) {
+            // tiny_http reads what is left of a body when the request is dropped, into one
+            // buffer as large as the client announced. With "Content-Length:
+            // 1000000000000" that allocation fails and aborts the whole process, before
+            // the password is even looked at. Answer, then never drop the request: this
+            // leaks the connection (a thread and a socket until the node restarts), which
+            // is the lesser evil.
+            log::warn!("website: refused a request announcing a {} byte body from {:?}", request.body_length().unwrap_or(0), request.remote_addr());
+            std::mem::forget(request.upgrade("none", text(413, "Request body too large")));
+            return;
+        }
         let response = self.route(&mut request);
         let _ = request.respond(response);
     }
@@ -593,7 +682,7 @@ impl App {
                 let get = |k| form_field(&body, k);
                 let outcome = self.drive_action(&get("action").unwrap_or_default(), get("route").as_deref(), get("speed").as_deref(), get("target").as_deref());
                 let anchor = match outcome {
-                    DriveOutcome::EStopOn | DriveOutcome::EStopOff => "top",
+                    DriveOutcome::EStopOn | DriveOutcome::EStopOff | DriveOutcome::ReleaseTooSoon => "top",
                     DriveOutcome::Recalibrating => "camera",
                     _ => "drive",
                 };
@@ -665,11 +754,19 @@ impl App {
     }
 
     fn drive_action(&self, action: &str, route_name: Option<&str>, speed: Option<&str>, target: Option<&str>) -> DriveOutcome {
+        self.drive_action_at(Instant::now(), action, route_name, speed, target)
+    }
+
+    fn drive_action_at(&self, now: Instant, action: &str, route_name: Option<&str>, speed: Option<&str>, target: Option<&str>) -> DriveOutcome {
         match action {
-            "estop" => match self.drive.set_estop(true) {
-                Ok(()) => DriveOutcome::EStopOn,
-                Err(_) => DriveOutcome::Failed,
-            },
+            "estop" => {
+                self.estop_taps.engaged(now);
+                match self.drive.set_estop(true) {
+                    Ok(()) => DriveOutcome::EStopOn,
+                    Err(_) => DriveOutcome::Failed,
+                }
+            }
+            "release" if !self.estop_taps.may_release(now) => DriveOutcome::ReleaseTooSoon,
             "release" => match self.drive.set_estop(false) {
                 Ok(()) => DriveOutcome::EStopOff,
                 Err(_) => DriveOutcome::Failed,
@@ -684,14 +781,22 @@ impl App {
                 };
                 self.send(&format!("{action} {stem}"))
             }
-            "pause" | "resume" | "stop" | "reverse" => self.send(action),
+            "pause" | "resume" | "stop" => self.send(action),
+            // "Drive the route back to its start". The navigator's `reverse` only turns
+            // the loaded route around; it drives it only if the car was already driving.
+            // After arriving, the usual moment for this button, the car is not.
+            "reverse" => match self.send("reverse") {
+                DriveOutcome::Sent => self.send("start"),
+                failed => failed,
+            },
             "speed" => match speed.and_then(|s| s.trim().parse::<f64>().ok()).filter(|v| (0.1..=10.0).contains(v)) {
                 Some(v) => self.send(&format!("speed {v}")),
                 None => DriveOutcome::BadRequest,
             },
             "goto" => match target.map(str::trim).filter(|t| !t.is_empty()) {
                 Some(t) => {
-                    // A Google Maps link or "lat,lon": the first position in it.
+                    // A Google Maps link or "lat,lon": the last position in it (of a
+                    // directions link, the destination).
                     match route::parse(t, "goto").ok().and_then(|r| r.waypoints.last().copied()) {
                         Some(p) => self.send(&format!("goto {:.7},{:.7}", p.lat, p.lon)),
                         None => DriveOutcome::RouteInvalid,
@@ -710,7 +815,9 @@ impl App {
 
     fn record_action(&self, action: &str, name: &str) -> DriveOutcome {
         match action {
-            "start" => match route::sanitize_name(name) {
+            // "record stop", "record save", "record cancel" and "record mark" are commands
+            // of their own to the navigator, so a route cannot have one of those names.
+            "start" => match route::sanitize_name(name).filter(|stem| !RESERVED_RECORD_NAMES.contains(&stem.as_str())) {
                 Some(stem) => self.send(&format!("record {stem}")),
                 None => DriveOutcome::BadName,
             },
@@ -841,7 +948,7 @@ fn render_page(status: &Status, d: &DriveSnapshot, routes_dir: &Path, outcome: O
     let volume = ((status.volume * 100.0).round() as u32).to_string();
 
     let estop_block = if d.estop {
-        "<form method=\"post\" action=\"/drive\"><p class=\"estop-on\">EMERGENCY STOP ENGAGED</p><button class=\"release\" name=\"action\" value=\"release\">Release emergency stop</button></form>"
+        "<form method=\"post\" action=\"/drive\"><p class=\"estop-on\">EMERGENCY STOP ENGAGED</p><button class=\"release\" name=\"action\" value=\"release\">Release emergency stop</button><p>Releasing works 3 seconds after the last tap.</p></form>"
     } else {
         "<form method=\"post\" action=\"/drive\"><button class=\"estop\" name=\"action\" value=\"estop\">EMERGENCY STOP</button></form>"
     };
@@ -853,14 +960,14 @@ fn render_page(status: &Status, d: &DriveSnapshot, routes_dir: &Path, outcome: O
         routes
             .iter()
             .map(|r| {
-                let sel = if *r == d.route { " selected" } else { "" };
+                let sel = if *r == d.route.trim_end_matches(REVERSED_SUFFIX) { " selected" } else { "" };
                 let r = escape_html(r);
                 format!("<option value=\"{r}\"{sel}>{r}</option>")
             })
             .collect()
     };
     let shown = if d.route.is_empty() { routes.first().cloned() } else { Some(d.route.clone()) };
-    let shown_route = shown.as_deref().and_then(|n| load_route(routes_dir, n));
+    let shown_route = shown.as_deref().and_then(|n| load_named_route(routes_dir, n));
     let car = (d.fix && d.latitude.is_finite()).then(|| LatLon::new(d.latitude, d.longitude));
     let (route_map, maps) = match &shown_route {
         Some(r) => (
@@ -920,7 +1027,6 @@ fn render_page(status: &Status, d: &DriveSnapshot, routes_dir: &Path, outcome: O
             ("delete_block", &delete_block),
             ("seen", &seen_html(d)),
             ("camera_calibration", &calibration_html(d)),
-            ("speak_disabled", if status.speaking { " disabled" } else { "" }),
             ("track_options", &track_options),
             ("now_playing", &now_playing),
             ("music_toggle", music_toggle),
@@ -936,7 +1042,8 @@ fn render_page(status: &Status, d: &DriveSnapshot, routes_dir: &Path, outcome: O
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use std::io::Write as _;
+    use std::net::TcpStream;
 
     #[test]
     fn template_values_are_not_re_expanded() {
@@ -1020,7 +1127,7 @@ mod tests {
         save_route(&dir, Some("loop"), None, "32.88,-117.23\n32.881,-117.231").unwrap();
         let drive = Arc::new(FakeDrive(Mutex::new(Vec::new())));
         let audio = Arc::new(Audio::new(None, dir.clone(), Default::default(), 0.5, true, true));
-        let app = App { audio, drive: drive.clone(), token: "x".repeat(12), routes_dir: dir.clone() };
+        let app = App { audio, drive: drive.clone(), token: "x".repeat(12), routes_dir: dir.clone(), estop_taps: Default::default() };
         assert_eq!(app.drive_action("start", Some("loop"), None, None), DriveOutcome::Sent);
         assert_eq!(app.drive_action("start", Some("nope"), None, None), DriveOutcome::UnknownRoute);
         assert_eq!(app.drive_action("estop", None, None, None), DriveOutcome::EStopOn);
@@ -1038,5 +1145,191 @@ mod tests {
         assert!(html.contains("EMERGENCY STOP") && html.contains("<option value=\"loop\">loop</option>") && !html.contains("{{"));
         assert!(html.contains("recalibrate_camera") && html.contains("<b>Calibration</b>"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An App on a fake car, with its own empty routes folder.
+    fn test_app(tag: &str) -> (App, Arc<FakeDrive>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("robocar-web-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let drive = Arc::new(FakeDrive(Mutex::new(Vec::new())));
+        let audio = Arc::new(Audio::new(None, dir.clone(), Default::default(), 0.5, true, true));
+        let app = App { audio, drive: drive.clone(), token: "x".repeat(12), routes_dir: dir.clone(), estop_taps: Default::default() };
+        (app, drive, dir)
+    }
+
+    #[test]
+    fn a_second_tap_does_not_release_the_emergency_stop() {
+        let (app, drive, dir) = test_app("estop-taps");
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let tap = |ms: u64, action: &str| app.drive_action_at(at(ms), action, None, None, None);
+        // The page reloads with the release button under the same finger.
+        assert_eq!(tap(0, "estop"), DriveOutcome::EStopOn);
+        assert_eq!(tap(400, "release"), DriveOutcome::ReleaseTooSoon);
+        // Hammering the button keeps the stop engaged, however long it goes on.
+        for ms in [1_000, 2_500, 4_000, 5_500, 7_000] {
+            assert_eq!(tap(ms, "release"), DriveOutcome::ReleaseTooSoon, "tap at {ms} ms");
+        }
+        assert_eq!(*drive.0.lock().unwrap(), vec!["estop true"]);
+        // A deliberate release, after a pause, goes through.
+        assert_eq!(tap(10_100, "release"), DriveOutcome::EStopOff);
+        assert_eq!(*drive.0.lock().unwrap(), vec!["estop true", "estop false"]);
+        // Stopping again re-arms the hold, also from a second phone's stale page.
+        assert_eq!(tap(20_000, "estop"), DriveOutcome::EStopOn);
+        assert_eq!(tap(21_000, "estop"), DriveOutcome::EStopOn);
+        assert_eq!(tap(23_500, "release"), DriveOutcome::ReleaseTooSoon);
+        assert_eq!(tap(26_600, "release"), DriveOutcome::EStopOff);
+        // The engaged page says how to release, and the refusal is shown at the top.
+        let engaged = DriveSnapshot { estop: true, ..Default::default() };
+        let html = render_page(&app.audio.status(), &engaged, &dir, None, Some(DriveOutcome::ReleaseTooSoon));
+        assert!(html.contains("EMERGENCY STOP ENGAGED") && html.contains("value=\"release\"") && html.contains("still engaged: wait 3 seconds"));
+        assert_eq!(DriveOutcome::from_code("wait"), Some(DriveOutcome::ReleaseTooSoon));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn drive_the_route_back_turns_the_route_around_and_drives_it() {
+        let (app, drive, dir) = test_app("reverse");
+        save_route(&dir, Some("alpha"), None, "32.87,-117.22\n32.871,-117.221").unwrap();
+        save_route(&dir, Some("loop"), None, "32.8801,-117.2340\n32.8805,-117.2345\n32.8810,-117.2350").unwrap();
+        // The navigator's `reverse` alone leaves a car that has arrived standing.
+        assert_eq!(app.drive_action("reverse", None, None, None), DriveOutcome::Sent);
+        assert_eq!(*drive.0.lock().unwrap(), vec!["reverse", "start"]);
+        for cmd in drive.0.lock().unwrap().iter() {
+            robocar_autonomy::commands::parse(cmd).unwrap();
+        }
+
+        // The navigator then reports the route as "loop (reversed)": the page still draws
+        // it, from its far end, and keeps "loop" chosen in the list (not "alpha").
+        let d = DriveSnapshot { nav_online: true, route: "loop (reversed)".into(), ..Default::default() };
+        let html = render_page(&app.audio.status(), &d, &dir, None, None);
+        assert!(html.contains("<svg"), "no map for a reversed route");
+        assert!(html.contains("https://www.google.com/maps/dir/32.881000,-117.235000/"), "the Maps link does not start at the far end");
+        assert!(html.contains("Open 'loop (reversed)' in Google Maps"));
+        assert!(html.contains("<option value=\"loop\" selected>") && !html.contains("<option value=\"alpha\" selected>"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_route_file_copied_to_the_car_by_hand_can_be_started_and_deleted() {
+        let (app, drive, dir) = test_app("by-hand");
+        let kml = "<kml><LineString><coordinates>-117.2340,32.8801 -117.2345,32.8805</coordinates></LineString></kml>";
+        std::fs::write(dir.join("Campus.KML"), kml).unwrap();
+        assert_eq!(list_routes(&dir), vec!["Campus".to_string()]);
+        // Listed, so it must start (robocar-navigator loads the file whatever its
+        // extension looks like) and show on the map...
+        assert_eq!(app.drive_action("start", Some("Campus"), None, None), DriveOutcome::Sent);
+        assert_eq!(*drive.0.lock().unwrap(), vec!["start Campus"]);
+        assert_eq!(load_route(&dir, "Campus").unwrap().waypoints.len(), 2);
+        // ...be replaced by an upload of the same name, not kept next to it...
+        save_route(&dir, Some("Campus"), None, "32.88,-117.23\n32.881,-117.231\n32.882,-117.232").unwrap();
+        assert!(!dir.join("Campus.KML").exists());
+        assert_eq!(load_route(&dir, "Campus").unwrap().waypoints.len(), 3);
+        // ...and go away when deleted.
+        std::fs::write(dir.join("Campus.KML"), kml).unwrap();
+        assert_eq!(app.drive_action("delete", Some("Campus"), None, None), DriveOutcome::RouteDeleted);
+        assert!(list_routes(&dir).is_empty());
+        // With two files of one name the page shows the one the navigator drives: the
+        // first by file name.
+        std::fs::write(dir.join("two.csv"), "32.88,-117.23\n32.881,-117.231").unwrap();
+        std::fs::write(dir.join("two.gpx"), Route::new("two", vec![LatLon::new(32.0, -117.0), LatLon::new(32.001, -117.0), LatLon::new(32.002, -117.0)]).to_gpx()).unwrap();
+        assert_eq!(load_route(&dir, "two").unwrap().waypoints.len(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_recording_cannot_be_named_like_a_recording_command() {
+        let (app, drive, dir) = test_app("record-names");
+        // "record stop" would stop a recording instead of starting one called "stop".
+        for name in ["stop", "save", "cancel", "mark", " stop ", "stop.gpx"] {
+            assert_eq!(app.record_action("start", name), DriveOutcome::BadName, "{name:?}");
+        }
+        assert!(drive.0.lock().unwrap().is_empty());
+        for name in ["stopover", "Stop sign loop", "marks"] {
+            assert_eq!(app.record_action("start", name), DriveOutcome::Sent, "{name:?}");
+        }
+        for cmd in drive.0.lock().unwrap().iter() {
+            let parsed = robocar_autonomy::commands::parse(cmd).unwrap();
+            assert!(matches!(parsed, robocar_autonomy::commands::NavCommand::Record(_)), "{cmd:?} became {parsed:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn stopping_and_speaking_are_never_greyed_out() {
+        let (app, _drive, dir) = test_app("disabled");
+        // The page does not update itself: what is greyed out when it loads stays so
+        // until it is loaded again.
+        let speaking = Status { speaking: true, ..app.audio.status() };
+        let offline = DriveSnapshot::default();
+        let html = render_page(&speaking, &offline, &dir, None, None);
+        for usable in ["value=\"pause\">Pause", "value=\"stop\">Stop", ">Speak through car<", "value=\"Excuse me, please.\">"] {
+            assert!(html.contains(usable), "{usable} is missing or disabled");
+        }
+        // Without a navigator, only what needs one is greyed out.
+        assert_eq!(html.matches(" disabled>").count(), 5);
+        for greyed in ["value=\"start\" disabled>", "value=\"resume\" disabled>", "value=\"reverse\" disabled>", "value=\"speed\" disabled>", "value=\"goto\" disabled>"] {
+            assert!(html.contains(greyed), "{greyed}");
+        }
+        let online = DriveSnapshot { nav_online: true, ..Default::default() };
+        assert_eq!(render_page(&speaking, &online, &dir, None, None).matches(" disabled").count(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Start the real server on a free local port.
+    fn serve_test_app(app: App) -> u16 {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        thread::spawn(move || serve(app, &format!("127.0.0.1:{port}"), 2));
+        for _ in 0..100 {
+            if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                return port;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        panic!("the test server did not start");
+    }
+
+    /// Send raw bytes; the status line of the reply, or an error after `wait`.
+    fn raw_request(port: u16, request: &str, wait: Duration) -> std::io::Result<String> {
+        let mut s = TcpStream::connect(("127.0.0.1", port))?;
+        s.set_read_timeout(Some(wait))?;
+        s.write_all(request.as_bytes())?;
+        let mut reply = [0u8; 256];
+        let n = s.read(&mut reply)?;
+        Ok(String::from_utf8_lossy(&reply[..n]).lines().next().unwrap_or_default().to_string())
+    }
+
+    #[test]
+    fn stalled_and_oversized_requests_do_not_hold_up_the_emergency_stop() {
+        let (app, drive, dir) = test_app("serve");
+        let auth = BASE64.encode(format!("car:{}", app.token));
+        let port = serve_test_app(app);
+        let estop = format!(
+            "POST /api/drive HTTP/1.1\r\nHost: car\r\nAuthorization: Basic {auth}\r\nX-Car-Request: 1\r\nContent-Length: 18\r\nConnection: close\r\n\r\n{{\"action\":\"estop\"}}"
+        );
+        // Eight clients without the password announce a body and never send it. Each
+        // used to occupy one of the server's request threads until it hung up.
+        let stalled: Vec<TcpStream> = (0..8)
+            .map(|_| {
+                let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+                s.write_all(b"POST / HTTP/1.1\r\nHost: car\r\nContent-Length: 5000\r\n\r\n").unwrap();
+                s
+            })
+            .collect();
+        thread::sleep(Duration::from_millis(300));
+        let asked = Instant::now();
+        assert_eq!(raw_request(port, &estop, Duration::from_secs(5)).unwrap(), "HTTP/1.1 200 OK");
+        assert!(asked.elapsed() < Duration::from_secs(1), "the emergency stop took {:?}", asked.elapsed());
+        assert_eq!(*drive.0.lock().unwrap(), vec!["estop true"]);
+
+        // A body nobody could send: refused unread. It used to abort the process when
+        // the request was dropped ("memory allocation of 1000000000000 bytes failed").
+        let huge = "POST / HTTP/1.1\r\nHost: car\r\nContent-Length: 1000000000000\r\n\r\n";
+        assert!(raw_request(port, huge, Duration::from_secs(5)).unwrap().starts_with("HTTP/1.1 413"));
+        assert_eq!(raw_request(port, &estop, Duration::from_secs(5)).unwrap(), "HTTP/1.1 200 OK");
+        assert_eq!(drive.0.lock().unwrap().len(), 2);
+        drop(stalled);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

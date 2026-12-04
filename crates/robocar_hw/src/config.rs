@@ -244,4 +244,40 @@ mod tests {
     fn rejects_unknown_keys() {
         assert!(RobocarConfig::parse("[devices.vesc]\nvendor = \"0483\"\n").is_err());
     }
+
+    #[test]
+    fn fuzz_never_panics() {
+        // The shipped file with bytes changed, removed and inserted: a config edited by
+        // hand on the car must give an error or a config, never a panic in every node.
+        let shipped = include_str!("../../../config/robocar.toml");
+        assert!(RobocarConfig::parse(shipped).is_ok());
+        let alphabet = b"[]{}=\"'#.,\n -_0123456789abcdefxyzTF\\";
+        let mut rng = crate::fuzz::XorShift(0x5EED_0006);
+        let mut parsed = 0;
+        for _ in 0..1500 {
+            let mut text = shipped.as_bytes().to_vec();
+            for _ in 0..1 + rng.below(4) {
+                let at = rng.below(text.len());
+                match rng.below(3) {
+                    0 => text[at] = alphabet[rng.below(alphabet.len())],
+                    1 => drop(text.remove(at)),
+                    _ => text.insert(at, alphabet[rng.below(alphabet.len())]),
+                }
+            }
+            let text = String::from_utf8_lossy(&text);
+            if let Ok(cfg) = RobocarConfig::parse(&text) {
+                parsed += 1;
+                for (role, rule) in cfg.device_rules() {
+                    let _ = (rule.vid_u16(), rule.pids_u16(), cfg.rule(&role));
+                }
+            }
+        }
+        assert!(parsed > 100, "only {parsed} mutated files parsed");
+        for _ in 0..20_000 {
+            let len = 1 + rng.below(8);
+            let _ = parse_hex_u16(&String::from_utf8_lossy(&rng.bytes(len, Some(b"0x1aAfF9gG +-_\xc3\xa9"))));
+        }
+        assert_eq!(parse_hex_u16(" 0x10C4 "), Some(0x10c4));
+        assert_eq!(parse_hex_u16("10c45"), None);
+    }
 }

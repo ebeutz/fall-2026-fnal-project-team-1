@@ -96,6 +96,36 @@ impl Command {
     }
 }
 
+/// The command that stops the car: a speed set-point of zero. While the set-point is below
+/// the firmware's minimum ERPM (`s_pid_min_erpm`, 900 by default) the firmware brakes with
+/// the motor phases shorted. `SetCurrent(0.0)` is not a stop: it releases the motor and
+/// the car coasts.
+pub const STOP: Command = Command::SetRpm(0.0);
+
+/// The motor command for a speed set-point in electrical RPM, limited to `±max_erpm`.
+/// A set-point that is not a number or not finite stops the car: it comes from a fault
+/// upstream, and clamping infinity would mean full speed.
+pub fn speed_command(erpm: f64, max_erpm: f64) -> Command {
+    let max = max_erpm.abs();
+    if !erpm.is_finite() || max.is_nan() {
+        return STOP;
+    }
+    Command::SetRpm(erpm.clamp(-max, max))
+}
+
+/// A servo position within the configured limits (taken in either order) and within the
+/// 0..=1 the firmware accepts. `None` for a position that is not finite, which must not be
+/// sent: `SetServoPos(NaN)` would encode as 0.0, full lock.
+pub fn servo_position(position: f64, limit_a: f64, limit_b: f64) -> Option<f64> {
+    if !position.is_finite() {
+        return None;
+    }
+    // `f64::min`/`max` ignore a NaN operand, so only two NaN limits leave none.
+    let (lo, hi) = (limit_a.min(limit_b), limit_a.max(limit_b));
+    let p = if lo.is_nan() { position } else { position.clamp(lo, hi) };
+    Some(p.clamp(0.0, 1.0))
+}
+
 /// Incremental frame decoder. Feed it bytes as they arrive; it returns complete payloads
 /// and resynchronises after garbage or CRC errors.
 #[derive(Debug, Default)]
@@ -356,5 +386,125 @@ mod tests {
         let f = encode(&payload);
         assert_eq!(&f[..3], &[0x03, 0x01, 0x2C]);
         assert_eq!(Decoder::default().push(&f), vec![payload]);
+    }
+
+    #[test]
+    fn fuzz_never_panics_and_resyncs() {
+        use crate::fuzz::XorShift;
+        let mut rng = XorShift(0x7665_7363_0203_0001);
+        // Start bytes, the terminator and small lengths come up often.
+        let alphabet: &[u8] = &[0x02, 0x02, 0x03, 0x03, 0x00, 0x01, 0x04, 0x05, 0x10, 0x3A, 0xFF];
+        let good = encode(&values_payload());
+        let mut d = Decoder::default();
+        for round in 0..3000 {
+            let len = rng.below(600);
+            let mut data = rng.bytes(len, if round % 2 == 0 { None } else { Some(alphabet) });
+            // A real frame, sometimes with one byte damaged or cut short.
+            let mut f = good.clone();
+            match rng.below(4) {
+                0 => {
+                    let i = rng.below(f.len());
+                    f[i] ^= 1 << rng.below(8);
+                }
+                1 => f.truncate(rng.below(f.len())),
+                _ => {}
+            }
+            data.extend(f);
+            for chunk in rng.chunks(&data, 64) {
+                for payload in d.push(chunk) {
+                    assert!(!payload.is_empty() && payload.len() <= MAX_PAYLOAD);
+                    let _ = Values::parse(&payload);
+                    let _ = FwVersion::parse(&payload);
+                }
+                assert!(d.buf.len() <= 2 * MAX_PAYLOAD + 64, "buffer grows: {}", d.buf.len());
+            }
+            // The reply parsers take any payload, of any length.
+            let cut = rng.below(data.len() + 1);
+            let _ = Values::parse(&data[..cut]);
+            let _ = FwVersion::parse(&data[..cut]);
+            let mut values = vec![comm::GET_VALUES];
+            values.extend(&data[..cut.min(80)]);
+            let _ = Values::parse(&values);
+        }
+        // After any garbage, two intact frames get the decoder back in step: the first
+        // may be swallowed by a false start that claims a long payload.
+        let mut got = d.push(&good);
+        got.extend(d.push(&good));
+        assert!(got.iter().any(|p| Values::parse(p).is_some()));
+    }
+
+    #[test]
+    fn commands_with_absurd_values_encode() {
+        for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e300, -1e300, 0.0, -0.0] {
+            for c in [
+                Command::SetDuty(v),
+                Command::SetCurrent(v),
+                Command::SetCurrentBrake(v),
+                Command::SetRpm(v),
+                Command::SetPos(v),
+                Command::SetServoPos(v),
+            ] {
+                let f = c.frame();
+                assert_eq!(Decoder::default().push(&f), vec![c.payload()]);
+            }
+        }
+        // Rust's float-to-int casts saturate and turn NaN into 0.
+        assert_eq!(Command::SetRpm(f64::NAN).payload(), vec![comm::SET_RPM, 0, 0, 0, 0]);
+        assert_eq!(Command::SetRpm(1e300).payload(), [&[comm::SET_RPM][..], &i32::MAX.to_be_bytes()].concat());
+    }
+
+    #[test]
+    fn stop_is_a_zero_speed_set_point_not_zero_current() {
+        // COMM_SET_CURRENT 0 releases the motor (the car coasts); COMM_SET_RPM 0 brakes.
+        assert_eq!(STOP.payload(), vec![comm::SET_RPM, 0, 0, 0, 0]);
+        assert_ne!(STOP.payload()[0], comm::SET_CURRENT);
+    }
+
+    #[test]
+    fn speed_command_limits_and_stops_on_garbage() {
+        assert_eq!(speed_command(5000.0, 20000.0), Command::SetRpm(5000.0));
+        assert_eq!(speed_command(50000.0, 20000.0), Command::SetRpm(20000.0));
+        assert_eq!(speed_command(-50000.0, 20000.0), Command::SetRpm(-20000.0));
+        // A negative limit is a magnitude.
+        assert_eq!(speed_command(50000.0, -20000.0), Command::SetRpm(20000.0));
+        assert_eq!(speed_command(0.0, 20000.0), STOP);
+        // Infinity must not become full speed, and nothing here may panic.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(speed_command(bad, 20000.0), STOP);
+            assert_eq!(speed_command(5000.0, f64::NAN), STOP);
+            assert_eq!(speed_command(bad, bad), STOP);
+        }
+        assert_eq!(speed_command(5000.0, f64::INFINITY), Command::SetRpm(5000.0));
+    }
+
+    #[test]
+    fn servo_position_respects_limits_in_either_order() {
+        assert_eq!(servo_position(0.5, 0.15, 0.85), Some(0.5));
+        assert_eq!(servo_position(0.0, 0.15, 0.85), Some(0.15));
+        assert_eq!(servo_position(1.0, 0.15, 0.85), Some(0.85));
+        // Limits the wrong way round used to panic in `f64::clamp`.
+        assert_eq!(servo_position(0.0, 0.85, 0.15), Some(0.15));
+        assert_eq!(servo_position(1.0, 0.85, 0.15), Some(0.85));
+        // Never outside what the firmware accepts.
+        assert_eq!(servo_position(7.0, -3.0, 9.0), Some(1.0));
+        assert_eq!(servo_position(-7.0, -3.0, 9.0), Some(0.0));
+        // A position that is not a number is not sent at all (it would encode as full lock).
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(servo_position(bad, 0.15, 0.85), None);
+        }
+        // NaN limits must not panic.
+        assert_eq!(servo_position(0.5, f64::NAN, f64::NAN), Some(0.5));
+        assert_eq!(servo_position(0.5, f64::NAN, 0.85), Some(0.85));
+        let mut rng = crate::fuzz::XorShift(0x5EED_0005);
+        for _ in 0..20_000 {
+            let f = |r: &mut crate::fuzz::XorShift| f64::from_bits(r.next());
+            let (x, a, b) = (f(&mut rng), f(&mut rng), f(&mut rng));
+            if let Some(p) = servo_position(x, a, b) {
+                assert!((0.0..=1.0).contains(&p), "{x} {a} {b} -> {p}");
+            }
+            if let Command::SetRpm(r) = speed_command(x, a) {
+                assert!(r.is_finite(), "{x} {a} -> {r}");
+            }
+        }
     }
 }

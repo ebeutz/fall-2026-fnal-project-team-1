@@ -1,0 +1,24 @@
+# An emergency stop at the safety node's `max_speed` (3 m/s): the stack publishes a
+# speed of zero, robocar-vesc sends COMM_SET_CURRENT 0, and the car coasts.
+
+name = "bench-estop-at-full-speed"
+description = "3 m/s, then cmd_vel 0 as robocar-vesc sends it"
+duration = 16.0
+
+[[events]]
+t = 0.0
+action = "drive"
+command = "cmd_vel"
+value = 3.0
+steering = 0.0
+
+[[events]]
+t = 4.0
+action = "drive"
+command = "cmd_vel"
+value = 0.0
+steering = 0.0
+
+[criteria]
+max_stop_distance = 2.25   # v^2 / (2 * decel) for 3 m/s and decel = 2.0
+stopped_at_end = true

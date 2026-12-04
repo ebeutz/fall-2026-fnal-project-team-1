@@ -3787,6 +3787,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "robocar_sim"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "libc",
+ "rclrs",
+ "robocar_autonomy",
+ "robocar_hw",
+ "ros-env",
+ "serde",
+ "tempfile",
+ "toml",
+]
+
+[[package]]
 name = "robocar_vision"
 version = "0.1.0"
 dependencies = [

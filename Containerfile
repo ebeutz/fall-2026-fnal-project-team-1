@@ -206,6 +206,8 @@ FROM dev AS nodes-build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
+# robocar-bringup compiles the shipped configuration in, for the type of each parameter.
+COPY config/robocar.toml config/robocar.toml
 RUN --mount=type=cache,target=/root/.cargo/registry \
     CARGO_TARGET_DIR=/src/target cargo build --release --locked \
  && mkdir -p /opt/robocar/bin \

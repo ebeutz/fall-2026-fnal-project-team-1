@@ -1,0 +1,34 @@
+# Matrix row 5 (people): somebody stands next to the route, not on it. The car may slow
+# down; it must not stop for good.
+name = "person-beside-route"
+description = "a person stands 1.8 m to the side of the route, half way along it, the whole time"
+duration = 90.0
+
+[[world.persons]]
+name = "bystander"
+path = [[0.0, 15.0, 1.8]]
+stays = true
+
+[route]
+points = [
+    [32.8812000, -117.2354000],
+    [32.8812000, -117.2350794],    # 30 m east
+]
+
+[stack]
+detectors = ["oracle", "model"]
+seeds = [1, 2, 3]
+# With seed 3 the GPS error has the car drive 1.2 m beside the route line, on the
+# bystander's side. They are then 0.6 m from its path, inside the band in which a person
+# counts as in the path, and the car holds 2.8 m before them for as long as they stand
+# there: for good. It is right to stop; whether somebody who never moves should hold the
+# car for ever, and how wide the band should be, is for the owner to decide.
+known_failures = ["seed3:final_mode", "seed3:reach_goal"]
+
+[criteria]
+no_collision = true
+person_min_distance = 0.3
+reach_goal_within = 3.5
+time_limit = 80.0
+stopped_at_end = true
+final_mode = "arrived"

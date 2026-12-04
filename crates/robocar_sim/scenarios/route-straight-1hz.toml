@@ -1,0 +1,24 @@
+# Matrix row 3 (GPS routes): the receiver at its power-on rate of one fix a second.
+name = "route-straight-1hz"
+description = "30 m straight east with a GNSS receiver that reports once a second"
+duration = 90.0
+
+[gnss]
+rate_hz = 1.0
+
+[route]
+points = [
+    [32.8812000, -117.2354000],
+    [32.8812000, -117.2350794],    # 30 m east
+]
+
+[stack]
+seeds = [1, 2, 3]
+
+[criteria]
+reach_goal_within = 3.5      # goal_tolerance 2.0 m, the GNSS error, and 1.2 m between fixes
+time_limit = 75.0
+max_cross_track = 2.5
+max_speed = 1.6
+stopped_at_end = true
+final_mode = "arrived"
