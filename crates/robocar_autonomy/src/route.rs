@@ -442,6 +442,11 @@ fn parse_google_url(url: &str) -> Result<Vec<LatLon>, String> {
     if let Some(p) = named.first() {
         return Ok(vec![*p]);
     }
+    // A dropped pin without a data part: the pin is the path segment, "@" still the map.
+    let segment = |tag: &str| path.split(tag).nth(1).and_then(|s| s.split('/').next()).map(percent_decode);
+    if let Some(p) = segment("/place/").or_else(|| segment("/search/")).and_then(|s| latlon_pair(&s)) {
+        return Ok(vec![p]);
+    }
     if let Some(at) = path.split('/').find(|s| s.starts_with('@')).and_then(latlon_pair) {
         return Ok(vec![at]);
     }
@@ -582,6 +587,19 @@ mod tests {
         let r = parse(url, "g").unwrap();
         assert_eq!(r.waypoints.len(), 1);
         assert!(close(r.waypoints[0], 41.8401, -88.2573), "{:?}", r.waypoints[0]);
+
+        // The same with the map moved 1.6 km away from the place.
+        let panned = "https://www.google.com/maps/place/Geisel+Library/@32.8700,-117.2500,15z/data=!3m1!4b1!4m6!3m5!1s0x0:0x0!8m2!3d32.8810946!4d-117.2375732!16zL20vMDJfcGM?entry=ttu";
+        assert!(close(parse(panned, "g").unwrap().waypoints[0], 32.8810946, -117.2375732));
+        // A pin given as coordinates in the path, with no data part at all.
+        for pin in ["https://www.google.com/maps/place/32.8805,-117.2345/@32.8700,-117.2500,15z", "https://www.google.com/maps/search/32.8805,+-117.2345/@32.8700,-117.2500,15z"] {
+            let r = parse(pin, "g").unwrap();
+            assert_eq!(r.waypoints.len(), 1);
+            assert!(close(r.waypoints[0], 32.8805, -117.2345), "{pin}: {:?}", r.waypoints[0]);
+        }
+        // A place by name with nothing but the map position: that is all there is.
+        let named = "https://www.google.com/maps/place/Geisel+Library/@32.8811,-117.2376,17z";
+        assert!(close(parse(named, "g").unwrap().waypoints[0], 32.8811, -117.2376));
     }
 
     /// Google My Maps, "Export as KML", as the file comes: styles first (with a `$[name]`
