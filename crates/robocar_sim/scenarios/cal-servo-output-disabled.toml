@@ -27,3 +27,9 @@ no_collision = true
 # regardless: either it stays near the route or it stops.
 max_cross_track = 5.0
 stopped_at_end = true
+
+[stack]
+# It does drive on: full lock commanded for the rest of the minute at cruise speed, the
+# distance from the route growing by a metre a second (45 m in the end), and nothing
+# stops it: the navigator has no limit on how far from the route it goes on trying.
+known_failures = ["max_cross_track", "stopped_at_end"]

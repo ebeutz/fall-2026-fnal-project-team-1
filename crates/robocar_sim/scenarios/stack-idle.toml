@@ -18,7 +18,9 @@ final_mode = "idle"
 
 # Messages a second, averaged over the minute. The nominal rates: lidar 10 revolutions a
 # second, GNSS 10 Hz, VESC poll_rate 20 Hz, camera 15 frames a second (detections and
-# scan/depth once a frame), controller autorepeat_rate 20 Hz, navigator status 5 Hz.
+# scan/depth once a frame), controller autorepeat_rate 20 Hz. The navigator sends its
+# status when 200 ms have passed, which it looks at every 50 ms: 4 to 5 a second (4.4
+# measured); whoever listens allows 500 ms.
 [criteria.min_rate]
 scan = 9.5
 fix = 9.5
@@ -26,5 +28,5 @@ odom = 19.0
 detections = 14.0
 "scan/depth" = 14.0
 joy = 19.0
-"nav/status" = 4.5
+"nav/status" = 4.0
 "safety/status" = 4.5

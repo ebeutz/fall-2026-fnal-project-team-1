@@ -46,3 +46,5 @@ time_limit = 110.0
 stopped_at_end = true
 saw_safety = ["stop_person"]
 final_mode = "arrived"
+# The website stops saying that the car waits for a person when it drives again.
+nav_said = ["waiting: person in the path", "following 'drive_person_steps_out'", "arrived"]

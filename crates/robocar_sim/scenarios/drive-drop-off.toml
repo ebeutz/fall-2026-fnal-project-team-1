@@ -19,6 +19,9 @@ points = [
 ]
 
 [criteria]
-no_drop = true             # no wheel over the edge
-max_distance = 13.6        # the front axle is 0.33 m ahead of the rear one, which is what is measured
+# No wheel over the edge. The car turns to look for a way around (the navigator's
+# avoid_max_offset, 2 m) and gives up: the report says how near a wheel came to the edge.
+no_drop = true
+max_distance = 19.0
 stopped_at_end = true
+final_mode = "avoiding"    # "blocked: no way around near the route, waiting"

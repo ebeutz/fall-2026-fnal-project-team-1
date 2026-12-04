@@ -25,7 +25,14 @@ until = 20.0
 
 [criteria]
 no_collision = true
-reach_goal_within = 3.0
+# goal_tolerance (2.0 m) and what the receiver is off by for a while after it has found
+# the sky again (up to 2.5 m here).
+reach_goal_within = 4.5
 time_limit = 110.0
+saw_mode = ["no_fix"]
+final_mode = "arrived"
 max_cross_track = 2.0
 stopped_at_end = true
+# The line the website shows under the mode names what holds the car up while it does,
+# and no longer.
+nav_said = ["finding the heading", "following 'drive_gnss_outage'", "no GPS fix", "following 'drive_gnss_outage'", "arrived"]

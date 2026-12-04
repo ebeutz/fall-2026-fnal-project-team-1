@@ -1,0 +1,49 @@
+# Matrix row 5 (people): somebody stands on the route from the start and does not move
+# for 40 s. The car comes up at cruise speed with the person in view all the way: this
+# measures from how far the person is found, where the car stops, and that it goes on
+# when the way is free. The camera sits 0.20 m above the ground and looks level: from 3 m
+# it sees a person up to the chest, from 2 m up to the hips.
+#
+# With detections on every frame (the oracle) the car slows down so evenly that it comes
+# to stand 0.1 m before person_stop_distance: there the governor's limit is below the
+# speed from which the VESC turns the motor at all (see teleop-wall). The car stands as it
+# should, but the governor says "slow: limited to 0.13 m/s" and the navigator "following"
+# for as long as the person is there, instead of "stop_person" and "waiting: person in
+# the path". With the model at 6 to 7 frames a second the car comes 0.1 to 0.2 m further
+# and the stop is reported as designed.
+name = "person-stands-on-route"
+description = "a person stands on the route 20 m ahead for 40 s, then walks off"
+duration = 100.0
+
+[[world.persons]]
+name = "pedestrian"
+path = [[0.0, 20.0, 0.0], [40.0, 20.0, 0.0], [44.0, 20.0, 4.0]]
+
+# Accurate fixes (as with RTK), so that the person on the route is in the car's path.
+[gnss]
+bias_m = 0.05
+noise_m = 0.03
+
+[route]
+points = [
+    [32.8812000, -117.2354000],
+    [32.8812000, -117.2350794],    # 30 m east
+]
+
+[stack]
+detectors = ["oracle", "model"]
+seeds = [1, 2, 3]
+known_failures = ["oracle:saw_safety", "oracle:saw_mode", "oracle:max_stall"]
+
+[criteria]
+no_collision = true
+# The governor holds for a person within person_stop_distance (3 m) and slows down
+# towards that point with decel 1.0 m/s^2 and reaction_time 0.5 s.
+person_min_distance = 2.0
+stop_for_person_within = 3.5
+reach_goal_within = 3.5
+stopped_at_end = true
+saw_safety = ["stop_person"]
+saw_mode = ["waiting"]
+final_mode = "arrived"
+max_stall = 2.0

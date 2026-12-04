@@ -1,11 +1,10 @@
 # Matrix rows 5 and 8: the detector's GPU model is not running (it failed to load, or
 # the image was built without it). People are then not recognised as people: a person in
-# the way is an obstacle like any other, seen by the lidar and the stereo depth, and the
-# car stops `stop_distance` (0.35 m) short of them instead of holding at
-# `person_stop_distance` (3 m). This scenario measures how close it gets, and, as the
-# person walks away after 30 s, whether the car then goes on (it creeps up to the person
-# at the governor's low-speed limit: below the VESC's minimum speed, `s_pid_min_erpm`
-# 900 = 0.195 m/s, the motor does not turn).
+# the way is an obstacle like any other, seen by the lidar and the stereo depth. The
+# governor would stop `stop_distance` (0.35 m) short of them instead of holding at
+# `person_stop_distance` (3 m), but it does not come to that: the navigator steers around
+# them as it does around a cone, with its margin of 0.15 m beside the car, at avoid_speed.
+# This scenario measures how close the car passes. The person walks away after 30 s.
 name = "person-no-model"
 description = "without the GPU model: a person stands on the route 15 m ahead for 30 s, then walks off"
 duration = 90.0
@@ -30,8 +29,8 @@ detector = "none"
 
 [criteria]
 no_collision = true
-person_min_distance = 0.20     # as for a wall: stop_distance 0.35 m less 0.15 m
+person_min_distance = 0.10     # the navigator's margin (0.15 m) less 0.05 m
 reach_goal_within = 3.5
 stopped_at_end = true
-saw_safety = ["stop_obstacle"]
+saw_mode = ["avoiding"]
 final_mode = "arrived"

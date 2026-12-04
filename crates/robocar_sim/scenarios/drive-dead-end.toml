@@ -20,6 +20,8 @@ points = [
 
 [criteria]
 no_collision = true
-min_clearance = 0.15       # the safety node's stop_distance is 0.35 m
-max_distance = 16.0
+# The car turns away from the wall to look for a way around before it gives up: what it
+# must keep then is the governor's margin beside the car (0.10 m), not stop_distance.
+min_clearance = 0.10
+max_distance = 19.0        # 15 m to the wall and the arc beside it; never through it
 stopped_at_end = true
