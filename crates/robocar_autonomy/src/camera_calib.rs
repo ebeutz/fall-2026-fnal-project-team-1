@@ -72,6 +72,16 @@ impl CameraCalibration {
         project(self.focal_n(), self.yaw_deg.to_radians(), self.x, self.pitch_deg.to_radians(), (u - w / 2.0) / w, (v - height as f64 / 2.0) / w, z)
     }
 
+    /// Car-frame (x, y, height above the ground) of the point at pixel (u, v) with depth `z`.
+    pub fn to_car_3d(&self, u: f64, v: f64, z: f64, width: u32, height: u32) -> (f64, f64, f64) {
+        let w = width as f64;
+        let (un, vn) = ((u - w / 2.0) / w, (v - height as f64 / 2.0) / w);
+        let (x, y) = project(self.focal_n(), self.yaw_deg.to_radians(), self.x, self.pitch_deg.to_radians(), un, vn, z);
+        let th = self.pitch_deg.to_radians();
+        // up = -Y cos(th) - Z sin(th), relative to the camera.
+        (x, y, self.height - vn * z / self.focal_n() * th.cos() - z * th.sin())
+    }
+
     /// Depth (m, along the optical axis) of a point on the ground seen at row `v`: for
     /// the bottom of an object's box when the stereo depth has nothing (too far, no
     /// texture). None above the horizon or when height and tilt are not calibrated.

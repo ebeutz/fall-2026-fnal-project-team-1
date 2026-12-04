@@ -159,6 +159,8 @@ max_reverse = 1.0
 blind_speed = 0.0
 person_stop_distance = 3.0
 person_hold = 1.0
+# Also stop for obstacles in the camera's stereo depth (scan/depth from the detector).
+use_depth = true
 estop_at_start = false
 
 [nodes.navigator]
@@ -220,6 +222,15 @@ person_margin = 0.45
 in_path_range = 4.0
 cone_detector = true
 cone_height = 0.45
+# Obstacles from the stereo depth (scan/depth), merged with the lidar by the safety node and
+# the navigator. The LD06 scans one horizontal plane at its own height and misses curbs,
+# low cones, steps down and overhangs; the depth covers about 70° ahead, to about 4 m.
+# Starts once the floor has been found (camera calibration).
+depth_obstacles = true
+depth_min_height = 0.05
+depth_max_height = 0.6
+depth_max_range = 4.0
+detect_drops = true
 # Publish detections/image (boxes drawn) for debugging; costs some CPU.
 annotate = false
 

@@ -10,6 +10,10 @@
 //! - `detections` (robocar_interfaces/Detections) for every processed frame
 //! - `detections/image` (sensor_msgs/Image, rgb8, boxes drawn) when `annotate` is true
 //! - `camera/calibration` (std_msgs/String): the current calibration, every 2 s
+//! - `scan/depth` (sensor_msgs/LaserScan, frame `base_link`, origin on the rear axle):
+//!   obstacles above the floor and drops below it, from the stereo depth. The LD06 lidar
+//!   scans one horizontal plane at its own height and misses curbs, low cones, steps
+//!   down and overhangs; robocar-safety and robocar-navigator merge this with `scan`.
 //!
 //! Two detectors run on the newest colour frame:
 //! - YOLO26n (COCO: people, vehicles, stop signs, traffic lights, animals, ...) on the
@@ -36,6 +40,7 @@ use anyhow::{Context as _, Result};
 use image::{Rgb, RgbImage};
 use rclrs::*;
 use robocar_autonomy::camera_calib::{self, AutoCalibrator, CameraCalibration, Sample, Update};
+use robocar_autonomy::depth_scan::{self, DepthScanParams};
 use robocar_autonomy::lidar::{self, CarGeometry, Scan};
 use robocar_autonomy::vision::{self, BBox, ConeParams};
 use robocar_nodes::{init_logging, params};
@@ -151,10 +156,16 @@ fn main() -> Result<()> {
     let cone_min_cells = params::declare(&node, "cone_min_cells", 8i64, "smallest cone, in 4x4-pixel cells")?;
     let cone_height = params::declare(&node, "cone_height", 0.45, "cone height for size-based distance (m)")?;
     let annotate = params::declare(&node, "annotate", false, "also publish detections/image with the boxes drawn")?;
+    let depth_obstacles = params::declare(&node, "depth_obstacles", true, "publish scan/depth: obstacles above and drops below the floor from the stereo depth, which the single-plane lidar misses")?;
+    let depth_min_height = params::declare(&node, "depth_min_height", 0.05, "lowest obstacle above the floor (m), plus 1 cm per metre of distance")?;
+    let depth_max_height = params::declare(&node, "depth_max_height", 0.6, "highest point that counts as an obstacle (m above the floor; the car's height plus margin)")?;
+    let depth_max_range = params::declare(&node, "depth_max_range", 4.0, "farthest obstacle taken from the stereo depth (m)")?;
+    let detect_drops = params::declare(&node, "detect_drops", true, "report steps down and ditches (ground well below the floor) as obstacles")?;
 
     let det_pub = node.create_publisher::<Detections>("detections")?;
     let img_pub = node.create_publisher::<Image>("detections/image".keep_last(2))?;
     let cal_pub = node.create_publisher::<StringMsg>("camera/calibration")?;
+    let depth_scan_pub = node.create_publisher::<LaserScan>("scan/depth".keep_last(2))?;
     let reset = Arc::new(AtomicBool::new(false));
 
     let inbox = Arc::new((Mutex::new(Inbox::default()), Condvar::new()));
@@ -287,6 +298,32 @@ fn main() -> Result<()> {
                     }
                     if let Some(img) = annotated {
                         let _ = img_pub.publish(img);
+                    }
+                    // Obstacles the single-plane lidar cannot see, once the floor is known
+                    // (learnt, or the configured values when calibration is off).
+                    if let (Some((d, _)), true) = (&depth, depth_obstacles.get() && (calib.cal.ground_fits > 0 || !s.auto_calibrate)) {
+                        let p = DepthScanParams {
+                            min_height: depth_min_height.get(),
+                            max_height: depth_max_height.get(),
+                            max_range: depth_max_range.get(),
+                            detect_drops: detect_drops.get(),
+                            ..DepthScanParams::default()
+                        };
+                        let stride = (d.step / 2) as usize;
+                        if let Some(ds) = depth_scan::depth_scan(&d.data, d.width as usize, d.height as usize, stride, &calib.cal, &p) {
+                            let mut msg = LaserScan {
+                                angle_min: ds.angle_min,
+                                angle_max: ds.angle_min + ds.angle_increment * (ds.ranges.len() as f32 - 1.0),
+                                angle_increment: ds.angle_increment,
+                                range_min: 0.05,
+                                range_max: ds.range_max,
+                                ranges: ds.ranges,
+                                ..Default::default()
+                            };
+                            msg.header.stamp = d.header.stamp.clone();
+                            msg.header.frame_id = "base_link".into();
+                            let _ = depth_scan_pub.publish(msg);
+                        }
                     }
                     if s.auto_calibrate {
                         let mut changed = Update::None;

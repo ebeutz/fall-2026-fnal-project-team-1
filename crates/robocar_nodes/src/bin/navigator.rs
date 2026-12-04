@@ -5,6 +5,8 @@
 //! - `fix` (sensor_msgs/NavSatFix), `vel` (geometry_msgs/TwistStamped, ENU): robocar-gps
 //! - `odom` (nav_msgs/Odometry): robocar-vesc (speed and yaw rate between GPS fixes)
 //! - `scan` (sensor_msgs/LaserScan), `detections` (robocar_interfaces/Detections)
+//! - `scan/depth` (sensor_msgs/LaserScan): obstacles the single-plane lidar misses (curbs,
+//!   low cones, steps down), from the OAK-D Lite stereo depth; merged with `scan`
 //! - `safety/status` (robocar_interfaces/SafetyStatus)
 //! - `nav/command` (std_msgs/String): `start [route]`, `stop`, `pause`, `resume`,
 //!   `load <route>`, `goto <lat>,<lon>`, `reverse`, `record <name>`, `record stop`,
@@ -65,6 +67,7 @@ struct Nav {
     odom_speed: f64,
     odom_at: Option<Instant>,
     points: Option<(Vec<(f64, f64)>, Instant)>,
+    depth_points: Option<(Vec<(f64, f64)>, Instant)>,
     cones: Vec<(f64, f64, Instant)>,
     safety: Option<(SafetyStatus, Instant)>,
     recording: Option<Recording>,
@@ -90,6 +93,7 @@ impl Nav {
             odom_speed: 0.0,
             odom_at: None,
             points: None,
+            depth_points: None,
             cones: Vec::new(),
             safety: None,
             recording: None,
@@ -263,6 +267,16 @@ fn main() -> Result<()> {
             nav.lock().unwrap().points = Some((pts, Instant::now()));
         })?
     };
+    let _depth_scan = {
+        let nav = nav.clone();
+        let geometry = geometry.clone();
+        node.create_subscription("scan/depth".keep_last(2), move |s: LaserScan| {
+            let scan = Scan { angle_min: s.angle_min, angle_increment: s.angle_increment, range_min: s.range_min, range_max: s.range_max, ranges: &s.ranges };
+            // Centred on the rear axle, not on the lidar.
+            let pts = lidar::scan_points(&scan, &CarGeometry { lidar_x: 0.0, ..geometry() });
+            nav.lock().unwrap().depth_points = Some((pts, Instant::now()));
+        })?
+    };
     let _det = {
         let nav = nav.clone();
         node.create_subscription("detections", move |d: Detections| {
@@ -336,6 +350,9 @@ fn main() -> Result<()> {
                 .filter(|(_, t)| now.duration_since(*t) < Duration::from_millis(500))
                 .map(|(p, _)| p.clone())
                 .unwrap_or_default();
+            if let Some((d, _)) = n.depth_points.as_ref().filter(|(_, t)| now.duration_since(*t) < Duration::from_millis(500)) {
+                points.extend_from_slice(d);
+            }
             for &(x, y, _) in &n.cones {
                 points.extend(lidar::obstacle_points(x, y, cone_radius.get()));
             }

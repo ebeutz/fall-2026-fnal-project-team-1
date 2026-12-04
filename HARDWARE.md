@@ -33,6 +33,10 @@ devices by their `/dev/serial/by-id/` path.
 
 ## 4. Lidar: LD06 (2D, 360°)
 
+- **One plane only:** the LD06 measures distances in a single horizontal plane at its mounting
+  height. It does not see obstacles entirely below or above that plane (curbs, low cones,
+  steps down, overhangs). The software also uses the OAK-D Lite stereo depth for those
+  (`scan/depth`, see README, Autonomy). Mount the lidar low and level.
 - Connected through a Silicon Labs CP2102 USB-to-UART adapter, USB ID `10c4:ea60`,
   on the Genesys USB hub.
 - by-id: `/dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if00-port0`

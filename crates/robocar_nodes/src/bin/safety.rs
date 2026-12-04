@@ -3,7 +3,11 @@
 //! Subscribes:
 //! - `cmd_vel/teleop` (geometry_msgs/Twist): from robocar-teleop; wins while it is fresh
 //! - `cmd_vel/nav` (geometry_msgs/Twist): from robocar-navigator
-//! - `scan` (sensor_msgs/LaserScan): LD06
+//! - `scan` (sensor_msgs/LaserScan): LD06. It scans one horizontal plane at its own
+//!   height, so it misses lower and higher obstacles (curbs, low cones, steps down,
+//!   overhangs).
+//! - `scan/depth` (sensor_msgs/LaserScan, origin on the rear axle): those obstacles, from
+//!   the OAK-D Lite stereo depth (robocar-detector). Merged with `scan` while fresh.
 //! - `detections` (robocar_interfaces/Detections): robocar-detector
 //! - `safety/estop` (std_msgs/Bool): true engages the emergency stop, false releases it
 //!
@@ -36,6 +40,8 @@ struct Inputs {
     teleop: Option<(Twist, Instant)>,
     nav: Option<(Twist, Instant)>,
     points: Option<(Vec<(f64, f64)>, Instant)>,
+    /// Obstacles from the camera's stereo depth (car frame).
+    depth_points: Option<(Vec<(f64, f64)>, Instant)>,
     person: Option<(f64, Instant)>,
     detections_at: Option<Instant>,
     estop: bool,
@@ -64,6 +70,7 @@ fn main() -> Result<()> {
     let blind_speed = params::declare(&node, "blind_speed", 0.0, "speed limit without lidar data (m/s)")?;
     let max_range = params::declare(&node, "max_range", 10.0, "clearance beyond this is reported as this (m)")?;
     let scan_timeout = params::declare(&node, "scan_timeout", 0.5, "a scan older than this counts as no scan (s)")?;
+    let use_depth = params::declare(&node, "use_depth", true, "also stop for the obstacles robocar-detector finds in the stereo depth (scan/depth)")?;
     let cmd_timeout = params::declare(&node, "cmd_timeout", 0.5, "a command older than this counts as none (s)")?;
     let person_stop = params::declare(&node, "person_stop_distance", 3.0, "stop for a person in the path this close (m)")?;
     let person_hold = params::declare(&node, "person_hold", 1.0, "stay stopped this long after the person leaves the path (s)")?;
@@ -94,6 +101,19 @@ fn main() -> Result<()> {
             let scan = Scan { angle_min: s.angle_min, angle_increment: s.angle_increment, range_min: s.range_min, range_max: s.range_max, ranges: &s.ranges };
             let pts = lidar::scan_points(&scan, &geometry());
             i.lock().unwrap().points = Some((pts, Instant::now()));
+        })?
+    };
+    let _depth_scan = {
+        let i = inputs.clone();
+        let geometry = geometry.clone();
+        node.create_subscription("scan/depth".keep_last(2), move |s: LaserScan| {
+            if !use_depth.get() {
+                return;
+            }
+            let scan = Scan { angle_min: s.angle_min, angle_increment: s.angle_increment, range_min: s.range_min, range_max: s.range_max, ranges: &s.ranges };
+            // Centred on the rear axle, not on the lidar.
+            let pts = lidar::scan_points(&scan, &CarGeometry { lidar_x: 0.0, ..geometry() });
+            i.lock().unwrap().depth_points = Some((pts, Instant::now()));
         })?
     };
     let _det = {
@@ -141,7 +161,12 @@ fn main() -> Result<()> {
             _ => (None, ""),
         };
 
-        let points = g.points.as_ref().filter(|(_, at)| fresh(*at, scan_timeout.get())).map(|(p, _)| p);
+        // The lidar plane plus what the stereo depth sees above and below it. Without the
+        // lidar there is no scan: the camera alone does not see the sides and the rear.
+        let depth: &[(f64, f64)] = g.depth_points.as_ref().filter(|(_, at)| fresh(*at, scan_timeout.get())).map(|(p, _)| p.as_slice()).unwrap_or(&[]);
+        let merged: Option<Vec<(f64, f64)>> =
+            g.points.as_ref().filter(|(_, at)| fresh(*at, scan_timeout.get())).map(|(p, _)| p.iter().chain(depth).copied().collect());
+        let points = merged.as_ref();
         let steer = cmd.as_ref().map(|c| c.angular.z).unwrap_or(0.0);
         let curvature = steer.tan() / wheelbase.get().max(0.05);
         let clearance = points.map(|p| lidar::clearance(p, &geo, range));
