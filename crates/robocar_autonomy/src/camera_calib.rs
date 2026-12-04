@@ -564,7 +564,7 @@ impl AutoCalibrator {
         let changed = (h - self.cal.height).abs() > 0.005 || (p - self.cal.pitch_deg).abs() > 0.2 || self.cal.ground_fits == 0;
         self.cal.height = h;
         self.cal.pitch_deg = p;
-        self.cal.ground_fits += 1;
+        self.cal.ground_fits = self.cal.ground_fits.saturating_add(1);
         if changed {
             Update::Ground
         } else {
@@ -574,7 +574,8 @@ impl AutoCalibrator {
 
     /// A camera/lidar match. Refits every few new samples once there are enough.
     pub fn add_sample(&mut self, s: Sample) -> Update {
-        if !(0.3..=8.0).contains(&s.z) {
+        // (One sample that is not a number would spoil every fit it is part of.)
+        if !(0.3..=8.0).contains(&s.z) || ![s.un, s.vn, s.lidar.0, s.lidar.1].iter().all(|v| v.is_finite()) {
             return Update::None;
         }
         let f = self.prior.focal_n();
@@ -866,6 +867,66 @@ mod tests {
         // And back to the configured values at once on a reset.
         cal.reset();
         assert!(cal.cal.yaw_deg == 0.0 && cal.cal.hfov_deg == 69.0 && cal.cal.lidar_samples == 0 && cal.sample_count() == 0);
+    }
+
+    #[test]
+    fn samples_that_are_not_numbers_are_dropped() {
+        let mut cal = AutoCalibrator::new(CameraCalibration::configured(69.0, 0.40, 0.22, 9.0), None);
+        let good = Sample { un: 0.1, vn: 0.0, z: 2.0, lidar: (2.4, -0.3) };
+        for bad in [
+            Sample { un: f64::NAN, ..good },
+            Sample { vn: f64::INFINITY, ..good },
+            Sample { z: f64::NAN, ..good },
+            Sample { z: -1.0, ..good },
+            Sample { lidar: (f64::NAN, 0.0), ..good },
+            Sample { lidar: (2.0, f64::NEG_INFINITY), ..good },
+        ] {
+            assert_eq!(cal.add_sample(bad), Update::None);
+        }
+        assert_eq!(cal.sample_count(), 0);
+        cal.add_sample(good);
+        assert_eq!(cal.sample_count(), 1);
+        // Nor does the matching make anything of points that are not numbers.
+        let pts = vec![(f64::NAN, 0.0), (2.4, f64::INFINITY), (2.4, 0.0)];
+        assert!(match_lidar(&pts, (2.4, 0.0), (0.4, 0.0), 0.1).is_none());
+        assert!(match_lidar(&[], (f64::NAN, f64::NAN), (0.4, 0.0), f64::NAN).is_none());
+    }
+
+    #[test]
+    fn odd_calibration_files_are_not_loaded() {
+        let path = std::env::temp_dir().join(format!("robocar-camcal-odd-{}.json", std::process::id()));
+        assert!(CameraCalibration::load(&path).is_none(), "no file");
+        let rest = r#""x": 0.3, "height": 0.2, "pitch_deg": 0"#;
+        for text in [
+            String::new(),
+            "{".into(),
+            "null".into(),
+            "[1, 2]".into(),
+            "\u{0}\u{1} not json".into(),
+            format!(r#"{{"hfov_deg": "wide", "yaw_deg": 0, {rest}}}"#),
+            format!(r#"{{"hfov_deg": NaN, "yaw_deg": 0, {rest}}}"#),
+            format!(r#"{{"hfov_deg": 69, "yaw_deg": null, {rest}}}"#),
+            format!(r#"{{"hfov_deg": 69, "yaw_deg": 45, {rest}}}"#),
+            format!(r#"{{"hfov_deg": 1e999, "yaw_deg": 0, {rest}}}"#),
+            r#"{"hfov_deg": 69, "yaw_deg": 0, "x": 0.3, "height": -0.2, "pitch_deg": 0}"#.into(),
+            r#"{"hfov_deg": 69, "yaw_deg": 0, "x": 0.3, "height": 0.2}"#.into(),
+        ] {
+            std::fs::write(&path, &text).unwrap();
+            assert!(CameraCalibration::load(&path).is_none(), "{text}");
+        }
+        std::fs::write(&path, [0xffu8, 0xfe, 0x00, 0x80]).unwrap();
+        assert!(CameraCalibration::load(&path).is_none(), "not text");
+        // Counts that are not counts mean "not calibrated yet"; the largest count does not
+        // overflow at the next floor fit.
+        std::fs::write(&path, format!(r#"{{"hfov_deg": 69, "yaw_deg": 0, {rest}, "lidar_samples": -3, "lidar_rms": "x", "ground_fits": 18446744073709551615}}"#)).unwrap();
+        let c = CameraCalibration::load(&path).unwrap();
+        assert!(c.lidar_samples == 0 && c.lidar_rms.is_nan() && c.ground_fits == usize::MAX);
+        let mut cal = AutoCalibrator::new(c, Some(c));
+        for _ in 0..6 {
+            cal.add_ground(Ground { height: 0.2, pitch_deg: 5.0, roll_deg: 0.0, inliers: 0.9 });
+        }
+        assert!(cal.cal.ground_fits > 0 && cal.cal.pitch_deg == 5.0);
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

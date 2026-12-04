@@ -303,4 +303,22 @@ pub(crate) mod tests {
             assert!(s.ranges.iter().all(|r| r.is_infinite()), "tilt {tilt}: {} obstacle and {} drop points", s.obstacle_points, s.drop_points);
         }
     }
+
+    #[test]
+    fn odd_images_and_values_are_refused_or_ignored() {
+        let c = cal();
+        let p = DepthScanParams::default();
+        assert!(depth_scan(&[], 0, 0, 0, &c, &p).is_none());
+        assert!(depth_scan(&[0; 100], W, H, W, &c, &p).is_none(), "fewer bytes than the size says");
+        assert!(depth_scan(&[0; 64], 8, 4, 4, &c, &p).is_none(), "rows shorter than the width");
+        // Padded rows, the largest values and a grid step of 0.
+        let s = depth_scan(&[0xff; 12 * 4 * 2], 8, 4, 12, &c, &DepthScanParams { step: 0, ..p }).unwrap();
+        assert!(s.ranges.iter().all(|r| r.is_infinite()));
+        // A calibration or limits that are not numbers: nothing is an obstacle, nothing panics.
+        let img = scene(&c, Some((2.0, -0.6, 0.6, 0.10)), 2.5);
+        let nan = CameraCalibration { hfov_deg: f64::NAN, height: f64::NAN, pitch_deg: f64::NAN, ..c };
+        assert!(depth_scan(&img, W, H, W, &nan, &p).unwrap().ranges.iter().all(|r| r.is_infinite()));
+        let odd = DepthScanParams { min_height: f64::NAN, max_range: f64::NAN, drop_depth: f64::NAN, min_points: 0, ..p };
+        assert!(depth_scan(&img, W, H, W, &c, &odd).is_some());
+    }
 }

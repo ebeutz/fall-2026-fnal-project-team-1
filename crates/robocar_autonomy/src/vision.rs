@@ -309,4 +309,75 @@ mod tests {
         let b = cones[0].bbox;
         assert!((b.center_x() - 120.0).abs() < 6.0 && b.y1 >= 96.0 && b.y2 <= 164.0, "{b:?}");
     }
+
+    #[test]
+    fn odd_boxes_and_images_do_not_panic() {
+        let (w, h) = (64usize, 40usize);
+        let d: Vec<u8> = 1500u16.to_le_bytes().repeat(w * h);
+        let inside = BBox { x1: 10.0, y1: 10.0, x2: 30.0, y2: 30.0 };
+        assert_eq!(box_depth(&d, w, h, &inside, 1.0), Some(1.5));
+        // No image, fewer bytes than the size says.
+        assert_eq!(box_depth(&[], 0, 0, &inside, 1.0), None);
+        assert_eq!(box_depth(&d[..100], w, h, &inside, 1.0), None);
+        assert_eq!(box_depth(&d, w, h + 1, &inside, 1.0), None);
+        // Boxes outside the image, inside out, without size, and not numbers: the nearest
+        // pixels of the image are read, never anything past its end.
+        for b in [
+            BBox { x1: -500.0, y1: -500.0, x2: -400.0, y2: -400.0 },
+            BBox { x1: 1e9, y1: 1e9, x2: 2e9, y2: 2e9 },
+            BBox { x1: 30.0, y1: 30.0, x2: 10.0, y2: 10.0 },
+            BBox { x1: 20.0, y1: 20.0, x2: 20.0, y2: 20.0 },
+            BBox { x1: f32::NAN, y1: f32::NAN, x2: f32::NAN, y2: f32::NAN },
+            BBox { x1: f32::NEG_INFINITY, y1: 0.0, x2: f32::INFINITY, y2: 40.0 },
+        ] {
+            for scale in [1.0, 0.0, f32::NAN, f32::INFINITY, 1e9] {
+                let _ = box_depth(&d, w, h, &b, scale);
+            }
+        }
+        // Values that are no depth: 0 (no match) and 20 m or more.
+        let far: Vec<u8> = 65535u16.to_le_bytes().repeat(w * h);
+        assert_eq!(box_depth(&far, w, h, &inside, 1.0), None);
+
+        let p = ConeParams::default();
+        assert!(find_cones(&[], 0, 0, &p).is_empty());
+        assert!(find_cones(&[250, 90, 10], 1, 1, &p).is_empty());
+        assert!(find_cones(&[0; 100], 640, 400, &p).is_empty(), "fewer bytes than the size says");
+        let orange = [250u8, 90, 10].repeat(16 * 16);
+        for odd in [ConeParams { step: 0, ..p }, ConeParams { step: 1000, ..p }, ConeParams { min_cells: 0, ..p }, ConeParams { hue_min: f32::NAN, sat_min: f32::NAN, ..p }] {
+            let _ = find_cones(&orange, 16, 16, &odd);
+        }
+    }
+
+    #[test]
+    fn a_far_cone_is_small_but_found_and_orange_walls_are_not_cones() {
+        let (w, h) = (640usize, 400usize);
+        let mut img = vec![90u8; w * h * 3];
+        let mut paint = |x: usize, y: usize, c: [u8; 3]| {
+            let i = (y * w + x) * 3;
+            img[i..i + 3].copy_from_slice(&c);
+        };
+        // A 45 cm cone 6 m away is about 35 px tall and 22 px wide at 640 px and 69°.
+        for y in 200..235 {
+            let half = (y - 200) as f32 / 35.0 * 11.0;
+            for x in 300..340 {
+                if ((x as f32 + 0.5) - 320.0).abs() <= half.max(2.0) {
+                    paint(x, y, [235, 95, 30]);
+                }
+            }
+        }
+        // An orange wall across the bottom of the image, and a wide orange banner.
+        for y in 330..400 {
+            for x in 0..w {
+                paint(x, y, [230, 110, 40]);
+            }
+        }
+        for y in 20..60 {
+            for x in 100..500 {
+                paint(x, y, [240, 100, 20]);
+            }
+        }
+        let cones = find_cones(&img, w, h, &ConeParams::default());
+        assert_eq!(cones.len(), 1, "{cones:?}");
+        assert!((cones[0].bbox.center_x() - 320.0).abs() < 8.0, "{:?}", cones[0].bbox);
+    }
 }
