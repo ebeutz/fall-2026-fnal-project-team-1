@@ -22,13 +22,25 @@ use std::time::{Duration, Instant};
 
 use robocar_autonomy::audio_policy::Mood;
 use rodio::mixer::Mixer;
-use rodio::{Decoder, Player};
+use rodio::{Decoder, Player, Source};
 
 /// Longest text-to-speech message accepted, in characters.
 pub const MAX_SPEECH_CHARS: usize = 300;
 const AUDIO_EXTENSIONS: [&str; 4] = ["mp3", "wav", "ogg", "flac"];
 const ESPEAK_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_QUEUE: usize = 4;
+/// How long past its own length a spoken message may take before the sound device
+/// counts as hung.
+const STALL_MARGIN: Duration = Duration::from_secs(3);
+/// Assumed length of a spoken message when the file does not tell.
+const LONGEST_SPEECH: Duration = Duration::from_secs(60);
+/// One of the car's own announcements is dropped when it could not be spoken within
+/// this time: "Person ahead. Stopping." a minute late is wrong, not late.
+const ANNOUNCEMENT_MAX_AGE: Duration = Duration::from_secs(10);
+/// Shortest time between two situation tracks started because the last one ended.
+const MUSIC_MIN_GAP: Duration = Duration::from_secs(1);
+/// When no situation track could be played, the time until the next attempt.
+const MUSIC_RETRY: Duration = Duration::from_secs(30);
 
 /// Result of a command sent to the audio system.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,8 +148,29 @@ struct State {
     auto_music: bool,
     announcements: bool,
     mood: Option<Mood>,
-    queue: VecDeque<String>,
+    queue: VecDeque<Queued>,
     seed: u64,
+    /// `tick` starts no situation track before this time.
+    music_retry: Option<Instant>,
+}
+
+/// A message waiting to be spoken.
+struct Queued {
+    text: String,
+    /// Not worth saying after this time (the car's own announcements).
+    expires: Option<Instant>,
+}
+
+/// The next message worth saying: announcements that waited too long are dropped.
+fn next_message(queue: &mut VecDeque<Queued>, now: Instant) -> Option<String> {
+    while let Some(q) = queue.pop_front() {
+        if q.expires.is_some_and(|t| now > t) {
+            log::info!("not said, too late: {}", q.text);
+            continue;
+        }
+        return Some(q.text);
+    }
+    None
 }
 
 pub struct Audio {
@@ -167,6 +200,7 @@ impl Audio {
                 mood: None,
                 queue: VecDeque::new(),
                 seed,
+                music_retry: None,
             }),
         }
     }
@@ -323,6 +357,11 @@ impl Audio {
     }
 
     fn play_mood(&self, s: &mut State, m: Mood) {
+        if self.mixer.is_none() {
+            return;
+        }
+        let now = Instant::now();
+        s.music_retry = Some(now + MUSIC_MIN_GAP);
         let mut pool: Vec<String> = audio_files(&self.music_dir.join(m.folder())).into_iter().map(|t| format!("{}/{t}", m.folder())).collect();
         if pool.is_empty() {
             pool = audio_files(&self.music_dir);
@@ -330,18 +369,25 @@ impl Audio {
         if pool.is_empty() {
             return;
         }
-        // Another track than the one playing, if there is a choice.
-        if pool.len() > 1 {
-            if let Some(cur) = &s.track {
-                pool.retain(|t| t != cur);
+        // Another track than the one playing, if there is a choice: a random one of the
+        // others first, the one playing last. A file that cannot be played is skipped.
+        let (mut others, same): (Vec<String>, Vec<String>) = pool.into_iter().partition(|t| s.track.as_ref() != Some(t));
+        if !others.is_empty() {
+            s.seed ^= s.seed << 13;
+            s.seed ^= s.seed >> 7;
+            s.seed ^= s.seed << 17;
+            let first = (s.seed % others.len() as u64) as usize;
+            others.rotate_left(first);
+        }
+        for pick in others.iter().chain(&same) {
+            if self.start_track(s, pick) == Outcome::Accepted {
+                log::info!("situation '{}': playing {pick}", m.folder());
+                return;
             }
         }
-        s.seed ^= s.seed << 13;
-        s.seed ^= s.seed >> 7;
-        s.seed ^= s.seed << 17;
-        let pick = pool[(s.seed % pool.len() as u64) as usize].clone();
-        log::info!("situation '{}': playing {pick}", m.folder());
-        let _ = self.start_track(s, &pick);
+        // Nothing here can be played (start_track said why): do not try, and log, five
+        // times a second.
+        s.music_retry = Some(now + MUSIC_RETRY);
     }
 
     /// Called a few times a second: the next situation track when one ends.
@@ -349,7 +395,7 @@ impl Audio {
         let mut s = self.lock();
         if s.auto_music && !s.paused && !s.speaking {
             let ended = s.music.as_ref().is_none_or(|p| p.empty());
-            if ended {
+            if ended && s.music_retry.is_none_or(|t| Instant::now() >= t) {
                 if let Some(m) = s.mood {
                     self.play_mood(&mut s, m);
                 }
@@ -360,29 +406,30 @@ impl Audio {
     /// Queue a text-to-speech message from a person (web page, `tts_request`). Music
     /// pauses while it is spoken.
     pub fn speak(self: &Arc<Self>, text: &str) -> Outcome {
+        self.enqueue(text, None)
+    }
+
+    /// Queue an announcement made by the car itself; dropped while announcements are
+    /// off, and when it could not be spoken soon enough to still be true.
+    pub fn announce(self: &Arc<Self>, text: &str) -> Outcome {
+        if !self.lock().announcements {
+            return Outcome::Accepted;
+        }
+        self.enqueue(text, Some(Instant::now() + ANNOUNCEMENT_MAX_AGE))
+    }
+
+    fn enqueue(self: &Arc<Self>, text: &str, expires: Option<Instant>) -> Outcome {
         if text.trim().is_empty() || text.chars().count() > MAX_SPEECH_CHARS {
             return Outcome::SpeechRejected;
         }
         if self.mixer.is_none() {
             return Outcome::NoAudioDevice;
         }
-        self.enqueue(text.trim().to_owned())
-    }
-
-    /// Queue an announcement made by the car itself; dropped while announcements are off.
-    pub fn announce(self: &Arc<Self>, text: &str) -> Outcome {
-        if !self.lock().announcements {
-            return Outcome::Accepted;
-        }
-        self.speak(text)
-    }
-
-    fn enqueue(self: &Arc<Self>, text: String) -> Outcome {
         let mut s = self.lock();
         if s.queue.len() >= MAX_QUEUE {
             s.queue.pop_front();
         }
-        s.queue.push_back(text);
+        s.queue.push_back(Queued { text: text.trim().to_owned(), expires });
         if s.speaking {
             return Outcome::Accepted;
         }
@@ -406,7 +453,7 @@ impl Audio {
         loop {
             let text = {
                 let mut s = self.lock();
-                match s.queue.pop_front() {
+                match next_message(&mut s.queue, Instant::now()) {
                     Some(t) => t,
                     None => {
                         s.speaking = false;
@@ -430,15 +477,32 @@ impl Audio {
         let dir = PrivateTempDir::create()?;
         let wav = dir.path().join("speech.wav");
         synthesize(text, &wav, &self.voice)?;
-        let decoder = open_audio(&wav)?;
-        let player = Player::connect_new(mixer);
-        player.set_volume(self.lock().volume as f32);
-        player.append(decoder);
+        let volume = self.lock().volume as f32;
         let start = Instant::now();
-        player.sleep_until_end();
+        play_to_end(mixer, &wav, volume, STALL_MARGIN)?;
         log::info!("said ({:.1} s): {text}", start.elapsed().as_secs_f64());
         Ok(())
     }
+}
+
+/// Play a sound file and wait until it is over, but not forever: a sound device that
+/// stopped taking sound (a USB speaker that hung or was unplugged) would otherwise leave
+/// the car "speaking" for good, with the music paused and nothing said ever again.
+fn play_to_end(mixer: &Mixer, file: &Path, volume: f32, margin: Duration) -> Result<(), Box<dyn Error>> {
+    let decoder = open_audio(file)?;
+    let length = decoder.total_duration().unwrap_or(LONGEST_SPEECH);
+    let player = Player::connect_new(mixer);
+    player.set_volume(volume);
+    player.append(decoder);
+    let deadline = Instant::now() + length + margin;
+    while !player.empty() {
+        if Instant::now() >= deadline {
+            // Dropping the player discards what was left of the message.
+            return Err(format!("the sound device took no sound for {:.1} s", (length + margin).as_secs_f64()).into());
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
 }
 
 /// Audio files directly inside `dir`, sorted by name.
@@ -551,6 +615,136 @@ mod tests {
         a.tick();
         assert_eq!(a.status().mood, Some(Mood::Cruise));
         assert!(!a.status().device);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A silent WAV file of the given length.
+    fn write_wav(path: &Path, seconds: f64) {
+        let rate = 8000u32;
+        let bytes = (seconds * rate as f64) as u32 * 2;
+        let mut b = Vec::new();
+        b.extend(b"RIFF");
+        b.extend((36 + bytes).to_le_bytes());
+        b.extend(b"WAVEfmt ");
+        b.extend(16u32.to_le_bytes());
+        b.extend(1u16.to_le_bytes()); // PCM
+        b.extend(1u16.to_le_bytes()); // mono
+        b.extend(rate.to_le_bytes());
+        b.extend((rate * 2).to_le_bytes());
+        b.extend(2u16.to_le_bytes());
+        b.extend(16u16.to_le_bytes());
+        b.extend(b"data");
+        b.extend(bytes.to_le_bytes());
+        b.resize(b.len() + bytes as usize, 0);
+        fs::write(path, b).unwrap();
+    }
+
+    fn test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("robocar-audio-test-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("cruise")).unwrap();
+        dir
+    }
+
+    /// A sound device that takes sound as fast as it comes.
+    fn fast_device() -> Mixer {
+        let (mixer, out) = rodio::mixer::mixer(std::num::NonZero::new(1).unwrap(), std::num::NonZero::new(8000).unwrap());
+        thread::spawn(move || {
+            let mut out = out;
+            loop {
+                if out.next().is_none() {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+        });
+        mixer
+    }
+
+    #[test]
+    fn a_hung_sound_device_does_not_hold_speech_forever() {
+        let dir = test_dir("hung");
+        let wav = dir.join("speech.wav");
+        write_wav(&wav, 0.2);
+
+        // Nobody takes the samples: what a USB speaker that hung looks like from here.
+        let (hung, _never_read) = rodio::mixer::mixer(std::num::NonZero::new(1).unwrap(), std::num::NonZero::new(8000).unwrap());
+        let start = Instant::now();
+        let result = play_to_end(&hung, &wav, 1.0, Duration::from_millis(300));
+        assert!(result.is_err(), "playing into a hung device must give up");
+        assert!(start.elapsed() >= Duration::from_millis(500), "gave up before the message could have been spoken");
+        assert!(start.elapsed() < Duration::from_secs(5), "took {:?}", start.elapsed());
+
+        // A working device: over as soon as the samples are taken.
+        let start = Instant::now();
+        play_to_end(&fast_device(), &wav, 1.0, Duration::from_secs(10)).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(5), "took {:?}", start.elapsed());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn late_announcements_are_dropped_and_typed_messages_kept() {
+        let t0 = Instant::now();
+        let q = |text: &str, expires: Option<Instant>| Queued { text: text.into(), expires };
+        let mut queue = VecDeque::from([
+            q("Person ahead. Stopping.", Some(t0 + ANNOUNCEMENT_MAX_AGE)),
+            q("typed by a person", None),
+            q("We have arrived at the destination.", Some(t0 + Duration::from_secs(30))),
+        ]);
+        // In time: spoken in order.
+        let mut fresh = VecDeque::from([q("Person ahead. Stopping.", Some(t0 + ANNOUNCEMENT_MAX_AGE))]);
+        assert_eq!(next_message(&mut fresh, t0 + Duration::from_secs(9)).as_deref(), Some("Person ahead. Stopping."));
+        // 20 s later (a long typed message was being spoken): the person has long gone.
+        let late = t0 + Duration::from_secs(20);
+        assert_eq!(next_message(&mut queue, late).as_deref(), Some("typed by a person"));
+        assert_eq!(next_message(&mut queue, late).as_deref(), Some("We have arrived at the destination."));
+        assert_eq!(next_message(&mut queue, late), None);
+    }
+
+    #[test]
+    fn situation_music_skips_files_that_cannot_be_played() {
+        let dir = test_dir("skip");
+        write_wav(&dir.join("cruise/good.wav"), 0.05);
+        fs::write(dir.join("cruise/broken.wav"), b"this is not a sound file").unwrap();
+        let a = Audio::new(Some(fast_device()), dir.clone(), Voice::default(), 0.5, true, true);
+        // Whichever file is tried first, the playable one ends up playing...
+        a.set_mood(Mood::Cruise);
+        assert_eq!(a.status().track.as_deref(), Some("cruise/good.wav"));
+        // ...and when it is over it plays again: the only other choice is broken.
+        let wait_until_over = || {
+            let limit = Instant::now() + Duration::from_secs(5);
+            while !a.lock().music.as_ref().unwrap().empty() {
+                assert!(Instant::now() < limit, "the track never ended");
+                thread::sleep(Duration::from_millis(5));
+            }
+            a.lock().music_retry = None;
+        };
+        for _ in 0..3 {
+            wait_until_over();
+            a.tick();
+            assert_eq!(a.status().track.as_deref(), Some("cruise/good.wav"));
+            assert!(a.lock().playing);
+        }
+
+        // Only unplayable files: one attempt, then quiet for a while instead of a retry
+        // (and a warning in the log) five times a second.
+        wait_until_over();
+        fs::remove_file(dir.join("cruise/good.wav")).unwrap();
+        a.tick();
+        let retry = a.lock().music_retry.expect("a time for the next attempt");
+        assert!(retry > Instant::now() + MUSIC_RETRY - Duration::from_secs(5));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn no_sound_device_means_no_situation_music_attempts() {
+        let dir = test_dir("nodevice");
+        write_wav(&dir.join("cruise/good.wav"), 0.05);
+        let a = Audio::new(None, dir.clone(), Voice::default(), 0.5, true, true);
+        a.set_mood(Mood::Cruise);
+        a.tick();
+        // Nothing was started or scheduled (it used to log "playing ..." on every tick).
+        assert!(a.lock().music_retry.is_none());
+        assert_eq!(a.status().track, None);
         fs::remove_dir_all(&dir).unwrap();
     }
 
