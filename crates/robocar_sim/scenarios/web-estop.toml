@@ -1,7 +1,7 @@
 # Matrix row 6 (website): the big red button at cruise speed, an impatient release, a
 # proper release, and Resume.
 name = "web-estop"
-description = "E-STOP on the website at 1.2 m/s; release refused within 3 s; released; resumed; the route is finished"
+description = "E-STOP on the website at 1.2 m/s; release refused while taps keep coming; released; resumed; the route is finished"
 duration = 90.0
 
 [route]
@@ -31,19 +31,27 @@ t = 9.0
 action = "web"
 do = "estop"
 
+# The release is refused until 3 s after the last tap (ESTOP_RELEASE_HOLD), and a refused
+# release is a tap too: somebody hammering the button keeps the stop engaged.
 [[events]]
 t = 10.0
 action = "web"
 do = "release"
-expect = "wait"        # refused until 3 s after the last E-STOP tap
+expect = "wait"
 
 [[events]]
-t = 13.0
+t = 12.5               # 3.5 s after the E-STOP, but 2.5 s after the tap before
+action = "web"
+do = "release"
+expect = "wait"
+
+[[events]]
+t = 16.0               # 3.5 s after the last tap
 action = "web"
 do = "release"
 
 [[events]]
-t = 15.0
+t = 17.5
 action = "web"
 do = "resume"          # an E-stop pauses the route
 

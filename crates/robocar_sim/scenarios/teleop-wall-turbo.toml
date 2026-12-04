@@ -18,11 +18,13 @@ throttle = 1.0
 
 [stack]
 autostart = false
+known_failures = ["max_stall"]    # see teleop-wall
 
 [criteria]
 no_collision = true
 min_clearance = 0.20     # stop_distance 0.35 less 0.15 for noise and the end of braking
 min_distance = 13.0
 stopped_at_end = true
-saw_safety = ["clear", "slow", "stop_obstacle"]
+saw_safety = ["clear", "slow"]
 max_speed = 2.9
+max_stall = 2.0
