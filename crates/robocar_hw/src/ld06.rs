@@ -166,6 +166,13 @@ impl Revolution {
     pub fn is_complete(&self) -> bool {
         !self.points.is_empty() && self.max_gap_deg <= 4.0 * 360.0 / self.points.len() as f32
     }
+
+    /// How long this revolution took (s), from the rotation speed the lidar reports. The
+    /// time since the previous returned revolution is not it: that doubles whenever a
+    /// revolution in between was dropped.
+    pub fn duration_s(&self) -> f32 {
+        360.0 / self.speed_dps.max(1) as f32
+    }
 }
 
 /// Groups points into revolutions, split where the angle wraps past 360. Only complete
@@ -401,6 +408,14 @@ mod tests {
         let mut asm = ScanAssembler::default();
         let revs = spin(&mut asm, 0, 38 * 4 + 1, &[37, 38 * 2]);
         assert_eq!((revs.len(), asm.incomplete), (1, 3));
+    }
+
+    #[test]
+    fn revolution_duration_comes_from_the_reported_speed() {
+        let rev = |speed_dps| Revolution { points: Vec::new(), speed_dps, max_gap_deg: 0.0 };
+        assert_eq!(rev(3600).duration_s(), 0.1);
+        assert_eq!(rev(2160).duration_s(), 360.0 / 2160.0);
+        assert!(rev(0).duration_s().is_finite());
     }
 
     #[test]

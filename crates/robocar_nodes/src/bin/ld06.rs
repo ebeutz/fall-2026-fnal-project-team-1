@@ -45,9 +45,11 @@ fn main() -> Result<()> {
         let mut framer = ld06::Framer::default();
         let mut asm = ld06::ScanAssembler::default();
         let mut buf = [0u8; 2048];
-        let mut last_rev: Option<Instant> = None;
         let mut last_data = Instant::now();
         let mut published = 0u64;
+        // (revolutions dropped, CRC errors, implausible packets) at the last report.
+        let mut reported = (0u64, 0u64, 0u64);
+        let mut last_report = Instant::now();
         loop {
             match port.read(&mut buf) {
                 Ok(0) => break,
@@ -55,11 +57,7 @@ fn main() -> Result<()> {
                     for packet in framer.push(&buf[..n]) {
                         last_data = Instant::now();
                         let Some(rev) = asm.push(&packet) else { continue };
-                        let now = Instant::now();
-                        let scan_time = last_rev
-                            .map(|t| (now - t).as_secs_f32())
-                            .unwrap_or_else(|| 360.0 / rev.speed_dps.max(1) as f32);
-                        last_rev = Some(now);
+                        let scan_time = rev.duration_s();
                         let layout = ld06::ScanLayout {
                             beams: beams.get().clamp(36, 7200) as usize,
                             counterclockwise: ccw.get(),
@@ -87,19 +85,38 @@ fn main() -> Result<()> {
                         published += 1;
                         if published == 1 {
                             log::info!("publishing scans ({} points/rev, {:.1} Hz)", rev.points.len(), rev.speed_dps as f32 / 360.0);
+                            // Losses before the first scan are the start-up: finding the
+                            // packet boundary and the partial first revolution.
+                            reported = (asm.incomplete, framer.crc_errors, framer.implausible);
                         }
                     }
                 }
-                Err(e) if serial::is_timeout(&e) => {
-                    if last_data.elapsed() > Duration::from_secs(2) {
-                        log::warn!("no lidar data for 2 s (motor stopped or wrong port?)");
-                        last_data = Instant::now();
-                    }
-                }
+                Err(e) if serial::is_timeout(&e) => {}
                 Err(e) => {
                     log::warn!("lidar read error: {e}; reconnecting");
                     break;
                 }
+            }
+            // Also when bytes arrive that are not LD06 packets (wrong port or baud rate).
+            if last_data.elapsed() > Duration::from_secs(2) {
+                log::warn!("no lidar data for 2 s (motor stopped or wrong port?)");
+                last_data = Instant::now();
+            }
+            // A revolution with a hole is not published (the hole would read as free
+            // space), so a lossy link shows up as a low scan rate: say why.
+            if last_report.elapsed() > Duration::from_secs(10) {
+                let now = (asm.incomplete, framer.crc_errors, framer.implausible);
+                if now != reported {
+                    log::warn!(
+                        "lidar data lost in the last 10 s: {} revolutions not published (points missing), \
+                         {} packets with CRC errors, {} implausible packets",
+                        now.0 - reported.0,
+                        now.1 - reported.1,
+                        now.2 - reported.2
+                    );
+                    reported = now;
+                }
+                last_report = Instant::now();
             }
         }
         std::thread::sleep(Duration::from_secs(1));
