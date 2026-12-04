@@ -345,8 +345,10 @@ container and any Jazzy machine on the network see the topics.
 | `detector` (`robocar-detector`) | `detections` (Detections), `detections/image` (optional, annotated), `scan/depth` (LaserScan: obstacles from the stereo depth), `camera/calibration` (String) | `oakd/rgb/image_raw`, `oakd/stereo/depth`, `scan`, `odom`, `camera/calibration/reset` (String) |
 | `audio` (`robocar-audio`) | `nav/command`, `safety/estop`, `camera/calibration/reset` (from the website) | `nav/status`, `safety/status`, `detections`, `camera/calibration`, `announce`, `tts_request` (String) |
 
-Safety: `robocar-vesc` sets the motor current to zero if no motor command arrives for
-`cmd_timeout` (0.5 s), and on SIGINT/SIGTERM before it exits. `robocar-teleop` sends one zero
+Safety: `robocar-vesc` turns a zero speed into a zero speed set-point, which makes the VESC
+brake (zero current would only release the motor and let the car coast). It sends the same
+stop if no motor command arrives for `cmd_timeout` (0.5 s), and on SIGINT/SIGTERM before it
+exits; the VESC releases the motor after its own timeout (1 s). `robocar-teleop` sends one zero
 command when LB is released or the controller drops out, then goes quiet. `robocar-safety`
 sits between every driver and the VESC: see [Autonomy](#autonomy).
 

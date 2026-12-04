@@ -45,7 +45,8 @@ steering_angle_to_servo_offset = 0.5304
 servo_min = 0.15
 servo_max = 0.85
 max_erpm = 20000.0
-# Stop the motor and centre the servo if no command arrives for this long (s).
+# Stop the motor (brake) if no command arrives for this long (s). The servo keeps its
+# position.
 cmd_timeout = 0.5
 # Telemetry rate (Hz): vesc/state, odom, battery.
 poll_rate = 20.0

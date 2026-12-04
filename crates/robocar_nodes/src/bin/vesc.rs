@@ -14,9 +14,12 @@
 //!   odom                            nav_msgs/Odometry (wheel + steering dead reckoning)
 //!   tf                              odom -> base_link (if publish_tf)
 //!
-//! If no motor command arrives for `cmd_timeout` seconds the motor current is set to zero.
-//! On SIGINT/SIGTERM the motor is stopped before exiting. If the USB port disappears the
-//! node keeps retrying and reconnects, wherever the VESC re-enumerates.
+//! A zero speed on `cmd_vel` stops the motor with a zero speed set-point, which makes the
+//! VESC brake; zero current would only release the motor and let the car coast. The same
+//! stop is sent if no motor command arrives for `cmd_timeout` seconds, and on
+//! SIGINT/SIGTERM before exiting. After its own command timeout (1 s by default) the VESC
+//! then releases the motor. If the USB port disappears the node keeps retrying and
+//! reconnects, wherever the VESC re-enumerates.
 
 use anyhow::Result;
 use rclrs::*;
@@ -77,8 +80,13 @@ impl Params {
         })
     }
 
-    fn servo_for_angle(&self, angle: f64) -> f64 {
-        (self.steer_gain.get() * angle + self.steer_offset.get()).clamp(self.servo_min.get(), self.servo_max.get())
+    /// `None` for an angle that is not a number: the servo then keeps its position.
+    fn servo_for_angle(&self, angle: f64) -> Option<f64> {
+        self.servo_limited(self.steer_gain.get() * angle + self.steer_offset.get())
+    }
+
+    fn servo_limited(&self, position: f64) -> Option<f64> {
+        vesc::servo_position(position, self.servo_min.get(), self.servo_max.get())
     }
 
     fn angle_for_servo(&self, servo: f64) -> f64 {
@@ -86,9 +94,14 @@ impl Params {
         if g == 0.0 { 0.0 } else { (servo - self.steer_offset.get()) / g }
     }
 
-    fn erpm_for_speed(&self, v: f64) -> f64 {
-        let m = self.max_erpm.get().abs();
-        (self.speed_to_erpm_gain.get() * v + self.speed_to_erpm_offset.get()).clamp(-m, m)
+    /// The motor command for a speed in m/s. Zero is a stop (the VESC brakes), not the
+    /// ERPM offset and not zero current.
+    fn motor_for_speed(&self, v: f64) -> vesc::Command {
+        if v == 0.0 {
+            return vesc::STOP;
+        }
+        let erpm = self.speed_to_erpm_gain.get() * v + self.speed_to_erpm_offset.get();
+        vesc::speed_command(erpm, self.max_erpm.get())
     }
 
     fn speed_for_erpm(&self, erpm: f64) -> f64 {
@@ -118,10 +131,10 @@ fn main() -> Result<()> {
     let _cmd_vel = {
         let (tx, p) = (tx.clone(), p.clone());
         node.create_subscription("cmd_vel", move |t: Twist| {
-            let erpm = p.erpm_for_speed(t.linear.x);
-            let motor = if t.linear.x == 0.0 { vesc::Command::SetCurrent(0.0) } else { vesc::Command::SetRpm(erpm) };
-            let _ = tx.send(Ctl::Motor(motor));
-            let _ = tx.send(Ctl::Servo(p.servo_for_angle(t.angular.z)));
+            let _ = tx.send(Ctl::Motor(p.motor_for_speed(t.linear.x)));
+            if let Some(servo) = p.servo_for_angle(t.angular.z) {
+                let _ = tx.send(Ctl::Servo(servo));
+            }
         })?
     };
     // Raw command topics, as in the f1tenth/UCSD vesc_driver.
@@ -136,7 +149,10 @@ fn main() -> Result<()> {
     for (topic, make) in raw {
         let tx = tx.clone();
         _raw_subs.push(node.create_subscription(topic, move |m: Float64| {
-            let _ = tx.send(Ctl::Motor(make(m.data)));
+            // NaN would be encoded as 0 and infinity as the largest value: send neither.
+            if m.data.is_finite() {
+                let _ = tx.send(Ctl::Motor(make(m.data)));
+            }
         })?);
     }
     let _servo_sub = {
@@ -206,6 +222,8 @@ fn run(
     let mut last_motor: Option<Instant> = None;
     let mut warned_no_reply = false;
     let mut last_reply = Instant::now();
+    // The time without telemetry before a reconnect is not time travelled at the new speed.
+    odom.last = None;
     port.write_all(&vesc::Command::FwVersion.frame())?;
 
     loop {
@@ -230,7 +248,7 @@ fn run(
             Err(RecvTimeoutError::Disconnected) => shutdown = true,
         }
         if shutdown {
-            port.write_all(&vesc::Command::SetCurrent(0.0).frame())?;
+            port.write_all(&vesc::STOP.frame())?;
             port.flush()?;
             return Ok(());
         }
@@ -238,23 +256,22 @@ fn run(
             port.write_all(&m.frame())?;
             last_motor = Some(Instant::now());
         }
-        if let Some(s) = servo {
-            let s = s.clamp(p.servo_min.get(), p.servo_max.get());
+        if let Some(s) = servo.and_then(|s| p.servo_limited(s)) {
             port.write_all(&vesc::Command::SetServoPos(s).frame())?;
             odom.servo = Some(s);
         }
         if let Some(t) = last_motor {
             if t.elapsed().as_secs_f64() > p.cmd_timeout.get() {
-                port.write_all(&vesc::Command::SetCurrent(0.0).frame())?;
+                port.write_all(&vesc::STOP.frame())?;
                 last_motor = None;
-                log::info!("no motor command for {:.2} s: motor current set to 0", p.cmd_timeout.get());
+                log::info!("no motor command for {:.2} s: motor stopped", p.cmd_timeout.get());
             }
         }
 
         let now = Instant::now();
         if now >= next_poll {
             port.write_all(&vesc::Command::GetValues.frame())?;
-            let period = Duration::from_secs_f64(1.0 / p.poll_rate.get().clamp(1.0, 200.0));
+            let period = poll_period(p.poll_rate.get());
             next_poll = if now > next_poll + period { now + period } else { next_poll + period };
             if !warned_no_reply && last_reply.elapsed() > Duration::from_secs(3) {
                 log::warn!("VESC is not answering (USB connected but no reply; is the battery connected?)");
@@ -279,6 +296,13 @@ fn run(
             Err(e) => return Err(e),
         }
     }
+}
+
+/// Time between telemetry requests: 1..=200 Hz, and 20 Hz if `poll_rate` is not a number
+/// (`Duration::from_secs_f64` panics on NaN).
+fn poll_period(rate_hz: f64) -> Duration {
+    let rate = if rate_hz.is_nan() { 20.0 } else { rate_hz.clamp(1.0, 200.0) };
+    Duration::from_secs_f64(1.0 / rate)
 }
 
 #[derive(Default)]
@@ -363,5 +387,20 @@ fn publish(v: &vesc::Values, pubs: &Pubs, p: &Params, odom: &mut OdomState) {
         t.transform.translation.y = odom.y;
         t.transform.rotation = yaw_quaternion(odom.yaw);
         let _ = pubs.tf.publish(&TFMessage { transforms: vec![t] });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poll_period_never_panics() {
+        assert_eq!(poll_period(20.0), Duration::from_millis(50));
+        assert_eq!(poll_period(0.0), Duration::from_secs(1));
+        assert_eq!(poll_period(-5.0), Duration::from_secs(1));
+        assert_eq!(poll_period(1e9), Duration::from_millis(5));
+        assert_eq!(poll_period(f64::INFINITY), Duration::from_millis(5));
+        assert_eq!(poll_period(f64::NAN), Duration::from_millis(50));
     }
 }
