@@ -15,6 +15,10 @@ members = [
 # robocar_oakd builds DepthAI-Core from source (a long C++ build that needs clang and
 # network access for vcpkg), so a plain `cargo build`/`cargo test` leaves it out. Build it
 # with `cargo build -p robocar_oakd` (the Containerfile's oakd-build stage does).
+# robocar_sim is the simulator the stack is tested against. It is left out as well, so that
+# the image build neither compiles it nor ships it on the car (the Containerfile copies
+# every robocar* binary a plain build produces). Build and test it with `-p robocar_sim`;
+# scripts/ci-test.sh does.
 default-members = [
     "crates/robocar_hw",
     "crates/robocar_autonomy",
@@ -23,7 +27,6 @@ default-members = [
     "crates/robocar_nodes",
     "crates/robocar_vision",
     "crates/robocar_audio",
-    "crates/robocar_sim",
     "crates/yolo_vk",
 ]
 
