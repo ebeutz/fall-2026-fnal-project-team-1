@@ -449,8 +449,8 @@ fn reversed_at_a_wall() {
 }
 
 /// Driven straight at a standing person at the controller's two speeds. Where the car
-/// stops depends on how it brakes when the command drops to zero: `vesc.rs` here
-/// switches the motor current off (the car rolls), the other column holds 0 rpm.
+/// stops depends on how it brakes when the command drops to zero: `vesc.rs` holds 0 rpm
+/// (the second column); switching the motor current off instead lets the car roll.
 #[test]
 fn driven_at_a_person() {
     for (pname, person) in [("lidar and camera", Obstacle::person((20.0, 0.0), 0.0, 1e9)), ("camera only", Obstacle::person((20.0, 0.0), 0.0, 1e9).low())] {

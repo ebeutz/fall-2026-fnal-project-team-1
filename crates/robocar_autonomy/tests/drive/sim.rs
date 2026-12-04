@@ -488,6 +488,10 @@ impl Sim {
                 let a = (target - self.v) / car.speed_tau;
                 let limit = if a * self.v >= 0.0 { car.accel_max } else { car.brake_max };
                 self.v += a.clamp(-limit, limit) * DT;
+                // Held at 0 rpm the motor stops the car; the lag alone never reaches zero.
+                if target == 0.0 && self.v.abs() < 0.005 {
+                    self.v = 0.0;
+                }
             }
             Motor::Coast => {
                 let dv = car.coast_decel * DT;

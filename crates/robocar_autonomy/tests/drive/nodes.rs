@@ -777,10 +777,12 @@ impl NavNode {
 /// What the VESC is told to do with the motor.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Motor {
-    /// COMM_SET_RPM: closed-loop speed, m/s.
+    /// COMM_SET_RPM: closed-loop speed, m/s. At 0 the VESC brakes and holds the motor:
+    /// this is what a zero speed command, the command timeout and the shutdown produce
+    /// (`vesc::STOP`).
     Speed(f64),
-    /// COMM_SET_CURRENT 0: the motor freewheels. This is what a zero speed command and
-    /// the command timeout produce.
+    /// COMM_SET_CURRENT 0: the motor freewheels. What vesc.rs sent for a stop before it
+    /// braked, and what the VESC does by itself 1 s after the last command.
     Coast,
 }
 
@@ -794,8 +796,8 @@ pub struct VescConfig {
     pub servo_max: f64,
     pub cmd_timeout: f64,
     pub wheelbase: f64,
-    /// Not in vesc.rs as it is here: a zero speed (and the timeout) hold the motor at
-    /// 0 rpm, which brakes, instead of switching the current off, which coasts.
+    /// As vesc.rs: a zero speed (and the timeout) hold the motor at 0 rpm, which brakes.
+    /// false switches the current off instead, which coasts (what the node did before).
     pub brake_on_zero: bool,
 }
 
@@ -811,7 +813,7 @@ impl VescConfig {
 
 impl Default for VescConfig {
     fn default() -> Self {
-        VescConfig { speed_to_erpm_gain: 4614.0, max_erpm: 20000.0, steer_gain: -1.2135, steer_offset: 0.5304, servo_min: 0.15, servo_max: 0.85, cmd_timeout: 0.5, wheelbase: 0.33, brake_on_zero: false }
+        VescConfig { speed_to_erpm_gain: 4614.0, max_erpm: 20000.0, steer_gain: -1.2135, steer_offset: 0.5304, servo_min: 0.15, servo_max: 0.85, cmd_timeout: 0.5, wheelbase: 0.33, brake_on_zero: true }
     }
 }
 
