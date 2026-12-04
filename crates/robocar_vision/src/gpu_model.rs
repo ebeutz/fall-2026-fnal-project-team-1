@@ -267,6 +267,9 @@ mod tests {
                 (m, _) => Ok(200 + m),
             },
         ));
+        // A panic takes its time (the message, with RUST_BACKTRACE the whole trace): the
+        // answer to this frame must not be "no answer" because the machine was busy.
+        m.timeout = Duration::from_secs(10);
         assert_eq!(wait(&mut m), Answer::Done(100));
         assert_eq!(m.detect(&frame(), 0.5), Answer::Failed("device lost".into()));
         for _ in 1..MAX_FAILURES {
