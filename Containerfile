@@ -349,7 +349,7 @@ RUN microdnf -y --setopt=install_weak_deps=0 install \
 # /var/lib/robocar is a host directory in scripts/run.sh and the Quadlet unit, so the
 # cache, the routes and the music survive container restarts.
 ENV MESA_SHADER_CACHE_DIR=/var/lib/robocar/cache/mesa
-RUN mkdir -p /var/lib/robocar/routes /var/lib/robocar/cache \
+RUN mkdir -p /var/lib/robocar/routes /var/lib/robocar/cache /var/lib/robocar/calibration \
  && for m in idle manual cruise caution stopped arrived; do mkdir -p /var/lib/robocar/music/$m; done
 COPY --from=models /opt/robocar/models/ /opt/robocar/models/
 COPY --from=ros /opt/ros-runtime /opt/ros/${ROS_DISTRO}

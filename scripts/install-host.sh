@@ -4,7 +4,7 @@
 #     (generated from the same device table the container uses: `robocar-ports udev-rules`)
 #   * /etc/robocar/{robocar.toml,fastdds.xml} (an existing robocar.toml is kept)
 #   * /etc/robocar/web-token: a random password for the phone website (kept if present)
-#   * /var/lib/robocar/{routes,music/<situation>,cache}: data that outlives the container
+#   * /var/lib/robocar/{routes,music/<situation>,calibration,cache}: data that outlives the container
 #   * Quadlet unit /etc/containers/systemd/robocar.container -> `systemctl start robocar`
 #
 # The unit runs $IMAGE:latest (default localhost/robocar-ros2-rust, the locally built
@@ -23,6 +23,11 @@ install -d /etc/robocar
 if [ -f /etc/robocar/robocar.toml ] && [ "${1:-}" != "--force" ]; then
     echo "/etc/robocar/robocar.toml exists; kept (use --force to overwrite)"
 else
+    if [ -f /etc/robocar/robocar.toml ] && ! cmp -s "$REPO/config/robocar.toml" /etc/robocar/robocar.toml; then
+        backup=/etc/robocar/robocar.toml.$(date +%Y%m%d-%H%M%S)
+        cp -p /etc/robocar/robocar.toml "$backup"
+        echo "previous robocar.toml saved as $backup: copy your calibration values from it"
+    fi
     install -m 0644 "$REPO/config/robocar.toml" /etc/robocar/robocar.toml
 fi
 install -m 0644 "$REPO/config/fastdds.xml" /etc/robocar/fastdds.xml
@@ -32,7 +37,7 @@ if [ ! -s /etc/robocar/web-token ]; then
 fi
 chmod 0600 /etc/robocar/web-token
 
-install -d /var/lib/robocar/routes /var/lib/robocar/cache
+install -d /var/lib/robocar/routes /var/lib/robocar/cache /var/lib/robocar/calibration
 for m in idle manual cruise caution stopped arrived; do install -d "/var/lib/robocar/music/$m"; done
 echo "Data in /var/lib/robocar: put music in music/<situation>/ (idle, manual, cruise, caution, stopped, arrived)"
 

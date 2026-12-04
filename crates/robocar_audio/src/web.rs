@@ -47,10 +47,11 @@ pub enum DriveOutcome {
     UnknownRoute,
     BadRequest,
     Failed,
+    Recalibrating,
 }
 
 impl DriveOutcome {
-    const ALL: [DriveOutcome; 10] = [
+    const ALL: [DriveOutcome; 11] = [
         DriveOutcome::Sent,
         DriveOutcome::EStopOn,
         DriveOutcome::EStopOff,
@@ -61,6 +62,7 @@ impl DriveOutcome {
         DriveOutcome::UnknownRoute,
         DriveOutcome::BadRequest,
         DriveOutcome::Failed,
+        DriveOutcome::Recalibrating,
     ];
 
     pub fn code(self) -> &'static str {
@@ -75,6 +77,7 @@ impl DriveOutcome {
             DriveOutcome::UnknownRoute => "no-route",
             DriveOutcome::BadRequest => "bad-request",
             DriveOutcome::Failed => "failed",
+            DriveOutcome::Recalibrating => "recalibrating",
         }
     }
 
@@ -94,12 +97,13 @@ impl DriveOutcome {
             DriveOutcome::UnknownRoute => "No such route",
             DriveOutcome::BadRequest => "Invalid request",
             DriveOutcome::Failed => "The car's ROS 2 link failed",
+            DriveOutcome::Recalibrating => "Camera calibration restarted: put the car on the ground and let people or cones pass in front of it at different angles",
         }
     }
 
     fn http_status(self) -> u16 {
         match self {
-            DriveOutcome::Sent | DriveOutcome::EStopOn | DriveOutcome::EStopOff | DriveOutcome::RouteSaved | DriveOutcome::RouteDeleted => 200,
+            DriveOutcome::Sent | DriveOutcome::EStopOn | DriveOutcome::EStopOff | DriveOutcome::RouteSaved | DriveOutcome::RouteDeleted | DriveOutcome::Recalibrating => 200,
             DriveOutcome::UnknownRoute => 404,
             DriveOutcome::Failed => 500,
             _ => 400,
@@ -507,6 +511,11 @@ fn seen_html(d: &DriveSnapshot) -> String {
     format!("<ul>{items}</ul>")
 }
 
+fn calibration_html(d: &DriveSnapshot) -> String {
+    let text = if d.camera_calibration.is_empty() { "not reported yet (the detector reports it every 2 s)".to_string() } else { d.camera_calibration.clone() };
+    format!("<p><b>Calibration</b>: {}</p>", escape_html(&text))
+}
+
 /// Parse a JSON volume the way the original API did: a number or numeric string.
 fn json_volume(value: Option<&Value>) -> Option<f64> {
     match value? {
@@ -583,7 +592,11 @@ impl App {
                 let body = read_body(request);
                 let get = |k| form_field(&body, k);
                 let outcome = self.drive_action(&get("action").unwrap_or_default(), get("route").as_deref(), get("speed").as_deref(), get("target").as_deref());
-                let anchor = if outcome == DriveOutcome::EStopOn || outcome == DriveOutcome::EStopOff { "top" } else { "drive" };
+                let anchor = match outcome {
+                    DriveOutcome::EStopOn | DriveOutcome::EStopOff => "top",
+                    DriveOutcome::Recalibrating => "camera",
+                    _ => "drive",
+                };
                 redirect_drive(outcome, anchor)
             }
             ("/record", Method::Post) => {
@@ -687,6 +700,10 @@ impl App {
                 None => DriveOutcome::BadRequest,
             },
             "delete" => delete_route(&self.routes_dir, route_name.unwrap_or_default()),
+            "recalibrate_camera" => match self.drive.recalibrate_camera() {
+                Ok(()) => DriveOutcome::Recalibrating,
+                Err(_) => DriveOutcome::Failed,
+            },
             _ => DriveOutcome::BadRequest,
         }
     }
@@ -788,6 +805,7 @@ impl App {
                     "estop": d.estop,
                     "camera_online": d.camera_online,
                     "seen": d.seen.iter().map(|o| json!({"class": o.class, "distance_m": num(o.distance as f64), "in_path": o.in_path})).collect::<Vec<_>>(),
+                    "camera_calibration": d.camera_calibration,
                 },
                 "routes": list_routes(&self.routes_dir),
             }),
@@ -901,6 +919,7 @@ fn render_page(status: &Status, d: &DriveSnapshot, routes_dir: &Path, outcome: O
             ("record_block", &record_block),
             ("delete_block", &delete_block),
             ("seen", &seen_html(d)),
+            ("camera_calibration", &calibration_html(d)),
             ("speak_disabled", if status.speaking { " disabled" } else { "" }),
             ("track_options", &track_options),
             ("now_playing", &now_playing),
@@ -989,6 +1008,10 @@ mod tests {
             self.0.lock().unwrap().push(format!("estop {on}"));
             Ok(())
         }
+        fn recalibrate_camera(&self) -> Result<(), String> {
+            self.0.lock().unwrap().push("recalibrate camera".into());
+            Ok(())
+        }
     }
 
     #[test]
@@ -1006,12 +1029,14 @@ mod tests {
         assert_eq!(app.drive_action("goto", None, None, Some("https://www.google.com/maps/@32.8801,-117.2340,18z")), DriveOutcome::Sent);
         assert_eq!(app.record_action("start", "my walk"), DriveOutcome::Sent);
         assert_eq!(app.drive_action("launch", None, None, None), DriveOutcome::BadRequest);
+        assert_eq!(app.drive_action("recalibrate_camera", None, None, None), DriveOutcome::Recalibrating);
         assert_eq!(
             *drive.0.lock().unwrap(),
-            vec!["start loop", "estop true", "speed 1.5", "goto 32.8801000,-117.2340000", "record my_walk"]
+            vec!["start loop", "estop true", "speed 1.5", "goto 32.8801000,-117.2340000", "record my_walk", "recalibrate camera"]
         );
         let html = render_page(&app.audio.status(), &app.drive.snapshot(), &dir, None, Some(DriveOutcome::Sent));
         assert!(html.contains("EMERGENCY STOP") && html.contains("<option value=\"loop\">loop</option>") && !html.contains("{{"));
+        assert!(html.contains("recalibrate_camera") && html.contains("<b>Calibration</b>"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

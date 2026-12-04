@@ -7,6 +7,7 @@
 //! yaw is measured counter-clockwise from east.
 
 pub mod audio_policy;
+pub mod camera_calib;
 pub mod codes;
 pub mod commands;
 pub mod geo;

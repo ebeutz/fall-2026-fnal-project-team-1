@@ -41,6 +41,8 @@ pub struct DriveSnapshot {
     /// detections arrived recently.
     pub camera_online: bool,
     pub seen: Vec<SeenObject>,
+    /// The camera's self-calibration, as robocar-detector reports it ("" = not heard).
+    pub camera_calibration: String,
 }
 
 impl Default for DriveSnapshot {
@@ -69,6 +71,7 @@ impl Default for DriveSnapshot {
             estop: false,
             camera_online: false,
             seen: Vec::new(),
+            camera_calibration: String::new(),
         }
     }
 }
@@ -79,4 +82,6 @@ pub trait Drive: Send + Sync {
     fn command(&self, cmd: &str) -> Result<(), String>;
     /// Engage (true) or release (false) the emergency stop.
     fn set_estop(&self, on: bool) -> Result<(), String>;
+    /// Make the camera forget its calibration and learn it again.
+    fn recalibrate_camera(&self) -> Result<(), String>;
 }

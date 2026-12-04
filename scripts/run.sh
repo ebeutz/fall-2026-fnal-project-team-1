@@ -14,9 +14,10 @@
 # --network host is needed for DDS discovery on ROS_DOMAIN_ID=1, and serves the phone
 # website on port 8000.
 #
-# Data: $DATA_DIR (default /var/lib/robocar) holds routes/, music/<situation>/ and the GPU
-# kernel cache, and survives the container. The website password is $CAR_TOKEN, else
-# $CONFIG_DIR/web-token, else $DATA_DIR/web-token (generated here on first use).
+# Data: $DATA_DIR (default /var/lib/robocar) holds routes/, music/<situation>/, the camera
+# calibration and the GPU kernel cache, and survives the container. The website password
+# is $CAR_TOKEN, else $CONFIG_DIR/web-token, else $DATA_DIR/web-token (generated here on
+# first use).
 set -euo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 IMAGE=${IMAGE:-localhost/robocar-ros2-rust}
@@ -64,5 +65,5 @@ case "$cmd" in
     shell)
         exec $SUDO podman run "${COMMON[@]}" -it "$IMAGE:latest" bash ;;
     *)
-        sed -n '2,19p' "$0" >&2; exit 2 ;;
+        sed -n '2,20p' "$0" >&2; exit 2 ;;
 esac

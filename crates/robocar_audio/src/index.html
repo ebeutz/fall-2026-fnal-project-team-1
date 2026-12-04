@@ -24,7 +24,8 @@ button.estop{width:100%;background:#d62828;border:3px solid #ff8787;font-size:22
 <h2>Record a route</h2><p>Drive (or push) the car along the path with GPS fix; a waypoint is stored every 2 m.</p>{{record_block}}
 {{delete_block}}</section>
 
-<section id="camera"><h2>Camera sees</h2>{{seen}}</section>
+<section id="camera"><h2>Camera sees</h2>{{seen}}{{camera_calibration}}
+<form method="post" action="/drive"><button name="action" value="recalibrate_camera">Recalibrate camera</button></form><p>The camera calibrates itself against the floor and the lidar while the car runs; recalibrate after moving the camera.</p></section>
 
 <section id="speech"><h2>Text to speech</h2><form method="post" action="/speak"><textarea name="text" rows="3" maxlength="300" placeholder="Type a message for the car…"></textarea><button class="primary"{{speak_disabled}}>Speak through car</button><button name="preset" value="Excuse me, please."{{speak_disabled}}>Excuse me</button> <button name="preset" value="Please move out of the way."{{speak_disabled}}>Clear path</button> <button name="preset" value="Thank you!"{{speak_disabled}}>Thank you</button> <button name="preset" value="Hello! I am an autonomous robocar."{{speak_disabled}}>Hello</button></form>
 <form method="post" action="/auto">{{announce_toggle}}</form><p>Announcements: people in the path, obstacles, traffic cones, stop signs, arriving.</p></section>

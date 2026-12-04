@@ -200,8 +200,20 @@ f16 = true
 conf = 0.35
 classes = "person,bicycle,car,motorcycle,bus,truck,traffic light,stop sign,dog,cat,traffic cone,cone"
 max_rate = 15.0
+# The camera calibrates itself: height and tilt from the floor (stereo depth), field of
+# view, aim and position by matching what it sees with the lidar. The result is kept in
+# calibration_file and loaded at start; the website shows it and can restart it. These
+# four are only the starting values (no need to measure them).
+auto_calibrate = true
+calibration_file = "/var/lib/robocar/calibration/camera.json"
 hfov_deg = 69.0
 camera_x = 0.40
+camera_height = 0.20
+camera_pitch_deg = 0.0
+# Car outline (as in [nodes.safety]), to read the lidar scan for the calibration.
+lidar_x = 0.25
+front_x = 0.45
+rear_x = 0.10
 half_width = 0.15
 path_margin = 0.15
 person_margin = 0.45

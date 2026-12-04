@@ -6,9 +6,11 @@
 //! - `detections`: announcements for what the camera sees (stop signs, cones, people)
 //! - `announce`, `tts_request` (std_msgs/String): text to speak (`tts_request` as in
 //!   Autonomous-Robocar-Sound)
+//! - `camera/calibration` (std_msgs/String): the camera's self-calibration, for the website
 //!
 //! Publishes:
-//! - `nav/command` (std_msgs/String) and `safety/estop` (std_msgs/Bool) from the website
+//! - `nav/command` (std_msgs/String), `safety/estop` (std_msgs/Bool) and
+//!   `camera/calibration/reset` (std_msgs/String) from the website
 //!
 //! Website: http://<car>:8000, user `car`, password from `$CAR_TOKEN` or `token_file`
 //! (at least 12 characters). Keep it on a trusted network: it can drive the car.
@@ -33,6 +35,7 @@ struct Latest {
     nav: Option<(NavStatus, Instant)>,
     safety: Option<(SafetyStatus, Instant)>,
     seen: Option<(Vec<SeenObject>, Instant)>,
+    camera_cal: Option<(String, Instant)>,
     /// The website engaged the emergency stop: repeat it until released, so a
     /// restarted safety node gets it too.
     estop_held: bool,
@@ -42,6 +45,7 @@ struct RosDrive {
     latest: Mutex<Latest>,
     nav_cmd: Publisher<StringMsg>,
     estop: Publisher<Bool>,
+    cal_reset: Publisher<StringMsg>,
 }
 
 fn fresh(t: Instant, secs: f64) -> bool {
@@ -75,7 +79,12 @@ impl Drive for RosDrive {
             d.safety_state = s.state;
             d.safety_reason = s.reason.clone();
             d.source = s.source.clone();
-            d.estop = s.estop;
+            if let Some((c, t)) = &l.camera_cal {
+            if fresh(*t, 5.0) {
+                d.camera_calibration = c.clone();
+            }
+        }
+        d.estop = s.estop;
             if d.safety_online {
                 d.speed = s.speed as f64;
             }
@@ -92,6 +101,10 @@ impl Drive for RosDrive {
 
     fn command(&self, cmd: &str) -> Result<(), String> {
         self.nav_cmd.publish(StringMsg { data: cmd.to_string() }).map_err(|e| format!("{e:?}"))
+    }
+
+    fn recalibrate_camera(&self) -> Result<(), String> {
+        self.cal_reset.publish(StringMsg { data: "reset".into() }).map_err(|e| format!("{e:?}"))
     }
 
     fn set_estop(&self, on: bool) -> Result<(), String> {
@@ -180,6 +193,7 @@ fn main() -> Result<()> {
         latest: Mutex::new(Latest::default()),
         nav_cmd: node.create_publisher::<StringMsg>("nav/command")?,
         estop: node.create_publisher::<Bool>("safety/estop")?,
+        cal_reset: node.create_publisher::<StringMsg>("camera/calibration/reset")?,
     });
     let announcer = Arc::new(Mutex::new(Announcer::default()));
 
@@ -209,6 +223,10 @@ fn main() -> Result<()> {
             }
             d.latest.lock().unwrap().seen = Some((seen, Instant::now()));
         })?
+    };
+    let _cal = {
+        let d = drive.clone();
+        node.create_subscription("camera/calibration", move |m: StringMsg| d.latest.lock().unwrap().camera_cal = Some((m.data, Instant::now())))?
     };
     let _announce = {
         let audio = audio.clone();

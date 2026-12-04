@@ -3,10 +3,13 @@
 //! Subscribes:
 //! - `oakd/rgb/image_raw` (sensor_msgs/Image: rgb8, bgr8, rgba8, bgra8)
 //! - `oakd/stereo/depth` (sensor_msgs/Image, 16UC1 mm, aligned to the colour image)
+//! - `scan` (sensor_msgs/LaserScan), `odom` (nav_msgs/Odometry): for the calibration
+//! - `camera/calibration/reset` (std_msgs/String): forget the calibration and start over
 //!
 //! Publishes:
 //! - `detections` (robocar_interfaces/Detections) for every processed frame
 //! - `detections/image` (sensor_msgs/Image, rgb8, boxes drawn) when `annotate` is true
+//! - `camera/calibration` (std_msgs/String): the current calibration, every 2 s
 //!
 //! Two detectors run on the newest colour frame:
 //! - YOLO26n (COCO: people, vehicles, stop signs, traffic lights, animals, ...) on the
@@ -15,9 +18,16 @@
 //! - A colour detector for traffic cones, which COCO has no class for (unless `model`
 //!   is a model trained with a cone class: give its names in `class_names`).
 //!
-//! Each object gets a distance from the stereo depth inside its box (or, without depth,
-//! from its size in the image), a bearing, a position in the car frame, and an `in_path`
-//! flag that robocar-safety uses to stop for people.
+//! Each object gets a distance from the stereo depth inside its box (without depth: from
+//! where its bottom meets the ground, or from its size in the image), a bearing, a
+//! position in the car frame, and an `in_path` flag that robocar-safety uses to stop for
+//! people.
+//!
+//! The camera calibrates itself (`auto_calibrate`, see robocar_autonomy::camera_calib):
+//! height and tilt from the floor in the stereo depth; field of view, aim and position by
+//! matching what the camera sees with the lidar. The result is saved in
+//! `calibration_file` and loaded at the next start. `hfov_deg`, `camera_x`,
+//! `camera_height` and `camera_pitch_deg` are only the starting values.
 //!
 //! If the GPU model cannot be loaded (no Vulkan device, missing model file) the node
 //! logs why and keeps publishing the cone detections.
@@ -25,11 +35,17 @@
 use anyhow::{Context as _, Result};
 use image::{Rgb, RgbImage};
 use rclrs::*;
-use robocar_autonomy::vision::{self, BBox, CameraModel, ConeParams};
+use robocar_autonomy::camera_calib::{self, AutoCalibrator, CameraCalibration, Sample, Update};
+use robocar_autonomy::lidar::{self, CarGeometry, Scan};
+use robocar_autonomy::vision::{self, BBox, ConeParams};
 use robocar_nodes::{init_logging, params};
+use ros_env::nav_msgs::msg::Odometry;
 use ros_env::robocar_interfaces::msg::{Detection, Detections};
-use ros_env::sensor_msgs::msg::Image;
+use ros_env::sensor_msgs::msg::{Image, LaserScan};
+use ros_env::std_msgs::msg::String as StringMsg;
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use yolo_vk::detect::COCO;
@@ -53,18 +69,28 @@ fn typical_height(class: &str, cone_height: f64) -> Option<f64> {
     })
 }
 
-/// The newest frames, handed from the subscriptions to the worker thread.
+/// Objects standing on the ground, whose box bottom is where they touch it.
+fn stands_on_ground(class: &str) -> bool {
+    matches!(class, "person" | "bicycle" | "car" | "motorcycle" | "bus" | "truck" | "dog" | "cat" | "traffic cone" | "cone")
+}
+
+/// Lidar points in the car frame, shared between the scan callback and the worker.
+type Points = Arc<Vec<(f64, f64)>>;
+
+/// The newest data, handed from the subscriptions to the worker thread.
 #[derive(Default)]
 struct Inbox {
     rgb: Option<Image>,
     depth: Option<(Image, Instant)>,
+    /// Lidar points in the car frame, and when they arrived.
+    scan: Option<(Points, Instant)>,
+    /// Speed (m/s) and yaw rate (rad/s), and when they arrived.
+    odom: Option<(f64, f64, Instant)>,
 }
 
 struct Settings {
     conf: f32,
     classes: Option<HashSet<String>>,
-    cam_hfov: f64,
-    camera_x: f64,
     half_band: f64,
     person_half_band: f64,
     in_path_range: f64,
@@ -73,6 +99,18 @@ struct Settings {
     cone_height: f64,
     annotate: bool,
     max_depth_age: Duration,
+    auto_calibrate: bool,
+}
+
+/// An object seen with stereo depth: a candidate camera/lidar match for the calibration.
+struct Candidate {
+    u: f64,
+    v: f64,
+    z: f64,
+    /// Where the current calibration puts it (car frame).
+    predicted: (f64, f64),
+    /// Half the box's width as an angle, rad.
+    half_angle: f64,
 }
 
 fn main() -> Result<()> {
@@ -92,8 +130,15 @@ fn main() -> Result<()> {
         "comma-separated class names to publish; empty = all",
     )?;
     let max_rate = params::declare(&node, "max_rate", 15.0, "process at most this many frames per second")?;
-    let hfov = params::declare(&node, "hfov_deg", 69.0, "horizontal field of view of the colour image (OAK-D Lite: 69)")?;
-    let camera_x = params::declare(&node, "camera_x", 0.40, "camera position ahead of the rear axle (m)")?;
+    let hfov = params::declare(&node, "hfov_deg", 69.0, "starting value: horizontal field of view of the colour image (OAK-D Lite: 69)")?;
+    let camera_x = params::declare(&node, "camera_x", 0.40, "starting value: camera position ahead of the rear axle (m)")?;
+    let camera_height = params::declare(&node, "camera_height", 0.20, "starting value: camera height above the ground (m)")?;
+    let camera_pitch = params::declare(&node, "camera_pitch_deg", 0.0, "starting value: camera tilt, + = down (deg)")?;
+    let auto_calibrate = params::declare(&node, "auto_calibrate", true, "learn the camera's height, tilt, field of view, aim and position from the floor and the lidar")?;
+    let calibration_file = params::string(&node, "calibration_file", "/var/lib/robocar/calibration/camera.json", "where the learnt calibration is kept between runs; empty = not kept")?;
+    let lidar_x = params::declare(&node, "lidar_x", 0.25, "lidar position ahead of the rear axle (m), as for robocar-safety")?;
+    let front_x = params::declare(&node, "front_x", 0.45, "front bumper ahead of the rear axle (m)")?;
+    let rear_x = params::declare(&node, "rear_x", 0.10, "rear bumper behind the rear axle (m)")?;
     let half_width = params::declare(&node, "half_width", 0.15, "half the car's width (m)")?;
     let path_margin = params::declare(&node, "path_margin", 0.15, "extra width either side counted as in the path (m)")?;
     let person_margin = params::declare(&node, "person_margin", 0.45, "extra width either side for people, who move (m)")?;
@@ -109,6 +154,8 @@ fn main() -> Result<()> {
 
     let det_pub = node.create_publisher::<Detections>("detections")?;
     let img_pub = node.create_publisher::<Image>("detections/image".keep_last(2))?;
+    let cal_pub = node.create_publisher::<StringMsg>("camera/calibration")?;
+    let reset = Arc::new(AtomicBool::new(false));
 
     let inbox = Arc::new((Mutex::new(Inbox::default()), Condvar::new()));
     let _rgb_sub = {
@@ -125,6 +172,28 @@ fn main() -> Result<()> {
             inbox.0.lock().unwrap().depth = Some((img, Instant::now()));
         })?
     };
+    let _scan_sub = {
+        let inbox = inbox.clone();
+        let half_width = half_width.clone();
+        node.create_subscription("scan".keep_last(1), move |s: LaserScan| {
+            let g = CarGeometry { half_width: half_width.get(), margin: 0.0, lidar_x: lidar_x.get(), front_x: front_x.get(), rear_x: rear_x.get() };
+            let scan = Scan { angle_min: s.angle_min, angle_increment: s.angle_increment, range_min: s.range_min, range_max: s.range_max, ranges: &s.ranges };
+            let pts = Arc::new(lidar::scan_points(&scan, &g));
+            inbox.0.lock().unwrap().scan = Some((pts, Instant::now()));
+        })?
+    };
+    let _odom_sub = {
+        let inbox = inbox.clone();
+        node.create_subscription("odom".keep_last(1), move |o: Odometry| {
+            inbox.0.lock().unwrap().odom = Some((o.twist.twist.linear.x, o.twist.twist.angular.z, Instant::now()));
+        })?
+    };
+    let _reset_sub = {
+        let reset = reset.clone();
+        node.create_subscription("camera/calibration/reset", move |_: StringMsg| {
+            reset.store(true, Ordering::SeqCst);
+        })?
+    };
 
     let read = move || Settings {
         conf: conf.get().clamp(0.01, 1.0) as f32,
@@ -133,8 +202,6 @@ fn main() -> Result<()> {
             let set: HashSet<String> = c.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
             (!set.is_empty()).then_some(set)
         },
-        cam_hfov: hfov.get().clamp(10.0, 170.0).to_radians(),
-        camera_x: camera_x.get(),
         half_band: half_width.get() + path_margin.get(),
         person_half_band: half_width.get() + person_margin.get(),
         in_path_range: in_path_range.get(),
@@ -150,7 +217,17 @@ fn main() -> Result<()> {
         cone_height: cone_height.get(),
         annotate: annotate.get(),
         max_depth_age: Duration::from_millis(400),
+        auto_calibrate: auto_calibrate.get(),
     };
+
+    let prior = CameraCalibration::configured(hfov.get().clamp(35.0, 120.0), camera_x.get(), camera_height.get(), camera_pitch.get());
+    let cal_path = Some(calibration_file.get().to_string()).filter(|p| !p.is_empty()).map(PathBuf::from);
+    let saved = cal_path.as_deref().and_then(CameraCalibration::load);
+    match (&saved, &cal_path) {
+        (Some(c), Some(p)) => log::info!("camera calibration from {}: {}", p.display(), c.summary()),
+        _ => log::info!("camera not calibrated yet: starting from the configured values; it calibrates itself while the car runs"),
+    }
+    let mut calib = AutoCalibrator::new(prior, saved);
 
     let model_path = model.get().to_string();
     let names_path = class_names.get().to_string();
@@ -160,24 +237,49 @@ fn main() -> Result<()> {
         let engine = load_engine(&model_path, half);
         let mut last = Instant::now() - Duration::from_secs(1);
         let mut stats = (0u32, 0f64, Instant::now());
+        let mut last_ground = Instant::now() - Duration::from_secs(10);
+        let mut last_cal_pub = Instant::now() - Duration::from_secs(10);
+        let mut last_save: Option<Instant> = None;
+        let mut unsaved = false;
+        let mut last_cal_log = Instant::now();
         loop {
             // Wait for a frame newer than the last one processed, then take it.
-            let (rgb, depth) = {
+            let (rgb, depth, scan, odom) = {
                 let (m, cv) = &*inbox;
                 let mut g = m.lock().unwrap();
-                while g.rgb.is_none() {
-                    g = cv.wait(g).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while g.rgb.is_none() && Instant::now() < deadline {
+                    g = cv.wait_timeout(g, Duration::from_millis(500)).unwrap().0;
                 }
-                (g.rgb.take().unwrap(), g.depth.clone())
+                (g.rgb.take(), g.depth.clone(), g.scan.clone(), g.odom)
             };
+
+            if reset.swap(false, Ordering::SeqCst) {
+                calib.reset();
+                if let Some(p) = &cal_path {
+                    let _ = std::fs::remove_file(p);
+                }
+                log::info!("camera calibration reset to the configured values; learning again");
+                last_cal_pub = Instant::now() - Duration::from_secs(10);
+            }
+            if last_cal_pub.elapsed() >= Duration::from_secs(2) {
+                last_cal_pub = Instant::now();
+                let mode = if read().auto_calibrate { "automatic" } else { "fixed (auto_calibrate off)" };
+                let text = format!("{mode}: {}", calib.cal.summary());
+                let _ = cal_pub.publish(StringMsg { data: text });
+            }
+            let Some(rgb) = rgb else { continue };
+
             let min_period = Duration::from_secs_f64(1.0 / max_rate.get().clamp(0.5, 60.0));
             if last.elapsed() < min_period {
                 std::thread::sleep(min_period - last.elapsed());
             }
             last = Instant::now();
             let s = read();
-            match process(&rgb, depth.as_ref(), engine.as_ref(), &names, &s) {
-                Ok((msg, annotated)) => {
+            let depth = depth.filter(|(d, at)| at.elapsed() < s.max_depth_age && d.encoding == "16UC1" && d.width > 0 && d.step >= d.width * 2);
+            let cal = calib.cal;
+            match process(&rgb, depth.as_ref().map(|(d, _)| d), engine.as_ref(), &names, &s, &cal) {
+                Ok((msg, annotated, candidates)) => {
                     stats.0 += 1;
                     stats.1 += msg.inference_ms as f64;
                     if let Err(e) = det_pub.publish(&msg) {
@@ -185,6 +287,49 @@ fn main() -> Result<()> {
                     }
                     if let Some(img) = annotated {
                         let _ = img_pub.publish(img);
+                    }
+                    if s.auto_calibrate {
+                        let mut changed = Update::None;
+                        // Height and tilt from the floor, about once a second.
+                        if let Some((d, _)) = &depth {
+                            if last_ground.elapsed() >= Duration::from_secs(1) {
+                                last_ground = Instant::now();
+                                let stride = (d.step / 2) as usize;
+                                if let Some(g) = camera_calib::fit_ground(&d.data, d.width as usize, d.height as usize, stride, cal.hfov_deg) {
+                                    changed = calib.add_ground(g);
+                                }
+                            }
+                        }
+                        // Field of view, aim and position from lidar matches, while the car is
+                        // slow enough that the camera frame and the scan show the same scene.
+                        let slow = odom.is_none_or(|(v, w, at)| at.elapsed() > Duration::from_secs(1) || (v.abs() < 0.4 && w.abs() < 0.25));
+                        if let (Some((pts, at)), true) = (&scan, slow) {
+                            if at.elapsed() < Duration::from_millis(250) {
+                                for c in &candidates {
+                                    if let Some(l) = camera_calib::match_lidar(pts, c.predicted, (cal.x, 0.0), c.half_angle) {
+                                        let u = calib.add_sample(Sample::new(c.u, c.v, msg.image_width, msg.image_height, c.z, l));
+                                        if u != Update::None {
+                                            changed = u;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if changed != Update::None {
+                            unsaved = true;
+                            if last_cal_log.elapsed() >= Duration::from_secs(60) || changed == Update::Lidar && calib.cal.lidar_samples > 0 && cal.lidar_samples == 0 {
+                                last_cal_log = Instant::now();
+                                log::info!("camera calibration: {}", calib.cal.summary());
+                            }
+                        }
+                        // Save at most every 30 s: the SD card need not be written per frame.
+                        if unsaved && last_save.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
+                            if let Some(p) = &cal_path {
+                                save(&calib.cal, p);
+                            }
+                            last_save = Some(Instant::now());
+                            unsaved = false;
+                        }
                     }
                     if stats.2.elapsed() >= Duration::from_secs(30) {
                         let secs = stats.2.elapsed().as_secs_f64();
@@ -205,6 +350,12 @@ fn main() -> Result<()> {
     robocar_nodes::exit_on_signal(|| {});
     executor.spin(SpinOptions::default()).first_error()?;
     Ok(())
+}
+
+fn save(cal: &CameraCalibration, path: &Path) {
+    if let Err(e) = cal.save(path) {
+        log::warn!("cannot save the camera calibration to {}: {e}", path.display());
+    }
 }
 
 fn load_names(path: &str) -> Vec<String> {
@@ -283,7 +434,14 @@ struct Found {
     source: &'static str,
 }
 
-fn process(rgb: &Image, depth: Option<&(Image, Instant)>, engine: Option<&Engine>, names: &[String], s: &Settings) -> Result<(Detections, Option<Image>)> {
+fn process(
+    rgb: &Image,
+    depth: Option<&Image>,
+    engine: Option<&Engine>,
+    names: &[String],
+    s: &Settings,
+    cal: &CameraCalibration,
+) -> Result<(Detections, Option<Image>, Vec<Candidate>)> {
     let img = to_rgb(rgb)?;
     let (w, h) = img.dimensions();
     let mut found = Vec::new();
@@ -306,31 +464,50 @@ fn process(rgb: &Image, depth: Option<&(Image, Instant)>, engine: Option<&Engine
         found.retain(|f| keep.contains(&f.class));
     }
 
-    // Depth taken close enough in time to this frame, at any size (scaled to it).
-    let depth = depth.filter(|(d, at)| at.elapsed() < s.max_depth_age && d.encoding == "16UC1" && d.width > 0 && d.step >= d.width * 2);
-    let cam = CameraModel { width: w, height: h, hfov: s.cam_hfov };
+    let focal = cal.focal_px(w);
     let mut out = Detections { header: rgb.header.clone(), image_width: w, image_height: h, inference_ms: inference_ms as f32, ..Default::default() };
+    let mut candidates = Vec::new();
     for f in &found {
-        let from_depth = depth.and_then(|(d, _)| {
+        let u = f.bbox.center_x() as f64;
+        let from_depth = depth.and_then(|d| {
             // Rows may be padded: box_depth wants a tight width.
             let dw = (d.step / 2) as usize;
             vision::box_depth(&d.data, dw, d.height as usize, &f.bbox, d.width as f32 / w as f32)
         });
-        let z = from_depth.or_else(|| {
-            typical_height(&f.class, s.cone_height).and_then(|real| cam.distance_from_height(f.bbox.height() as f64, real))
-        });
-        let bearing = cam.bearing(f.bbox.center_x() as f64);
+        // Without depth: where the box's bottom meets the ground (if it is in the image
+        // and the camera knows its height and tilt), else the object's typical size.
+        let (z, v) = match from_depth {
+            Some(z) => (Some(z), (f.bbox.y1 + f.bbox.y2) as f64 / 2.0),
+            None => {
+                let bottom = f.bbox.y2 as f64;
+                let on_ground = (stands_on_ground(&f.class) && bottom < h as f64 - 3.0).then(|| cal.ground_depth(bottom, w, h)).flatten();
+                match on_ground {
+                    Some(z) => (Some(z), bottom),
+                    None => (
+                        typical_height(&f.class, s.cone_height).and_then(|real| (f.bbox.height() >= 4.0).then(|| focal * real / f.bbox.height() as f64)),
+                        (f.bbox.y1 + f.bbox.y2) as f64 / 2.0,
+                    ),
+                }
+            }
+        };
         let (mut x, mut y, mut dist) = (f32::NAN, f32::NAN, f32::NAN);
+        let mut bearing = cal.bearing(u, w);
         let mut in_path = false;
         if let Some(z) = z {
-            let (fwd, left) = cam.position(f.bbox.center_x() as f64, z);
-            x = (fwd + s.camera_x) as f32;
-            y = left as f32;
-            dist = fwd.hypot(left) as f32;
+            let (cx, cy) = cal.to_car(u, v, z, w, h);
+            x = cx as f32;
+            y = cy as f32;
+            let fwd = cx - cal.x;
+            dist = fwd.hypot(cy) as f32;
+            bearing = cy.atan2(fwd);
             let band = if f.class == "person" { s.person_half_band } else { s.half_band };
             // The near edge of the object counts, not its centre.
-            let half_obj = f.bbox.width() as f64 / 2.0 * z / cam.focal();
-            in_path = vision::in_path(fwd, (left.abs() - half_obj).max(0.0), band, s.in_path_range);
+            let half_obj = f.bbox.width() as f64 / 2.0 * z / focal;
+            in_path = vision::in_path(fwd, (cy.abs() - half_obj).max(0.0), band, s.in_path_range);
+            if from_depth.is_some() && f.score >= 0.5 && (0.5..=6.0).contains(&z) {
+                let half_angle = (0.6 * (f.bbox.width() as f64 / 2.0 / focal).atan()).clamp(1.5f64.to_radians(), 8f64.to_radians());
+                candidates.push(Candidate { u, v, z, predicted: (cx, cy), half_angle });
+            }
         }
         out.detections.push(Detection {
             class_name: f.class.clone(),
@@ -351,7 +528,7 @@ fn process(rgb: &Image, depth: Option<&(Image, Instant)>, engine: Option<&Engine
     }
 
     let annotated = s.annotate.then(|| annotate(img, &out, rgb));
-    Ok((out, annotated))
+    Ok((out, annotated, candidates))
 }
 
 fn annotate(mut img: RgbImage, dets: &Detections, src: &Image) -> Image {
