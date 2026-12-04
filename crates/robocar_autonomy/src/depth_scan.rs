@@ -157,7 +157,7 @@ pub(crate) mod tests {
 
     /// A box (car-frame x from `x0`, y in `y0..y1`, `bh` tall) on a floor that ends at
     /// `floor_end` (beyond it the ground is 0.5 m lower), rendered as a depth image.
-    fn scene(c: &CameraCalibration, obstacle: Option<(f64, f64, f64, f64)>, floor_end: f64) -> Vec<u8> {
+    pub(crate) fn scene(c: &CameraCalibration, obstacle: Option<(f64, f64, f64, f64)>, floor_end: f64) -> Vec<u8> {
         let f = c.focal_px(W as u32);
         let th = c.pitch_deg.to_radians();
         let mut out = vec![0u8; W * H * 2];

@@ -112,6 +112,7 @@ struct Settings {
     cones: bool,
     cone: ConeParams,
     cone_height: f64,
+    cone_floor_check: bool,
     annotate: bool,
     max_depth_age: Duration,
     auto_calibrate: bool,
@@ -165,6 +166,7 @@ fn main() -> Result<()> {
     let cone_val_min = params::declare(&node, "cone_val_min", 0.35, "cone colour: lowest brightness (0..1)")?;
     let cone_min_cells = params::declare(&node, "cone_min_cells", 8i64, "smallest cone, in 4x4-pixel cells")?;
     let cone_height = params::declare(&node, "cone_height", 0.45, "cone height for size-based distance (m)")?;
+    let cone_floor_check = params::declare(&node, "cone_floor_check", true, "once the camera has found the floor, drop cone-coloured things that do not stand on it (faces, clothes, walls)")?;
     let annotate = params::declare(&node, "annotate", false, "also publish detections/image with the boxes drawn")?;
     let depth_obstacles = params::declare(&node, "depth_obstacles", true, "publish scan/depth: obstacles above and drops below the floor from the stereo depth, which the single-plane lidar misses")?;
     let depth_min_height = params::declare(&node, "depth_min_height", 0.05, "lowest obstacle above the floor (m), plus 1 cm per metre of distance")?;
@@ -236,6 +238,7 @@ fn main() -> Result<()> {
             ..ConeParams::default()
         },
         cone_height: cone_height.get(),
+        cone_floor_check: cone_floor_check.get(),
         annotate: annotate.get(),
         max_depth_age: Duration::from_millis(400),
         auto_calibrate: auto_calibrate.get(),
@@ -565,6 +568,11 @@ fn process(
             let dw = (d.step / 2) as usize;
             vision::box_depth(&d.data, dw, d.height as usize, &f.bbox, d.width as f32 / w as f32)
         });
+        // Orange is a common colour, and the navigator steers round every cone: only what
+        // stands on the floor is one. Before the floor is known, every blob is kept.
+        if f.source == "color" && s.cone_floor_check && cal.ground_fits > 0 && !vision::cone_on_floor(&f.bbox, from_depth, cal, w, h) {
+            continue;
+        }
         // Without depth: where the box's bottom meets the ground (if it is in the image
         // and the camera knows its height and tilt), else the object's typical size.
         let (z, v) = match from_depth {
@@ -699,6 +707,7 @@ mod tests {
             cones: true,
             cone: ConeParams::default(),
             cone_height: 0.45,
+            cone_floor_check: true,
             annotate: true,
             max_depth_age: Duration::from_millis(400),
             auto_calibrate: true,
@@ -739,6 +748,30 @@ mod tests {
         let (rgb, depth) = cone_frame((320, 200, 648, 648 * 200), 2000);
         let (msg, ..) = process(&rgb, Some(&depth), None, &[], &settings(), &cal).unwrap();
         assert!((msg.detections[0].distance - 2.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn once_the_floor_is_known_a_cone_must_stand_on_it() {
+        // The camera is 20 cm up and level, and has found the floor in the depth image.
+        let cal = CameraCalibration { ground_fits: 3, ..CameraCalibration::configured(69.0, 0.40, 0.20, 0.0) };
+        let cones = |mm: u16, s: &Settings, cal: &CameraCalibration| {
+            let (rgb, depth) = cone_frame((640, 400, 1280, 640 * 400 * 2), mm);
+            process(&rgb, Some(&depth), None, &[], s, cal).unwrap().0.detections.len()
+        };
+        // The blob's bottom is 120 rows below the middle: at 0.78 m that is the floor.
+        assert_eq!(cones(776, &settings(), &cal), 1);
+        // At 2 m the same blob would be 50 cm tall with its foot 30 cm under the floor,
+        // and at 0.3 m it hangs 12 cm above it: orange, but not a cone on the floor.
+        assert_eq!(cones(2000, &settings(), &cal), 0);
+        assert_eq!(cones(300, &settings(), &cal), 0);
+        // The check can be turned off, and does nothing before the floor is known.
+        assert_eq!(cones(2000, &Settings { cone_floor_check: false, ..settings() }, &cal), 1);
+        assert_eq!(cones(2000, &settings(), &CameraCalibration::configured(69.0, 0.40, 0.20, 0.0)), 1);
+        // Without depth the blob's bottom is taken to be on the floor (it is below the
+        // horizon): the cone is kept, 0.78 m ahead.
+        let (rgb, _) = cone_frame((640, 400, 1280, 640 * 400 * 2), 0);
+        let (msg, ..) = process(&rgb, None, None, &[], &settings(), &cal).unwrap();
+        assert!(msg.detections.len() == 1 && (msg.detections[0].x - 0.40 - 0.776).abs() < 0.03, "{:?}", msg.detections);
     }
 
     #[test]

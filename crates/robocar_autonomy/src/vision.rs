@@ -224,6 +224,37 @@ pub fn find_cones(rgb: &[u8], w: usize, h: usize, p: &ConeParams) -> Vec<Blob> {
     blobs
 }
 
+/// Could a cone-coloured blob with this box be a cone standing on the floor? `cal` must
+/// know the floor (`ground_fits > 0`); `z` is the stereo depth in the box, if there is any.
+///
+/// Orange is a common colour: faces and hands in warm light, clothes, bricks, wood, a
+/// sunset. What tells a cone from them is where it is: its foot is on the floor, and it
+/// is between 8 cm and 1.2 m tall. With depth, the foot (the bottom of the box at that
+/// depth) must be at floor level, within 8 cm plus 3 cm per metre for the errors of the
+/// depth, the tilt and the box. Without depth, the bottom of the box must at least be
+/// below the horizon, and the height follows from where it meets the floor. A box cut off
+/// by the bottom of the image has its foot out of view: only its height is checked.
+pub fn cone_on_floor(bbox: &BBox, z: Option<f64>, cal: &crate::camera_calib::CameraCalibration, width: u32, height: u32) -> bool {
+    const TALLEST: f64 = 1.2;
+    let (u, top, bottom) = (bbox.center_x() as f64, bbox.y1 as f64, bbox.y2 as f64);
+    let cut_off = bottom >= height as f64 - 3.0;
+    let z = match z {
+        Some(z) => {
+            let foot = cal.to_car_3d(u, bottom, z, width, height).2;
+            if !cut_off && foot.abs() > 0.08 + 0.03 * z {
+                return false;
+            }
+            z
+        }
+        None => match cal.ground_depth(bottom, width, height) {
+            Some(z) => z,
+            None => return false,
+        },
+    };
+    let tall = cal.to_car_3d(u, top, z, width, height).2 - cal.to_car_3d(u, bottom, z, width, height).2;
+    tall <= TALLEST && (cut_off || tall >= 0.08)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -308,6 +339,102 @@ mod tests {
         assert_eq!(cones.len(), 1, "{cones:?}");
         let b = cones[0].bbox;
         assert!((b.center_x() - 120.0).abs() < 6.0 && b.y1 >= 96.0 && b.y2 <= 164.0, "{b:?}");
+    }
+
+    #[test]
+    fn only_what_stands_on_the_floor_can_be_a_cone() {
+        use crate::camera_calib::CameraCalibration;
+        let (w, h) = (640u32, 400u32);
+        let cal = CameraCalibration { height: 0.22, pitch_deg: 9.0, ground_fits: 5, ..CameraCalibration::configured(69.0, 0.33, 0.22, 9.0) };
+        let (f, th) = (cal.focal_px(w), 9f64.to_radians());
+        // Image row and stereo depth of a point `ahead` of the camera, `up` above the floor.
+        let see = |ahead: f64, up: f64| {
+            let rel = up - cal.height;
+            let (z, y) = (ahead * th.cos() - rel * th.sin(), -ahead * th.sin() - rel * th.cos());
+            (h as f64 / 2.0 + f * y / z, z)
+        };
+        // The box of something `tall` whose foot is `foot` above the floor, `ahead`.
+        let thing = |ahead: f64, foot: f64, tall: f64| {
+            let ((bottom, z), (top, _)) = (see(ahead, foot), see(ahead, foot + tall));
+            (BBox { x1: 300.0, y1: top as f32, x2: 340.0, y2: bottom as f32 }, z)
+        };
+        // Cones of 30 to 70 cm from 0.6 to 5 m, also when the depth is 4 % off, the car
+        // pitches a degree, the cone stands on a 4 cm base, or there is no depth.
+        for ahead in [0.6, 1.0, 2.0, 3.5, 5.0] {
+            for tall in [0.3, 0.45, 0.7] {
+                let (b, z) = thing(ahead, 0.0, tall);
+                assert!(cone_on_floor(&b, Some(z), &cal, w, h), "{tall} m cone at {ahead} m");
+                assert!(cone_on_floor(&b, Some(z * 1.04), &cal, w, h) && cone_on_floor(&b, Some(z * 0.96), &cal, w, h));
+                assert!(cone_on_floor(&b, None, &cal, w, h), "{tall} m cone at {ahead} m without depth");
+                let pitched = CameraCalibration { pitch_deg: 10.0, ..cal };
+                assert!(cone_on_floor(&b, Some(z), &pitched, w, h));
+                let (b, z) = thing(ahead, 0.04, tall);
+                assert!(cone_on_floor(&b, Some(z), &cal, w, h));
+            }
+        }
+        // A face 1.6 m up, an orange shirt, a banner overhead: not on the floor.
+        for (ahead, foot, tall) in [(2.0, 1.5, 0.2), (1.5, 0.9, 0.5), (3.0, 0.5, 0.3), (4.0, 2.0, 0.5)] {
+            let (b, z) = thing(ahead, foot, tall);
+            assert!(!cone_on_floor(&b, Some(z), &cal, w, h), "{tall} m thing {foot} m up at {ahead} m");
+        }
+        // The same pixels as a cone 2 m away, but the depth says 5 m: a picture on a wall.
+        let (b, _) = thing(2.0, 0.0, 0.45);
+        assert!(!cone_on_floor(&b, Some(5.0), &cal, w, h));
+        // Without depth: nothing above the horizon stands on the floor, and an orange wall
+        // 2 m tall is no cone.
+        let (b, _) = thing(3.0, 1.0, 0.4);
+        assert!(!cone_on_floor(&b, None, &cal, w, h));
+        let (b, z) = thing(3.0, 0.0, 2.0);
+        assert!(!cone_on_floor(&b, None, &cal, w, h) && !cone_on_floor(&b, Some(z), &cal, w, h));
+        // A cone so near that the image cuts its foot off is still a cone.
+        let near = BBox { x1: 250.0, y1: 150.0, x2: 390.0, y2: 400.0 };
+        assert!(cone_on_floor(&near, Some(0.45), &cal, w, h));
+        // Values that are not numbers are no cone, and no panic.
+        let nan = BBox { x1: f32::NAN, y1: f32::NAN, x2: f32::NAN, y2: f32::NAN };
+        assert!(!cone_on_floor(&nan, Some(2.0), &cal, w, h) && !cone_on_floor(&b, Some(f64::NAN), &cal, w, h));
+    }
+
+    #[test]
+    fn a_cone_is_told_from_what_is_not_on_the_floor_through_stereo_noise() {
+        use crate::camera_calib::{fit_ground, CameraCalibration};
+        use crate::depth_scan::tests::{scene, stereo};
+        let (w, h) = (640u32, 400u32);
+        // The car's camera as configured: 20 cm up, level, 40 cm ahead of the rear axle.
+        let truth = CameraCalibration::configured(69.0, 0.40, 0.20, 0.0);
+        let f = truth.focal_px(w);
+        // The box in the image of the part from `low` to `high` above the floor of
+        // something 30 cm wide standing `x0` ahead of the rear axle.
+        let part = |x0: f64, low: f64, high: f64| {
+            let z = x0 - truth.x;
+            let row = |up: f64| (h as f64 / 2.0 - f * (up - truth.height) / z).clamp(0.0, h as f64) as f32;
+            BBox { x1: (320.0 - f * 0.15 / z) as f32, y1: row(high), x2: (320.0 + f * 0.15 / z) as f32, y2: row(low) }
+        };
+        let mut seed = 0;
+        for subpixel in [false, true] {
+            for x0 in [1.2, 2.0, 3.0, 4.5] {
+                seed += 1;
+                // A 45 cm cone. The floor is fitted to the same noisy image, as the node does.
+                let mut img = scene(&truth, Some((x0, -0.15, 0.15, 0.45)), 100.0);
+                stereo(&mut img, subpixel, 0.2, seed);
+                let g = fit_ground(&img, 640, 400, 640, 69.0).expect("floor");
+                let cal = CameraCalibration { height: g.height, pitch_deg: g.pitch_deg, ground_fits: 1, ..truth };
+                let cone = part(x0, 0.0, 0.45);
+                let z = box_depth(&img, 640, 400, &cone, 1.0);
+                assert!(z.is_some() && cone_on_floor(&cone, z, &cal, w, h), "cone at {x0} m, subpixel {subpixel}: depth {z:?}, {}", cal.summary());
+                // Someone 1.8 m tall stands there instead: a bag in the hand, an orange
+                // shirt, and (from far enough to be in the image) the face are no cones.
+                let mut img = scene(&truth, Some((x0, -0.15, 0.15, 1.8)), 100.0);
+                stereo(&mut img, subpixel, 0.2, seed + 100);
+                for (low, high) in [(0.3, 0.55), (0.5, 1.0), (1.45, 1.7)] {
+                    let b = part(x0, low, high);
+                    if b.height() < 8.0 {
+                        continue; // above the image from this near
+                    }
+                    let z = box_depth(&img, 640, 400, &b, 1.0);
+                    assert!(z.is_some() && !cone_on_floor(&b, z, &cal, w, h), "{low} to {high} m up at {x0} m, subpixel {subpixel}: depth {z:?}");
+                }
+            }
+        }
     }
 
     #[test]
