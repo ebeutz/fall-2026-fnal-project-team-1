@@ -42,7 +42,14 @@ pub fn rules(rules: &BTreeMap<String, DeviceRule>) -> String {
                     if let Some(i) = rule.interface {
                         let _ = write!(m, ", ENV{{ID_USB_INTERFACE_NUM}}==\"{i:02}\"");
                     }
-                    let _ = writeln!(out, "{m}, MODE=\"0660\", GROUP=\"dialout\", SYMLINK+=\"robocar/{role}\"");
+                    // ModemManager (installed with NetworkManager on Raspberry Pi OS) opens
+                    // new serial ports and sends AT commands to see whether they are
+                    // modems. These are not: keep it away from them.
+                    let _ = writeln!(
+                        out,
+                        "{m}, MODE=\"0660\", GROUP=\"dialout\", SYMLINK+=\"robocar/{role}\", \
+                         ENV{{ID_MM_DEVICE_IGNORE}}=\"1\", ENV{{ID_MM_PORT_IGNORE}}=\"1\""
+                    );
                 }
             }
             DeviceKind::Joystick => {
@@ -106,6 +113,10 @@ mod tests {
         assert!(r.contains("ATTRS{idProduct}==\"5740\", MODE=\"0660\", GROUP=\"dialout\", SYMLINK+=\"robocar/vesc\""));
         assert!(r.contains("ATTRS{name}==\"*[Xx][Bb][Oo][Xx]*\""));
         assert!(r.contains("SUBSYSTEM==\"usb\", ATTRS{idVendor}==\"03e7\", MODE=\"0666\""));
+        // Every serial port, and nothing else, is kept from ModemManager.
+        let ignored = r.lines().filter(|l| l.ends_with("ENV{ID_MM_DEVICE_IGNORE}=\"1\", ENV{ID_MM_PORT_IGNORE}=\"1\"")).count();
+        assert_eq!(ignored, r.lines().filter(|l| l.starts_with("SUBSYSTEM==\"tty\"")).count());
+        assert_eq!(ignored, 4);
     }
 
     #[test]
