@@ -3701,7 +3701,6 @@ name = "robocar_audio"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "base64",
  "ctrlc",
  "form_urlencoded",
  "log",

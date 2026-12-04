@@ -4,7 +4,6 @@
 #     (generated from the same device table the container uses: `robocar-ports udev-rules`)
 #   * /etc/robocar/{robocar.toml,fastdds.xml} (an existing robocar.toml is kept)
 #   * /etc/sysctl.d/90-robocar.conf: socket buffers large enough for camera images over DDS
-#   * /etc/robocar/web-token: a random password for the phone website (kept if present)
 #   * /var/lib/robocar/{routes,music/<situation>,calibration,cache}: data that outlives the container
 #   * Quadlet unit /etc/containers/systemd/robocar.container -> `systemctl start robocar`
 #
@@ -44,11 +43,6 @@ if [ -n "$rmem" ] && [ "$(sysctl -n net.core.rmem_max)" -lt "$rmem" ]; then
     sysctl -q -p /etc/sysctl.d/90-robocar.conf
     echo "net.core.rmem_max raised to $rmem (/etc/sysctl.d/90-robocar.conf)"
 fi
-if [ ! -s /etc/robocar/web-token ]; then
-    head -c 18 /dev/urandom | base64 | tr -d "/+=" > /etc/robocar/web-token
-    echo "Website password generated in /etc/robocar/web-token"
-fi
-chmod 0600 /etc/robocar/web-token
 
 install -d /var/lib/robocar/routes /var/lib/robocar/cache /var/lib/robocar/calibration
 for m in idle manual cruise caution stopped arrived; do install -d "/var/lib/robocar/music/$m"; done
@@ -76,7 +70,7 @@ Done. Next:
   sudo systemctl start robocar          # start now (Quadlet unit, restarts on failure)
   sudo journalctl -u robocar -f         # logs
 
-Phone website: http://$(hostname -I 2>/dev/null | cut -d" " -f1):8000  (user: car, password: sudo cat /etc/robocar/web-token)
+Phone website: http://$(hostname -I 2>/dev/null | cut -d" " -f1):8000  (no password: anyone on the network can use it)
 The unit starts at boot (WantedBy=multi-user.target in the Quadlet file).
 
 Stop the old robocar_team1 container first (sudo podman stop robocar_team1): its drivers

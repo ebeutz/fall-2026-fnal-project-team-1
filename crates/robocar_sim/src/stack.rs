@@ -15,7 +15,6 @@ use crate::vesc::MotorAction;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -49,7 +48,7 @@ pub fn configure(shipped: &str, scenario: &Scenario, mode: DetectorMode, dir: &P
     c.disable("oakd", "the camera is simulated: robocar-sim publishes oakd/rgb/image_raw and oakd/stereo/depth in its place")?;
     c.set_param("joy", "device", &text(joystick.to_path_buf()), "the controller is emulated: a FIFO of js_event records")?;
     c.set_param("audio", "listen", &toml::Value::String(listen.to_string()), "a port of this run's own, on the loopback interface")?;
-    for (node, key, sub) in [("audio", "routes_dir", "routes"), ("audio", "music_dir", "music"), ("audio", "token_file", "web-token"), ("navigator", "routes_dir", "routes"), ("detector", "calibration_file", "calibration/camera.json")] {
+    for (node, key, sub) in [("audio", "routes_dir", "routes"), ("audio", "music_dir", "music"), ("navigator", "routes_dir", "routes"), ("detector", "calibration_file", "calibration/camera.json")] {
         c.set_param(node, key, &text(dir.join(sub)), "kept in the run's directory")?;
     }
     match mode {
@@ -716,10 +715,6 @@ pub fn run_stack(scenario: Scenario, opts: &StackOptions, stop: &AtomicBool) -> 
     let mut ports = Ports::create(&dir.join("dev")).map_err(|e| io_err("creating the serial ports", e))?;
     let joystick = Joystick::create(&dir.join("js0")).map_err(|e| io_err("creating the controller", e))?;
 
-    // The website's password: a file, as on the car (scripts/install-host.sh makes it).
-    let token = format!("robocar-sim-{:08x}-{:04x}", std::process::id(), scenario.seed & 0xffff);
-    let token_file = dir.join("web-token");
-    std::fs::write(&token_file, format!("{token}\n")).and_then(|_| std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600))).map_err(|e| io_err("writing the website password", e))?;
     let listen = format!("127.0.0.1:{}", opts.web_port);
 
     let shipped = std::fs::read_to_string(&opts.shipped_config).map_err(|e| io_err(&opts.shipped_config.display().to_string(), e))?;
@@ -767,7 +762,7 @@ pub fn run_stack(scenario: Scenario, opts: &StackOptions, stop: &AtomicBool) -> 
 
     let (jobs, job_rx) = channel();
     let (done_tx, done) = channel();
-    let web = Web::new(&listen, &token);
+    let web = Web::new(&listen);
     std::thread::Builder::new().name("operator".into()).spawn(move || operator_thread(web, job_rx, done_tx)).map_err(|e| e.to_string())?;
 
     let mut csv = BufWriter::new(File::create(dir.join("stack.csv")).map_err(|e| io_err("stack.csv", e))?);

@@ -3,11 +3,12 @@
 #   scripts/ci-smoke-test.sh <image:tag> <with_oakd 0|1>
 # Checks: no Python, the tools run, bringup starts every node (each waits for its device;
 # the detector and audio nodes carry on without a GPU or sound card), the phone website
-# answers, and robocar-oakd is present (and starts) exactly when expected.
+# answers (and refuses a post from another site's page), and robocar-oakd is present (and
+# starts) exactly when expected.
 set -euo pipefail
 img=$1 with_oakd=$2
 SUDO=""; [ "$(id -u)" -eq 0 ] || SUDO="sudo"
-run() { $SUDO podman run --rm --network host -e ROS_DOMAIN_ID=93 -e CAR_TOKEN=smoke-test-password --entrypoint bash "$img" -c "$1"; }
+run() { $SUDO podman run --rm --network host -e ROS_DOMAIN_ID=93 --entrypoint bash "$img" -c "$1"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
 echo "--- no Python in the image"
@@ -28,9 +29,9 @@ fi
 echo "--- robocar-bringup (20 s, no devices) and the website"
 out=$(run 'timeout -s INT 20 robocar-bringup --config /etc/robocar/robocar.toml > /tmp/bringup.log 2>&1 &
            sleep 12
-           curl -fsS -u car:smoke-test-password http://127.0.0.1:8000/api/status > /tmp/status.json && echo "WEBSITE OK"
-           curl -s -o /dev/null -w "unauthenticated: %{http_code}\n" http://127.0.0.1:8000/
-           curl -fsS -u car:smoke-test-password http://127.0.0.1:8000/ | grep -q "EMERGENCY STOP" && echo "PAGE OK"
+           curl -fsS http://127.0.0.1:8000/api/status > /tmp/status.json && echo "WEBSITE OK"
+           curl -s -o /dev/null -w "foreign post: %{http_code}\n" -H "Origin: http://elsewhere.example" -d action=estop http://127.0.0.1:8000/drive
+           curl -fsS http://127.0.0.1:8000/ | grep -q "EMERGENCY STOP" && echo "PAGE OK"
            cat /tmp/status.json; echo
            wait; cat /tmp/bringup.log; true')
 echo "$out"
@@ -39,7 +40,7 @@ for n in vesc lidar gps joy teleop safety navigator detector audio; do
 done
 grep -q "WEBSITE OK" <<<"$out" || fail "the website did not answer /api/status"
 grep -q "PAGE OK" <<<"$out" || fail "the website page is broken"
-grep -q "unauthenticated: 401" <<<"$out" || fail "the website answers without a password"
+grep -q "foreign post: 403" <<<"$out" || fail "the website takes commands from another site's page"
 grep -q "panicked" <<<"$out" && fail "a node panicked"
 # Without its device a node waits; one that exits is restarted for ever on the car.
 grep " exited: " <<<"$out" && fail "a node exited instead of running"
