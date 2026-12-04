@@ -49,7 +49,11 @@ impl Route {
     pub fn reversed(&self) -> Self {
         let mut r = self.clone();
         r.waypoints.reverse();
-        r.name = format!("{} (reversed)", self.name);
+        // Back again is the route itself, not "x (reversed) (reversed)".
+        r.name = match self.name.strip_suffix(" (reversed)") {
+            Some(name) => name.to_string(),
+            None => format!("{} (reversed)", self.name),
+        };
         r
     }
 
@@ -318,6 +322,47 @@ fn latlon_pair(s: &str) -> Option<LatLon> {
     p.is_valid().then_some(p)
 }
 
+/// The stops of a directions link as its `data=` part lists them: the coordinates Google
+/// keeps for a stop, or `None` for a stop without any (one given as coordinates in the
+/// path, usually).
+///
+/// The part is a tree written flat, `!<field><type><value>`, where an `m` entry says how
+/// many of the entries after it belong to it. Directions are `!4m..!4m..` holding one
+/// `!1m..` per stop, with the stop's position as `!1d<lon>!2d<lat>` somewhere inside.
+fn data_stops(url: &str) -> Option<Vec<Option<LatLon>>> {
+    let data = url.split("data=").nth(1)?.split(['/', '?', '&', '#']).next()?;
+    let entries: Vec<(&str, char, &str)> = data
+        .split('!')
+        .filter(|e| !e.is_empty())
+        .map(|e| {
+            let i = e.find(|c: char| !c.is_ascii_digit())?;
+            let kind = e[i..].chars().next()?;
+            Some((&e[..i], kind, &e[i + kind.len_utf8()..]))
+        })
+        .collect::<Option<_>>()?;
+    let is = |i: usize, field: &str, kind: char| entries.get(i).is_some_and(|e| e.0 == field && e.1 == kind);
+    let directions = (0..entries.len()).find(|&i| is(i, "4", 'm') && is(i + 1, "4", 'm'))? + 1;
+    let end = (directions + 1 + entries[directions].2.parse::<usize>().ok()?).min(entries.len());
+    let mut stops = Vec::new();
+    let mut i = directions + 1;
+    while i < end {
+        if entries[i].1 != 'm' {
+            i += 1;
+            continue;
+        }
+        let last = (i + 1 + entries[i].2.parse::<usize>().ok()?).min(end);
+        if entries[i].0 == "1" {
+            let number = |field: &str| entries[i + 1..last].iter().find(|e| e.0 == field && e.1 == 'd').and_then(|e| e.2.parse::<f64>().ok());
+            stops.push(match (number("2"), number("1")) {
+                (Some(lat), Some(lon)) => Some(LatLon::new(lat, lon)),
+                _ => None,
+            });
+        }
+        i = last;
+    }
+    Some(stops)
+}
+
 fn parse_google_url(url: &str) -> Result<Vec<LatLon>, String> {
     let url = url.split_whitespace().next().unwrap_or("");
     if url.contains("goo.gl") || url.contains("maps.app") {
@@ -352,21 +397,25 @@ fn parse_google_url(url: &str) -> Result<Vec<LatLon>, String> {
     }
 
     if let Some(dir) = path.split("/dir/").nth(1) {
+        let stops: Vec<String> = dir
+            .split('/')
+            .take_while(|seg| !seg.starts_with('@') && !seg.starts_with("data="))
+            .filter(|seg| !seg.is_empty() && !seg.starts_with("am="))
+            .map(percent_decode)
+            .collect();
+        // The data part stop by stop, if it can be read that way. Otherwise the coordinates
+        // found in it go, in order, to the stops that have none in the path.
+        let by_stop = data_stops(url).filter(|d| d.len() == stops.len());
         let mut named = named.into_iter();
         let mut pts = Vec::new();
-        for seg in dir.split('/') {
-            if seg.is_empty() || seg.starts_with('@') || seg.starts_with("data=") || seg.starts_with("am=") {
-                if seg.starts_with('@') || seg.starts_with("data=") {
-                    break;
-                }
-                continue;
-            }
-            match latlon_pair(&percent_decode(seg)) {
+        for (i, stop) in stops.iter().enumerate() {
+            let p = latlon_pair(stop).or_else(|| match &by_stop {
+                Some(d) => d[i],
+                None => named.next(),
+            });
+            match p {
                 Some(p) => pts.push(p),
-                None => match named.next() {
-                    Some(p) => pts.push(p),
-                    None => return Err(format!("no coordinates for the stop '{}' in the link", percent_decode(seg))),
-                },
+                None => return Err(format!("no coordinates for the stop '{stop}' in the link")),
             }
         }
         if pts.is_empty() {
@@ -376,6 +425,18 @@ fn parse_google_url(url: &str) -> Result<Vec<LatLon>, String> {
     }
     // One place: ?q=lat,lon, /place/.../@lat,lon or /@lat,lon.
     if let Some(p) = param("q").or_else(|| param("query")).and_then(|q| latlon_pair(&q)) {
+        return Ok(vec![p]);
+    }
+    // A place link carries the place itself as !3d<lat>!4d<lon>. Its @lat,lon is the
+    // middle of the map on the screen: tens of metres from the pin whenever the side
+    // panel is open or the map has been moved.
+    let pin = url.rfind("!3d").and_then(|i| {
+        let mut it = url[i + 3..].split('!');
+        let lat: f64 = it.next()?.parse().ok()?;
+        let lon: f64 = it.next()?.strip_prefix("4d")?.split(['/', '?', '&', '#']).next()?.parse().ok()?;
+        Some(LatLon::new(lat, lon)).filter(LatLon::is_valid)
+    });
+    if let Some(p) = pin {
         return Ok(vec![p]);
     }
     if let Some(p) = named.first() {
@@ -488,6 +549,119 @@ mod tests {
         assert!(parse("https://maps.app.goo.gl/abc", "g").unwrap_err().contains("short links"));
         let place = parse("https://www.google.com/maps/@32.8801,-117.2340,18z", "g").unwrap();
         assert_eq!(place.waypoints.len(), 1);
+    }
+
+    /// A stop set by a pin keeps its coordinates in the data part too. Counting those as
+    /// the next named stop's gave every later stop the coordinates of the one before:
+    /// here the library got the pin's position and the route was a single point.
+    #[test]
+    fn google_directions_with_pins_and_names() {
+        let mixed = "https://www.google.com/maps/dir/41.8401,-88.2573/Wilson+Hall/Ramsey+Auditorium/@41.84,-88.257,17z/data=!3m1!4b1!4m20!4m19!1m3!2m2!1d-88.2573!2d41.8401!1m5!1m1!1s0x880e:0x1!2m2!1d-88.2619!2d41.8389!1m5!1m1!1s0x880e:0x2!2m2!1d-88.2631!2d41.8384!3e2";
+        let r = parse(mixed, "g").unwrap();
+        assert_eq!(r.waypoints.len(), 3);
+        assert!(close(r.waypoints[0], 41.8401, -88.2573));
+        assert!(close(r.waypoints[1], 41.8389, -88.2619), "{:?}", r.waypoints[1]);
+        assert!(close(r.waypoints[2], 41.8384, -88.2631));
+
+        // A pin written as degrees, minutes and seconds in the path: its position is in the data.
+        let dms = "https://www.google.com/maps/dir/41%C2%B050'24.4%22N+88%C2%B015'26.3%22W/41.8389,-88.2619/@41.84,-88.257,17z/data=!4m7!4m6!1m3!2m2!1d-88.2573!2d41.8401!1m0!3e2";
+        let r = parse(dms, "g").unwrap();
+        assert_eq!(r.waypoints.len(), 2);
+        assert!(close(r.waypoints[0], 41.8401, -88.2573));
+        assert!(close(r.waypoints[1], 41.8389, -88.2619));
+
+        // A named stop without coordinates anywhere is an error, not a guess.
+        let lost = "https://www.google.com/maps/dir/41.8401,-88.2573/Wilson+Hall/data=!4m3!4m2!1m0!1m0";
+        assert!(parse(lost, "g").unwrap_err().contains("Wilson Hall"));
+    }
+
+    /// The `@lat,lon` of a place link is the middle of the screen, not the place.
+    #[test]
+    fn google_place_link_is_the_pin() {
+        let url = "https://www.google.com/maps/place/41%C2%B050'24.4%22N+88%C2%B015'26.3%22W/@41.8405,-88.2601,17z/data=!3m1!4b1!4m4!3m3!8m2!3d41.8401!4d-88.2573?entry=ttu";
+        let r = parse(url, "g").unwrap();
+        assert_eq!(r.waypoints.len(), 1);
+        assert!(close(r.waypoints[0], 41.8401, -88.2573), "{:?}", r.waypoints[0]);
+    }
+
+    /// Google My Maps, "Export as KML", as the file comes: styles first (with a `$[name]`
+    /// template in them), layers as folders, lines and pins mixed, CRLF line ends.
+    #[test]
+    fn google_my_maps_export_as_written() {
+        let kml = r##"<?xml version="1.0" encoding="UTF-8"?>
+<kml xmlns="http://www.opengis.net/kml/2.2">
+  <Document>
+    <name>Car park laps</name>
+    <description/>
+    <Style id="line-000000-1200-nodesc-normal">
+      <LineStyle><color>ff000000</color><width>1.2</width></LineStyle>
+      <BalloonStyle><text><![CDATA[<h3>$[name]</h3>]]></text></BalloonStyle>
+    </Style>
+    <Folder>
+      <name>Untitled layer</name>
+      <Placemark>
+        <name>Point 1</name>
+        <styleUrl>#icon-1899-0288D1-nodesc</styleUrl>
+        <Point>
+          <coordinates>
+            -88.2570000,41.8405000,0
+          </coordinates>
+        </Point>
+      </Placemark>
+      <Placemark>
+        <name>Line 2</name>
+        <styleUrl>#line-000000-1200-nodesc</styleUrl>
+        <LineString>
+          <tessellate>1</tessellate>
+          <coordinates>
+            -88.2573100,41.8401200,0
+            -88.2571400,41.8403300,0
+            -88.2569000,41.8403900,0
+          </coordinates>
+        </LineString>
+      </Placemark>
+    </Folder>
+    <Folder>
+      <name>Way back</name>
+      <Placemark>
+        <name>Line 3</name>
+        <LineString><tessellate>1</tessellate><coordinates>-88.2569000,41.8403900,0 -88.2573100,41.8401200,0</coordinates></LineString>
+      </Placemark>
+    </Folder>
+  </Document>
+</kml>
+"##
+        .replace('\n', "\r\n");
+        let r = parse(&format!("\u{feff}{kml}"), "x").unwrap();
+        assert_eq!(r.name, "Car park laps");
+        // Both lines in document order; the point where they meet once; the pin not at all.
+        assert_eq!(r.waypoints.len(), 4);
+        assert!(close(r.waypoints[0], 41.84012, -88.25731));
+        assert!(close(r.waypoints[2], 41.84039, -88.2569));
+        assert!(close(r.waypoints[3], 41.84012, -88.25731));
+        assert!((r.length_m() - 93.6).abs() < 0.5, "{}", r.length_m());
+    }
+
+    /// A long recording (a phone logging every second for two days) is read in a moment.
+    #[test]
+    fn a_huge_gpx_is_read() {
+        let mut gpx = String::from("<?xml version=\"1.0\"?><gpx version=\"1.1\"><trk><name>long</name><trkseg>\n");
+        for i in 0..200_000 {
+            gpx += &format!("<trkpt lat=\"{:.7}\" lon=\"{:.7}\"><ele>227.1</ele><time>2026-01-01T00:00:00Z</time></trkpt>\n", 41.84 + i as f64 * 1e-6, -88.25);
+        }
+        gpx += "</trkseg></trk></gpx>";
+        let t = std::time::Instant::now();
+        let r = parse(&gpx, "x").unwrap();
+        assert_eq!(r.waypoints.len(), 200_000);
+        assert!((r.length_m() - 22_226.0).abs() < 30.0, "{}", r.length_m());
+        assert!(t.elapsed().as_secs_f64() < 5.0, "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn there_and_back_keeps_the_name() {
+        let r = Route::new("lap", vec![LatLon::new(41.84, -88.25), LatLon::new(41.841, -88.25)]);
+        assert_eq!(r.reversed().name, "lap (reversed)");
+        assert_eq!(r.reversed().reversed(), r);
     }
 
     #[test]
