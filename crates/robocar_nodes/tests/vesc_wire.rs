@@ -11,9 +11,10 @@ use ros_env::geometry_msgs::msg::Twist;
 use std::ffi::CStr;
 use std::fs::File;
 use std::io::{Read, Write};
-use std::os::fd::FromRawFd;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::process::{Child, Command};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -24,7 +25,9 @@ fn open_pty() -> (File, String) {
     // SAFETY: plain libc calls on a descriptor this function owns; `name` is NUL-terminated
     // by ptsname_r.
     unsafe {
-        let fd = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+        // Close-on-exec: a master inherited by the node would keep the terminal alive
+        // after the emulator "unplugs" it.
+        let fd = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC);
         assert!(fd >= 0, "posix_openpt");
         assert_eq!(libc::grantpt(fd), 0);
         assert_eq!(libc::unlockpt(fd), 0);
@@ -49,17 +52,32 @@ fn values_reply() -> Vec<u8> {
     p
 }
 
-fn emulate_vesc(mut master: File, log: Log) {
+/// Answer telemetry requests on `master` and log every other command, until `unplug` is
+/// set: then the master side is closed, which is what the node sees when the USB cable
+/// comes out.
+fn emulate_vesc(mut master: File, log: Log, unplug: Arc<AtomicBool>, requests: Arc<AtomicUsize>) {
+    // SAFETY: sets a flag on a descriptor this function owns.
+    unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
     std::thread::spawn(move || {
         let mut dec = vesc::Decoder::default();
         let mut buf = [0u8; 256];
-        while let Ok(n) = master.read(&mut buf) {
+        while !unplug.load(Ordering::Relaxed) {
+            // No data yet (or nobody has the other side open): try again.
+            let Ok(n) = master.read(&mut buf) else {
+                std::thread::sleep(Duration::from_millis(2));
+                continue;
+            };
             for p in dec.push(&buf[..n]) {
-                match p.first() {
-                    Some(&comm::GET_VALUES) => drop(master.write_all(&vesc::encode(&values_reply()))),
-                    Some(&comm::FW_VERSION) => drop(master.write_all(&vesc::encode(&[comm::FW_VERSION, 6, 5, b'6', b'0', 0]))),
-                    _ => log.lock().unwrap().push((Instant::now(), p)),
-                }
+                let reply = match p.first() {
+                    Some(&comm::GET_VALUES) => values_reply(),
+                    Some(&comm::FW_VERSION) => vec![comm::FW_VERSION, 6, 5, b'6', b'0', 0],
+                    _ => {
+                        log.lock().unwrap().push((Instant::now(), p));
+                        continue;
+                    }
+                };
+                let _ = master.write_all(&vesc::encode(&reply));
+                requests.fetch_add(1, Ordering::Relaxed);
             }
         }
     });
@@ -116,13 +134,75 @@ impl Drop for KillOnDrop {
 }
 
 #[test]
+fn commands_from_before_a_reconnect_are_not_replayed() {
+    let id = std::process::id();
+    let dir = std::env::temp_dir().join(format!("vesc_wire_test_{id}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    // The node is given a path that points at whichever pseudo-terminal is "plugged in".
+    let port = dir.join("vesc");
+    let _ = std::fs::remove_file(&port);
+
+    let (master, slave) = open_pty();
+    let slave_open = File::options().read(true).write(true).custom_flags(libc::O_NOCTTY).open(&slave).unwrap();
+    std::os::unix::fs::symlink(&slave, &port).unwrap();
+    let (before, unplug) = (Log::default(), Arc::new(AtomicBool::new(false)));
+    emulate_vesc(master, before.clone(), unplug.clone(), Arc::default());
+
+    let topic = format!("/vesc_wire_test_{id}/reconnect/cmd_vel");
+    let _node = KillOnDrop(
+        Command::new(env!("CARGO_BIN_EXE_robocar-vesc"))
+            .args(["--ros-args", "-r", &format!("__node:=vesc_wire_test_{id}_reconnect"), "-r", &format!("cmd_vel:={topic}")])
+            .args(["-p", &format!("port:={}", port.display()), "-p", "cmd_timeout:=0.5"])
+            .spawn()
+            .unwrap(),
+    );
+    let context = Context::default_from_env().unwrap();
+    let executor = context.create_basic_executor();
+    let me = executor.create_node(&*format!("vesc_wire_test_pub_{id}_reconnect")).unwrap();
+    let cmd = me.create_publisher::<Twist>(&*topic).unwrap();
+    drive_until(&cmd, &twist(1.0, 0.0), &before, 4614, 60);
+
+    // The cable comes out while the car is driven. Its commands go on for half a second
+    // more, and then their sender goes away too.
+    unplug.store(true, Ordering::Relaxed);
+    drop(slave_open);
+    std::fs::remove_file(&port).unwrap();
+    for _ in 0..10 {
+        cmd.publish(twist(1.0, 0.0)).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_secs(2));
+
+    // The VESC is back. Nobody commands the car now: what the node heard two seconds ago
+    // is not a command any more.
+    let (master, slave) = open_pty();
+    let _slave_open = File::options().read(true).write(true).custom_flags(libc::O_NOCTTY).open(&slave).unwrap();
+    let (after, requests) = (Log::default(), Arc::new(AtomicUsize::new(0)));
+    emulate_vesc(master, after.clone(), Arc::default(), requests.clone());
+    std::os::unix::fs::symlink(&slave, &port).unwrap();
+
+    // Wait until the node has been polling the new connection for a while.
+    let plugged = Instant::now();
+    while requests.load(Ordering::Relaxed) < 10 {
+        assert!(plugged.elapsed() < Duration::from_secs(30), "the node did not reconnect");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let replayed: Vec<_> = after.lock().unwrap().iter().filter_map(|(_, p)| rpm(p)).filter(|&r| r != 0).collect();
+    assert!(replayed.is_empty(), "stale speed commands were sent after the reconnect: {replayed:?}");
+    // And it takes new commands.
+    drive_until(&cmd, &twist(0.5, 0.0), &after, 2307, 10);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn stops_are_brakes_and_garbage_never_reaches_the_wire() {
     let (master, slave) = open_pty();
     // Keep the slave side open here as well, so that the master does not fail with EIO
     // when the node closes it.
     let _slave = File::options().read(true).write(true).custom_flags(libc::O_NOCTTY).open(&slave).unwrap();
     let log = Log::default();
-    emulate_vesc(master, log.clone());
+    emulate_vesc(master, log.clone(), Arc::default(), Arc::default());
 
     let id = std::process::id();
     let topic = format!("/vesc_wire_test_{id}/cmd_vel");

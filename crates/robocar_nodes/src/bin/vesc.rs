@@ -225,6 +225,16 @@ fn run(
     let mut last_reply = Instant::now();
     // The time without telemetry before a reconnect is not time travelled at the new speed.
     odom.last = None;
+    // Commands that queued up while there was no port are old by now, however long that
+    // was: drop them rather than replay the last one. Whoever still drives sends the next
+    // within 50 ms.
+    while let Ok(c) = rx.try_recv() {
+        if matches!(c, Ctl::Shutdown) {
+            port.write_all(&vesc::STOP.frame())?;
+            port.flush()?;
+            return Ok(());
+        }
+    }
     port.write_all(&vesc::Command::FwVersion.frame())?;
 
     loop {
