@@ -187,7 +187,9 @@ pub fn parse(sentence: &str) -> Option<Sentence> {
     };
     let f: Vec<&str> = body.split(',').collect();
     let kind = *f.first()?;
-    if kind.len() < 5 {
+    // NMEA is 7-bit ASCII. Bytes that only look like a sentence (RTCM on the same port)
+    // may not be, and `split_at` panics inside a multi-byte character.
+    if kind.len() < 5 || !kind.is_ascii() {
         return None;
     }
     let (talker, ty) = kind.split_at(kind.len() - 3);
@@ -283,5 +285,64 @@ mod tests {
             got.extend(f.push(c));
         }
         assert_eq!(got, vec![GGA.to_string(), RMC.to_string()]);
+    }
+
+    #[test]
+    fn non_ascii_sentence_type_does_not_panic() {
+        // In "GNéAA" the last three bytes do not start on a character boundary. Binary
+        // RTCM on port 0 can produce such a "sentence" with a matching checksum.
+        for kind in ["GN\u{e9}AA", "\u{e9}\u{e9}\u{e9}", "GNGG\u{20ac}", "\u{1f600}A"] {
+            let s = with_sum(&format!("{kind},1,2,3"));
+            assert!(checked_body(&s).is_some());
+            assert_eq!(parse(&s), None, "{kind}");
+            assert_eq!(parse(&format!("{kind},1,2,3")), None, "{kind}");
+        }
+    }
+
+    #[test]
+    fn fuzz_never_panics() {
+        use crate::fuzz::XorShift;
+        let mut rng = XorShift(0x6e6d_6561_3031_3833);
+        // Bytes that make up sentences, plus some that do not belong in one.
+        let alphabet: &[u8] =
+            b"$$$**,,,,..\r\n\r\nGNPRMCGAVSLB0123456789ABCDEFNSEWM-+\xD3\x00\xFF\xC3\xA9\xE2\x82";
+        let mut framer = Framer::default();
+        let mut sentences = 0usize;
+        for round in 0..4000 {
+            let len = rng.below(300);
+            let mut data = rng.bytes(len, if round % 3 == 0 { None } else { Some(alphabet) });
+            if round % 5 == 0 {
+                // A real sentence, sometimes with one byte damaged or cut short.
+                let mut s = [GGA, GGA_NOFIX, RMC][rng.below(3)].as_bytes().to_vec();
+                match rng.below(3) {
+                    0 => {
+                        let i = rng.below(s.len());
+                        s[i] = rng.byte();
+                    }
+                    1 => s.truncate(rng.below(s.len())),
+                    _ => {}
+                }
+                data.extend(s);
+                data.extend(b"\r\n");
+            }
+            for chunk in rng.chunks(&data, 40) {
+                for s in framer.push(chunk) {
+                    sentences += 1;
+                    assert!(checked_body(&s).is_some());
+                    let _ = parse(&s);
+                }
+                assert!(framer.buf.len() <= MAX_SENTENCE + 40, "buffer grows: {}", framer.buf.len());
+            }
+            // Every line, checksummed or not, goes through the field parsers.
+            let text = String::from_utf8_lossy(&data);
+            for line in text.split(['\r', '\n']) {
+                let _ = parse(line);
+                let _ = checked_body(line);
+                if let Some(Sentence::Rmc(r)) = parse(&with_sum(line.trim_start_matches('$'))) {
+                    let _ = (r.speed_mps(), r.unix_time());
+                }
+            }
+        }
+        assert!(sentences > 100, "the fuzz input should contain valid sentences: {sentences}");
     }
 }
