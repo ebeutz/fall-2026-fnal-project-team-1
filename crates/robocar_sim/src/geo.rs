@@ -19,7 +19,8 @@ pub fn radii(lat: f64) -> (f64, f64) {
 }
 
 /// The world origin on Earth.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct GeoAnchor {
     /// Latitude and longitude of world (0, 0), degrees.
     pub lat: f64,

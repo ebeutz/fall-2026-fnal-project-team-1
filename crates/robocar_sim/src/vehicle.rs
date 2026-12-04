@@ -41,7 +41,8 @@ pub enum Drive {
     Duty { duty: f64, current_limit: f64 },
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct VehicleParams {
     /// Distance between the axles, m.
     pub wheelbase: f64,

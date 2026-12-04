@@ -90,7 +90,8 @@ pub fn civil_from_days(days: i64) -> (i64, u32, u32) {
 }
 
 /// What the receiver reports for course over ground when it is not moving.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CogAtRest {
     /// Whatever the noisy velocity gives: any direction.
     Noisy,
@@ -100,7 +101,8 @@ pub enum CogAtRest {
     Frozen,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct GnssConfig {
     /// Navigation rate, 1 to 10 Hz.
     pub rate_hz: f64,

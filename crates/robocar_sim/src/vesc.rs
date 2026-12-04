@@ -256,7 +256,8 @@ pub struct CommandRecord {
 
 /// The firmware settings that shape the car's behaviour. Defaults are the firmware's
 /// (mcconf_default.h, appconf_default.h) unless noted.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct VescConfig {
     pub fw_major: u8,
     pub fw_minor: u8,

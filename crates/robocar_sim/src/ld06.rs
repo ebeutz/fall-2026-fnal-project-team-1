@@ -76,7 +76,8 @@ pub fn encode_packet(speed_dps: u16, start_cdeg: u16, samples: &[Sample; POINTS_
     b
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Ld06Config {
     /// Where the sensor's rotation axis is on the car: ahead of the rear axle, to the left
     /// of the centre line, and the height of its scan plane above the ground, m.

@@ -25,7 +25,8 @@ use crate::world::{Hit, Target, World};
 use std::io::Write;
 use std::path::Path;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct CameraConfig {
     pub width: usize,
     pub height: usize,

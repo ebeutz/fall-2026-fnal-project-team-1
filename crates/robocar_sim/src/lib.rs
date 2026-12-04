@@ -17,6 +17,7 @@ pub mod gnss;
 pub mod ld06;
 pub mod pty;
 pub mod rng;
+pub mod scenario;
 pub mod vehicle;
 pub mod vesc;
 pub mod world;
