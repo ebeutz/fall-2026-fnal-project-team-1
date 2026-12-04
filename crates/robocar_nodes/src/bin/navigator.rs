@@ -26,8 +26,9 @@
 //! heading is unknown, so the car first drives straight ahead slowly until GPS gives one.
 //!
 //! Obstacles: when the lidar (plus the camera's traffic cones, which a low lidar can
-//! miss) shows something within `avoid_distance` on the pursuit arc, the car steers for
-//! the open direction nearest the route (follow-the-gap) at `avoid_speed`, and rejoins the
+//! miss) shows something within `avoid_distance` on the pursuit arc, the car takes the
+//! open steering circle nearest the route's at `avoid_speed`, no further than
+//! `avoid_max_offset` from the route, and rejoins the
 //! route once the way to it is clear. People are not driven around: robocar-safety holds
 //! the car while a person is in the path, and the route resumes when they leave.
 
@@ -73,6 +74,10 @@ struct Nav {
     recording: Option<Recording>,
     speed_override: Option<f64>,
     avoid_clear_since: Option<Instant>,
+    /// The steering angle chosen in the last cycle of going around.
+    avoid_steer: Option<f64>,
+    /// The detour has gone as far from the route as it may.
+    avoid_far: bool,
     last_cmd: (f64, f64),
     sent_stop: bool,
     message: String,
@@ -99,6 +104,8 @@ impl Nav {
             recording: None,
             speed_override: None,
             avoid_clear_since: None,
+            avoid_steer: None,
+            avoid_far: false,
             last_cmd: (0.0, 0.0),
             sent_stop: true,
             message: String::new(),
@@ -177,9 +184,9 @@ fn main() -> Result<()> {
     let acquire_speed = params::declare(&node, "acquire_speed", 0.7, "speed while driving straight to find the heading (m/s)")?;
     let avoid_distance = params::declare(&node, "avoid_distance", 2.0, "start going around obstacles this close on the path (m)")?;
     let avoid_speed = params::declare(&node, "avoid_speed", 0.6, "speed while going around (m/s)")?;
-    let avoid_max_angle = params::declare(&node, "avoid_max_angle", 0.7, "widest detour direction (rad)")?;
-    let avoid_horizon = params::declare(&node, "avoid_horizon", 4.0, "how far ahead detour directions are judged (m)")?;
-    let avoid_min_free = params::declare(&node, "avoid_min_free", 1.0, "a detour direction must be free this far (m)")?;
+    let avoid_max_offset = params::declare(&node, "avoid_max_offset", 2.0, "a detour goes no further from the route than this (m, by GPS)")?;
+    let avoid_horizon = params::declare(&node, "avoid_horizon", 4.0, "how far ahead detour circles are judged (m)")?;
+    let avoid_min_free = params::declare(&node, "avoid_min_free", 1.0, "a detour circle must be free this far (m)")?;
     let cone_radius = params::declare(&node, "cone_radius", 0.2, "radius of a camera-detected cone (m)")?;
     let record_spacing = params::declare(&node, "record_spacing", 2.0, "spacing of recorded waypoints (m)")?;
     let half_width = params::declare(&node, "half_width", 0.15, "half the car's width (m)")?;
@@ -400,6 +407,8 @@ fn main() -> Result<()> {
                             }
                         } else if blocked && !held && !points.is_empty() {
                             n.mode = mode::AVOIDING;
+                            n.avoid_steer = None;
+                            n.avoid_far = false;
                             n.avoid_clear_since = None;
                             n.message = format!("obstacle {free_path:.1} m ahead: going around");
                             log::info!("{}", n.message);
@@ -409,17 +418,30 @@ fn main() -> Result<()> {
                             n.message = "waiting: person in the path".into();
                             Some((pp.min_speed, c.steer))
                         } else if n.mode == mode::AVOIDING {
-                            let max_a = avoid_max_angle.get();
-                            let desired = c.target_angle.clamp(-max_a, max_a);
-                            match lidar::best_heading(&points, &geo, desired, max_a, avoid_horizon.get(), avoid_min_free.get()) {
-                                Some(h) => {
-                                    let ld = h.free.clamp(1.0, 2.5);
-                                    let steer = (2.0 * pp.wheelbase * h.angle.sin() / ld).atan().clamp(-pp.max_steer, pp.max_steer);
-                                    Some((avoid_speed.get(), steer))
+                            // A detour stays near the route. This far from it the car waits
+                            // until the way back to the route is clear (which ends the
+                            // detour, above). Half a metre of hysteresis: the GPS wanders.
+                            if c.cross_track.abs() > avoid_max_offset.get() {
+                                n.avoid_far = true;
+                            } else if c.cross_track.abs() < avoid_max_offset.get() - 0.5 {
+                                n.avoid_far = false;
+                            }
+                            // The circle to drive, judged the way robocar-safety checks it.
+                            let choice = if n.avoid_far {
+                                None
+                            } else {
+                                lidar::best_steering(&points, &geo, pp.wheelbase, c.steer, n.avoid_steer, pp.max_steer, avoid_horizon.get(), avoid_min_free.get())
+                            };
+                            match choice {
+                                Some(s) => {
+                                    n.avoid_steer = Some(s.angle);
+                                    Some((avoid_speed.get(), s.angle))
                                 }
                                 None => {
-                                    n.message = "blocked: no way around, waiting".into();
-                                    Some((0.0, c.steer))
+                                    n.avoid_steer = None;
+                                    n.message = "blocked: no way around near the route, waiting".into();
+                                    // Keep the wheels where they are: the car is still rolling.
+                                    Some((0.0, n.last_cmd.1))
                                 }
                             }
                         } else {

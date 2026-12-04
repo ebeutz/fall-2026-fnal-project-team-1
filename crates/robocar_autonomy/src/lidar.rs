@@ -269,6 +269,47 @@ pub fn best_heading(points: &[(f64, f64)], g: &CarGeometry, desired: f64, max_an
     best.map(|(_, h)| h)
 }
 
+/// A steering angle to drive at and how far its circle is free.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Steering {
+    /// Rad (+ = left).
+    pub angle: f64,
+    /// Free distance along that circle, m.
+    pub free: f64,
+}
+
+/// The steering angle to go around an obstacle with. Every angle within `max_steer` is
+/// scored by how far its circle is free (`free_along_arc`, judged up to `horizon` or a
+/// quarter turn) minus how far it is from `desired`, the angle that follows the route, and
+/// from `previous`, the angle chosen last time, so that the choice does not flip from one
+/// side of an obstacle to the other between two cycles. Angles whose circle is free for
+/// less than `min_free` are never chosen.
+///
+/// `best_heading` judges straight lines, but the car drives circles and robocar-safety
+/// checks circles: a line can be open while the circle that turns towards it clips the
+/// obstacle, and then the governor holds the car in front of it for good.
+#[allow(clippy::too_many_arguments)]
+pub fn best_steering(points: &[(f64, f64)], g: &CarGeometry, wheelbase: f64, desired: f64, previous: Option<f64>, max_steer: f64, horizon: f64, min_free: f64) -> Option<Steering> {
+    let steps = 20;
+    let max = max_steer.abs().clamp(1e-3, 1.3);
+    let mut best: Option<(f64, Steering)> = None;
+    for k in 0..=2 * steps {
+        let angle = -max + max * k as f64 / steps as f64;
+        let curvature = angle.tan() / wheelbase.max(0.05);
+        // Beyond a quarter turn the car is no longer going where this circle started.
+        let reach = if curvature.abs() > 1e-3 { horizon.min(std::f64::consts::FRAC_PI_2 / curvature.abs()) } else { horizon };
+        let free = free_along_arc(points, curvature, g, reach);
+        if free < min_free.min(reach) {
+            continue;
+        }
+        let score = free / reach.max(1e-3) - 0.6 * (angle - desired).abs() / max - 0.25 * previous.map_or(0.0, |p| (angle - p).abs() / max);
+        if best.is_none_or(|(s, _)| score > s) {
+            best = Some((score, Steering { angle, free }));
+        }
+    }
+    best.map(|(_, s)| s)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -481,5 +522,37 @@ mod tests {
         // Boxed in: no heading.
         let wall: Vec<_> = (-30..=30).map(|k| (0.8, k as f64 * 0.05)).collect();
         assert!(best_heading(&wall, &g(), 0.0, 0.6, 6.0, 1.0).is_none());
+    }
+
+    /// The navigator steered for an open straight line; the governor checks the circle
+    /// that steering drives. With a cone 0.45 m ahead of the bumper there is an open line
+    /// to one side, the gentle circle the navigator turned it into runs into the cone, and
+    /// the governor held the car there for good while the navigator reported going around.
+    #[test]
+    fn steering_goes_around_on_a_circle_that_is_free() {
+        let nav = CarGeometry { margin: 0.15, ..g() };
+        let close = obstacle_points(0.9, 0.0, 0.15);
+        let h = best_heading(&close, &nav, 0.0, 0.7, 4.0, 1.0).unwrap();
+        let old_steer = (2.0 * 0.33 * h.angle.sin() / h.free.clamp(1.0, 2.5)).atan();
+        let old_free = free_along_arc(&close, old_steer.tan() / 0.33, &g(), 10.0);
+        assert!(old_free < 0.5, "the old choice: open line at {} rad, steering {old_steer}, free for {old_free} m", h.angle);
+        // No circle the car can drive gets past from there, and that is what is said.
+        assert!(best_steering(&close, &nav, 0.33, 0.0, None, 0.26, 4.0, 1.0).is_none());
+        // From further back the circle chosen is free for the governor as well, which
+        // keeps a narrower margin.
+        let cone = obstacle_points(1.65, 0.0, 0.15);
+        let s = best_steering(&cone, &nav, 0.33, 0.0, None, 0.26, 4.0, 1.0).unwrap();
+        assert!(s.angle.abs() > 0.1, "{s:?}");
+        assert!(free_along_arc(&cone, s.angle.tan() / 0.33, &g(), 10.0) >= 1.0);
+        // Once a side is chosen it is kept: dead ahead, both sides score the same.
+        let left = best_steering(&cone, &nav, 0.33, 0.0, Some(0.2), 0.26, 4.0, 1.0).unwrap();
+        let right = best_steering(&cone, &nav, 0.33, 0.0, Some(-0.2), 0.26, 4.0, 1.0).unwrap();
+        assert!(left.angle > 0.1 && right.angle < -0.1, "{left:?} {right:?}");
+        // Nothing in the way: the route's own steering.
+        let s = best_steering(&[], &nav, 0.33, 0.13, None, 0.26, 4.0, 1.0).unwrap();
+        assert!((s.angle - 0.13).abs() < 1e-9, "{s:?}");
+        // A wall across, close: no circle is free for 1 m.
+        let wall: Vec<_> = (-60..=60).map(|k| (1.0, k as f64 * 0.05)).collect();
+        assert!(best_steering(&wall, &nav, 0.33, 0.0, None, 0.26, 4.0, 1.0).is_none());
     }
 }

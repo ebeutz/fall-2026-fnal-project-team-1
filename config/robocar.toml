@@ -198,7 +198,9 @@ goal_tolerance = 2.0
 # Going around obstacles (traffic cones) found on the path within avoid_distance (m).
 avoid_distance = 2.0
 avoid_speed = 0.6
-avoid_max_angle = 0.7
+# A detour goes no further from the route than this (m, as the GPS sees it); beyond it the
+# car waits for the way back to clear.
+avoid_max_offset = 2.0
 avoid_horizon = 4.0
 avoid_min_free = 1.0
 record_spacing = 2.0
