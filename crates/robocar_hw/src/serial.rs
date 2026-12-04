@@ -49,7 +49,8 @@ mod tests {
         let mut first = open(&path, 115_200, Duration::from_millis(500)).unwrap();
 
         // Without CAP_SYS_ADMIN the kernel refuses (EBUSY); as root the flock fails.
-        let error = open(&path, 115_200, Duration::from_millis(500)).err().expect("a second open succeeded").to_string();
+        let Err(error) = open(&path, 115_200, Duration::from_millis(500)) else { panic!("a second open succeeded") };
+        let error = error.to_string();
         assert!(error.contains("busy") || error.contains("exclusive lock"), "{error}");
 
         // The failed attempt did not disturb the port: bytes pass unchanged, including
