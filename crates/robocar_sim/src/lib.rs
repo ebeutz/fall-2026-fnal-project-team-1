@@ -12,6 +12,7 @@
 
 pub mod geo;
 pub mod geom;
+pub mod ld06;
 pub mod rng;
 pub mod vehicle;
 pub mod vesc;
