@@ -516,7 +516,10 @@ Routes live in `/var/lib/robocar/routes` (the website uploads there). Accepted f
 order; *Go to* drives straight to one point. Steering is pure pursuit on a local metric frame,
 with a lookahead that grows with speed. The heading comes from the GPS course over ground,
 carried between fixes by the odometry yaw rate; at start the car drives straight at
-`acquire_speed` for a few metres to learn its heading. The website shows the route on a map
+`acquire_speed` for a few metres to learn its heading (for 15 s at most: without a GPS course
+or without odometry it stops and says so). The position is carried by the odometry too, and
+each fix pulls it over with the time constant `position_filter` (1.5 s), so the scatter of
+single fixes does not swing the steering. The website shows the route on a map
 (with the car) and links it to Google Maps.
 
 Obstacles: a traffic cone or any other lidar return in the path within `avoid_distance` makes

@@ -38,7 +38,7 @@ use robocar_autonomy::codes::{nav as mode, safety as sst};
 use robocar_autonomy::commands::{self, NavCommand};
 use robocar_autonomy::geo::{yaw_to_course, LatLon, LocalFrame};
 use robocar_autonomy::lidar::{self, CarGeometry, Scan};
-use robocar_autonomy::pursuit::{HeadingEstimator, Path, PursuitParams, Tracker};
+use robocar_autonomy::pursuit::{filter_position, gain_over, HeadingEstimator, Path, PursuitParams, Tracker};
 use robocar_autonomy::route::{self, Route};
 use robocar_nodes::{header, init_logging, params};
 use ros_env::geometry_msgs::msg::{Twist, TwistStamped};
@@ -49,6 +49,11 @@ use ros_env::std_msgs::msg::String as StringMsg;
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// A fix this far (m) from the dead-reckoned position replaces it instead of correcting it.
+const POSITION_JUMP: f64 = 10.0;
+/// Longest drive straight ahead to find the heading (s).
+const ACQUIRE_TIMEOUT: f64 = 15.0;
 
 struct Recording {
     name: String,
@@ -67,6 +72,12 @@ struct Nav {
     pos: Option<(f64, f64)>,
     odom_speed: f64,
     odom_at: Option<Instant>,
+    /// When the GPS last reported a velocity.
+    vel_at: Option<Instant>,
+    /// How far the car has moved (by odometry) while the navigator was not driving it.
+    idle_travel: f64,
+    /// Since when the car has been driving straight to find its heading.
+    acquire_since: Option<Instant>,
     points: Option<(Vec<(f64, f64)>, Instant)>,
     depth_points: Option<(Vec<(f64, f64)>, Instant)>,
     cones: Vec<(f64, f64, Instant)>,
@@ -97,6 +108,9 @@ impl Nav {
             pos: None,
             odom_speed: 0.0,
             odom_at: None,
+            vel_at: None,
+            idle_travel: 0.0,
+            acquire_since: None,
             points: None,
             depth_points: None,
             cones: Vec::new(),
@@ -132,6 +146,13 @@ impl Nav {
     /// Restart following the loaded route from wherever the car is.
     fn restart(&mut self) -> Result<(), String> {
         let r = self.route.clone().ok_or("no route loaded")?;
+        // Not driving until now: the car may have been driven by hand, carried or turned
+        // round since its heading was last corrected by the GPS. Find it again.
+        if !self.active() {
+            self.heading.reset();
+        }
+        self.idle_travel = 0.0;
+        self.acquire_since = None;
         self.set_route(r);
         self.mode = mode::FOLLOWING;
         self.avoid_clear_since = None;
@@ -171,7 +192,7 @@ fn main() -> Result<()> {
     let cruise_speed = params::declare(&node, "cruise_speed", 1.2, "speed on the open route (m/s)")?;
     let min_speed = params::declare(&node, "min_speed", 0.4, "lowest speed while following (m/s)")?;
     let wheelbase = params::declare(&node, "wheelbase", 0.33, "wheelbase (m)")?;
-    let max_steer = params::declare(&node, "max_steering", 0.4, "steering limit (rad)")?;
+    let max_steer = params::declare(&node, "max_steering", 0.26, "steering limit (rad): what the servo reaches at full lock")?;
     let lookahead_min = params::declare(&node, "lookahead_min", 2.0, "shortest pure-pursuit lookahead (m)")?;
     let lookahead_gain = params::declare(&node, "lookahead_gain", 1.0, "lookahead added per m/s of speed (s)")?;
     let lookahead_max = params::declare(&node, "lookahead_max", 6.0, "longest lookahead (m)")?;
@@ -179,8 +200,9 @@ fn main() -> Result<()> {
     let lateral_accel = params::declare(&node, "max_lateral_accel", 1.5, "speed limit in turns (m/s^2)")?;
     let goal_tolerance = params::declare(&node, "goal_tolerance", 2.0, "arrived within this distance of the end (m; GPS is +-2 m)")?;
     let fix_timeout = params::declare(&node, "fix_timeout", 2.0, "fix older than this counts as lost (s)")?;
-    let heading_min_speed = params::declare(&node, "heading_min_speed", 0.5, "GPS course is used above this speed (m/s)")?;
-    let heading_gain = params::declare(&node, "heading_gain", 0.3, "weight of one GPS course measurement (0..1)")?;
+    let heading_min_speed = params::declare(&node, "heading_min_speed", 0.3, "GPS course is used above this speed (m/s; below min_speed, or the heading is never corrected)")?;
+    let heading_gain = params::declare(&node, "heading_gain", 0.3, "weight of one GPS course measurement at 10 Hz (0..1); more at a lower rate")?;
+    let position_filter = params::declare(&node, "position_filter", 1.5, "time constant with which a GPS fix corrects the dead-reckoned position (s; 0: jump to each fix)")?;
     let acquire_speed = params::declare(&node, "acquire_speed", 0.7, "speed while driving straight to find the heading (m/s)")?;
     let avoid_distance = params::declare(&node, "avoid_distance", 2.0, "start going around obstacles this close on the path (m)")?;
     let avoid_speed = params::declare(&node, "avoid_speed", 0.6, "speed while going around (m/s)")?;
@@ -216,21 +238,34 @@ fn main() -> Result<()> {
 
     let _fix = {
         let nav = nav.clone();
-        let (spacing, hmin, hgain) = (record_spacing.clone(), heading_min_speed.clone(), heading_gain.clone());
+        let (spacing, hmin, hgain, filter) = (record_spacing.clone(), heading_min_speed.clone(), heading_gain.clone(), position_filter.clone());
         node.create_subscription("fix", move |f: NavSatFix| {
             let p = LatLon::new(f.latitude, f.longitude);
             if f.status.status < NavSatStatus::STATUS_FIX || !p.is_valid() {
                 return;
             }
             let mut n = nav.lock().unwrap();
-            n.fix = Some((p, Instant::now()));
+            let now = Instant::now();
+            let since_last = n.fix.map(|(_, t)| now.duration_since(t).as_secs_f64());
+            n.fix = Some((p, now));
             if let Some(frame) = n.frame {
                 let local = frame.to_local(p);
-                n.pos = Some(local);
-                // Course from successive positions, only while driving forward.
-                if n.odom_speed > hmin.get() && n.last_cmd.0 > 0.0 {
+                // Between fixes the odometry carries the position, once there is a heading to
+                // carry it along: then a fix corrects the estimate instead of replacing it.
+                // Each raw fix is off by a metre or more in a new direction; steering by it
+                // swings the car about and runs the route progress ahead of the car.
+                n.pos = Some(match (n.pos, since_last, n.heading.yaw()) {
+                    (Some(est), Some(dt), Some(_)) => filter_position(est, local, dt, filter.get(), POSITION_JUMP),
+                    _ => local,
+                });
+                // Course from successive positions: only while driving forward, and only from
+                // a receiver that reports no velocity (the direction between two fixes a
+                // metre apart, each a metre off, is much the worse measurement).
+                let has_vel = n.vel_at.is_some_and(|t| now.duration_since(t) < Duration::from_secs(2));
+                if n.odom_speed > hmin.get() && n.last_cmd.0 > 0.0 && !has_vel {
                     n.heading.gps_position(local, 1.5, hgain.get());
-                } else if n.odom_speed < 0.0 {
+                } else {
+                    // Stopped, reversing or not driving: the next course starts afresh.
                     n.heading.break_track();
                 }
             }
@@ -246,8 +281,12 @@ fn main() -> Result<()> {
         let (hmin, hgain) = (heading_min_speed.clone(), heading_gain.clone());
         node.create_subscription("vel", move |v: TwistStamped| {
             let mut n = nav.lock().unwrap();
+            let now = Instant::now();
+            let dt = n.vel_at.map_or(0.1, |t| now.duration_since(t).as_secs_f64().min(2.0));
+            n.vel_at = Some(now);
             if n.odom_speed > hmin.get() && n.last_cmd.0 > 0.0 {
-                n.heading.gps_velocity(v.twist.linear.x, v.twist.linear.y, hmin.get(), hgain.get());
+                // A course a second counts for more than one of ten a second: see gain_over.
+                n.heading.gps_velocity(v.twist.linear.x, v.twist.linear.y, hmin.get(), gain_over(hgain.get(), dt));
             }
         })?
     };
@@ -258,10 +297,14 @@ fn main() -> Result<()> {
             let now = Instant::now();
             let dt = n.odom_at.map(|t| now.duration_since(t).as_secs_f64()).unwrap_or(0.0).min(0.5);
             n.odom_at = Some(now);
-            n.odom_speed = o.twist.twist.linear.x;
+            // A speed that is not a number would stay in the position for good.
+            n.odom_speed = if o.twist.twist.linear.x.is_finite() { o.twist.twist.linear.x } else { 0.0 };
             n.heading.predict(o.twist.twist.angular.z, dt);
             if let (Some(yaw), Some(pos)) = (n.heading.yaw(), n.pos) {
                 n.pos = Some((pos.0 + n.odom_speed * yaw.cos() * dt, pos.1 + n.odom_speed * yaw.sin() * dt));
+            }
+            if !n.active() {
+                n.idle_travel += n.odom_speed.abs() * dt;
             }
         })?
     };
@@ -363,11 +406,10 @@ fn main() -> Result<()> {
             for &(x, y, _) in &n.cones {
                 points.extend(lidar::obstacle_points(x, y, cone_radius.get()));
             }
-            let held = n
-                .safety
-                .as_ref()
-                .filter(|(_, t)| now.duration_since(*t) < Duration::from_millis(500))
-                .is_some_and(|(s, _)| matches!(s.state, sst::STOP_PERSON | sst::ESTOP));
+            let governor = n.safety.as_ref().filter(|(_, t)| now.duration_since(*t) < Duration::from_millis(500)).map(|(s, _)| s.state);
+            let held = governor.is_some_and(|s| matches!(s, sst::STOP_PERSON | sst::ESTOP));
+            // Held by the governor: not driving, so not looking for the heading either.
+            let stopped = governor.is_some_and(|s| !matches!(s, sst::CLEAR | sst::SLOW));
             let pos = n.pos.unwrap();
             match n.heading.yaw() {
                 None => {
@@ -378,9 +420,23 @@ fn main() -> Result<()> {
                     if speed == 0.0 {
                         n.message = "finding the heading: blocked ahead, waiting".into();
                     }
-                    Some((speed, 0.0))
+                    // Not for ever: without a GPS course or without odometry no heading
+                    // comes, and the car would drive straight on until something stops it.
+                    if speed == 0.0 || stopped {
+                        n.acquire_since = None;
+                        Some((speed, 0.0))
+                    } else if now.duration_since(*n.acquire_since.get_or_insert(now)).as_secs_f64() > ACQUIRE_TIMEOUT {
+                        n.acquire_since = None;
+                        n.mode = mode::IDLE;
+                        n.message = "stopped: no heading after driving straight for 15 s (does the GPS report speed and course, does the VESC report odometry?)".into();
+                        log::warn!("{}", n.message);
+                        Some((0.0, 0.0))
+                    } else {
+                        Some((speed, 0.0))
+                    }
                 }
                 Some(yaw) => {
+                    n.acquire_since = None;
                     let speed_now = n.odom_speed;
                     let c = n.tracker.as_mut().unwrap().update(pos, yaw, speed_now, &pp);
                     n.remaining = c.remaining;
@@ -556,6 +612,12 @@ fn handle(n: &mut Nav, c: NavCommand, dir: &FsPath) -> Result<String, String> {
             if n.mode != mode::PAUSED {
                 return Err("not paused".into());
             }
+            // Moved while paused (with the controller): the heading is no longer known.
+            if n.idle_travel > 0.3 {
+                n.heading.reset();
+            }
+            n.idle_travel = 0.0;
+            n.acquire_since = None;
             n.mode = mode::FOLLOWING;
             Ok("resumed".into())
         }

@@ -244,6 +244,40 @@ impl Tracker {
     }
 }
 
+/// The position to go on with when a GPS fix arrives: the dead-reckoned estimate `est`
+/// pulled towards the fix with time constant `tau` s (`dt` s after the fix before).
+///
+/// Every fix is off by a metre or so in a new direction, while the odometry between two
+/// fixes is good to centimetres: steering by each raw fix swings the car about, and the
+/// route progress (which only moves forward) runs ahead of the car. A fix further than
+/// `max_jump` m from the estimate is taken as it is: the estimate is lost. So is every fix
+/// with `tau` 0.
+pub fn filter_position(est: (f64, f64), fix: (f64, f64), dt: f64, tau: f64, max_jump: f64) -> (f64, f64) {
+    let jump = (fix.0 - est.0).hypot(fix.1 - est.1);
+    // Written so that a NaN anywhere takes the fix.
+    if !(tau > 0.0) || !(jump <= max_jump) || !(dt >= 0.0) {
+        return fix;
+    }
+    let k = 1.0 - (-dt / tau).exp();
+    (est.0 + k * (fix.0 - est.0), est.1 + k * (fix.1 - est.1))
+}
+
+/// The weight of a GPS course that comes `dt` s after the one before, where `gain` is the
+/// weight of one of ten a second.
+///
+/// Between two courses the heading is carried by the odometry's yaw rate, which is the
+/// steering command and so is off by the steering trim: 2° of trim at 1.2 m/s turn the
+/// heading by 7° every second. With the same weight for each course, a receiver at 1 Hz
+/// leaves the heading 20° off where one at 10 Hz leaves it 2° off.
+pub fn gain_over(gain: f64, dt: f64) -> f64 {
+    let g = gain.clamp(0.0, 1.0);
+    // Written so that a NaN interval gives the plain weight.
+    if !(dt > 0.0) {
+        return g;
+    }
+    1.0 - (1.0 - g).powf(dt / 0.1)
+}
+
 /// Heading from GPS course over ground and odometry yaw rate.
 #[derive(Clone, Debug, Default)]
 pub struct HeadingEstimator {
@@ -461,6 +495,69 @@ mod tests {
         // An open route joined at its end is finished, as before.
         let mut t = Tracker::new(Path::new(vec![(0.0, 0.0), (10.0, 0.0)]));
         assert!(t.update((9.6, 0.2), 0.0, 0.0, &p).arrived);
+    }
+
+    #[test]
+    fn position_filter() {
+        // 10 Hz fixes scattered 2 m either side of a car standing at the origin: the raw
+        // fixes swing by 4 m, the estimate stays within 0.3 m.
+        let mut est = (0.0, 0.0);
+        let mut worst: f64 = 0.0;
+        for k in 0..200 {
+            let fix = (if k % 2 == 0 { 2.0 } else { -2.0 }, if k % 3 == 0 { 2.0 } else { -1.0 });
+            est = filter_position(est, fix, 0.1, 1.5, 10.0);
+            worst = worst.max(est.0.abs());
+        }
+        assert!(worst < 0.3, "{worst}");
+        // A steady offset (the estimate has drifted) is taken up within a few time constants.
+        let mut est = (0.0, 0.0);
+        for _ in 0..50 {
+            est = filter_position(est, (3.0, 0.0), 0.1, 1.5, 10.0);
+        }
+        assert!((est.0 - 3.0).abs() < 0.15, "{est:?}");
+        // The rate does not matter: 1 Hz for the same 5 s ends in the same place.
+        let mut slow = (0.0, 0.0);
+        for _ in 0..5 {
+            slow = filter_position(slow, (3.0, 0.0), 1.0, 1.5, 10.0);
+        }
+        assert!((slow.0 - est.0).abs() < 1e-9);
+        // Lost: far from the fix, no filter, or numbers that are not numbers.
+        assert_eq!(filter_position((0.0, 0.0), (30.0, 0.0), 0.1, 1.5, 10.0), (30.0, 0.0));
+        assert_eq!(filter_position((0.0, 0.0), (3.0, 1.0), 0.1, 0.0, 10.0), (3.0, 1.0));
+        assert_eq!(filter_position((f64::NAN, 0.0), (3.0, 1.0), 0.1, 1.5, 10.0), (3.0, 1.0));
+        assert_eq!(filter_position((0.0, 0.0), (3.0, 1.0), f64::NAN, 1.5, 10.0), (3.0, 1.0));
+    }
+
+    #[test]
+    fn a_slow_receiver_still_holds_the_heading() {
+        // The car drives straight (heading 0) with 2° of steering trim: the odometry's yaw
+        // rate is off by 0.127 rad/s. The GPS course is right, every `period` s.
+        let settle = |period: f64, weight: &dyn Fn(f64) -> f64| {
+            let mut h = HeadingEstimator::default();
+            h.gps_velocity(1.2, 0.0, 0.3, 1.0);
+            let mut worst_after: f64 = 0.0;
+            for k in 0..40 {
+                for _ in 0..(period / 0.05).round() as usize {
+                    h.predict(0.127, 0.05);
+                }
+                h.gps_velocity(1.2, 0.0, 0.3, weight(period));
+                if k >= 20 {
+                    worst_after = worst_after.max(h.yaw().unwrap().abs());
+                }
+            }
+            worst_after.to_degrees()
+        };
+        let fast = settle(0.1, &|dt| gain_over(0.3, dt));
+        let slow = settle(1.0, &|dt| gain_over(0.3, dt));
+        let slow_plain = settle(1.0, &|_| 0.3);
+        assert!((fast - 1.7).abs() < 0.2, "{fast}");
+        assert!(slow < 1.0, "{slow}");
+        assert!(slow_plain > 15.0, "with the same weight at 1 Hz the heading stays {slow_plain}° off");
+        // The weight of one of ten a second is the parameter itself; bad intervals too.
+        assert!((gain_over(0.3, 0.1) - 0.3).abs() < 1e-12);
+        assert_eq!(gain_over(0.3, f64::NAN), 0.3);
+        assert_eq!(gain_over(0.3, 0.0), 0.3);
+        assert_eq!(gain_over(7.0, 1.0), 1.0);
     }
 
     /// One NaN (a bad odometry message, a broken fix) must not stay in the estimate.
