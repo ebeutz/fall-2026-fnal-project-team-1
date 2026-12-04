@@ -105,6 +105,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("devices") => devices(&args[1..]),
+        Some("run") => run(&args[1..]),
         Some("simulate") => simulate(&args[1..]),
         Some("render") => render(&args[1..]),
         Some("check") => check(&args[1..]),
@@ -342,7 +343,7 @@ fn devices(args: &[String]) -> Result<u8, String> {
     }
     let mut sim = Sim::new(scenario);
     let mut log = RunLog::create(&run_dir).map_err(|e| format!("{}: {e}", run_dir.display()))?;
-    let options = RunOptions { start_on, wait_timeout: wait, status: !opts.flag("quiet") };
+    let options = RunOptions { start_on, wait_timeout: wait, status: !opts.flag("quiet"), hold: false };
     let run = run_realtime(&mut sim, &mut ports, Some(&mut log), &STOP, &options).map_err(|e| format!("the run failed: {e}"))?;
 
     let note = match run.end {
@@ -359,6 +360,83 @@ fn devices(args: &[String]) -> Result<u8, String> {
         RunEnd::Finished if run.verdict.passed() => 0,
         RunEnd::Finished => 1,
         RunEnd::Interrupted => 130,
+        RunEnd::NobodyCame => 3,
+    })
+}
+
+#[cfg(not(feature = "ros"))]
+fn run(_: &[String]) -> Result<u8, String> {
+    Err("`run` starts the ROS 2 nodes: this robocar-sim was built without the `ros` feature".into())
+}
+
+/// Run a scenario against the real stack.
+#[cfg(feature = "ros")]
+fn run(args: &[String]) -> Result<u8, String> {
+    use robocar_sim::scenario::DetectorMode;
+    use robocar_sim::stack::{run_stack, StackOptions};
+
+    let opts = Opts::parse(args, &["scenario", "run-dir", "config", "bin-dir", "detector", "model", "web-port", "seed", "person-photo"], &["quiet"])?;
+    let mut scenario = opts.scenario()?;
+    if let Some(v) = opts.value("seed") {
+        scenario.seed = v.parse().map_err(|_| format!("--seed: '{v}' is not a whole number"))?;
+    }
+    if let Some(p) = opts.value("person-photo") {
+        scenario.camera.person_photo = Some(PathBuf::from(p));
+    }
+    let detector = match opts.value("detector") {
+        None => None,
+        Some("oracle") => Some(DetectorMode::Oracle),
+        Some("model") => Some(DetectorMode::Model),
+        Some("none") => Some(DetectorMode::None),
+        Some(other) => return Err(format!("--detector: '{other}' is not one of oracle, model, none")),
+    };
+    let run_dir = match opts.value("run-dir") {
+        Some(d) => PathBuf::from(d),
+        None => std::env::temp_dir().join(format!("robocar-sim-{}", std::process::id())),
+    };
+    std::fs::create_dir_all(&run_dir).map_err(|e| format!("{}: {e}", run_dir.display()))?;
+    let run_dir = run_dir.canonicalize().map_err(|e| format!("{}: {e}", run_dir.display()))?;
+    // A port of this run's own: the containers share the host's network.
+    let domain: u16 = std::env::var("ROS_DOMAIN_ID").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let web_port = match opts.value("web-port") {
+        Some(v) => v.parse().map_err(|_| format!("--web-port: '{v}' is not a port number"))?,
+        None => 18400 + domain,
+    };
+    let options = StackOptions {
+        run_dir: run_dir.clone(),
+        shipped_config: PathBuf::from(opts.value("config").unwrap_or("config/robocar.toml")),
+        bin_dir: opts.value("bin-dir").map(PathBuf::from),
+        detector,
+        model: opts.value("model").map(PathBuf::from),
+        web_port,
+        quiet: opts.flag("quiet"),
+    };
+    println!("scenario  {} ({})", scenario.name, describe(&scenario));
+    println!("run dir   {}", run_dir.display());
+    let _ = std::io::stdout().flush();
+    // SAFETY: the handler only stores to an atomic.
+    unsafe {
+        libc::signal(libc::SIGINT, on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t);
+        libc::signal(libc::SIGTERM, on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t);
+    }
+    let run = run_stack(scenario, &options, &STOP)?;
+    let note = match run.report.end {
+        RunEnd::Finished => String::new(),
+        RunEnd::Interrupted => " (ended early)".to_string(),
+        RunEnd::NobodyCame => format!(" (the stack was not ready: {})", run.waiting_for),
+    };
+    print!("{}", report(&run.sim, &run.report.verdict, &note));
+    println!("stack     detector: {}; seed {}; website on 127.0.0.1:{web_port}", run.mode.name(), run.sim.scenario.seed);
+    for (device, stats) in &run.report.links {
+        println!("port      {:<6}{} bytes to the node, {} from it, {} sent with nobody reading, opened {} time(s)", device.role(), stats.sent, stats.received, stats.dropped, stats.opens);
+    }
+    println!("clock     at most {:.1} ms behind real time; {:.2} s skipped", run.report.max_lag * 1000.0, run.report.skipped);
+    println!("files     {}/: result.json, stack.json, stack.csv, truth.csv, events.jsonl, bringup.log, robocar.toml, overrides.txt", run_dir.display());
+    Ok(match run.report.end {
+        RunEnd::Finished if run.report.verdict.passed() => 0,
+        RunEnd::Finished => 1,
+        RunEnd::Interrupted if STOP.load(Ordering::Relaxed) => 130,
+        RunEnd::Interrupted => 1,
         RunEnd::NobodyCame => 3,
     })
 }

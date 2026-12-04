@@ -58,6 +58,10 @@ pub struct CameraConfig {
     pub speckle: f64,
     /// Fraction of pixels on a textureless surface that still get a depth.
     pub textureless_fill: f64,
+    /// A photograph of a person (JPEG or PNG, cropped to the person from head to feet)
+    /// to draw people with, so that an image model can recognise them; without it
+    /// people are drawn as plain figures. Also `robocar-sim run --person-photo`.
+    pub person_photo: Option<std::path::PathBuf>,
 }
 
 impl Default for CameraConfig {
@@ -81,6 +85,7 @@ impl Default for CameraConfig {
             disparity_noise: 0.2,
             speckle: 0.01,
             textureless_fill: 0.06,
+            person_photo: None,
         }
     }
 }

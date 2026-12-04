@@ -113,11 +113,13 @@ pub struct RunOptions {
     pub wait_timeout: f64,
     /// Print a status line to standard error every second.
     pub status: bool,
+    /// Keep scenario time at zero until the companion starts it (or `wait_timeout`).
+    pub hold: bool,
 }
 
 impl Default for RunOptions {
     fn default() -> Self {
-        RunOptions { start_on: None, wait_timeout: 120.0, status: false }
+        RunOptions { start_on: None, wait_timeout: 120.0, status: false, hold: false }
     }
 }
 
@@ -148,8 +150,36 @@ const MAX_CATCH_UP: Duration = Duration::from_millis(250);
 
 /// Run the simulation in real time against whatever opens the ports, until the scenario's
 /// time is up or `stop` is set.
-pub fn run_realtime(sim: &mut Sim, ports: &mut Ports, mut log: Option<&mut RunLog>, stop: &AtomicBool, opts: &RunOptions) -> io::Result<RunReport> {
-    if opts.start_on.is_some() {
+pub fn run_realtime(sim: &mut Sim, ports: &mut Ports, log: Option<&mut RunLog>, stop: &AtomicBool, opts: &RunOptions) -> io::Result<RunReport> {
+    run_realtime_with(sim, ports, log, stop, opts, &mut Alone)
+}
+
+/// Something that runs beside the simulation in real time: the real stack and whoever
+/// operates it.
+pub trait Companion {
+    /// Called after every step (a millisecond of simulated time) with the scenario
+    /// actions carried out in it. It may start a held scenario ([`Sim::start`]) and add
+    /// notes. Returning false ends the run. It must not block: the devices' bytes are
+    /// due every millisecond.
+    fn after_step(&mut self, sim: &mut Sim, ports: &mut Ports, actions: &[Action]) -> io::Result<bool>;
+
+    /// Called once at the end, with the verdict on the ground truth: add what the
+    /// companion itself has to say.
+    fn judge(&mut self, _sim: &mut Sim, _verdict: &mut Verdict) {}
+}
+
+/// No companion: only the devices.
+pub struct Alone;
+
+impl Companion for Alone {
+    fn after_step(&mut self, _: &mut Sim, _: &mut Ports, _: &[Action]) -> io::Result<bool> {
+        Ok(true)
+    }
+}
+
+/// [`run_realtime`] with a companion.
+pub fn run_realtime_with(sim: &mut Sim, ports: &mut Ports, mut log: Option<&mut RunLog>, stop: &AtomicBool, opts: &RunOptions, companion: &mut dyn Companion) -> io::Result<RunReport> {
+    if opts.start_on.is_some() || opts.hold {
         sim.hold();
     }
     let begin = Instant::now();
@@ -177,6 +207,10 @@ pub fn run_realtime(sim: &mut Sim, ports: &mut Ports, mut log: Option<&mut RunLo
                 _ => {}
             }
         }
+        if !companion.after_step(sim, ports, &out.actions)? {
+            end = RunEnd::Interrupted;
+            break;
+        }
         ports.lidar.send(&out.lidar);
         ports.gps.send(&out.gps);
         for (i, d) in Device::ALL.into_iter().enumerate() {
@@ -191,7 +225,7 @@ pub fn run_realtime(sim: &mut Sim, ports: &mut Ports, mut log: Option<&mut RunLo
         }
         if !sim.started() {
             let waited_for = opts.start_on.unwrap_or(Device::Vesc);
-            if reader[waited_for as usize] {
+            if !opts.hold && reader[waited_for as usize] {
                 sim.start();
                 if opts.status {
                     eprintln!("a node opened the {} port after {:.1} s: the scenario starts", waited_for.role(), sim.clock);
@@ -232,7 +266,8 @@ pub fn run_realtime(sim: &mut Sim, ports: &mut Ports, mut log: Option<&mut RunLo
         }
     }
 
-    let verdict = sim.finish();
+    let mut verdict = sim.finish();
+    companion.judge(sim, &mut verdict);
     if let Some(log) = log {
         log.finish(sim, &verdict)?;
     }
@@ -394,7 +429,7 @@ mod tests {
 
         // The scenario starts when the stand-in for robocar-vesc has opened its port.
         let stop = AtomicBool::new(false);
-        let opts = RunOptions { start_on: Some(Device::Vesc), wait_timeout: 20.0, status: false };
+        let opts = RunOptions { start_on: Some(Device::Vesc), wait_timeout: 20.0, status: false, hold: false };
         let wall = Instant::now();
         let report = run_realtime(&mut sim, &mut ports, None, &stop, &opts).unwrap();
         let took = wall.elapsed().as_secs_f64();
@@ -446,7 +481,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut ports = Ports::create(dir.path()).unwrap();
         let stop = AtomicBool::new(false);
-        let report = run_realtime(&mut sim, &mut ports, None, &stop, &RunOptions { start_on: Some(Device::Vesc), wait_timeout: 0.2, status: false }).unwrap();
+        let report = run_realtime(&mut sim, &mut ports, None, &stop, &RunOptions { start_on: Some(Device::Vesc), wait_timeout: 0.2, status: false, hold: false }).unwrap();
         assert_eq!(report.end, RunEnd::NobodyCame);
         assert!(sim.t == 0.0 && sim.clock >= 0.2 && sim.clock < 0.3);
         // Started at once and stopped from outside.

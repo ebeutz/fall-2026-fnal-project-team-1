@@ -158,8 +158,8 @@ impl Sim {
         self.vesc.feed(self.clock, bytes)
     }
 
-    fn apply(&mut self, action: Action) {
-        match action {
+    fn apply(&mut self, action: &Action) {
+        match *action {
             Action::Unplug(d) => self.plugged[d as usize] = false,
             Action::Plug(d) => {
                 if !self.plugged[d as usize] {
@@ -179,6 +179,9 @@ impl Sim {
             Action::Drive { command, value, steering } => {
                 self.script = (command != DriveCommand::Silence).then_some(Script { command, value, steering, next_send: self.clock });
             }
+            // For whoever runs the real stack beside the simulation (see `stack`): the
+            // caller acts on these; here they are only noted.
+            Action::Web(_) | Action::Joy { .. } | Action::Kill { .. } | Action::StopStack | Action::Camera(_) | Action::Model(_) => {}
         }
         self.truth.note(self.t, "scenario", action.describe(), Vec::new());
     }
@@ -211,9 +214,9 @@ impl Sim {
         let mut out = StepOut::default();
         if self.started() {
             while self.next_action < self.timeline.len() && self.timeline[self.next_action].0 <= self.t + 1e-9 {
-                let action = self.timeline[self.next_action].1;
+                let action = self.timeline[self.next_action].1.clone();
                 self.next_action += 1;
-                self.apply(action);
+                self.apply(&action);
                 out.actions.push(action);
             }
         }
@@ -385,7 +388,7 @@ mod tests {
         while !sim.finished() {
             let second = (sim.t as usize).min(15);
             let out = sim.step();
-            seen.extend(out.actions.iter().map(|a| (sim.t, *a)));
+            seen.extend(out.actions.iter().map(|a| (sim.t, a.clone())));
             lidar[second] += out.lidar.len();
             for line in framer.push(&out.gps) {
                 if let Some(robocar_hw::nmea::Sentence::Gga(g)) = robocar_hw::nmea::parse(&line) {

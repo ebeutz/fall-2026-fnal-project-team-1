@@ -58,6 +58,9 @@ pub struct Scenario {
     pub events: Vec<Event>,
     #[serde(default)]
     pub criteria: Criteria,
+    /// How the real stack is run and driven (`robocar-sim run`).
+    #[serde(default)]
+    pub stack: StackSpec,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default, Deserialize)]
@@ -248,10 +251,154 @@ pub enum Event {
         value: f64,
         steering: Option<f64>,
     },
+    /// With the real stack (`robocar-sim run`): the operator uses the car's website.
+    /// `do` is `upload` (the scenario's route under the name `route`, written as
+    /// `format`), or a drive action of the website: `start` (with `route`), `load`,
+    /// `pause`, `resume`, `stop`, `estop`, `release`, `reverse`, `speed` (with `speed`),
+    /// `goto` (with `target`: "lat,lon" or a Google Maps link), `delete`. `expect`: the
+    /// reply's result the scenario counts on ("sent", "estop", "released", "wait",
+    /// "saved", "no-route", ...; default: the one the action gives when it works).
+    Web {
+        t: f64,
+        r#do: String,
+        route: Option<String>,
+        speed: Option<f64>,
+        target: Option<String>,
+        format: Option<RouteFormat>,
+        expect: Option<String>,
+    },
+    /// The operator's hands on the controller: stick positions -1..1 (`throttle`: +
+    /// forward, `steering`: + left), the dead-man button (LB) and turbo (RB). What is left
+    /// out stays as it was. `present = false`: the controller disappears (battery, out of
+    /// range); `true`: it is back.
+    Joy { t: f64, throttle: Option<f64>, steering: Option<f64>, deadman: Option<bool>, turbo: Option<bool>, present: Option<bool> },
+    /// A node's process is killed (`signal`: "KILL", "TERM", "INT", "SEGV", "STOP",
+    /// "CONT"). robocar-bringup restarts it as it would on the car.
+    Kill {
+        t: f64,
+        node: String,
+        #[serde(default = "default_signal")]
+        signal: String,
+    },
+    /// The whole stack is stopped as `podman stop` does it: SIGTERM to robocar-bringup.
+    StopStack { t: f64 },
+    /// The camera stops delivering frames (`on = false`) or delivers again, at `until`
+    /// the other way round.
+    Camera { t: f64, on: bool, until: Option<f64> },
+    /// The detector's GPU model stops looking at frames (`on = false`) or looks again.
+    /// Acts on the simulator's stand-in for the model (`detector = "oracle"`).
+    Model { t: f64, on: bool, until: Option<f64> },
+}
+
+fn default_signal() -> String {
+    "KILL".into()
+}
+
+/// How a route is written when it is uploaded to the website.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteFormat {
+    /// One "latitude,longitude" a line.
+    #[default]
+    Latlon,
+    /// A Google Maps directions link.
+    Google,
+    Gpx,
+    Geojson,
+}
+
+/// Who finds the people in the camera's images when the real stack runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DetectorMode {
+    /// robocar-detector runs as shipped but without its GPU model, and the simulator
+    /// stands in for the model: it adds the people the camera can see to the detector's
+    /// `detections` (which reach the other nodes through the simulator) and marks the
+    /// frames as seen by the model. Deterministic; tests the governor, the navigator
+    /// and the website, not the model.
+    #[default]
+    Oracle,
+    /// robocar-detector with its real model, on whatever Vulkan device there is
+    /// (`YVK_CPU=1` lets it take a software one). People are drawn from a photograph.
+    Model,
+    /// robocar-detector without its GPU model and nothing in its place: the degraded
+    /// mode the car is in when the model does not load.
+    None,
+}
+
+impl DetectorMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            DetectorMode::Oracle => "oracle",
+            DetectorMode::Model => "model",
+            DetectorMode::None => "none",
+        }
+    }
+}
+
+/// How the real stack is run and driven (`robocar-sim run`).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StackSpec {
+    pub detector: DetectorMode,
+    /// When the stack is ready, upload the scenario's route and press Start, at scenario
+    /// time 0. Default: yes if the scenario has a route and no `web` event of its own.
+    pub autostart: Option<bool>,
+    pub route_format: RouteFormat,
+    /// Give up if the stack is not ready (ports open, fix, website up, the camera's
+    /// floor found) after this many seconds.
+    pub ready_timeout: f64,
+    /// Start the scenario without waiting for the camera to have found the floor.
+    pub skip_camera_ready: bool,
+    /// Parameters that differ from the shipped configuration for this scenario:
+    /// `params.<node>.<name> = value`. Listed in the run's log like every other
+    /// difference from the car's configuration.
+    pub params: std::collections::BTreeMap<String, toml::Table>,
+}
+
+impl Default for StackSpec {
+    fn default() -> Self {
+        StackSpec { detector: DetectorMode::default(), autostart: None, route_format: RouteFormat::default(), ready_timeout: 120.0, skip_camera_ready: false, params: Default::default() }
+    }
+}
+
+/// A website call, spelled out.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WebCall {
+    pub what: String,
+    pub route: Option<String>,
+    pub speed: Option<f64>,
+    pub target: Option<String>,
+    pub format: RouteFormat,
+    pub expect: Option<String>,
+}
+
+/// What the website's JSON API answers when each action works.
+pub fn web_default_expect(what: &str) -> Option<&'static str> {
+    Some(match what {
+        "upload" => "saved",
+        "start" | "load" | "pause" | "resume" | "stop" | "reverse" | "speed" | "goto" => "sent",
+        "estop" => "estop",
+        "release" => "released",
+        "delete" => "deleted",
+        _ => return None,
+    })
+}
+
+pub fn signal_number(name: &str) -> Option<i32> {
+    Some(match name.trim_start_matches("SIG") {
+        "KILL" => libc::SIGKILL,
+        "TERM" => libc::SIGTERM,
+        "INT" => libc::SIGINT,
+        "SEGV" => libc::SIGSEGV,
+        "STOP" => libc::SIGSTOP,
+        "CONT" => libc::SIGCONT,
+        _ => return None,
+    })
 }
 
 /// One thing to do at one time: [`Event`]s with their `until` spelled out.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     Unplug(Device),
     Plug(Device),
@@ -259,9 +406,21 @@ pub enum Action {
     VescFault(u8),
     VescReboot,
     Drive { command: DriveCommand, value: f64, steering: Option<f64> },
+    Web(WebCall),
+    Joy { throttle: Option<f64>, steering: Option<f64>, deadman: Option<bool>, turbo: Option<bool>, present: Option<bool> },
+    Kill { node: String, signal: i32 },
+    StopStack,
+    Camera(bool),
+    Model(bool),
 }
 
 impl Action {
+    /// Whether the action is for whoever runs the real stack (the simulation itself
+    /// only notes it).
+    pub fn for_stack(&self) -> bool {
+        matches!(self, Action::Web(_) | Action::Joy { .. } | Action::Kill { .. } | Action::StopStack | Action::Camera(_) | Action::Model(_))
+    }
+
     pub fn describe(&self) -> String {
         match self {
             Action::Unplug(d) => format!("{} unplugged", d.role()),
@@ -274,6 +433,38 @@ impl Action {
                 Some(s) => format!("scripted drive: {command:?} {value}, steering {s} rad"),
                 None => format!("scripted drive: {command:?} {value}"),
             },
+            Action::Web(w) => {
+                let mut s = format!("website: {}", w.what);
+                for (k, v) in [("route", w.route.clone()), ("speed", w.speed.map(|v| v.to_string())), ("target", w.target.clone())] {
+                    if let Some(v) = v {
+                        s.push_str(&format!(" {k}={v}"));
+                    }
+                }
+                s
+            }
+            Action::Joy { throttle, steering, deadman, turbo, present } => {
+                let mut parts = Vec::new();
+                if let Some(p) = present {
+                    parts.push(if *p { "back".to_string() } else { "gone".to_string() });
+                }
+                if let Some(d) = deadman {
+                    parts.push(format!("dead-man {}", if *d { "held" } else { "released" }));
+                }
+                if let Some(b) = turbo {
+                    parts.push(format!("turbo {}", if *b { "held" } else { "released" }));
+                }
+                if let Some(v) = throttle {
+                    parts.push(format!("throttle {v}"));
+                }
+                if let Some(v) = steering {
+                    parts.push(format!("steering {v}"));
+                }
+                format!("controller: {}", parts.join(", "))
+            }
+            Action::Kill { node, signal } => format!("node {node} killed with signal {signal}"),
+            Action::StopStack => "robocar-bringup asked to stop (SIGTERM)".into(),
+            Action::Camera(on) => format!("camera frames {}", if *on { "arrive again" } else { "stop arriving" }),
+            Action::Model(on) => format!("the detector's model {}", if *on { "looks at frames again" } else { "stops looking at frames" }),
         }
     }
 }
@@ -311,6 +502,23 @@ pub struct Criteria {
     pub max_distance: Option<f64>,
     /// The car never goes faster than this, m/s.
     pub max_speed: Option<f64>,
+    /// With the real stack: the navigator's mode when the run ends ("idle", "following",
+    /// "waiting", "avoiding", "arrived", "no_fix", "paused").
+    pub final_mode: Option<String>,
+    /// With the real stack: the navigator's mode was this at some time during the run.
+    pub saw_mode: Vec<String>,
+    /// With the real stack: the governor was in this state at some time ("idle", "clear",
+    /// "slow", "stop_obstacle", "stop_person", "estop", "no_scan").
+    pub saw_safety: Vec<String>,
+    /// With the real stack: a node may exit or be restarted without the scenario having
+    /// killed it. Unless set, that fails the run.
+    pub allow_restarts: bool,
+    /// With the real stack: each topic named here carried at least this many messages
+    /// a second, averaged over the run.
+    pub min_rate: std::collections::BTreeMap<String, f64>,
+    /// After `stop_stack`, or a kill of the node that commands the motor, the car rolls
+    /// no further than this, m.
+    pub max_roll_after_stop: Option<f64>,
 }
 
 impl Default for Criteria {
@@ -329,6 +537,12 @@ impl Default for Criteria {
             min_distance: None,
             max_distance: None,
             max_speed: None,
+            final_mode: None,
+            saw_mode: Vec::new(),
+            saw_safety: Vec::new(),
+            allow_restarts: false,
+            min_rate: Default::default(),
+            max_roll_after_stop: None,
         }
     }
 }
@@ -389,14 +603,33 @@ impl Scenario {
             if t < 0.0 {
                 return Err(format!("event '{}' is before the start", action.describe()));
             }
-            if let Action::Drive { value, steering, .. } = action {
-                finite("a drive event's value", value)?;
-                finite("a drive event's steering", steering.unwrap_or(0.0))?;
+            match &action {
+                Action::Drive { value, steering, .. } => {
+                    finite("a drive event's value", *value)?;
+                    finite("a drive event's steering", steering.unwrap_or(0.0))?;
+                }
+                Action::Web(w) => {
+                    if web_default_expect(&w.what).is_none() {
+                        return Err(format!("web event: the website has no action '{}'", w.what));
+                    }
+                    if w.what == "upload" && self.route_latlon().is_empty() {
+                        return Err("web event: `upload` needs a `[route]` to upload".into());
+                    }
+                }
+                Action::Joy { throttle, steering, .. } => {
+                    for v in [throttle, steering].into_iter().flatten() {
+                        if !(-1.0..=1.0).contains(v) {
+                            return Err(format!("joy event: stick position {v} is not between -1 and 1"));
+                        }
+                    }
+                }
+                Action::Kill { signal: 0, node } => return Err(format!("kill event for {node}: unknown signal")),
+                _ => {}
             }
         }
         for e in &self.events {
             let (t, until) = match e {
-                Event::Unplug { t, until, .. } | Event::GnssOutage { t, until } => (*t, *until),
+                Event::Unplug { t, until, .. } | Event::GnssOutage { t, until } | Event::Camera { t, until, .. } | Event::Model { t, until, .. } => (*t, *until),
                 _ => continue,
             };
             if until.is_some_and(|u| u <= t) {
@@ -500,7 +733,7 @@ impl Scenario {
     pub fn timeline(&self) -> Vec<(f64, Action)> {
         let mut out = Vec::new();
         for e in &self.events {
-            match *e {
+            match e.clone() {
                 Event::Unplug { t, device, until } => {
                     out.push((t, Action::Unplug(device)));
                     if let Some(u) = until {
@@ -517,6 +750,24 @@ impl Scenario {
                 Event::VescFault { t, code } => out.push((t, Action::VescFault(code))),
                 Event::VescReboot { t } => out.push((t, Action::VescReboot)),
                 Event::Drive { t, command, value, steering } => out.push((t, Action::Drive { command, value, steering })),
+                Event::Web { t, r#do, route, speed, target, format, expect } => {
+                    out.push((t, Action::Web(WebCall { what: r#do, route, speed, target, format: format.unwrap_or(self.stack.route_format), expect })))
+                }
+                Event::Joy { t, throttle, steering, deadman, turbo, present } => out.push((t, Action::Joy { throttle, steering, deadman, turbo, present })),
+                Event::Kill { t, node, signal } => out.push((t, Action::Kill { node, signal: signal_number(&signal).unwrap_or(0) })),
+                Event::StopStack { t } => out.push((t, Action::StopStack)),
+                Event::Camera { t, on, until } => {
+                    out.push((t, Action::Camera(on)));
+                    if let Some(u) = until {
+                        out.push((u, Action::Camera(!on)));
+                    }
+                }
+                Event::Model { t, on, until } => {
+                    out.push((t, Action::Model(on)));
+                    if let Some(u) = until {
+                        out.push((u, Action::Model(!on)));
+                    }
+                }
             }
         }
         // A stable sort keeps the file's order among events at the same time.
@@ -719,9 +970,9 @@ mod tests {
         let times: Vec<f64> = tl.iter().map(|e| e.0).collect();
         assert_eq!(times, [2.0, 12.0, 15.0, 20.0, 25.0, 30.0, 31.0]);
         assert_eq!(tl[0].1, Action::Drive { command: DriveCommand::CmdVel, value: 1.2, steering: Some(0.1) });
-        assert_eq!((tl[1].1, tl[2].1), (Action::Unplug(Device::Lidar), Action::Plug(Device::Lidar)));
-        assert_eq!((tl[3].1, tl[4].1), (Action::GnssOutage(true), Action::GnssOutage(false)));
-        assert_eq!((tl[5].1, tl[6].1), (Action::VescFault(2), Action::Unplug(Device::Vesc)));
+        assert_eq!((tl[1].1.clone(), tl[2].1.clone()), (Action::Unplug(Device::Lidar), Action::Plug(Device::Lidar)));
+        assert_eq!((tl[3].1.clone(), tl[4].1.clone()), (Action::GnssOutage(true), Action::GnssOutage(false)));
+        assert_eq!((tl[5].1.clone(), tl[6].1.clone()), (Action::VescFault(2), Action::Unplug(Device::Vesc)));
 
         assert_eq!(s.criteria, Criteria { min_clearance: Some(0.05), reach_goal_within: Some(1.0), time_limit: Some(35.0), max_cross_track: Some(0.8), stop_for_person_within: Some(2.0), stopped_at_end: true, ..Default::default() });
         assert!(s.criteria.no_collision && s.criteria.no_drop);
