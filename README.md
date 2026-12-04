@@ -549,7 +549,11 @@ far from the route, and a car that starts facing away swings 3.5 m out before it
 Obstacles: a traffic cone or any other lidar return in the path within `avoid_distance` makes
 the navigator leave the route (AVOIDING, at `avoid_speed`): it drives the steering circle that
 is free for longest and turns least from the route, goes no further than `avoid_max_offset`
-(2 m) from the route, and rejoins it once the way along it is clear. A person in the path
+(2 m) from the route, and rejoins it once the way along it is clear. A detour that has gone
+that far is over: the car stands ("blocked: no way around near the route, waiting") until the
+scan shows the way along the route clear, or until *Stop*, *Pause* and *Resume*, or *Start*.
+The GPS position wanders by more than half a metre while the car stands, and that alone does
+not set it off again. A person in the path
 makes the safety node stop the car; the navigator reports WAITING and drives on by itself
 once the person has left.
 

@@ -519,6 +519,13 @@ impl Truth {
         if let Some(max) = c.max_distance {
             check("max_distance", driven <= max, format!("drove {driven:.2} m, at most {max} m allowed"));
         }
+        if let Some(from) = c.still_after {
+            let then = self.track.iter().find(|(t, _)| *t >= from).map(|(_, d)| *d);
+            match then {
+                Some(then) => check("still_after", driven - then <= 0.05, format!("moved {:.2} m after {from} s (it had driven {then:.2} m by then); 0.05 m allowed", driven - then)),
+                None => check("still_after", false, format!("the run ended before {from} s")),
+            }
+        }
         if let Some(max) = c.max_speed {
             check("max_speed", self.max_speed.value <= max, format!("fastest {:.2} m/s at {:.2} s, allowed {max} m/s", self.max_speed.value, self.max_speed.t));
         }

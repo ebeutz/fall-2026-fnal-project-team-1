@@ -234,7 +234,8 @@ off_route_distance = 10.0
 avoid_distance = 2.0
 avoid_speed = 0.6
 # A detour goes no further from the route than this (m, as the GPS sees it); beyond it the
-# car waits for the way back to clear.
+# car waits for the way back to clear, and stays where it is until the scan shows it clear
+# (or until Stop, Pause, Resume or Start), however the GPS position wanders meanwhile.
 avoid_max_offset = 2.0
 avoid_horizon = 4.0
 avoid_min_free = 1.0

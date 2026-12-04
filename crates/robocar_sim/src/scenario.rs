@@ -521,6 +521,8 @@ pub struct Criteria {
     /// The car travels at least / at most this far, m (0 as a maximum: it must not move).
     pub min_distance: Option<f64>,
     pub max_distance: Option<f64>,
+    /// From this scenario time (s) to the end the car does not move.
+    pub still_after: Option<f64>,
     /// The car never goes faster than this, m/s.
     pub max_speed: Option<f64>,
     /// With the real stack: the navigator's mode when the run ends ("idle", "following",
@@ -568,6 +570,7 @@ impl Default for Criteria {
             stopped_at_end: false,
             min_distance: None,
             max_distance: None,
+            still_after: None,
             max_speed: None,
             final_mode: None,
             saw_mode: Vec::new(),

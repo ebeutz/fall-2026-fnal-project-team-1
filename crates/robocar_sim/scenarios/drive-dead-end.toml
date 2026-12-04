@@ -3,7 +3,10 @@
 
 name = "drive-dead-end"
 description = "a wall across the route 15 m from the start"
-duration = 60.0
+# Four minutes: the position the receiver gives wanders by more than half a metre while
+# the car stands, and the navigator once took that for being nearer the route again and
+# set off along the wall after 43 s (one run in five, before blocked stayed blocked).
+duration = 240.0
 
 [[world.walls]]
 name = "shut gate"
@@ -18,6 +21,9 @@ points = [
     [32.8812000, -117.2350794],    # 30 m east
 ]
 
+[stack]
+seeds = [1, 2, 3]
+
 [criteria]
 no_collision = true
 # The car turns away from the wall to look for a way around before it gives up: what it
@@ -25,3 +31,7 @@ no_collision = true
 min_clearance = 0.10
 max_distance = 19.0        # 15 m to the wall and the arc beside it; never through it
 stopped_at_end = true
+saw_mode = ["avoiding"]
+final_mode = "avoiding"    # "blocked: no way around near the route, waiting"
+# It has given up by 20 s, and stays where it is.
+still_after = 30.0

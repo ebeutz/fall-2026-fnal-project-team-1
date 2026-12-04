@@ -245,16 +245,18 @@ fn wall_across_the_route() {
             setup.gnss = gnss;
             setup.obstacles = vec![Obstacle::wall((20.0, -8.0), (20.0, 8.0))];
             let mut sim = Sim::new(setup);
-            sim.run_until(120.0);
+            sim.run_until(300.0);
             let far = sim.out.trace.iter().map(|s| s.pose.y.abs()).fold(0.0, f64::max);
-            // As the GPS wanders the car may move on a little along the wall, never far.
-            let late = moved(&sim, 60.0, 120.0);
-            println!("wall across the route, {gname}, seed {seed}: nearest {:.2} m, {far:.1} m from the route at most, moved {late:.2} m in the second minute, ends at ({:.1}, {:.1}): {}", sim.out.min_gap, sim.pose.x, sim.pose.y, sim.nav.message);
+            // The GPS wanders while the car stands. Once the detour has gone as far from
+            // the route as it may, the car stays where it is: it used to set off again
+            // along the wall whenever its position seemed half a metre nearer the route.
+            let late = moved(&sim, 60.0, 300.0);
+            println!("wall across the route, {gname}, seed {seed}: nearest {:.2} m, {far:.1} m from the route at most, moved {late:.2} m in the four minutes after the first, ends at ({:.1}, {:.1}): {}", sim.out.min_gap, sim.pose.x, sim.pose.y, sim.nav.message);
             assert!(sim.out.contact_speed.is_none() && sim.out.min_gap > 0.10, "seed {seed}: gap {}", sim.out.min_gap);
             assert!(sim.out.arrived_at.is_none(), "seed {seed}");
             assert!(far < limit, "seed {seed}: {far} m from the route");
             assert!(sim.nav.message.contains("blocked"), "seed {seed}: {}", sim.nav.message);
-            assert!(late < 1.5, "seed {seed}: still moving about, {late} m");
+            assert!(late < 0.05, "seed {seed}: set off again, {late} m");
         }
     }
 }

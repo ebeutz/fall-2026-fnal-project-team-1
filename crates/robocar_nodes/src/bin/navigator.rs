@@ -194,6 +194,7 @@ impl Nav {
         self.set_route(r);
         self.mode = mode::FOLLOWING;
         self.avoid_clear_since = None;
+        self.avoid_far = false;
         Ok(())
     }
 }
@@ -545,6 +546,7 @@ fn main() -> Result<()> {
                                     n.mode = mode::FOLLOWING;
                                     n.message = "back on the route".into();
                                     n.held_up = false;
+                                    n.avoid_far = false;
                                 }
                             } else {
                                 n.avoid_clear_since = None;
@@ -552,7 +554,6 @@ fn main() -> Result<()> {
                         } else if blocked && !held && !points.is_empty() {
                             n.mode = mode::AVOIDING;
                             n.avoid_steer = None;
-                            n.avoid_far = false;
                             n.avoid_clear_since = None;
                             n.message = format!("obstacle {free_path:.1} m ahead: going around");
                             n.held_up = false;
@@ -565,11 +566,12 @@ fn main() -> Result<()> {
                         } else if n.mode == mode::AVOIDING {
                             // A detour stays near the route. This far from it the car waits
                             // until the way back to the route is clear (which ends the
-                            // detour, above). Half a metre of hysteresis: the GPS wanders.
+                            // detour, above), and for nothing else. The position the GPS
+                            // gives wanders by more than half a metre while the car stands:
+                            // a car that set off again each time it seemed nearer to the
+                            // route would creep along a wall for good.
                             if c.cross_track.abs() > avoid_max_offset.get() {
                                 n.avoid_far = true;
-                            } else if c.cross_track.abs() < avoid_max_offset.get() - 0.5 {
-                                n.avoid_far = false;
                             }
                             // The circle to drive, judged the way robocar-safety checks it.
                             let choice = if n.avoid_far {
@@ -598,6 +600,11 @@ fn main() -> Result<()> {
                             }
                             if n.under_way() {
                                 n.message = n.following();
+                            }
+                            // The way along the route is clear: whatever blocked a detour
+                            // that was interrupted (by a person, a lost fix) has gone.
+                            if !blocked {
+                                n.avoid_far = false;
                             }
                             Some((c.speed, c.steer))
                         }
@@ -719,6 +726,7 @@ fn handle(n: &mut Nav, c: NavCommand, dir: &FsPath) -> Result<String, String> {
             n.idle_travel = 0.0;
             n.acquire_since = None;
             n.leaving.reset();
+            n.avoid_far = false;
             n.mode = mode::FOLLOWING;
             Ok("resumed".into())
         }

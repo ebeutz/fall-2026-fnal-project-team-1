@@ -428,6 +428,7 @@ impl NavNode {
         self.set_route(r);
         self.mode = mode::FOLLOWING;
         self.avoid_clear_since = None;
+        self.avoid_far = false;
         Ok(())
     }
 
@@ -587,6 +588,7 @@ impl NavNode {
                 self.idle_travel = 0.0;
                 self.acquire_since = None;
                 self.leaving.reset();
+                self.avoid_far = false;
                 self.mode = mode::FOLLOWING;
                 Ok("resumed".into())
             }
@@ -714,6 +716,7 @@ impl NavNode {
                                 if now - since > 1.0 {
                                     self.mode = mode::FOLLOWING;
                                     self.message = "back on the route".into();
+                                    self.avoid_far = false;
                                 }
                             } else {
                                 self.avoid_clear_since = None;
@@ -721,7 +724,6 @@ impl NavNode {
                         } else if blocked && !held && !points.is_empty() {
                             self.mode = mode::AVOIDING;
                             self.avoid_steer = None;
-                            self.avoid_far = false;
                             self.avoid_clear_since = None;
                             self.message = format!("obstacle {free_path:.1} m ahead: going around");
                         }
@@ -732,11 +734,12 @@ impl NavNode {
                         } else if self.mode == mode::AVOIDING {
                             // A detour stays near the route. This far from it the car waits
                             // until the way back to the route is clear (which ends the
-                            // detour, above). Half a metre of hysteresis: the GPS wanders.
+                            // detour, above), and for nothing else. The position the GPS
+                            // gives wanders by more than half a metre while the car stands:
+                            // a car that set off again each time it seemed nearer to the
+                            // route would creep along a wall for good.
                             if pc.cross_track.abs() > c.avoid_max_offset {
                                 self.avoid_far = true;
-                            } else if pc.cross_track.abs() < c.avoid_max_offset - 0.5 {
-                                self.avoid_far = false;
                             }
                             let choice = if self.avoid_far {
                                 None
@@ -758,6 +761,11 @@ impl NavNode {
                         } else {
                             if self.mode == mode::WAITING {
                                 self.mode = mode::FOLLOWING;
+                            }
+                            // The way along the route is clear: whatever blocked a detour
+                            // that was interrupted (by a person, a lost fix) has gone.
+                            if !blocked {
+                                self.avoid_far = false;
                             }
                             Some((pc.speed, pc.steer))
                         }
