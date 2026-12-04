@@ -511,6 +511,18 @@ impl Vesc {
         self.action
     }
 
+    /// What the present command leads to once the firmware's ramp has taken it there.
+    /// It differs from [`Vesc::action`] only after a speed command below the minimum
+    /// ERPM (COMM_SET_RPM 0 included): the motor is still regulated while the set-point
+    /// comes down, but a stop is what has been asked for.
+    pub fn commanded(&self) -> MotorAction {
+        if self.action == MotorAction::SpeedControl && self.speed_command.abs() < self.cfg.s_pid_min_erpm {
+            MotorAction::SpeedBelowMinimum
+        } else {
+            self.action
+        }
+    }
+
     pub fn control_mode(&self) -> ControlMode {
         self.mode
     }

@@ -4,9 +4,11 @@
 //! Besides the plain trajectory this watches for the things a test must not miss between
 //! two log lines: the smallest gap to anything, contacts, wheels over an edge, the largest
 //! deviation from the route, and every stop with the distance it took. A stop is counted
-//! from the moment the motor controller stops propelling the car (released, braking, timed
-//! out, faulted: see [`MotorAction::is_stop`]) until the car stands, because that distance,
-//! not the commanded speed reaching zero, is what decides whether it hits something.
+//! from the moment the motor controller is told to stop propelling the car, or stops by
+//! itself (released, braking, timed out, faulted: see [`MotorAction::is_stop`]), until the
+//! car stands, because that distance, not the commanded speed reaching zero, is what
+//! decides whether it hits something. [`Truth::stop_distance_after`] gives the same from
+//! any other moment, such as a person stepping out.
 
 use crate::geom::{point_segment_distance, Vec2};
 use crate::scenario::Criteria;
@@ -285,7 +287,7 @@ impl Truth {
     /// Take in the state after one simulation step. `collided` names what the car ran
     /// into in this step, if anything fixed (the simulation stops the car there, so the
     /// contact does not show in `prox`), with the speed of the impact.
-    pub fn observe(&mut self, t: f64, car: &Vehicle, world: &World, action: MotorAction, prox: &Proximity, collided: Option<(String, f64)>) {
+    pub fn observe(&mut self, t: f64, car: &Vehicle, world: &World, action: MotorAction, commanded: MotorAction, prox: &Proximity, collided: Option<(String, f64)>) {
         let speed = car.speed;
         // Contacts: one record for each time the car comes to touch something.
         match collided {
@@ -296,7 +298,9 @@ impl Truth {
                 }
                 self.touching_fixed = true;
             }
-            None => self.touching_fixed = prox.fixed.is_some_and(|n| n.dist <= 0.0) && self.touching_fixed,
+            // Still the same contact while the car has not come a centimetre away (a
+            // motor that goes on pushing nudges it against the thing again and again).
+            None => self.touching_fixed = self.touching_fixed && prox.fixed.is_some_and(|n| n.dist <= 0.01),
         }
         let person_contact = prox.person.filter(|n| n.dist <= 0.0);
         if let (Some(n), false) = (person_contact, self.touching_person) {
@@ -352,9 +356,9 @@ impl Truth {
         }
 
         // Stops.
-        let stopping = action.is_stop();
+        let stopping = commanded.is_stop();
         if stopping && !self.was_stop_action && speed.abs() > MOVING && self.open_stop.is_none() {
-            self.open_stop = Some((Stop { t, cause: action.name(), speed, distance: 0.0, duration: 0.0, outcome: StopOutcome::Unfinished }, car.odometer));
+            self.open_stop = Some((Stop { t, cause: commanded.name(), speed, distance: 0.0, duration: 0.0, outcome: StopOutcome::Unfinished }, car.odometer));
         }
         self.was_stop_action = stopping;
         if let Some((stop, from)) = &mut self.open_stop {
@@ -570,7 +574,7 @@ mod tests {
             let (action, drive) = plan(t, car);
             car.step(dt, drive, None);
             let prox = proximity(car, world, t);
-            truth.observe(t, car, world, action, &prox, None);
+            truth.observe(t, car, world, action, action, &prox, None);
         }
     }
 

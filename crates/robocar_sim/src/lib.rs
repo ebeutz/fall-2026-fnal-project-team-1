@@ -18,6 +18,7 @@ pub mod ld06;
 pub mod pty;
 pub mod rng;
 pub mod scenario;
+pub mod sim;
 pub mod truth;
 pub mod vehicle;
 pub mod vesc;
