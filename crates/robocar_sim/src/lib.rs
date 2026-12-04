@@ -10,6 +10,7 @@
 //! top of each emulator) and never from the repo's drivers; the tests then connect the two,
 //! so a misunderstanding in a driver shows up as a disagreement instead of being mirrored.
 
+pub mod camera;
 pub mod geo;
 pub mod geom;
 pub mod gnss;
