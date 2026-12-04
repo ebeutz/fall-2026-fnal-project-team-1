@@ -15,12 +15,15 @@
 #   dev            Python-free: Rocky 10 minimal + ROS libraries + Rust toolchain (rustc,
 #                  cargo, rustfmt, clippy). Use it to develop and build rclrs nodes with plain
 #                  `cargo build`.
-#   nodes-build    Builds this repository's Rust workspace.
+#   nodes-build    Builds this repository's Rust workspace: drivers, safety governor,
+#                  navigator, camera detector (yolo_vk on the GPU), audio and phone website.
+#   models         Downloads the YOLO model the detector runs (checked by SHA-256).
 #   oakd-*         Build robocar-oakd on the experimental `depthai` crate, which compiles
 #                  DepthAI-Core v3 and its C++ dependencies (OpenCV, FFmpeg, libusb, ...)
 #                  from source through vcpkg. Slow (hours on a Pi 5) and needs network
 #                  access to GitHub. Build-time only; skip it with --build-arg WITH_OAKD=0.
-#   runtime        Python-free, no compiler: ROS libraries + the robocar binaries. Default target.
+#   runtime        Python-free, no compiler: ROS libraries + the robocar binaries, the model,
+#                  ALSA + espeak-ng (sound) and Vulkan + Mesa (GPU). Default target.
 #
 # Cached stages: ros-core, ros-artifacts and oakd-deps take hours to build and rarely change.
 # CI publishes each as ghcr.io/<repo>:cache-<name>-<key> (scripts/cache-key.sh computes the
@@ -182,9 +185,10 @@ ENTRYPOINT ["/usr/local/bin/robocar-entrypoint"]
 FROM base AS dev
 
 ARG ROS_DISTRO=jazzy
+# alsa-lib-devel: robocar-audio plays through ALSA (rodio/cpal).
 RUN microdnf -y --setopt=install_weak_deps=0 install \
       rust cargo rustfmt clippy gcc git-core pkgconf-pkg-config ca-certificates \
-      vim-minimal tar \
+      vim-minimal tar alsa-lib-devel \
  && microdnf clean all \
  && ! rpm -q python3 python3-libs
 COPY --from=ros /opt/ros/${ROS_DISTRO} /opt/ros/${ROS_DISTRO}
@@ -206,6 +210,18 @@ RUN --mount=type=cache,target=/root/.cargo/registry \
     CARGO_TARGET_DIR=/src/target cargo build --release --locked \
  && mkdir -p /opt/robocar/bin \
  && find target/release -maxdepth 1 -type f -executable -name 'robocar*' -exec cp {} /opt/robocar/bin/ \;
+
+###############################################################################
+# The YOLO model robocar-detector runs on the GPU: YOLO26n (COCO, 384x640) as exported in
+# github.com/ebeutz/yolo_vk, checked against its SHA-256. A stage of its own, so it is
+# downloaded once, not on every code change. Override YOLO_MODEL_URL/_SHA256 for another
+# model (and set the detector's `model` and `class_names` parameters).
+FROM ${ROCKY_MINIMAL_IMAGE} AS models
+ARG YOLO_MODEL_URL=https://raw.githubusercontent.com/ebeutz/yolo_vk/f9ef2ca2966ef238f8629375aad88cd3b62be0c268e7ce3331c10f12f171c10f/models/yolo26n_384x640.onnx
+ARG YOLO_MODEL_SHA256=81534bf2316938957e8d0835c7fa515106d12703a90dc5c6fa19003fef110d19
+RUN mkdir -p /opt/robocar/models \
+ && curl -fsSL --retry 3 -o /opt/robocar/models/yolo26n_384x640.onnx "$YOLO_MODEL_URL" \
+ && echo "$YOLO_MODEL_SHA256  /opt/robocar/models/yolo26n_384x640.onnx" | sha256sum -c -
 
 ###############################################################################
 # The OAK-D build is split so that DepthAI-Core is not rebuilt for every change:
@@ -322,6 +338,20 @@ FROM oakd-build-${WITH_OAKD} AS oakd-build
 FROM base AS runtime
 
 ARG ROS_DISTRO=jazzy
+# Sound for robocar-audio (ALSA, espeak-ng for speech; alsa-utils for `aplay -l`) and the
+# GPU for robocar-detector (the Vulkan loader and Mesa's drivers, among them v3dv for the
+# Pi 5's VideoCore VII). None of them needs Python.
+RUN microdnf -y --setopt=install_weak_deps=0 install \
+      alsa-lib alsa-utils espeak-ng vulkan-loader mesa-vulkan-drivers \
+ && microdnf clean all \
+ && ! rpm -q python3 python3-libs
+# Mesa caches the compiled GPU kernels here (about 20 s to compile on a cold start);
+# /var/lib/robocar is a host directory in scripts/run.sh and the Quadlet unit, so the
+# cache, the routes and the music survive container restarts.
+ENV MESA_SHADER_CACHE_DIR=/var/lib/robocar/cache/mesa
+RUN mkdir -p /var/lib/robocar/routes /var/lib/robocar/cache /var/lib/robocar/calibration \
+ && for m in idle manual cruise caution stopped arrived; do mkdir -p /var/lib/robocar/music/$m; done
+COPY --from=models /opt/robocar/models/ /opt/robocar/models/
 COPY --from=ros /opt/ros-runtime /opt/ros/${ROS_DISTRO}
 COPY --from=nodes-build /opt/robocar/bin/ /opt/robocar/bin/
 COPY --from=oakd-build /out/ /tmp/oakd/

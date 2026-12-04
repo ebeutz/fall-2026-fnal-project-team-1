@@ -1,0 +1,603 @@
+//! `robocar-navigator`: drive a GPS route, going around traffic cones and waiting for
+//! people.
+//!
+//! Subscribes:
+//! - `fix` (sensor_msgs/NavSatFix), `vel` (geometry_msgs/TwistStamped, ENU): robocar-gps
+//! - `odom` (nav_msgs/Odometry): robocar-vesc (speed and yaw rate between GPS fixes)
+//! - `scan` (sensor_msgs/LaserScan), `detections` (robocar_interfaces/Detections)
+//! - `safety/status` (robocar_interfaces/SafetyStatus)
+//! - `nav/command` (std_msgs/String): `start [route]`, `stop`, `pause`, `resume`,
+//!   `load <route>`, `goto <lat>,<lon>`, `reverse`, `record <name>`, `record stop`,
+//!   `record cancel`, `mark`, `speed <m/s>`
+//!
+//! Publishes:
+//! - `cmd_vel/nav` (geometry_msgs/Twist; robocar-safety checks it before the VESC)
+//! - `nav/status` (robocar_interfaces/NavStatus), 5 Hz
+//!
+//! Routes are files in `routes_dir`: GPX, KML (Google My Maps / Google Earth), GeoJSON,
+//! Google Maps links or `lat,lon` lists (see robocar_autonomy::route). Recordings are
+//! saved there as GPX.
+//!
+//! Following is pure pursuit on the route in a local east-north plane. Position is the
+//! GPS fix, carried forward between fixes with the VESC odometry; heading is the GPS
+//! course over ground while moving, carried by the odometry yaw rate. At the start the
+//! heading is unknown, so the car first drives straight ahead slowly until GPS gives one.
+//!
+//! Obstacles: when the lidar (plus the camera's traffic cones, which a low lidar can
+//! miss) shows something within `avoid_distance` on the pursuit arc, the car steers for
+//! the open direction nearest the route (follow-the-gap) at `avoid_speed`, and rejoins the
+//! route once the way to it is clear. People are not driven around: robocar-safety holds
+//! the car while a person is in the path, and the route resumes when they leave.
+
+use anyhow::Result;
+use rclrs::*;
+use robocar_autonomy::codes::{nav as mode, safety as sst};
+use robocar_autonomy::commands::{self, NavCommand};
+use robocar_autonomy::geo::{yaw_to_course, LatLon, LocalFrame};
+use robocar_autonomy::lidar::{self, CarGeometry, Scan};
+use robocar_autonomy::pursuit::{HeadingEstimator, Path, PursuitParams, Tracker};
+use robocar_autonomy::route::{self, Route};
+use robocar_nodes::{header, init_logging, params};
+use ros_env::geometry_msgs::msg::{Twist, TwistStamped};
+use ros_env::nav_msgs::msg::Odometry;
+use ros_env::robocar_interfaces::msg::{Detections, NavStatus, SafetyStatus};
+use ros_env::sensor_msgs::msg::{LaserScan, NavSatFix, NavSatStatus};
+use ros_env::std_msgs::msg::String as StringMsg;
+use std::path::{Path as FsPath, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+struct Recording {
+    name: String,
+    points: Vec<LatLon>,
+}
+
+struct Nav {
+    mode: u8,
+    route: Option<Route>,
+    frame: Option<LocalFrame>,
+    tracker: Option<Tracker>,
+    heading: HeadingEstimator,
+    /// Latest fix (position, time) and its local coordinates once a route is loaded.
+    fix: Option<(LatLon, Instant)>,
+    /// Dead-reckoned local position.
+    pos: Option<(f64, f64)>,
+    odom_speed: f64,
+    odom_at: Option<Instant>,
+    points: Option<(Vec<(f64, f64)>, Instant)>,
+    cones: Vec<(f64, f64, Instant)>,
+    safety: Option<(SafetyStatus, Instant)>,
+    recording: Option<Recording>,
+    speed_override: Option<f64>,
+    avoid_clear_since: Option<Instant>,
+    last_cmd: (f64, f64),
+    sent_stop: bool,
+    message: String,
+    remaining: f64,
+    cross_track: f64,
+}
+
+impl Nav {
+    fn new() -> Self {
+        Nav {
+            mode: mode::IDLE,
+            route: None,
+            frame: None,
+            tracker: None,
+            heading: HeadingEstimator::default(),
+            fix: None,
+            pos: None,
+            odom_speed: 0.0,
+            odom_at: None,
+            points: None,
+            cones: Vec::new(),
+            safety: None,
+            recording: None,
+            speed_override: None,
+            avoid_clear_since: None,
+            last_cmd: (0.0, 0.0),
+            sent_stop: true,
+            message: String::new(),
+            remaining: f64::NAN,
+            cross_track: f64::NAN,
+        }
+    }
+
+    fn active(&self) -> bool {
+        matches!(self.mode, mode::FOLLOWING | mode::WAITING | mode::AVOIDING | mode::NO_FIX)
+    }
+
+    fn set_route(&mut self, r: Route) {
+        let frame = LocalFrame::new(r.waypoints[0]);
+        let pts = r.waypoints.iter().map(|p| frame.to_local(*p)).collect();
+        self.tracker = Some(Tracker::new(Path::new(pts)));
+        self.pos = self.fix.map(|(p, _)| frame.to_local(p));
+        self.frame = Some(frame);
+        self.message = format!("route '{}': {} waypoints, {:.0} m", r.name, r.waypoints.len(), r.length_m());
+        log::info!("{}", self.message);
+        self.route = Some(r);
+    }
+
+    /// Restart following the loaded route from wherever the car is.
+    fn restart(&mut self) -> Result<(), String> {
+        let r = self.route.clone().ok_or("no route loaded")?;
+        self.set_route(r);
+        self.mode = mode::FOLLOWING;
+        self.avoid_clear_since = None;
+        Ok(())
+    }
+}
+
+fn route_file(dir: &FsPath, name: &str) -> Option<PathBuf> {
+    let stem = route::sanitize_name(name)?;
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut found: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.file_stem().and_then(|s| s.to_str()) == Some(stem.as_str()))
+        .collect();
+    found.sort();
+    found.into_iter().next()
+}
+
+fn load_route(dir: &FsPath, name: &str) -> Result<Route, String> {
+    let path = route_file(dir, name).ok_or_else(|| format!("no route '{name}' in {}", dir.display()))?;
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(name).to_string();
+    let mut r = route::parse(&text, &stem)?;
+    r.name = stem;
+    Ok(r)
+}
+
+fn main() -> Result<()> {
+    init_logging();
+    let context = Context::default_from_env()?;
+    let mut executor = context.create_basic_executor();
+    let node = executor.create_node("navigator")?;
+
+    let routes_dir = params::string(&node, "routes_dir", "/var/lib/robocar/routes", "where routes are read and recordings saved")?;
+    let initial_route = params::string(&node, "route", "", "route to load at start (not started until 'start')")?;
+    let cruise_speed = params::declare(&node, "cruise_speed", 1.2, "speed on the open route (m/s)")?;
+    let min_speed = params::declare(&node, "min_speed", 0.4, "lowest speed while following (m/s)")?;
+    let wheelbase = params::declare(&node, "wheelbase", 0.33, "wheelbase (m)")?;
+    let max_steer = params::declare(&node, "max_steering", 0.4, "steering limit (rad)")?;
+    let lookahead_min = params::declare(&node, "lookahead_min", 2.0, "shortest pure-pursuit lookahead (m)")?;
+    let lookahead_gain = params::declare(&node, "lookahead_gain", 1.0, "lookahead added per m/s of speed (s)")?;
+    let lookahead_max = params::declare(&node, "lookahead_max", 6.0, "longest lookahead (m)")?;
+    let decel = params::declare(&node, "decel", 0.8, "deceleration when arriving (m/s^2)")?;
+    let lateral_accel = params::declare(&node, "max_lateral_accel", 1.5, "speed limit in turns (m/s^2)")?;
+    let goal_tolerance = params::declare(&node, "goal_tolerance", 2.0, "arrived within this distance of the end (m; GPS is +-2 m)")?;
+    let fix_timeout = params::declare(&node, "fix_timeout", 2.0, "fix older than this counts as lost (s)")?;
+    let heading_min_speed = params::declare(&node, "heading_min_speed", 0.5, "GPS course is used above this speed (m/s)")?;
+    let heading_gain = params::declare(&node, "heading_gain", 0.3, "weight of one GPS course measurement (0..1)")?;
+    let acquire_speed = params::declare(&node, "acquire_speed", 0.7, "speed while driving straight to find the heading (m/s)")?;
+    let avoid_distance = params::declare(&node, "avoid_distance", 2.0, "start going around obstacles this close on the path (m)")?;
+    let avoid_speed = params::declare(&node, "avoid_speed", 0.6, "speed while going around (m/s)")?;
+    let avoid_max_angle = params::declare(&node, "avoid_max_angle", 0.7, "widest detour direction (rad)")?;
+    let avoid_horizon = params::declare(&node, "avoid_horizon", 4.0, "how far ahead detour directions are judged (m)")?;
+    let avoid_min_free = params::declare(&node, "avoid_min_free", 1.0, "a detour direction must be free this far (m)")?;
+    let cone_radius = params::declare(&node, "cone_radius", 0.2, "radius of a camera-detected cone (m)")?;
+    let record_spacing = params::declare(&node, "record_spacing", 2.0, "spacing of recorded waypoints (m)")?;
+    let half_width = params::declare(&node, "half_width", 0.15, "half the car's width (m)")?;
+    let margin = params::declare(&node, "margin", 0.15, "clearance kept either side when going around (m)")?;
+    let lidar_x = params::declare(&node, "lidar_x", 0.25, "lidar position ahead of the rear axle (m)")?;
+    let front_x = params::declare(&node, "front_x", 0.45, "front bumper ahead of the rear axle (m)")?;
+    let rear_x = params::declare(&node, "rear_x", 0.10, "rear bumper behind the rear axle (m)")?;
+
+    let cmd_pub = node.create_publisher::<Twist>("cmd_vel/nav")?;
+    let status_pub = node.create_publisher::<NavStatus>("nav/status")?;
+
+    let nav = Arc::new(Mutex::new(Nav::new()));
+    let dir = PathBuf::from(routes_dir.get().to_string());
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        log::warn!("routes_dir {}: {e}", dir.display());
+    }
+    if !initial_route.get().is_empty() {
+        match load_route(&dir, &initial_route.get()) {
+            Ok(r) => nav.lock().unwrap().set_route(r),
+            Err(e) => log::warn!("route: {e}"),
+        }
+    }
+    let geometry = {
+        let (half_width, margin, lidar_x, front_x, rear_x) = (half_width.clone(), margin.clone(), lidar_x.clone(), front_x.clone(), rear_x.clone());
+        move || CarGeometry { half_width: half_width.get(), margin: margin.get(), lidar_x: lidar_x.get(), front_x: front_x.get(), rear_x: rear_x.get() }
+    };
+
+    let _fix = {
+        let nav = nav.clone();
+        let (spacing, hmin, hgain) = (record_spacing.clone(), heading_min_speed.clone(), heading_gain.clone());
+        node.create_subscription("fix", move |f: NavSatFix| {
+            let p = LatLon::new(f.latitude, f.longitude);
+            if f.status.status < NavSatStatus::STATUS_FIX || !p.is_valid() {
+                return;
+            }
+            let mut n = nav.lock().unwrap();
+            n.fix = Some((p, Instant::now()));
+            if let Some(frame) = n.frame {
+                let local = frame.to_local(p);
+                n.pos = Some(local);
+                // Course from successive positions, only while driving forward.
+                if n.odom_speed > hmin.get() && n.last_cmd.0 > 0.0 {
+                    n.heading.gps_position(local, 1.5, hgain.get());
+                } else if n.odom_speed < 0.0 {
+                    n.heading.break_track();
+                }
+            }
+            if let Some(rec) = &mut n.recording {
+                if rec.points.last().is_none_or(|&q| robocar_autonomy::geo::distance_m(q, p) >= spacing.get()) {
+                    rec.points.push(p);
+                }
+            }
+        })?
+    };
+    let _vel = {
+        let nav = nav.clone();
+        let (hmin, hgain) = (heading_min_speed.clone(), heading_gain.clone());
+        node.create_subscription("vel", move |v: TwistStamped| {
+            let mut n = nav.lock().unwrap();
+            if n.odom_speed > hmin.get() && n.last_cmd.0 > 0.0 {
+                n.heading.gps_velocity(v.twist.linear.x, v.twist.linear.y, hmin.get(), hgain.get());
+            }
+        })?
+    };
+    let _odom = {
+        let nav = nav.clone();
+        node.create_subscription("odom", move |o: Odometry| {
+            let mut n = nav.lock().unwrap();
+            let now = Instant::now();
+            let dt = n.odom_at.map(|t| now.duration_since(t).as_secs_f64()).unwrap_or(0.0).min(0.5);
+            n.odom_at = Some(now);
+            n.odom_speed = o.twist.twist.linear.x;
+            n.heading.predict(o.twist.twist.angular.z, dt);
+            if let (Some(yaw), Some(pos)) = (n.heading.yaw(), n.pos) {
+                n.pos = Some((pos.0 + n.odom_speed * yaw.cos() * dt, pos.1 + n.odom_speed * yaw.sin() * dt));
+            }
+        })?
+    };
+    let _scan = {
+        let nav = nav.clone();
+        let geometry = geometry.clone();
+        node.create_subscription("scan".keep_last(2), move |s: LaserScan| {
+            let scan = Scan { angle_min: s.angle_min, angle_increment: s.angle_increment, range_min: s.range_min, range_max: s.range_max, ranges: &s.ranges };
+            let pts = lidar::scan_points(&scan, &geometry());
+            nav.lock().unwrap().points = Some((pts, Instant::now()));
+        })?
+    };
+    let _det = {
+        let nav = nav.clone();
+        node.create_subscription("detections", move |d: Detections| {
+            let now = Instant::now();
+            let mut n = nav.lock().unwrap();
+            n.cones.retain(|c| now.duration_since(c.2) < Duration::from_millis(600));
+            for o in &d.detections {
+                if (o.class_name == "traffic cone" || o.class_name == "cone") && o.x.is_finite() && o.y.is_finite() && o.distance < 8.0 {
+                    n.cones.push((o.x as f64, o.y as f64, now));
+                }
+            }
+        })?
+    };
+    let _safety = {
+        let nav = nav.clone();
+        node.create_subscription("safety/status", move |s: SafetyStatus| nav.lock().unwrap().safety = Some((s, Instant::now())))?
+    };
+    let _cmd = {
+        let nav = nav.clone();
+        let dir = dir.clone();
+        node.create_subscription("nav/command", move |m: StringMsg| {
+            let mut n = nav.lock().unwrap();
+            let result = match commands::parse(&m.data) {
+                Err(e) => Err(e),
+                Ok(c) => handle(&mut n, c, &dir),
+            };
+            match result {
+                Ok(msg) => {
+                    log::info!("{}: {msg}", m.data.trim());
+                    n.message = msg;
+                }
+                Err(e) => {
+                    log::warn!("{}: {e}", m.data.trim());
+                    n.message = e;
+                }
+            }
+        })?
+    };
+
+    let mut last_status = Instant::now() - Duration::from_secs(1);
+    let _timer = node.create_timer_repeating(Duration::from_millis(50), move || {
+        let now = Instant::now();
+        let mut n = nav.lock().unwrap();
+        let fix_ok = n.fix.is_some_and(|(_, t)| now.duration_since(t).as_secs_f64() <= fix_timeout.get());
+        let pp = PursuitParams {
+            wheelbase: wheelbase.get(),
+            lookahead_min: lookahead_min.get(),
+            lookahead_gain: lookahead_gain.get(),
+            lookahead_max: lookahead_max.get(),
+            max_steer: max_steer.get(),
+            cruise_speed: n.speed_override.unwrap_or_else(|| cruise_speed.get()),
+            min_speed: min_speed.get(),
+            decel: decel.get(),
+            max_lateral_accel: lateral_accel.get(),
+            goal_tolerance: goal_tolerance.get(),
+        };
+
+        let cmd = if !n.active() {
+            None
+        } else if !fix_ok || n.pos.is_none() {
+            n.mode = mode::NO_FIX;
+            Some((0.0, 0.0))
+        } else {
+            if n.mode == mode::NO_FIX {
+                n.mode = mode::FOLLOWING;
+            }
+            let geo = geometry();
+            let mut points: Vec<(f64, f64)> = n
+                .points
+                .as_ref()
+                .filter(|(_, t)| now.duration_since(*t) < Duration::from_millis(500))
+                .map(|(p, _)| p.clone())
+                .unwrap_or_default();
+            for &(x, y, _) in &n.cones {
+                points.extend(lidar::obstacle_points(x, y, cone_radius.get()));
+            }
+            let held = n
+                .safety
+                .as_ref()
+                .filter(|(_, t)| now.duration_since(*t) < Duration::from_millis(500))
+                .is_some_and(|(s, _)| matches!(s.state, sst::STOP_PERSON | sst::ESTOP));
+            let pos = n.pos.unwrap();
+            match n.heading.yaw() {
+                None => {
+                    // Heading unknown: drive straight until GPS shows which way the car points.
+                    n.message = "finding the heading: driving straight ahead".into();
+                    let free = lidar::free_along_arc(&points, 0.0, &geo, 10.0);
+                    let speed = if free > avoid_distance.get() { acquire_speed.get() } else { 0.0 };
+                    if speed == 0.0 {
+                        n.message = "finding the heading: blocked ahead, waiting".into();
+                    }
+                    Some((speed, 0.0))
+                }
+                Some(yaw) => {
+                    let speed_now = n.odom_speed;
+                    let c = n.tracker.as_mut().unwrap().update(pos, yaw, speed_now, &pp);
+                    n.remaining = c.remaining;
+                    n.cross_track = c.cross_track;
+                    if c.arrived {
+                        n.mode = mode::ARRIVED;
+                        n.message = format!("arrived at the end of '{}'", n.route.as_ref().map(|r| r.name.as_str()).unwrap_or(""));
+                        log::info!("{}", n.message);
+                        Some((0.0, 0.0))
+                    } else {
+                        let k = c.steer.tan() / pp.wheelbase.max(0.05);
+                        let free_path = lidar::free_along_arc(&points, k, &geo, 10.0);
+                        let blocked = free_path < avoid_distance.get();
+                        let clear_again = free_path >= avoid_distance.get() + 0.5;
+                        if n.mode == mode::AVOIDING {
+                            if clear_again {
+                                let since = *n.avoid_clear_since.get_or_insert(now);
+                                if now.duration_since(since) > Duration::from_secs(1) {
+                                    n.mode = mode::FOLLOWING;
+                                    n.message = "back on the route".into();
+                                }
+                            } else {
+                                n.avoid_clear_since = None;
+                            }
+                        } else if blocked && !held && !points.is_empty() {
+                            n.mode = mode::AVOIDING;
+                            n.avoid_clear_since = None;
+                            n.message = format!("obstacle {free_path:.1} m ahead: going around");
+                            log::info!("{}", n.message);
+                        }
+                        if held {
+                            n.mode = mode::WAITING;
+                            n.message = "waiting: person in the path".into();
+                            Some((pp.min_speed, c.steer))
+                        } else if n.mode == mode::AVOIDING {
+                            let max_a = avoid_max_angle.get();
+                            let desired = c.target_angle.clamp(-max_a, max_a);
+                            match lidar::best_heading(&points, &geo, desired, max_a, avoid_horizon.get(), avoid_min_free.get()) {
+                                Some(h) => {
+                                    let ld = h.free.clamp(1.0, 2.5);
+                                    let steer = (2.0 * pp.wheelbase * h.angle.sin() / ld).atan().clamp(-pp.max_steer, pp.max_steer);
+                                    Some((avoid_speed.get(), steer))
+                                }
+                                None => {
+                                    n.message = "blocked: no way around, waiting".into();
+                                    Some((0.0, c.steer))
+                                }
+                            }
+                        } else {
+                            if n.mode == mode::WAITING {
+                                n.mode = mode::FOLLOWING;
+                            }
+                            Some((c.speed, c.steer))
+                        }
+                    }
+                }
+            }
+        };
+
+        match cmd {
+            Some((speed, steer)) => {
+                let mut t = Twist::default();
+                t.linear.x = speed;
+                t.angular.z = steer;
+                let _ = cmd_pub.publish(&t);
+                n.last_cmd = (speed, steer);
+                n.sent_stop = false;
+            }
+            None => {
+                if !n.sent_stop {
+                    let _ = cmd_pub.publish(Twist::default());
+                    n.sent_stop = true;
+                }
+                n.last_cmd = (0.0, 0.0);
+            }
+        }
+
+        if now.duration_since(last_status) >= Duration::from_millis(200) {
+            last_status = now;
+            let pos = n.fix.filter(|_| fix_ok).map(|(p, _)| p);
+            let (count, idx, len) = match (&n.route, &n.tracker) {
+                (Some(r), Some(t)) => (r.waypoints.len() as u32, t.waypoint_index() as u32, t.path.length()),
+                _ => (0, 0, 0.0),
+            };
+            let _ = status_pub.publish(&NavStatus {
+                header: header("map"),
+                mode: n.mode,
+                route: n.route.as_ref().map(|r| r.name.clone()).unwrap_or_default(),
+                recording: n.recording.is_some(),
+                recorded_points: n.recording.as_ref().map(|r| r.points.len() as u32).unwrap_or(0),
+                waypoint_index: idx,
+                waypoint_count: count,
+                route_length: len,
+                distance_remaining: if n.active() || n.mode == mode::ARRIVED { n.remaining } else { len },
+                cross_track: n.cross_track,
+                latitude: pos.map(|p| p.lat).unwrap_or(f64::NAN),
+                longitude: pos.map(|p| p.lon).unwrap_or(f64::NAN),
+                heading: n.heading.yaw().map(yaw_to_course).unwrap_or(f64::NAN),
+                speed: n.last_cmd.0,
+                steering: n.last_cmd.1,
+                fix: fix_ok,
+                message: n.message.clone(),
+            });
+        }
+    })?;
+
+    robocar_nodes::exit_on_signal(|| {});
+    executor.spin(SpinOptions::default()).first_error()?;
+    Ok(())
+}
+
+fn handle(n: &mut Nav, c: NavCommand, dir: &FsPath) -> Result<String, String> {
+    match c {
+        NavCommand::Start(name) => {
+            if let Some(name) = name {
+                n.set_route(load_route(dir, &name)?);
+            }
+            n.restart()?;
+            Ok(format!("following '{}'", n.route.as_ref().unwrap().name))
+        }
+        NavCommand::Load(name) => {
+            n.set_route(load_route(dir, &name)?);
+            if n.active() {
+                n.restart()?;
+            } else {
+                n.mode = mode::IDLE;
+            }
+            Ok(n.message.clone())
+        }
+        NavCommand::Goto(p) => {
+            let mut pts = vec![p];
+            if let Some((here, _)) = n.fix {
+                pts.insert(0, here);
+            } else {
+                return Err("goto needs a GPS fix".into());
+            }
+            n.set_route(Route::new("goto", pts).cleaned(0.05));
+            n.restart()?;
+            Ok(format!("driving to {:.6}, {:.6}", p.lat, p.lon))
+        }
+        NavCommand::Reverse => {
+            let r = n.route.as_ref().ok_or("no route loaded")?.reversed();
+            let active = n.active();
+            n.set_route(r);
+            if active {
+                n.restart()?;
+            }
+            Ok("route reversed".into())
+        }
+        NavCommand::Pause => {
+            if !n.active() {
+                return Err("not driving".into());
+            }
+            n.mode = mode::PAUSED;
+            Ok("paused".into())
+        }
+        NavCommand::Resume => {
+            if n.mode != mode::PAUSED {
+                return Err("not paused".into());
+            }
+            n.mode = mode::FOLLOWING;
+            Ok("resumed".into())
+        }
+        NavCommand::Stop => {
+            n.mode = mode::IDLE;
+            Ok("stopped".into())
+        }
+        NavCommand::Record(name) => {
+            let name = route::sanitize_name(&name).ok_or("invalid route name")?;
+            n.recording = Some(Recording { name: name.clone(), points: Vec::new() });
+            Ok(format!("recording '{name}': drive the route (with the controller), then 'record stop'"))
+        }
+        NavCommand::Mark => {
+            let (p, _) = n.fix.ok_or("no GPS fix")?;
+            let rec = n.recording.as_mut().ok_or("not recording")?;
+            rec.points.push(p);
+            Ok(format!("waypoint {} marked", rec.points.len()))
+        }
+        NavCommand::RecordStop => {
+            let rec = n.recording.take().ok_or("not recording")?;
+            let r = Route::new(&rec.name, rec.points).cleaned(0.05);
+            if r.waypoints.len() < 2 {
+                return Err("recording discarded: fewer than 2 waypoints (no GPS fix?)".into());
+            }
+            let path = dir.join(format!("{}.gpx", rec.name));
+            std::fs::write(&path, r.to_gpx()).map_err(|e| format!("{}: {e}", path.display()))?;
+            let msg = format!("saved '{}': {} waypoints, {:.0} m", r.name, r.waypoints.len(), r.length_m());
+            if !n.active() {
+                n.set_route(r);
+            }
+            Ok(msg)
+        }
+        NavCommand::RecordCancel => {
+            n.recording.take().ok_or("not recording")?;
+            Ok("recording cancelled".into())
+        }
+        NavCommand::Speed(v) => {
+            n.speed_override = Some(v);
+            Ok(format!("cruise speed {v:.1} m/s"))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codes_match_the_message() {
+        assert_eq!(NavStatus::MODE_IDLE, mode::IDLE);
+        assert_eq!(NavStatus::MODE_FOLLOWING, mode::FOLLOWING);
+        assert_eq!(NavStatus::MODE_WAITING, mode::WAITING);
+        assert_eq!(NavStatus::MODE_AVOIDING, mode::AVOIDING);
+        assert_eq!(NavStatus::MODE_ARRIVED, mode::ARRIVED);
+        assert_eq!(NavStatus::MODE_NO_FIX, mode::NO_FIX);
+        assert_eq!(NavStatus::MODE_PAUSED, mode::PAUSED);
+    }
+
+    #[test]
+    fn commands_drive_the_state() {
+        let dir = std::env::temp_dir().join(format!("robocar-nav-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("loop.kml"), "<kml><LineString><coordinates>-117.234,32.880 -117.235,32.881</coordinates></LineString></kml>").unwrap();
+        let mut n = Nav::new();
+        assert!(handle(&mut n, NavCommand::Start(None), &dir).is_err(), "no route yet");
+        handle(&mut n, NavCommand::Start(Some("loop".into())), &dir).unwrap();
+        assert_eq!(n.mode, mode::FOLLOWING);
+        assert_eq!(n.route.as_ref().unwrap().name, "loop");
+        handle(&mut n, NavCommand::Pause, &dir).unwrap();
+        assert_eq!(n.mode, mode::PAUSED);
+        handle(&mut n, NavCommand::Resume, &dir).unwrap();
+        handle(&mut n, NavCommand::Stop, &dir).unwrap();
+        assert_eq!(n.mode, mode::IDLE);
+
+        handle(&mut n, NavCommand::Record("walk".into()), &dir).unwrap();
+        assert!(handle(&mut n, NavCommand::RecordStop, &dir).is_err(), "no fixes");
+        handle(&mut n, NavCommand::Record("walk".into()), &dir).unwrap();
+        n.recording.as_mut().unwrap().points = vec![LatLon::new(32.88, -117.23), LatLon::new(32.8802, -117.23)];
+        handle(&mut n, NavCommand::RecordStop, &dir).unwrap();
+        let r = load_route(&dir, "walk").unwrap();
+        assert_eq!(r.waypoints.len(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

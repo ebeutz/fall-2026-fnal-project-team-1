@@ -1,0 +1,1042 @@
+//! Password-protected phone website: a script-free HTML page plus a JSON API.
+//!
+//! Ported from github.com/ebeutz/Autonomous-Robocar-Sound (src/web.rs) and extended with
+//! driving: the emergency stop, starting / pausing / stopping a route, uploading routes
+//! drawn in Google Maps (KML, GPX, GeoJSON, a directions link or coordinates), recording
+//! a route while driving, a live route map, what the camera sees, and the situation
+//! music and announcement switches.
+//!
+//! Every page action is a plain form post that redirects back to the page (no
+//! JavaScript), so it works on any phone browser.
+
+use std::error::Error;
+use std::fmt::Write as _;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::thread;
+
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
+use robocar_autonomy::codes::{nav as nav_mode, safety as safety_state};
+use robocar_autonomy::geo::{LatLon, LocalFrame};
+use robocar_autonomy::route::{self, Route};
+use serde_json::{json, Value};
+use tiny_http::{Header, Method, Request, Response, Server};
+
+use crate::audio::{Audio, Outcome, Status};
+use crate::drive::{Drive, DriveSnapshot};
+
+const USERNAME: &[u8] = b"car";
+const MAX_BODY_BYTES: u64 = 16 * 1024;
+const MAX_UPLOAD_BYTES: u64 = 4 * 1024 * 1024;
+const PAGE_TEMPLATE: &str = include_str!("index.html");
+const PAGE_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+const ROUTE_EXTENSIONS: [&str; 7] = ["gpx", "kml", "geojson", "json", "csv", "txt", "url"];
+
+/// Results of driving actions, shown on the page after the redirect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DriveOutcome {
+    Sent,
+    EStopOn,
+    EStopOff,
+    RouteSaved,
+    RouteDeleted,
+    RouteInvalid,
+    BadName,
+    UnknownRoute,
+    BadRequest,
+    Failed,
+    Recalibrating,
+}
+
+impl DriveOutcome {
+    const ALL: [DriveOutcome; 11] = [
+        DriveOutcome::Sent,
+        DriveOutcome::EStopOn,
+        DriveOutcome::EStopOff,
+        DriveOutcome::RouteSaved,
+        DriveOutcome::RouteDeleted,
+        DriveOutcome::RouteInvalid,
+        DriveOutcome::BadName,
+        DriveOutcome::UnknownRoute,
+        DriveOutcome::BadRequest,
+        DriveOutcome::Failed,
+        DriveOutcome::Recalibrating,
+    ];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            DriveOutcome::Sent => "sent",
+            DriveOutcome::EStopOn => "estop",
+            DriveOutcome::EStopOff => "released",
+            DriveOutcome::RouteSaved => "saved",
+            DriveOutcome::RouteDeleted => "deleted",
+            DriveOutcome::RouteInvalid => "bad-route",
+            DriveOutcome::BadName => "bad-name",
+            DriveOutcome::UnknownRoute => "no-route",
+            DriveOutcome::BadRequest => "bad-request",
+            DriveOutcome::Failed => "failed",
+            DriveOutcome::Recalibrating => "recalibrating",
+        }
+    }
+
+    pub fn from_code(code: &str) -> Option<DriveOutcome> {
+        DriveOutcome::ALL.into_iter().find(|o| o.code() == code)
+    }
+
+    pub fn message(self) -> &'static str {
+        match self {
+            DriveOutcome::Sent => "Command sent to the car (its answer is under Driving)",
+            DriveOutcome::EStopOn => "EMERGENCY STOP engaged",
+            DriveOutcome::EStopOff => "Emergency stop released",
+            DriveOutcome::RouteSaved => "Route saved",
+            DriveOutcome::RouteDeleted => "Route deleted",
+            DriveOutcome::RouteInvalid => "Could not read a route from that file or text",
+            DriveOutcome::BadName => "Give the route a name (letters, digits, - and _)",
+            DriveOutcome::UnknownRoute => "No such route",
+            DriveOutcome::BadRequest => "Invalid request",
+            DriveOutcome::Failed => "The car's ROS 2 link failed",
+            DriveOutcome::Recalibrating => "Camera calibration restarted: put the car on the ground and let people or cones pass in front of it at different angles",
+        }
+    }
+
+    fn http_status(self) -> u16 {
+        match self {
+            DriveOutcome::Sent | DriveOutcome::EStopOn | DriveOutcome::EStopOff | DriveOutcome::RouteSaved | DriveOutcome::RouteDeleted | DriveOutcome::Recalibrating => 200,
+            DriveOutcome::UnknownRoute => 404,
+            DriveOutcome::Failed => 500,
+            _ => 400,
+        }
+    }
+}
+
+pub struct App {
+    pub audio: Arc<Audio>,
+    pub drive: Arc<dyn Drive>,
+    pub token: String,
+    pub routes_dir: PathBuf,
+}
+
+/// Serve requests on `addr` with `workers` threads. Blocks forever.
+pub fn serve(app: App, addr: &str, workers: usize) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let server = Arc::new(Server::http(addr)?);
+    let app = Arc::new(app);
+    let handles: Vec<_> = (0..workers.max(1))
+        .map(|_| {
+            let server = Arc::clone(&server);
+            let app = Arc::clone(&app);
+            thread::spawn(move || {
+                for request in server.incoming_requests() {
+                    app.handle(request);
+                }
+            })
+        })
+        .collect();
+    for handle in handles {
+        let _ = handle.join();
+    }
+    Ok(())
+}
+
+type Reply = Response<std::io::Cursor<Vec<u8>>>;
+
+fn header(name: &str, value: &str) -> Header {
+    Header::from_bytes(name, value).expect("static header is valid")
+}
+
+fn text(status: u16, body: &str) -> Reply {
+    Response::from_string(body).with_status_code(status).with_header(header("Content-Type", "text/plain; charset=utf-8"))
+}
+
+fn json_reply(status: u16, body: &Value) -> Reply {
+    Response::from_string(body.to_string())
+        .with_status_code(status)
+        .with_header(header("Content-Type", "application/json"))
+        .with_header(header("Cache-Control", "no-store"))
+}
+
+fn outcome_json(outcome: Outcome) -> Reply {
+    match outcome {
+        Outcome::Accepted => json_reply(200, &json!({ "ok": true })),
+        other => json_reply(other.http_status(), &json!({ "error": other.message() })),
+    }
+}
+
+fn drive_json(outcome: DriveOutcome) -> Reply {
+    let status = outcome.http_status();
+    if status == 200 {
+        json_reply(200, &json!({ "ok": true, "result": outcome.message() }))
+    } else {
+        json_reply(status, &json!({ "error": outcome.message() }))
+    }
+}
+
+fn redirect(query: &str, anchor: &str) -> Reply {
+    Response::from_string("").with_status_code(303).with_header(header("Location", &format!("/?{query}#{anchor}")))
+}
+
+fn redirect_audio(outcome: Outcome, anchor: &str) -> Reply {
+    redirect(&format!("r={}", outcome.code()), anchor)
+}
+
+fn redirect_drive(outcome: DriveOutcome, anchor: &str) -> Reply {
+    redirect(&format!("d={}", outcome.code()), anchor)
+}
+
+fn request_header<'a>(request: &'a Request, name: &'static str) -> Option<&'a str> {
+    request.headers().iter().find(|h| h.field.equiv(name)).map(|h| h.value.as_str())
+}
+
+/// Compare two byte strings without stopping at the first difference.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// True if the request is a form submission from this server's own page.
+fn same_origin(request: &Request) -> bool {
+    let Some(host) = request_header(request, "Host") else {
+        return false;
+    };
+    let from_this_host = |url: &str| {
+        let rest = url.strip_prefix("http://").or_else(|| url.strip_prefix("https://"));
+        rest.is_some_and(|rest| rest == host || rest.strip_prefix(host).is_some_and(|p| p.starts_with('/')))
+    };
+    if let Some(origin) = request_header(request, "Origin") {
+        return from_this_host(origin);
+    }
+    if let Some(site) = request_header(request, "Sec-Fetch-Site") {
+        return site == "same-origin";
+    }
+    request_header(request, "Referer").is_some_and(from_this_host)
+}
+
+fn read_bytes(request: &mut Request, limit: u64) -> Vec<u8> {
+    let mut body = Vec::new();
+    let _ = request.as_reader().take(limit).read_to_end(&mut body);
+    body
+}
+
+fn read_body(request: &mut Request) -> String {
+    String::from_utf8(read_bytes(request, MAX_BODY_BYTES)).unwrap_or_default()
+}
+
+fn form_field(body: &str, name: &str) -> Option<String> {
+    form_urlencoded::parse(body.as_bytes()).find(|(key, _)| key == name).map(|(_, value)| value.into_owned())
+}
+
+/// One part of a multipart/form-data body.
+#[derive(Debug, PartialEq)]
+pub struct Part {
+    pub name: String,
+    pub filename: Option<String>,
+    pub data: Vec<u8>,
+}
+
+fn find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return None;
+    }
+    (from..=hay.len() - needle.len()).find(|&i| &hay[i..i + needle.len()] == needle)
+}
+
+/// Split a multipart/form-data body (RFC 7578) into its parts.
+pub fn parse_multipart(body: &[u8], boundary: &str) -> Vec<Part> {
+    let delim = format!("--{boundary}").into_bytes();
+    let mut parts = Vec::new();
+    let Some(mut pos) = find(body, &delim, 0) else {
+        return parts;
+    };
+    loop {
+        pos += delim.len();
+        if body[pos..].starts_with(b"--") {
+            break;
+        }
+        // Skip the CRLF after the delimiter.
+        if body[pos..].starts_with(b"\r\n") {
+            pos += 2;
+        }
+        let Some(head_end) = find(body, b"\r\n\r\n", pos) else { break };
+        let head = String::from_utf8_lossy(&body[pos..head_end]).into_owned();
+        let data_start = head_end + 4;
+        let mut next_delim = b"\r\n".to_vec();
+        next_delim.extend_from_slice(&delim);
+        let Some(data_end) = find(body, &next_delim, data_start) else { break };
+        let mut name = String::new();
+        let mut filename = None;
+        for line in head.split("\r\n") {
+            if !line.to_ascii_lowercase().starts_with("content-disposition:") {
+                continue;
+            }
+            for param in line.split(';').skip(1) {
+                if let Some((k, v)) = param.trim().split_once('=') {
+                    let v = v.trim().trim_matches('"').to_string();
+                    match k.trim() {
+                        "name" => name = v,
+                        "filename" => filename = Some(v),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        parts.push(Part { name, filename, data: body[data_start..data_end].to_vec() });
+        pos = data_end + 2;
+    }
+    parts
+}
+
+fn escape_html(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Replace `{{key}}` placeholders in one pass, so substituted text is never re-expanded.
+fn fill_template(template: &str, values: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len() * 2);
+    let mut rest = template;
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        match after.find("}}") {
+            Some(end) => {
+                let key = &after[..end];
+                match values.iter().find(|(k, _)| *k == key) {
+                    Some((_, value)) => out.push_str(value),
+                    None => out.push_str(&rest[start..start + 2 + end + 2]),
+                }
+                rest = &after[end + 2..];
+            }
+            None => {
+                out.push_str(&rest[start..]);
+                rest = "";
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Route names (file stems) in the routes directory, sorted, without duplicates.
+pub fn list_routes(dir: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .filter(|p| p.extension().and_then(|e| e.to_str()).is_some_and(|e| ROUTE_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str())))
+        .filter_map(|p| p.file_stem().and_then(|s| s.to_str()).map(str::to_string))
+        .filter(|s| route::sanitize_name(s).as_deref() == Some(s.as_str()))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+fn route_path(dir: &Path, name: &str) -> Option<PathBuf> {
+    let stem = route::sanitize_name(name)?;
+    ROUTE_EXTENSIONS.iter().map(|e| dir.join(format!("{stem}.{e}"))).find(|p| p.is_file())
+}
+
+pub fn load_route(dir: &Path, name: &str) -> Option<Route> {
+    let path = route_path(dir, name)?;
+    let text = std::fs::read_to_string(path).ok()?;
+    route::parse(&text, name).ok()
+}
+
+/// Parse `text` as a route and store it as `<dir>/<name>.gpx`, replacing any route of
+/// that name. The name comes from `name`, else the file name, else the route itself.
+pub fn save_route(dir: &Path, name: Option<&str>, filename: Option<&str>, text: &str) -> Result<Route, DriveOutcome> {
+    let fallback = filename.and_then(|f| Path::new(f).file_stem()).and_then(|s| s.to_str()).unwrap_or("route");
+    let mut r = route::parse(text, fallback).map_err(|e| {
+        log::warn!("route upload rejected: {e}");
+        DriveOutcome::RouteInvalid
+    })?;
+    let wanted = name.filter(|n| !n.trim().is_empty()).map(str::to_string).or_else(|| filename.map(|_| fallback.to_string())).unwrap_or_else(|| r.name.clone());
+    let stem = route::sanitize_name(&wanted).ok_or(DriveOutcome::BadName)?;
+    std::fs::create_dir_all(dir).map_err(|_| DriveOutcome::Failed)?;
+    for e in ROUTE_EXTENSIONS {
+        let _ = std::fs::remove_file(dir.join(format!("{stem}.{e}")));
+    }
+    r.name = stem.clone();
+    std::fs::write(dir.join(format!("{stem}.gpx")), r.to_gpx()).map_err(|_| DriveOutcome::Failed)?;
+    log::info!("route '{stem}' saved: {} waypoints, {:.0} m", r.waypoints.len(), r.length_m());
+    Ok(r)
+}
+
+fn delete_route(dir: &Path, name: &str) -> DriveOutcome {
+    let Some(stem) = route::sanitize_name(name) else {
+        return DriveOutcome::BadName;
+    };
+    let mut any = false;
+    for e in ROUTE_EXTENSIONS {
+        any |= std::fs::remove_file(dir.join(format!("{stem}.{e}"))).is_ok();
+    }
+    if any { DriveOutcome::RouteDeleted } else { DriveOutcome::UnknownRoute }
+}
+
+/// The route and the car drawn as inline SVG, north up.
+pub fn route_svg(r: &Route, car: Option<LatLon>, heading_deg: f64) -> String {
+    let frame = LocalFrame::new(r.waypoints[0]);
+    let mut pts: Vec<(f64, f64)> = r.waypoints.iter().map(|p| frame.to_local(*p)).collect();
+    let car_xy = car.filter(LatLon::is_valid).map(|p| frame.to_local(p));
+    let (mut x0, mut x1, mut y0, mut y1) = (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
+    for &(x, y) in pts.iter().chain(car_xy.iter()) {
+        x0 = x0.min(x);
+        x1 = x1.max(x);
+        y0 = y0.min(y);
+        y1 = y1.max(y);
+    }
+    let span = (x1 - x0).max(y1 - y0).max(10.0);
+    let (w, h, pad) = (320.0, 240.0, 16.0);
+    let scale = ((w - 2.0 * pad) / span).min((h - 2.0 * pad) / span);
+    let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+    let map = |(x, y): (f64, f64)| (w / 2.0 + (x - cx) * scale, h / 2.0 - (y - cy) * scale);
+    for p in &mut pts {
+        *p = map(*p);
+    }
+    let mut s = format!("<svg viewBox=\"0 0 {w} {h}\" width=\"100%\" role=\"img\" aria-label=\"Route map\" style=\"background:#0b1220;border-radius:10px\">");
+    let line: Vec<String> = pts.iter().map(|(x, y)| format!("{x:.1},{y:.1}")).collect();
+    let _ = write!(s, "<polyline points=\"{}\" fill=\"none\" stroke=\"#6ea8fe\" stroke-width=\"3\" stroke-linejoin=\"round\"/>", line.join(" "));
+    let (sx, sy) = pts[0];
+    let (ex, ey) = *pts.last().unwrap();
+    let _ = write!(s, "<circle cx=\"{sx:.1}\" cy=\"{sy:.1}\" r=\"6\" fill=\"#3ecf6e\"/><circle cx=\"{ex:.1}\" cy=\"{ey:.1}\" r=\"6\" fill=\"#ff5c5c\"/>");
+    if let Some(c) = car_xy {
+        let (px, py) = map(c);
+        if heading_deg.is_finite() {
+            // An arrow pointing along the heading (SVG rotation is clockwise from up).
+            let _ = write!(
+                s,
+                "<g transform=\"translate({px:.1},{py:.1}) rotate({heading_deg:.0})\"><polygon points=\"0,-11 7,8 0,4 -7,8\" fill=\"#ffd43b\" stroke=\"#000\"/></g>"
+            );
+        } else {
+            let _ = write!(s, "<circle cx=\"{px:.1}\" cy=\"{py:.1}\" r=\"7\" fill=\"#ffd43b\" stroke=\"#000\"/>");
+        }
+    }
+    let _ = write!(s, "<text x=\"8\" y=\"{:.0}\" fill=\"#8899aa\" font-size=\"11\">{:.0} m across</text></svg>", h - 8.0, span);
+    s
+}
+
+/// A Google Maps link showing the route (start, up to 8 stops, end).
+pub fn maps_link(r: &Route) -> String {
+    let n = r.waypoints.len();
+    let picks: Vec<LatLon> = if n <= 10 {
+        r.waypoints.clone()
+    } else {
+        (0..10).map(|i| r.waypoints[i * (n - 1) / 9]).collect()
+    };
+    let stops: Vec<String> = picks.iter().map(|p| format!("{:.6},{:.6}", p.lat, p.lon)).collect();
+    format!("https://www.google.com/maps/dir/{}", stops.join("/"))
+}
+
+fn fmt_m(m: f64) -> String {
+    if !m.is_finite() {
+        "–".into()
+    } else if m >= 1000.0 {
+        format!("{:.2} km", m / 1000.0)
+    } else {
+        format!("{m:.0} m")
+    }
+}
+
+fn drive_status_html(d: &DriveSnapshot) -> String {
+    let mut s = String::new();
+    if !d.nav_online {
+        s += "<p class=\"warn\">Navigator not running (no nav/status).</p>";
+    }
+    let mode = nav_mode::name(d.mode);
+    let route = if d.route.is_empty() { "no route loaded".to_string() } else { format!("route <b>{}</b>", escape_html(&d.route)) };
+    let _ = write!(s, "<p><b>{}</b> · {route}", escape_html(mode));
+    if d.waypoint_count > 0 {
+        let _ = write!(s, " · waypoint {}/{} · {} to go of {}", (d.waypoint_index + 1).min(d.waypoint_count), d.waypoint_count, fmt_m(d.distance_remaining), fmt_m(d.route_length));
+        if d.cross_track.is_finite() && d.mode != nav_mode::IDLE {
+            let _ = write!(s, " · {:.1} m off the route", d.cross_track.abs());
+        }
+    }
+    s += "</p>";
+    if !d.message.is_empty() {
+        let _ = write!(s, "<p class=\"msg\">{}</p>", escape_html(&d.message));
+    }
+    let gps = if d.fix && d.latitude.is_finite() {
+        let heading = if d.heading.is_finite() { format!(", heading {:.0}°", d.heading) } else { ", heading unknown".to_string() };
+        format!("GPS {:.6}, {:.6}{heading}", d.latitude, d.longitude)
+    } else {
+        "GPS: no fix (the antenna needs open sky)".to_string()
+    };
+    let safety = if d.safety_online {
+        let mut t = format!("Safety: {}", safety_state::name(d.safety_state));
+        if !d.safety_reason.is_empty() {
+            let _ = write!(t, " ({})", d.safety_reason);
+        }
+        t
+    } else {
+        "Safety governor not running".to_string()
+    };
+    let who = match d.source.as_str() {
+        "teleop" => " · driven by the controller",
+        "nav" => " · driven by the navigator",
+        _ => "",
+    };
+    let _ = write!(s, "<p>{} · speed {:.1} m/s{who}</p><p>{}</p>", escape_html(&gps), d.speed, escape_html(&safety));
+    s
+}
+
+fn seen_html(d: &DriveSnapshot) -> String {
+    if !d.camera_online {
+        return "<p class=\"warn\">Camera detector not running.</p>".into();
+    }
+    if d.seen.is_empty() {
+        return "<p>Nothing detected.</p>".into();
+    }
+    let items: String = d
+        .seen
+        .iter()
+        .map(|o| {
+            let dist = if o.distance.is_finite() { format!(" {:.1} m", o.distance) } else { String::new() };
+            let path = if o.in_path { " <b class=\"warn\">in path</b>" } else { "" };
+            format!("<li>{}{dist}{path}</li>", escape_html(&o.class))
+        })
+        .collect();
+    format!("<ul>{items}</ul>")
+}
+
+fn calibration_html(d: &DriveSnapshot) -> String {
+    let text = if d.camera_calibration.is_empty() { "not reported yet (the detector reports it every 2 s)".to_string() } else { d.camera_calibration.clone() };
+    format!("<p><b>Calibration</b>: {}</p>", escape_html(&text))
+}
+
+/// Parse a JSON volume the way the original API did: a number or numeric string.
+fn json_volume(value: Option<&Value>) -> Option<f64> {
+    match value? {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+impl App {
+    fn authorized(&self, request: &Request) -> bool {
+        let Some(value) = request_header(request, "Authorization") else {
+            return false;
+        };
+        let Some((scheme, encoded)) = value.split_once(' ') else {
+            return false;
+        };
+        if !scheme.eq_ignore_ascii_case("basic") {
+            return false;
+        }
+        let Ok(decoded) = BASE64.decode(encoded.trim()) else {
+            return false;
+        };
+        let Some(colon) = decoded.iter().position(|&b| b == b':') else {
+            return false;
+        };
+        let (user, password) = (&decoded[..colon], &decoded[colon + 1..]);
+        user == USERNAME && constant_time_eq(password, self.token.as_bytes())
+    }
+
+    fn handle(&self, mut request: Request) {
+        let response = self.route(&mut request);
+        let _ = request.respond(response);
+    }
+
+    fn route(&self, request: &mut Request) -> Reply {
+        if !self.authorized(request) {
+            return text(401, "Authentication required").with_header(header("WWW-Authenticate", "Basic realm=\"Robocar\""));
+        }
+        let is_post = *request.method() == Method::Post;
+        if is_post && request_header(request, "X-Car-Request") != Some("1") && !same_origin(request) {
+            return text(403, "Forbidden");
+        }
+        let url = request.url().to_owned();
+        let (path, query) = url.split_once('?').unwrap_or((&url, ""));
+        let method = request.method().clone();
+        match (path, method) {
+            ("/", Method::Get | Method::Head) => self.page(query),
+            ("/api/status", Method::Get | Method::Head) => self.status_json(),
+            ("/speak", Method::Post) => {
+                let body = read_body(request);
+                let text = form_field(&body, "preset").or_else(|| form_field(&body, "text")).unwrap_or_default();
+                redirect_audio(self.audio.speak(&text), "speech")
+            }
+            ("/music", Method::Post) => {
+                let body = read_body(request);
+                let action = form_field(&body, "action").unwrap_or_default();
+                let track = form_field(&body, "track");
+                let volume = form_field(&body, "value").and_then(|v| v.trim().parse::<f64>().ok()).map(|v| v / 100.0);
+                redirect_audio(self.music(&action, track.as_deref(), volume), "music")
+            }
+            ("/auto", Method::Post) => {
+                let body = read_body(request);
+                let mut outcome = Outcome::UnknownAction;
+                if let Some(v) = form_field(&body, "music") {
+                    outcome = self.audio.set_auto_music(v == "on");
+                }
+                if let Some(v) = form_field(&body, "announce") {
+                    outcome = self.audio.set_announcements(v == "on");
+                }
+                redirect_audio(outcome, "music")
+            }
+            ("/drive", Method::Post) => {
+                let body = read_body(request);
+                let get = |k| form_field(&body, k);
+                let outcome = self.drive_action(&get("action").unwrap_or_default(), get("route").as_deref(), get("speed").as_deref(), get("target").as_deref());
+                let anchor = match outcome {
+                    DriveOutcome::EStopOn | DriveOutcome::EStopOff => "top",
+                    DriveOutcome::Recalibrating => "camera",
+                    _ => "drive",
+                };
+                redirect_drive(outcome, anchor)
+            }
+            ("/record", Method::Post) => {
+                let body = read_body(request);
+                let action = form_field(&body, "action").unwrap_or_default();
+                let name = form_field(&body, "name").unwrap_or_default();
+                redirect_drive(self.record_action(&action, &name), "routes")
+            }
+            ("/route", Method::Post) => {
+                let outcome = self.route_upload(request);
+                redirect_drive(outcome, "routes")
+            }
+            ("/api/speak", Method::Post) => {
+                let data: Value = serde_json::from_str(&read_body(request)).unwrap_or(Value::Null);
+                let text = data.get("text").and_then(Value::as_str);
+                outcome_json(text.map_or(Outcome::SpeechRejected, |t| self.audio.speak(t)))
+            }
+            ("/api/music", Method::Post) => {
+                let data: Value = serde_json::from_str(&read_body(request)).unwrap_or(Value::Null);
+                let action = data.get("action").and_then(Value::as_str).unwrap_or_default();
+                let track = data.get("track").and_then(Value::as_str);
+                let volume = json_volume(data.get("value"));
+                outcome_json(self.music(action, track, volume))
+            }
+            ("/api/drive", Method::Post) => {
+                let data: Value = serde_json::from_str(&read_body(request)).unwrap_or(Value::Null);
+                let s = |k: &str| data.get(k).map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()));
+                drive_json(self.drive_action(&s("action").unwrap_or_default(), s("route").as_deref(), s("speed").as_deref(), s("target").as_deref()))
+            }
+            ("/api/route", Method::Post) => {
+                let name = form_field(query, "name");
+                let body = read_bytes(request, MAX_UPLOAD_BYTES);
+                let text = String::from_utf8_lossy(&body);
+                drive_json(match save_route(&self.routes_dir, name.as_deref(), None, &text) {
+                    Ok(_) => DriveOutcome::RouteSaved,
+                    Err(e) => e,
+                })
+            }
+            ("/" | "/api/status" | "/speak" | "/music" | "/auto" | "/drive" | "/record" | "/route" | "/api/speak" | "/api/music" | "/api/drive" | "/api/route", _) => {
+                text(405, "Method not allowed")
+            }
+            _ => text(404, "Not found"),
+        }
+    }
+
+    fn music(&self, action: &str, track: Option<&str>, volume: Option<f64>) -> Outcome {
+        match action {
+            "volume" => volume.map_or(Outcome::InvalidVolume, |v| self.audio.set_volume(v)),
+            "play" => self.audio.play(track),
+            "pause" => self.audio.pause(),
+            "resume" => self.audio.resume(),
+            "stop" => self.audio.stop(),
+            "auto" => self.audio.set_auto_music(true),
+            _ => Outcome::UnknownAction,
+        }
+    }
+
+    fn send(&self, cmd: &str) -> DriveOutcome {
+        match self.drive.command(cmd) {
+            Ok(()) => DriveOutcome::Sent,
+            Err(e) => {
+                log::warn!("nav/command '{cmd}': {e}");
+                DriveOutcome::Failed
+            }
+        }
+    }
+
+    fn drive_action(&self, action: &str, route_name: Option<&str>, speed: Option<&str>, target: Option<&str>) -> DriveOutcome {
+        match action {
+            "estop" => match self.drive.set_estop(true) {
+                Ok(()) => DriveOutcome::EStopOn,
+                Err(_) => DriveOutcome::Failed,
+            },
+            "release" => match self.drive.set_estop(false) {
+                Ok(()) => DriveOutcome::EStopOff,
+                Err(_) => DriveOutcome::Failed,
+            },
+            "start" | "load" => {
+                let name = route_name.unwrap_or_default();
+                if name.is_empty() {
+                    return if action == "start" { self.send("start") } else { DriveOutcome::BadName };
+                }
+                let Some(stem) = route::sanitize_name(name).filter(|s| route_path(&self.routes_dir, s).is_some()) else {
+                    return DriveOutcome::UnknownRoute;
+                };
+                self.send(&format!("{action} {stem}"))
+            }
+            "pause" | "resume" | "stop" | "reverse" => self.send(action),
+            "speed" => match speed.and_then(|s| s.trim().parse::<f64>().ok()).filter(|v| (0.1..=10.0).contains(v)) {
+                Some(v) => self.send(&format!("speed {v}")),
+                None => DriveOutcome::BadRequest,
+            },
+            "goto" => match target.map(str::trim).filter(|t| !t.is_empty()) {
+                Some(t) => {
+                    // A Google Maps link or "lat,lon": the first position in it.
+                    match route::parse(t, "goto").ok().and_then(|r| r.waypoints.last().copied()) {
+                        Some(p) => self.send(&format!("goto {:.7},{:.7}", p.lat, p.lon)),
+                        None => DriveOutcome::RouteInvalid,
+                    }
+                }
+                None => DriveOutcome::BadRequest,
+            },
+            "delete" => delete_route(&self.routes_dir, route_name.unwrap_or_default()),
+            "recalibrate_camera" => match self.drive.recalibrate_camera() {
+                Ok(()) => DriveOutcome::Recalibrating,
+                Err(_) => DriveOutcome::Failed,
+            },
+            _ => DriveOutcome::BadRequest,
+        }
+    }
+
+    fn record_action(&self, action: &str, name: &str) -> DriveOutcome {
+        match action {
+            "start" => match route::sanitize_name(name) {
+                Some(stem) => self.send(&format!("record {stem}")),
+                None => DriveOutcome::BadName,
+            },
+            "stop" => self.send("record stop"),
+            "cancel" => self.send("record cancel"),
+            "mark" => self.send("mark"),
+            _ => DriveOutcome::BadRequest,
+        }
+    }
+
+    fn route_upload(&self, request: &mut Request) -> DriveOutcome {
+        let ctype = request_header(request, "Content-Type").unwrap_or_default().to_string();
+        let body = read_bytes(request, MAX_UPLOAD_BYTES);
+        if let Some(boundary) = ctype.split(';').find_map(|p| p.trim().strip_prefix("boundary=")).map(|b| b.trim_matches('"').to_string()) {
+            let parts = parse_multipart(&body, &boundary);
+            let field = |n: &str| parts.iter().find(|p| p.name == n);
+            let name = field("name").map(|p| String::from_utf8_lossy(&p.data).trim().to_string());
+            if field("action").is_some_and(|p| p.data == b"delete") {
+                return delete_route(&self.routes_dir, name.as_deref().unwrap_or_default());
+            }
+            let file = field("file").filter(|p| !p.data.is_empty());
+            let pasted = field("text").filter(|p| !String::from_utf8_lossy(&p.data).trim().is_empty());
+            let (text, filename) = match (file, pasted) {
+                (Some(f), _) => (String::from_utf8_lossy(&f.data).into_owned(), f.filename.clone()),
+                (None, Some(t)) => (String::from_utf8_lossy(&t.data).into_owned(), None),
+                (None, None) => return DriveOutcome::RouteInvalid,
+            };
+            return match save_route(&self.routes_dir, name.as_deref(), filename.as_deref(), &text) {
+                Ok(_) => DriveOutcome::RouteSaved,
+                Err(e) => e,
+            };
+        }
+        let body = String::from_utf8_lossy(&body).into_owned();
+        if form_field(&body, "action").as_deref() == Some("delete") {
+            return delete_route(&self.routes_dir, &form_field(&body, "name").unwrap_or_default());
+        }
+        let text = form_field(&body, "text").unwrap_or_default();
+        match save_route(&self.routes_dir, form_field(&body, "name").as_deref(), None, &text) {
+            Ok(_) => DriveOutcome::RouteSaved,
+            Err(e) => e,
+        }
+    }
+
+    fn page(&self, query: &str) -> Reply {
+        let outcome = form_field(query, "r").and_then(|code| Outcome::from_code(&code));
+        let drive_outcome = form_field(query, "d").and_then(|code| DriveOutcome::from_code(&code));
+        let html = render_page(&self.audio.status(), &self.drive.snapshot(), &self.routes_dir, outcome, drive_outcome);
+        Response::from_string(html)
+            .with_header(header("Content-Type", "text/html; charset=utf-8"))
+            .with_header(header("Cache-Control", "no-store"))
+            .with_header(header("Content-Security-Policy", PAGE_CSP))
+            .with_header(header("X-Frame-Options", "DENY"))
+    }
+
+    fn status_json(&self) -> Reply {
+        let s = self.audio.status();
+        let d = self.drive.snapshot();
+        let num = |v: f64| if v.is_finite() { json!(v) } else { Value::Null };
+        json_reply(
+            200,
+            &json!({
+                "tracks": s.tracks,
+                "track": s.track,
+                "speaking": s.speaking,
+                "volume": s.volume,
+                "playing": s.playing,
+                "paused": s.paused,
+                "auto_music": s.auto_music,
+                "announcements": s.announcements,
+                "mood": s.mood.map(|m| m.folder()),
+                "audio_device": s.device,
+                "drive": {
+                    "navigator_online": d.nav_online,
+                    "mode": nav_mode::name(d.mode),
+                    "route": d.route,
+                    "recording": d.recording,
+                    "recorded_points": d.recorded_points,
+                    "waypoint_index": d.waypoint_index,
+                    "waypoint_count": d.waypoint_count,
+                    "route_length_m": num(d.route_length),
+                    "remaining_m": num(d.distance_remaining),
+                    "latitude": num(d.latitude),
+                    "longitude": num(d.longitude),
+                    "heading_deg": num(d.heading),
+                    "speed": d.speed,
+                    "fix": d.fix,
+                    "message": d.message,
+                    "safety_online": d.safety_online,
+                    "safety": safety_state::name(d.safety_state),
+                    "safety_reason": d.safety_reason,
+                    "driver": d.source,
+                    "estop": d.estop,
+                    "camera_online": d.camera_online,
+                    "seen": d.seen.iter().map(|o| json!({"class": o.class, "distance_m": num(o.distance as f64), "in_path": o.in_path})).collect::<Vec<_>>(),
+                    "camera_calibration": d.camera_calibration,
+                },
+                "routes": list_routes(&self.routes_dir),
+            }),
+        )
+    }
+}
+
+fn render_page(status: &Status, d: &DriveSnapshot, routes_dir: &Path, outcome: Option<Outcome>, drive_outcome: Option<DriveOutcome>) -> String {
+    let track_options = if status.tracks.is_empty() {
+        "<option value=\"\">No music found in the music folder</option>".to_owned()
+    } else {
+        status
+            .tracks
+            .iter()
+            .map(|t| {
+                let selected = if status.track.as_deref() == Some(t.as_str()) { " selected" } else { "" };
+                let t = escape_html(t);
+                format!("<option value=\"{t}\"{selected}>{t}</option>")
+            })
+            .collect()
+    };
+    let now_playing = match (&status.track, status.playing) {
+        (Some(track), true) if status.paused => format!("Paused: {}", escape_html(track)),
+        (Some(track), true) => format!("Now playing: {}", escape_html(track)),
+        _ => "Nothing playing".to_owned(),
+    };
+    let message = match (drive_outcome, outcome) {
+        (Some(d), _) => d.message(),
+        (None, Some(o)) => o.message(),
+        (None, None) if status.speaking => "Speaking…",
+        (None, None) => "Connected",
+    };
+    let volume = ((status.volume * 100.0).round() as u32).to_string();
+
+    let estop_block = if d.estop {
+        "<form method=\"post\" action=\"/drive\"><p class=\"estop-on\">EMERGENCY STOP ENGAGED</p><button class=\"release\" name=\"action\" value=\"release\">Release emergency stop</button></form>"
+    } else {
+        "<form method=\"post\" action=\"/drive\"><button class=\"estop\" name=\"action\" value=\"estop\">EMERGENCY STOP</button></form>"
+    };
+
+    let routes = list_routes(routes_dir);
+    let route_options = if routes.is_empty() {
+        "<option value=\"\">No routes yet: add one below</option>".to_owned()
+    } else {
+        routes
+            .iter()
+            .map(|r| {
+                let sel = if *r == d.route { " selected" } else { "" };
+                let r = escape_html(r);
+                format!("<option value=\"{r}\"{sel}>{r}</option>")
+            })
+            .collect()
+    };
+    let shown = if d.route.is_empty() { routes.first().cloned() } else { Some(d.route.clone()) };
+    let shown_route = shown.as_deref().and_then(|n| load_route(routes_dir, n));
+    let car = (d.fix && d.latitude.is_finite()).then(|| LatLon::new(d.latitude, d.longitude));
+    let (route_map, maps) = match &shown_route {
+        Some(r) => (
+            route_svg(r, car, d.heading),
+            format!(
+                "<p><a href=\"{}\" rel=\"noreferrer\" target=\"_blank\">Open '{}' in Google Maps</a> · {} waypoints, {}</p>",
+                escape_html(&maps_link(r)),
+                escape_html(&r.name),
+                r.waypoints.len(),
+                fmt_m(r.length_m())
+            ),
+        ),
+        None => (String::new(), String::new()),
+    };
+    let record_block = if d.recording {
+        format!(
+            "<p class=\"msg\">Recording: {} waypoints so far. Drive the route with the controller.</p><form method=\"post\" action=\"/record\"><button name=\"action\" value=\"mark\">Mark waypoint here</button> <button class=\"primary\" name=\"action\" value=\"stop\">Stop and save</button> <button name=\"action\" value=\"cancel\">Cancel</button></form>",
+            d.recorded_points
+        )
+    } else {
+        "<form method=\"post\" action=\"/record\"><input name=\"name\" placeholder=\"Name of the new route\" maxlength=\"64\" required><button name=\"action\" value=\"start\">Start recording</button></form>".to_owned()
+    };
+    let delete_block = if routes.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<form method=\"post\" action=\"/drive\"><select name=\"route\" aria-label=\"Route to delete\">{route_options}</select><button name=\"action\" value=\"delete\">Delete route</button></form>"
+        )
+    };
+    let music_toggle = if status.auto_music {
+        "<button name=\"music\" value=\"off\">Situation music: ON (turn off)</button>"
+    } else {
+        "<button name=\"music\" value=\"on\">Situation music: OFF (turn on)</button>"
+    };
+    let announce_toggle = if status.announcements {
+        "<button name=\"announce\" value=\"off\">Announcements: ON (turn off)</button>"
+    } else {
+        "<button name=\"announce\" value=\"on\">Announcements: OFF (turn on)</button>"
+    };
+    let mood = match status.mood {
+        Some(m) => format!("Driving situation: <b>{}</b> (music folder <code>{}/</code>)", m.folder(), m.folder()),
+        None => "Driving situation: unknown".into(),
+    };
+    let audio_warning = if status.device { "" } else { "<p class=\"warn\">No sound device found: plug in a speaker and restart robocar-audio.</p>" };
+    let drive_disabled = if d.nav_online { "" } else { " disabled" };
+
+    fill_template(
+        PAGE_TEMPLATE,
+        &[
+            ("estop_block", estop_block),
+            ("drive_status", &drive_status_html(d)),
+            ("route_options", &route_options),
+            ("drive_disabled", drive_disabled),
+            ("route_map", &route_map),
+            ("maps_link", &maps),
+            ("record_block", &record_block),
+            ("delete_block", &delete_block),
+            ("seen", &seen_html(d)),
+            ("camera_calibration", &calibration_html(d)),
+            ("speak_disabled", if status.speaking { " disabled" } else { "" }),
+            ("track_options", &track_options),
+            ("now_playing", &now_playing),
+            ("music_toggle", music_toggle),
+            ("announce_toggle", announce_toggle),
+            ("mood", &mood),
+            ("audio_warning", audio_warning),
+            ("volume", &volume),
+            ("status", message),
+        ],
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[test]
+    fn template_values_are_not_re_expanded() {
+        let out = fill_template("a{{x}}b{{y}}c{{z}}", &[("x", "{{y}}"), ("y", "Y")]);
+        assert_eq!(out, "a{{y}}bYc{{z}}");
+    }
+
+    #[test]
+    fn escapes_markup() {
+        assert_eq!(escape_html("<a href=\"x\">&'"), "&lt;a href=&quot;x&quot;&gt;&amp;&#39;");
+    }
+
+    #[test]
+    fn constant_time_eq_matches_equality() {
+        assert!(constant_time_eq(b"abc", b"abc"));
+        assert!(!constant_time_eq(b"abc", b"abd"));
+        assert!(!constant_time_eq(b"abc", b"abcd"));
+    }
+
+    #[test]
+    fn json_volume_accepts_numbers_and_numeric_strings() {
+        assert_eq!(json_volume(Some(&json!(0.25))), Some(0.25));
+        assert_eq!(json_volume(Some(&json!("1"))), Some(1.0));
+        assert_eq!(json_volume(Some(&json!(true))), None);
+        assert_eq!(json_volume(None), None);
+    }
+
+    #[test]
+    fn multipart_parts() {
+        let body = b"--XyZ\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\ncampus\r\n--XyZ\r\nContent-Disposition: form-data; name=\"file\"; filename=\"Campus run.kml\"\r\nContent-Type: application/vnd.google-earth.kml+xml\r\n\r\n<kml>\r\n</kml>\r\n--XyZ--\r\n";
+        let parts = parse_multipart(body, "XyZ");
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0], Part { name: "name".into(), filename: None, data: b"campus".to_vec() });
+        assert_eq!(parts[1].filename.as_deref(), Some("Campus run.kml"));
+        assert_eq!(parts[1].data, b"<kml>\r\n</kml>");
+        assert!(parse_multipart(b"garbage", "XyZ").is_empty());
+    }
+
+    #[test]
+    fn routes_are_saved_listed_and_drawn() {
+        let dir = std::env::temp_dir().join(format!("robocar-web-test-{}", std::process::id()));
+        let kml = "<kml><LineString><coordinates>-117.2340,32.8801 -117.2345,32.8805 -117.2350,32.8810</coordinates></LineString></kml>";
+        let r = save_route(&dir, None, Some("Campus Run.kml"), kml).unwrap();
+        assert_eq!(r.name, "Campus_Run");
+        assert_eq!(save_route(&dir, Some("x"), None, "nonsense"), Err(DriveOutcome::RouteInvalid));
+        save_route(&dir, Some("lab"), None, "32.88,-117.23\n32.881,-117.231").unwrap();
+        assert_eq!(list_routes(&dir), vec!["Campus_Run".to_string(), "lab".to_string()]);
+        let loaded = load_route(&dir, "Campus_Run").unwrap();
+        assert_eq!(loaded.waypoints.len(), 3);
+        let svg = route_svg(&loaded, Some(LatLon::new(32.8803, -117.2342)), 45.0);
+        assert!(svg.starts_with("<svg") && svg.contains("polyline") && svg.contains("rotate(45)"));
+        assert!(maps_link(&loaded).starts_with("https://www.google.com/maps/dir/32.880100,-117.234000/"));
+        assert_eq!(delete_route(&dir, "lab"), DriveOutcome::RouteDeleted);
+        assert_eq!(delete_route(&dir, "lab"), DriveOutcome::UnknownRoute);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    struct FakeDrive(Mutex<Vec<String>>);
+
+    impl Drive for FakeDrive {
+        fn snapshot(&self) -> DriveSnapshot {
+            DriveSnapshot { nav_online: true, ..Default::default() }
+        }
+        fn command(&self, cmd: &str) -> Result<(), String> {
+            self.0.lock().unwrap().push(cmd.to_string());
+            Ok(())
+        }
+        fn set_estop(&self, on: bool) -> Result<(), String> {
+            self.0.lock().unwrap().push(format!("estop {on}"));
+            Ok(())
+        }
+        fn recalibrate_camera(&self) -> Result<(), String> {
+            self.0.lock().unwrap().push("recalibrate camera".into());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn drive_actions_become_commands() {
+        let dir = std::env::temp_dir().join(format!("robocar-web-drive-{}", std::process::id()));
+        save_route(&dir, Some("loop"), None, "32.88,-117.23\n32.881,-117.231").unwrap();
+        let drive = Arc::new(FakeDrive(Mutex::new(Vec::new())));
+        let audio = Arc::new(Audio::new(None, dir.clone(), Default::default(), 0.5, true, true));
+        let app = App { audio, drive: drive.clone(), token: "x".repeat(12), routes_dir: dir.clone() };
+        assert_eq!(app.drive_action("start", Some("loop"), None, None), DriveOutcome::Sent);
+        assert_eq!(app.drive_action("start", Some("nope"), None, None), DriveOutcome::UnknownRoute);
+        assert_eq!(app.drive_action("estop", None, None, None), DriveOutcome::EStopOn);
+        assert_eq!(app.drive_action("speed", None, Some("1.5"), None), DriveOutcome::Sent);
+        assert_eq!(app.drive_action("speed", None, Some("99"), None), DriveOutcome::BadRequest);
+        assert_eq!(app.drive_action("goto", None, None, Some("https://www.google.com/maps/@32.8801,-117.2340,18z")), DriveOutcome::Sent);
+        assert_eq!(app.record_action("start", "my walk"), DriveOutcome::Sent);
+        assert_eq!(app.drive_action("launch", None, None, None), DriveOutcome::BadRequest);
+        assert_eq!(app.drive_action("recalibrate_camera", None, None, None), DriveOutcome::Recalibrating);
+        assert_eq!(
+            *drive.0.lock().unwrap(),
+            vec!["start loop", "estop true", "speed 1.5", "goto 32.8801000,-117.2340000", "record my_walk", "recalibrate camera"]
+        );
+        let html = render_page(&app.audio.status(), &app.drive.snapshot(), &dir, None, Some(DriveOutcome::Sent));
+        assert!(html.contains("EMERGENCY STOP") && html.contains("<option value=\"loop\">loop</option>") && !html.contains("{{"));
+        assert!(html.contains("recalibrate_camera") && html.contains("<b>Calibration</b>"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

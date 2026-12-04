@@ -64,7 +64,20 @@ pub fn wait_for_port(param: &str, role: &str) -> PathBuf {
 pub fn exit_on_signal(on_stop: impl Fn() + Send + 'static) {
     ctrlc::set_handler(move || {
         on_stop();
-        std::process::exit(0);
+        exit_now(0);
     })
     .expect("install signal handler");
+}
+
+/// End the process at once, from any thread. `std::process::exit` would run the C++ static
+/// destructors of rcl and Fast DDS while the executor and other threads still publish
+/// through them, which corrupts the heap (seen as `malloc_consolidate(): unaligned fastbin
+/// chunk` at shutdown). The kernel closes the devices and sockets; DDS peers notice the
+/// node is gone when its lease runs out.
+pub fn exit_now(code: i32) -> ! {
+    use std::io::Write as _;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    // SAFETY: _exit only ends the process; it touches no Rust state.
+    unsafe { libc::_exit(code) }
 }

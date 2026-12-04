@@ -1,0 +1,32 @@
+[package]
+name = "robocar_audio"
+description = "robocar-audio: situation music, voice announcements and the phone website (music, volume, text-to-speech, driving, routes, emergency stop). Based on github.com/ebeutz/Autonomous-Robocar-Sound."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "robocar-audio"
+path = "src/main.rs"
+required-features = ["ros"]
+
+[features]
+# The ROS 2 node. Without it (`--no-default-features`) only the library (audio, web)
+# builds, which needs no ROS installation: `cargo test -p robocar_audio --no-default-features`.
+default = ["ros"]
+ros = ["dep:rclrs", "dep:ros-env", "dep:robocar_nodes", "dep:ctrlc"]
+
+[dependencies]
+robocar_autonomy.workspace = true
+base64 = "0.23"
+form_urlencoded = "1.2"
+log.workspace = true
+rodio = { version = "0.23", default-features = false, features = ["playback", "mp3", "vorbis", "wav", "flac"] }
+serde_json = "1"
+tiny_http = "0.12"
+anyhow.workspace = true
+ctrlc = { workspace = true, optional = true }
+rclrs = { workspace = true, optional = true }
+ros-env = { workspace = true, optional = true }
+robocar_nodes = { path = "../robocar_nodes", optional = true }

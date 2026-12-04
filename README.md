@@ -8,16 +8,26 @@ The images used on the car contain **no Python**, and devices are found by USB i
 Hardware: see [HARDWARE.md](HARDWARE.md) (Raspberry Pi 5, VESC, LD06 lidar, CP2105 GNSS,
 OAK-D Lite, Xbox controller over Bluetooth).
 
+The car drives a GPS route on its own (routes drawn in Google Maps or recorded by driving),
+recognises people, vehicles, signs and traffic cones with the OAK-D Lite and YOLO on the Pi 5
+GPU, stops for people in its path and resumes when they leave, goes around cones, never
+drives into what the lidar sees, plays music that fits the situation, announces what it is
+doing, and is controlled from a phone website. See [Autonomy](#autonomy).
+
 ## What's here
 
 | Path | What |
 |---|---|
 | `Containerfile` | Multi-stage podman build: ROS 2 Jazzy core from source → Python-free `dev` and `runtime` images |
 | `ros/jazzy-rust-core.repos` | Pinned ROS 2 sources (rcl, Fast DDS, common messages, Rust message generator) |
-| `interfaces/robocar_interfaces` | Custom messages (`VescState`), compiled into the image with Rust bindings |
+| `interfaces/robocar_interfaces` | Custom messages (`VescState`, `Detection(s)`, `Clearance`, `SafetyStatus`, `NavStatus`), compiled into the image with Rust bindings |
 | `crates/robocar_hw` | Hardware library, no ROS: sysfs port discovery, VESC / LD06 / NMEA / joystick protocols |
+| `crates/robocar_autonomy` | Autonomy library, no ROS: GPS geometry, route import (Google Maps, KML, GPX, ...), pure pursuit, lidar clearance and gap finding, safety governor, camera geometry, cone colour detector, music and announcement policy |
 | `crates/robocar_ports` | `robocar-ports`: list, resolve, probe devices; generate udev rules |
-| `crates/robocar_nodes` | rclrs nodes: `robocar-vesc`, `robocar-ld06`, `robocar-gps`, `robocar-joy`, `robocar-teleop` |
+| `crates/robocar_nodes` | rclrs nodes: `robocar-vesc`, `robocar-ld06`, `robocar-gps`, `robocar-joy`, `robocar-teleop`, `robocar-safety`, `robocar-navigator` |
+| `crates/robocar_vision` | `robocar-detector`: YOLO on the Pi 5 GPU + traffic-cone colour detector, with OAK-D stereo distances (AGPL-3.0, links yolo_vk) |
+| `crates/yolo_vk` | The yolo_vk inference engine (WGSL kernels on wgpu/Vulkan), vendored from [ebeutz/yolo_vk](https://github.com/ebeutz/yolo_vk) (AGPL-3.0) |
+| `crates/robocar_audio` | `robocar-audio`: situation music, voice announcements and the phone website; grown from [Autonomous-Robocar-Sound](https://github.com/ebeutz/Autonomous-Robocar-Sound) |
 | `crates/robocar_oakd` | `robocar-oakd`: OAK-D Lite node on the experimental `depthai` Rust crate (optional image stage) |
 | `crates/robocar_bringup` | `robocar-bringup`: starts and supervises the nodes from `robocar.toml` (stands in for `ros2 launch`) |
 | `config/robocar.toml` | Device rules and node parameters |
@@ -29,12 +39,27 @@ OAK-D Lite, Xbox controller over Bluetooth).
 
 ## Quick start (on the Pi)
 
-The fastest way is to use the prebuilt images (see [Prebuilt images](#prebuilt-images)).
-The repository is still needed for the scripts, udev rules and configuration:
+Use the **prebuilt images**: compiling on the Pi takes hours (ROS 2, the OAK-D libraries).
+GitHub Actions builds them for arm64 on every push to `main` and publishes them on
+ghcr.io (see [Prebuilt images](#prebuilt-images)). They are public, so no login is
+needed. Pulling `:latest` gets everything: drivers, safety, navigation, the AI camera,
+audio and the phone website. Only podman is needed on the Pi (Raspberry Pi OS:
+`sudo apt install podman`).
+
+**1. Get the repository.** It holds the scripts, udev rules and configuration (the
+code itself is in the image):
 
 ```bash
 git clone https://github.com/ebeutz/fall-2026-fnal-project-team-1.git ~/robocar && cd ~/robocar
 ```
+
+If you already have it, update it instead:
+
+```bash
+cd ~/robocar && git pull
+```
+
+**2. Pull the image:**
 
 ```bash
 export IMAGE=ghcr.io/ebeutz/fall-2026-fnal-project-team-1
@@ -44,6 +69,15 @@ export IMAGE=ghcr.io/ebeutz/fall-2026-fnal-project-team-1
 sudo podman pull $IMAGE:latest
 ```
 
+Without an OAK-D camera, or while the camera build is still running in CI, use the
+image without the OAK-D node under the same name:
+
+```bash
+sudo podman pull $IMAGE:no-oakd && sudo podman tag $IMAGE:no-oakd $IMAGE:latest
+```
+
+**3. Check the devices** (optional, but useful the first time):
+
 ```bash
 scripts/run.sh ports              # which device is which
 ```
@@ -52,29 +86,81 @@ scripts/run.sh ports              # which device is which
 scripts/run.sh probe              # does each device answer with the right protocol?
 ```
 
-```bash
-scripts/run.sh                    # start every node (Ctrl-C stops them; the motor is stopped first)
-```
+**4. Install it to start at boot.** This installs the udev rules,
+`/etc/robocar/robocar.toml`, the website password (`/etc/robocar/web-token`), the data
+folders in `/var/lib/robocar` and the systemd (Quadlet) unit. On a Pi that had an older
+version, `--force` replaces `robocar.toml` (the old one is kept as a backup; copy your
+calibration values back into the new one):
 
-To start the nodes at boot instead:
-
 ```bash
-sudo IMAGE=$IMAGE scripts/install-host.sh   # udev rules, /etc/robocar config, Quadlet unit
+sudo IMAGE=$IMAGE scripts/install-host.sh --force
 ```
 
 ```bash
 sudo systemctl start robocar
 ```
 
-To build the images on the Pi instead of pulling them, skip the `export` and `pull` above
-and run the build. `WITH_OAKD=0` leaves the OAK-D node out, and on a 4 GB Pi use
-`BUILD_JOBS=2`. The build first pulls the stages CI already compiled for the same inputs
-(see [Prebuilt images](#prebuilt-images)): the ROS 2 build and, with the OAK-D node, its
-dependencies. Only the robocar code is then compiled on the Pi. If you changed the custom
-interfaces, only they are built, on the cached ROS 2 core. `ROS_ARTIFACTS=build ROS_CORE=build`
-compiles ROS 2 locally instead (about an hour on a Pi 5), and `OAKD_DEPS=build OAKD_SEED=none`
-compiles DepthAI-Core and OpenCV locally, which takes hours. Each variable also takes an
-image reference, to use a copy you built or pulled yourself:
+```bash
+journalctl -u robocar -f          # the logs of every node
+```
+
+To run in the foreground instead (Ctrl-C stops it; the motor is stopped first):
+
+```bash
+IMAGE=$IMAGE scripts/run.sh
+```
+
+**5. Open the website** on a phone on the same network: **http://\<pi-address\>:8000**,
+user `car`. The password is in `/etc/robocar/web-token` (`scripts/run.sh` without
+`install-host.sh` generates one in `/var/lib/robocar/web-token` and prints it):
+
+```bash
+sudo cat /etc/robocar/web-token
+```
+
+**6. Sound.** The Pi 5 has no headphone jack: use a USB speaker or DAC, or HDMI. Find
+its name with `aplay -l` inside the container:
+
+```bash
+scripts/run.sh shell
+```
+
+Put the name in `alsa_card` under `[nodes.audio.params]` in `/etc/robocar/robocar.toml`,
+then restart:
+
+```bash
+sudo systemctl restart robocar
+```
+
+**7. Music.** Copy mp3, ogg, wav or flac files into `/var/lib/robocar/music/<situation>/`
+for `idle`, `manual`, `cruise`, `caution`, `stopped` and `arrived`. They are picked up
+without a restart.
+
+**8. Camera.** Nothing to measure: the camera calibrates itself while the car runs (see
+[Automatic camera calibration](#automatic-camera-calibration)). The website's Camera
+section shows its progress.
+
+**Updating** after a new build on `main`:
+
+```bash
+sudo podman pull $IMAGE:latest && sudo systemctl restart robocar
+```
+
+Before the first autonomous drive, read [Autonomy](#autonomy): test with the wheels off
+the ground, then drive slowly with someone holding the controller or the website's
+E-STOP.
+
+### Building the images yourself
+
+Not recommended on the Pi. `scripts/build-image.sh` first pulls the stages CI already
+compiled for the same inputs (see [Prebuilt images](#prebuilt-images)): the ROS 2 build
+and, with the OAK-D node, its dependencies. Only the robocar code is then compiled, which
+still takes a long time on a Pi. `WITH_OAKD=0` leaves the OAK-D node out, and on a 4 GB Pi use
+`BUILD_JOBS=2`. If you changed the custom interfaces, only they are built, on the cached
+ROS 2 core. `ROS_ARTIFACTS=build ROS_CORE=build` compiles ROS 2 locally instead (about an
+hour on a Pi 5), and `OAKD_DEPS=build OAKD_SEED=none` compiles DepthAI-Core and OpenCV
+locally, which takes hours. Each variable also takes an image reference, to use a copy you
+built or pulled yourself:
 
 ```bash
 scripts/build-image.sh
@@ -82,6 +168,8 @@ scripts/build-image.sh
 
 The images can also be cross-built on an x86_64 machine with `qemu-user-static`
 (`PLATFORM=linux/arm64 scripts/build-image.sh`), then moved with `podman save` / `podman load`.
+Without `IMAGE`, `scripts/run.sh` and `install-host.sh` use the locally built
+`localhost/robocar-ros2-rust:latest`.
 
 ## Prebuilt images
 
@@ -247,19 +335,202 @@ container and any Jazzy machine on the network see the topics.
 | `lidar` (`robocar-ld06`) | `scan` (LaserScan, frame `laser`, ~10 Hz) | |
 | `gps` (`robocar-gps`) | `fix` (NavSatFix), `vel` (TwistStamped, ENU), `time_reference` | |
 | `joy` (`robocar-joy`) | `joy` (Joy) | |
-| `teleop` (`robocar-teleop`) | `cmd_vel` while the dead-man button (LB) is held | `joy` |
+| `teleop` (`robocar-teleop`) | `cmd_vel/teleop` (remapped from `cmd_vel`) while the dead-man button (LB) is held | `joy` |
 | `oakd` (`robocar-oakd`) | `oakd/rgb/image_raw` (Image, `rgb8`), `oakd/stereo/depth` (Image, `16UC1` mm, aligned to rgb) | |
+| `safety` (`robocar-safety`) | `cmd_vel` (the only node that drives the VESC), `clearance` (Clearance), `safety/status` (SafetyStatus) | `cmd_vel/teleop`, `cmd_vel/nav`, `scan`, `detections`, `safety/estop` (Bool) |
+| `navigator` (`robocar-navigator`) | `cmd_vel/nav`, `nav/status` (NavStatus) | `fix`, `vel`, `odom`, `scan`, `detections`, `safety/status`, `nav/command` (String) |
+| `detector` (`robocar-detector`) | `detections` (Detections), `detections/image` (optional, annotated), `camera/calibration` (String) | `oakd/rgb/image_raw`, `oakd/stereo/depth`, `scan`, `odom`, `camera/calibration/reset` (String) |
+| `audio` (`robocar-audio`) | `nav/command`, `safety/estop`, `camera/calibration/reset` (from the website) | `nav/status`, `safety/status`, `detections`, `camera/calibration`, `announce`, `tts_request` (String) |
 
 Safety: `robocar-vesc` sets the motor current to zero if no motor command arrives for
 `cmd_timeout` (0.5 s), and on SIGINT/SIGTERM before it exits. `robocar-teleop` sends one zero
-command when LB is released or the controller drops out, then goes quiet so an autonomy stack
-can publish `cmd_vel`.
+command when LB is released or the controller drops out, then goes quiet. `robocar-safety`
+sits between every driver and the VESC: see [Autonomy](#autonomy).
 
 **Calibrate before driving:** `speed_to_erpm_gain`, `steering_angle_to_servo_gain/offset` and
 `servo_min/max` in `robocar.toml` start from common F1TENTH values, not measurements of this car.
 Parameters can be changed live with `ros2 param set` from any Jazzy machine on the domain. The
 joystick axis numbers depend on the Bluetooth driver (xpadneo or hid-microsoft), so check them
 with `robocar-ports joy-test`.
+
+## Autonomy
+
+```
+ OAK-D ── robocar-oakd ── image, depth ──▶ robocar-detector (YOLO on GPU + cone colours)
+                                                   │ detections (class, distance, in_path)
+ GNSS ─── robocar-gps ─── fix, vel ─┐              ▼
+ VESC ─── robocar-vesc ── odom ─────┼──▶ robocar-navigator ── cmd_vel/nav ──┐
+ LD06 ─── robocar-ld06 ── scan ─────┘    (route, pure pursuit,               │
+                            │             go around cones)                   ▼
+                            └──────────────────────────────────────▶ robocar-safety ── cmd_vel ──▶ robocar-vesc
+ Xbox ─── robocar-joy ─── robocar-teleop ── cmd_vel/teleop ─────────▶ (people, clearance, e-stop)
+                                                                             │ safety/status
+ phone ── http://<pi>:8000 ── robocar-audio ◀── nav/status, detections ──────┘
+           (routes, start/stop, E-STOP, music, volume, speech) ── nav/command, safety/estop
+```
+
+Everything that decides how the car drives is in `crates/robocar_autonomy` (plain Rust, no ROS,
+unit tested with simulated drives); the nodes only move data in and out.
+
+### Safety (`robocar-safety`)
+
+The only node that publishes `cmd_vel`. Each cycle (20 Hz) it takes the teleop command (wins
+while LB is held) or else the navigator's, and limits the speed:
+
+- **Lidar clearance**: the free distance is measured along the arc the car will actually drive
+  at the commanded steering angle, through a band as wide as the car plus `margin`. The speed
+  is cut to what can still stop `stop_distance` short of the nearest point
+  (`v·reaction_time + v²/(2·decel) = room`), so the car slows as it closes in and stops before
+  touching anything. Reversing is checked against the points behind the car.
+- **People**: a person the camera reports in the path within `person_stop_distance` stops the
+  car; it may continue `person_hold` s after they leave.
+- **E-stop**: `safety/estop` (the website's red button) holds the car at zero until released.
+- **No lidar**: if `scan` stops, speed is limited to `blind_speed` (0 by default: no driving).
+
+`safety/status` says what it is doing (CLEAR, SLOW, STOP_OBSTACLE, STOP_PERSON, ESTOP, NO_SCAN)
+and `clearance` gives free distances front, rear, left and right. This is a software safety
+layer only: keep a hand on the controller (or the website's E-STOP) while testing.
+
+### Following a GPS route (`robocar-navigator`)
+
+Routes live in `/var/lib/robocar/routes` (the website uploads there). Accepted formats:
+
+- **Google My Maps**: draw a line along the path at <https://www.google.com/mymaps>, then
+  ⋮ → *Export to KML/KMZ* → *Export as KML* (tick "KML instead of KMZ"), and upload the file.
+  This is the easiest way to plot an exact path.
+- **Google Maps directions link** (`https://www.google.com/maps/dir/32.88,-117.23/32.881,-117.235`
+  or a link with dropped pins): the stops become waypoints. The car drives straight between
+  them, so add stops where the path bends. Short `maps.app.goo.gl` links cannot be read: open
+  them and copy the full URL.
+- GPX (tracks, routes, waypoints), KML, GeoJSON, or one `lat,lon` per line.
+- **Recording**: drive the car along the path (controller or by hand) with *Record* on the
+  website; a waypoint is stored every `record_spacing` m and saved as GPX.
+
+*Start* drives the route from its nearest point; *Drive the route back* drives it in reverse
+order; *Go to* drives straight to one point. Steering is pure pursuit on a local metric frame,
+with a lookahead that grows with speed. The heading comes from the GPS course over ground,
+carried between fixes by the odometry yaw rate; at start the car drives straight at
+`acquire_speed` for a few metres to learn its heading. The website shows the route on a map
+(with the car) and links it to Google Maps.
+
+Obstacles: a traffic cone or any other lidar return in the path within `avoid_distance` makes
+the navigator steer to the widest free gap towards the route (AVOIDING), then rejoin the
+route. A person in the path makes the safety node stop the car; the navigator reports
+WAITING and drives on by itself once the person has left.
+
+`nav/command` (std_msgs/String) is the text interface the website uses, and works from any
+Jazzy machine too: `start [route]`, `load <route>`, `goto <lat,lon>`, `reverse`, `pause`,
+`resume`, `stop`, `speed <m/s>`, `record <name>`, `mark`, `record stop`, `record cancel`.
+
+GPS accuracy limits what the car can follow: a plain GNSS receiver is good to 2-5 m, so use
+wide paths (a car park, a quad) and keep `goal_tolerance` above the receiver's error.
+
+### The AI camera (`robocar-detector`)
+
+`robocar-detector` runs **YOLO26n on the Pi 5 GPU** through
+[yolo_vk](https://github.com/ebeutz/yolo_vk) (WGSL compute shaders on wgpu/Vulkan, Mesa
+`v3dv`), on the OAK-D Lite colour image, and recognises people, bicycles, cars, motorbikes,
+buses, trucks, traffic lights, stop signs and animals (the `classes` parameter). The COCO
+model has no traffic-cone class, so a colour detector finds orange/red cones as well (and a
+custom model with a `cone` class can be set with `model` and `class_names`). Each detection
+gets its distance from the OAK-D stereo depth inside its box (without depth: from where it
+stands on the floor, or from its size), its bearing, its position in the car frame, and
+whether it is in the car's path. The camera calibrates itself (below).
+
+The model (`yolo26n_384x640.onnx`, 10 MB) is downloaded at image build and checked by SHA-256.
+The first start compiles the shaders (cached in `/var/lib/robocar/cache`). If the GPU or the
+model is not available, the node keeps running with the cone detector only.
+
+yolo_vk is AGPL-3.0, and is vendored in `crates/yolo_vk` (its repository uses SHA-256 git
+objects, which cargo cannot fetch). The `robocar-detector` binary is therefore AGPL-3.0;
+the other crates keep their own licences.
+
+### Automatic camera calibration
+
+Distances, bearings and the "in path" decision depend on where the camera is and how it
+sees. Measuring that by hand is error-prone, so `robocar-detector` learns it while the car
+runs (`auto_calibrate = true`, the default):
+
+- **Height and tilt from the floor.** About once a second the lower part of the stereo
+  depth image is fitted with a plane (RANSAC). A plane that is level across and below the
+  camera is the floor: its orientation gives the camera's tilt, its distance the camera's
+  height. Walls and obstacles fail the test and are skipped. The median of the last 25
+  floor fits is used.
+- **Field of view, aim and position from the lidar.** Every object the camera sees with
+  stereo depth (a person, a cone, a car, a dog) is looked up in the lidar scan where the
+  camera puts it. When the lidar has a return there, the pair (image column and depth on
+  one side, lidar position on the other) is a calibration sample. Once there are 30
+  samples spread over several bearings and distances, a robust least-squares fit finds the
+  horizontal field of view, the yaw (how far left or right the camera points) and the
+  distance ahead of the rear axle that make the camera agree with the lidar. Mismatches,
+  such as someone who moved between the frame and the scan, are given no weight. The fit
+  refines every 15 new samples. Samples are taken only while the car is slow (below
+  0.4 m/s) and the scan is fresh.
+- **Uses.** Every detection's position uses the calibration. Objects with no stereo depth
+  (too far, no texture) get their distance from where the bottom of their box meets the
+  floor, which works better than guessing from their size.
+
+The calibration is saved in `/var/lib/robocar/calibration/camera.json` (at most every 30 s)
+and loaded at the next start. The website's Camera section shows it, for example "field of
+view 68.2°, aimed 1.4° left, 0.41 m ahead of the rear axle; 0.21 m high, tilted 7.5° down
+(from the floor); aligned to the lidar from 86 matches (4 cm RMS)". The same text is
+published on `camera/calibration`.
+
+**To calibrate quickly:**
+1. Put the car on the floor (not on a stand) in an open space.
+2. Have someone walk slowly across in front of it, at 1–4 m, from one side of the view to
+   the other. Cones placed at different angles work too.
+3. A minute is usually enough.
+
+After moving or remounting the camera, press **Recalibrate camera** on the website (or
+publish any String on `camera/calibration/reset`): the learnt values are deleted and
+learnt again. `hfov_deg`, `camera_x`, `camera_height` and `camera_pitch_deg` in
+`robocar.toml` are only the starting values. `auto_calibrate = false` keeps those values
+fixed.
+
+The lidar is the reference: the camera is aligned to it, so `lidar_x` in `robocar.toml`
+(the lidar's position ahead of the rear axle) should be about right.
+
+### Sound and the phone website (`robocar-audio`)
+
+Grown from [Autonomous-Robocar-Sound](https://github.com/ebeutz/Autonomous-Robocar-Sound)
+(same Rust web server, password and request checks, music player and espeak-ng speech), with
+the driving controls added. Open **http://\<pi\>:8000** on a phone on the same network, user
+`car`, password in `/etc/robocar/web-token` (`scripts/install-host.sh` creates it; or set
+`CAR_TOKEN`). The page has:
+
+- a large **E-STOP** button (and release)
+- route start / pause / resume / stop / reverse, cruise speed, go-to point, a route map and a
+  Google Maps link, route upload, recording and deleting
+- what the camera sees, with distances, and the camera calibration with a Recalibrate button
+- typed messages to speak, quick phrases, and an on/off switch for announcements
+- music: situation music on/off, a track list, play/pause/stop, volume
+
+**Situation music**: put music files (mp3, ogg, wav, flac) in
+`/var/lib/robocar/music/<situation>/` for `idle`, `manual`, `cruise`, `caution` (slowing or
+going around something), `stopped` (person or obstacle) and `arrived`. The music changes when
+the situation has lasted a few seconds; files directly in `music/` are used when a folder is
+empty. **Announcements** ("Starting the route to campus loop.", "Person ahead. Stopping.", "Thank
+you. The path is clear. Resuming.", "Obstacle ahead. Going around it.", "Stop sign ahead.",
+"We have arrived at the destination.") are spoken between the music: it pauses while the car
+speaks. Other nodes can speak by publishing a String on `announce` or `tts_request`.
+
+The Pi 5 has no headphone jack: use a USB speaker or DAC, or HDMI audio, and set `alsa_card`
+(`scripts/run.sh shell`, then `aplay -l`).
+
+### Data on the Pi
+
+`/var/lib/robocar` is mounted into the container: `routes/`, `music/<situation>/`,
+`calibration/` (the camera's) and `cache/`. Upgrading from an older install: run
+`sudo scripts/install-host.sh --force` once to get the new `robocar.toml` (the old one is saved
+next to it with the date), the website password and these folders, and copy your calibration
+values back into it.
+
+**Calibrate and test step by step**: car outline (`half_width`, `front_x`, `lidar_x`, ...) and
+`wheelbase` in the safety and navigator sections (the camera calibrates itself, see
+[Automatic camera calibration](#automatic-camera-calibration)); then check `safety/status`
+and `clearance` with the car on a stand, then drive slowly (`cruise_speed` 0.5) in an open
+area with someone at the controller.
 
 ## Rust and Python
 
@@ -364,13 +635,16 @@ then skips `[nodes.oakd]` with a warning.
 | `ros-tools`, `ros-core-build`, `ros-build` | Build stages only: compilers, Python venv, colcon, ROS sources; `ros-build` adds the custom interfaces | ~2 GB |
 | `ros-core`, `ros-artifacts` | Build stages only: the installed ROS 2 tree alone, without and with the interfaces; published as `cache-roscore-<key>` and `cache-ros-<key>` | ~115 MB |
 | `dev` (`:dev`) | Rocky 10 minimal, ROS 2 Jazzy core (with headers and Rust message crates), rustc/cargo/clippy/rustfmt 1.97 from Rocky AppStream | 839 MB |
-| `runtime` (`:latest`) | Rocky 10 minimal, ROS 2 runtime libraries, robocar binaries, `robocar-oakd` with its FFmpeg/libusb libraries | 405 MB (arm64) |
-| `runtime` (`:no-oakd`) | The same without the OAK-D node | 185 MB (arm64) |
+| `runtime` (`:latest`) | Rocky 10 minimal, ROS 2 runtime libraries, robocar binaries, `robocar-oakd` with its FFmpeg/libusb libraries, the YOLO model, espeak-ng, ALSA, the Vulkan loader and Mesa drivers | larger than before (was 405 MB before the autonomy nodes) |
+| `runtime` (`:no-oakd`) | The same without the OAK-D node (no camera, so the detector waits for images) | was 185 MB before the autonomy nodes |
+| `models` | Build stage only: downloads the YOLO26n model from yolo_vk and checks its SHA-256 | 10 MB |
 | `oakd-toolchain`, `oakd-deps`, `oakd-build` | Build stages only: clang, vcpkg, DepthAI-Core, OpenCV; produce `robocar-oakd` | several GB |
 
 Besides Rocky's minimal base, the runtime needs only glibc, libstdc++, libgcc, libatomic,
 openssl-libs, zlib, libyaml, tinyxml2, spdlog and fmt. The build computes this list from
-the libraries' `ldd` output and checks that every ROS library and robocar binary loads.
+the libraries' `ldd` output and checks that every ROS library and robocar binary loads. The
+autonomy nodes add alsa-lib, alsa-utils, espeak-ng, vulkan-loader and mesa-vulkan-drivers
+(none of them needs Python).
 
 ROS 2 is built with `BUILD_TESTING=OFF`, tracing disabled (no lttng) and Fast DDS without
 security. Adding a ROS package: `scripts/regen-ros-repos.sh <package>`, then rebuild.
@@ -407,14 +681,29 @@ The arm64 images are built and smoke-tested by CI on GitHub's arm64 runners (see
   17 minutes. The smoke test runs every image on the runner. In `:latest`, `robocar-oakd`
   loads its libraries, starts and waits for the camera. No real camera has been tried.
 
+* Autonomy (safety, navigator, detector, audio and website): built in the `dev` image and
+  unit-tested without hardware. The tests cover route import (Google Maps links, My Maps KML,
+  GPX, GeoJSON), simulated pure-pursuit drives along straight and curved routes, lidar
+  clearance along steering arcs, gap finding, stopping speeds, cone detection on synthetic
+  images, the camera self-calibration (floor fits on synthetic depth images, recovering a
+  7° field-of-view, 3° yaw and 7 cm position error from noisy camera/lidar matches with
+  outliers), music and announcement choices, the website's forms and route storage, and the
+  node command handling. The `runtime` image smoke test starts every node, checks the
+  YOLO model, espeak-ng and the Pi's Vulkan driver are installed, and checks the website
+  answers and refuses requests without the password. YOLO on the GPU, the speaker, GPS
+  route driving and the stop-for-people behaviour have not run on the car.
+
 Still to check on the car: the images on the Pi, real devices (`scripts/run.sh probe`), the
-OAK-D node with the camera, the VESC and steering calibration, and the Xbox controller's
-axis mapping.
+OAK-D node with the camera, the VESC and steering calibration, the Xbox controller's axis
+mapping, YOLO on the Pi 5 GPU (speed, and the Mesa v3dv driver), the car outline, the
+camera self-calibration with real scenes, the speaker, and route following with the real
+GNSS accuracy.
 
 ## Development
 
 ```bash
-cargo test -p robocar_hw -p robocar_ports -p robocar_bringup   # anywhere, no ROS needed
+cargo test -p robocar_hw -p robocar_ports -p robocar_bringup -p robocar_autonomy   # anywhere, no ROS needed
+cargo test -p robocar_audio --no-default-features   # music, speech, website; needs ALSA headers, no ROS
 ```
 
 The hardware protocols are unit-tested against fixtures: the CRC-checked sample packet from the
