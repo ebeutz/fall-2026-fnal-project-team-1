@@ -23,6 +23,7 @@ fn to_msg(s: &JoyState, deadzone: f64) -> Joy {
 
 fn main() -> Result<()> {
     init_logging();
+    robocar_nodes::exit_on_panic();
     let context = Context::default_from_env()?;
     let mut executor = context.create_basic_executor();
     let node = executor.create_node("joy")?;
