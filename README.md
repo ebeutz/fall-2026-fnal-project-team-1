@@ -109,11 +109,14 @@ sudo systemctl start robocar
 journalctl -u robocar -f          # the logs of every node
 ```
 
-To run in the foreground instead (Ctrl-C stops it; the motor is stopped first):
+To run in the foreground instead (Ctrl-C stops it; the motor is stopped first). Only one
+of the two can run, so stop the service first (`sudo systemctl stop robocar`):
 
 ```bash
-IMAGE=$IMAGE scripts/run.sh
+scripts/run.sh
 ```
+
+`scripts/run.sh` uses `$IMAGE` if it is set, else the image of the installed unit.
 
 **5. Open the website** on a phone on the same network: **http://\<pi-address\>:8000**,
 user `car`. The password is in `/etc/robocar/web-token` (`scripts/run.sh` without
@@ -130,7 +133,8 @@ its name with `aplay -l` inside the container:
 scripts/run.sh shell
 ```
 
-Put the name in `alsa_card` under `[nodes.audio.params]` in `/etc/robocar/robocar.toml`,
+Put the name or the card number in `alsa_card` under `[nodes.audio.params]` in
+`/etc/robocar/robocar.toml` (the file belongs to root: `sudoedit /etc/robocar/robocar.toml`),
 then restart:
 
 ```bash
@@ -138,17 +142,27 @@ sudo systemctl restart robocar
 ```
 
 **7. Music.** Copy mp3, ogg, wav or flac files into `/var/lib/robocar/music/<situation>/`
-for `idle`, `manual`, `cruise`, `caution`, `stopped` and `arrived`. They are picked up
-without a restart.
+for `idle`, `manual`, `cruise`, `caution`, `stopped` and `arrived` (the folders belong to
+root: `sudo cp`). They are picked up without a restart.
 
 **8. Camera.** Nothing to measure: the camera calibrates itself while the car runs (see
 [Automatic camera calibration](#automatic-camera-calibration)). The website's Camera
 section shows its progress.
 
-**Updating** after a new build on `main`:
+**Updating** after a new build on `main`. `install-host.sh` keeps your `robocar.toml`, the
+password and the unit's image, and refreshes the udev rules, `fastdds.xml` and the unit:
 
 ```bash
+cd ~/robocar && git pull && sudo scripts/install-host.sh
+```
+
+```bash
+export IMAGE=ghcr.io/ebeutz/fall-2026-fnal-project-team-1
 sudo podman pull $IMAGE:latest && sudo systemctl restart robocar
+```
+
+```bash
+sudo podman image prune -f        # delete the previous image (about 1 GB each)
 ```
 
 Before the first autonomous drive, read [Autonomy](#autonomy): test with the wheels off

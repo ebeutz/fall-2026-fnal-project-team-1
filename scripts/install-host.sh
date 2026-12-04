@@ -8,9 +8,10 @@
 #   * /var/lib/robocar/{routes,music/<situation>,calibration,cache}: data that outlives the container
 #   * Quadlet unit /etc/containers/systemd/robocar.container -> `systemctl start robocar`
 #
-# The unit runs $IMAGE:latest (default localhost/robocar-ros2-rust, the locally built
-# image). For the prebuilt image from GitHub:
+# The unit runs $IMAGE:latest. For the prebuilt image from GitHub:
 #   sudo IMAGE=ghcr.io/ebeutz/fall-2026-fnal-project-team-1 scripts/install-host.sh
+# Without IMAGE, an installed unit keeps its image; a new one runs
+# localhost/robocar-ros2-rust, the locally built image.
 set -euo pipefail
 [ "$(id -u)" -eq 0 ] || { echo "run as root: sudo $0" >&2; exit 1; }
 REPO=$(cd "$(dirname "$0")/.." && pwd)
@@ -53,13 +54,22 @@ install -d /var/lib/robocar/routes /var/lib/robocar/cache /var/lib/robocar/calib
 for m in idle manual cruise caution stopped arrived; do install -d "/var/lib/robocar/music/$m"; done
 echo "Data in /var/lib/robocar: put music in music/<situation>/ (idle, manual, cruise, caution, stopped, arrived)"
 
-IMAGE=${IMAGE:-localhost/robocar-ros2-rust}
+UNIT=/etc/containers/systemd/robocar.container
+if [ -n "${IMAGE:-}" ]; then
+    image="$IMAGE:latest"
+else
+    # Run again without IMAGE (for a new robocar.toml, say): keep the image the unit runs.
+    image=$(sed -n 's|^Image=||p' "$UNIT" 2>/dev/null | head -n 1 || true)
+    image=${image:-localhost/robocar-ros2-rust:latest}
+fi
 install -d /etc/containers/systemd
-sed "s|^Image=.*|Image=$IMAGE:latest|" "$REPO/deploy/robocar.container" \
-    > /etc/containers/systemd/robocar.container
-chmod 0644 /etc/containers/systemd/robocar.container
-echo "Quadlet unit installed, running $IMAGE:latest"
+sed "s|^Image=.*|Image=$image|" "$REPO/deploy/robocar.container" > "$UNIT"
+chmod 0644 "$UNIT"
+echo "Quadlet unit installed, running $image"
 systemctl daemon-reload
+# Quadlet turns the file into robocar.service; it reports a file it cannot use only in the journal.
+systemctl cat robocar.service >/dev/null 2>&1 \
+    || echo "WARNING: systemd has no robocar.service: is podman 4.4 or newer installed? Check with: /usr/lib/systemd/system-generators/podman-system-generator --dryrun" >&2
 cat <<MSG
 
 Done. Next:
