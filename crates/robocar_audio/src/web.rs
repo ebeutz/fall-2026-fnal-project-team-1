@@ -31,6 +31,9 @@ use crate::drive::{Drive, DriveSnapshot};
 const USERNAME: &[u8] = b"car";
 const MAX_BODY_BYTES: u64 = 16 * 1024;
 const MAX_UPLOAD_BYTES: u64 = 4 * 1024 * 1024;
+/// Requests announcing a larger body than this are refused unread (see `App::handle`).
+/// Well above the largest upload accepted, far below the memory of any Pi.
+const MAX_ANNOUNCED_BODY: usize = 64 * 1024 * 1024;
 const PAGE_TEMPLATE: &str = include_str!("index.html");
 const PAGE_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 const ROUTE_EXTENSIONS: [&str; 7] = ["gpx", "kml", "geojson", "json", "csv", "txt", "url"];
@@ -152,7 +155,14 @@ pub struct App {
     pub estop_taps: EstopTaps,
 }
 
-/// Serve requests on `addr` with `workers` threads. Blocks forever.
+/// Serve requests on `addr`, taking them off the listener with `workers` threads. Blocks
+/// forever.
+///
+/// Every request is answered on a thread of its own. Reading a request body can block
+/// for as long as the client likes (a route upload over bad Wi-Fi, or anyone on the
+/// network announcing a body and never sending it, password or not), and with a fixed
+/// set of threads a handful of those held up every other request, the emergency stop
+/// included.
 pub fn serve(app: App, addr: &str, workers: usize) -> Result<(), Box<dyn Error + Send + Sync>> {
     let server = Arc::new(Server::http(addr)?);
     let app = Arc::new(app);
@@ -162,7 +172,11 @@ pub fn serve(app: App, addr: &str, workers: usize) -> Result<(), Box<dyn Error +
             let app = Arc::clone(&app);
             thread::spawn(move || {
                 for request in server.incoming_requests() {
-                    app.handle(request);
+                    let app = Arc::clone(&app);
+                    // If no thread can be started the request is dropped, which answers 500.
+                    if let Err(e) = thread::Builder::new().name("web-request".into()).spawn(move || app.handle(request)) {
+                        log::error!("website: cannot start a thread for a request: {e}");
+                    }
                 }
             })
         })
@@ -581,6 +595,17 @@ impl App {
     }
 
     fn handle(&self, mut request: Request) {
+        if request.body_length().is_some_and(|n| n > MAX_ANNOUNCED_BODY) {
+            // tiny_http reads what is left of a body when the request is dropped, into one
+            // buffer as large as the client announced. With "Content-Length:
+            // 1000000000000" that allocation fails and aborts the whole process, before
+            // the password is even looked at. Answer, then never drop the request: this
+            // leaks the connection (a thread and a socket until the node restarts), which
+            // is the lesser evil.
+            log::warn!("website: refused a request announcing a {} byte body from {:?}", request.body_length().unwrap_or(0), request.remote_addr());
+            std::mem::forget(request.upgrade("none", text(413, "Request body too large")));
+            return;
+        }
         let response = self.route(&mut request);
         let _ = request.respond(response);
     }
@@ -978,7 +1003,8 @@ fn render_page(status: &Status, d: &DriveSnapshot, routes_dir: &Path, outcome: O
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use std::io::Write as _;
+    use std::net::TcpStream;
 
     #[test]
     fn template_values_are_not_re_expanded() {
@@ -1121,5 +1147,61 @@ mod tests {
         assert!(html.contains("EMERGENCY STOP ENGAGED") && html.contains("value=\"release\"") && html.contains("still engaged: wait 3 seconds"));
         assert_eq!(DriveOutcome::from_code("wait"), Some(DriveOutcome::ReleaseTooSoon));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Start the real server on a free local port.
+    fn serve_test_app(app: App) -> u16 {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        thread::spawn(move || serve(app, &format!("127.0.0.1:{port}"), 2));
+        for _ in 0..100 {
+            if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                return port;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        panic!("the test server did not start");
+    }
+
+    /// Send raw bytes; the status line of the reply, or an error after `wait`.
+    fn raw_request(port: u16, request: &str, wait: Duration) -> std::io::Result<String> {
+        let mut s = TcpStream::connect(("127.0.0.1", port))?;
+        s.set_read_timeout(Some(wait))?;
+        s.write_all(request.as_bytes())?;
+        let mut reply = [0u8; 256];
+        let n = s.read(&mut reply)?;
+        Ok(String::from_utf8_lossy(&reply[..n]).lines().next().unwrap_or_default().to_string())
+    }
+
+    #[test]
+    fn stalled_and_oversized_requests_do_not_hold_up_the_emergency_stop() {
+        let (app, drive, dir) = test_app("serve");
+        let auth = BASE64.encode(format!("car:{}", app.token));
+        let port = serve_test_app(app);
+        let estop = format!(
+            "POST /api/drive HTTP/1.1\r\nHost: car\r\nAuthorization: Basic {auth}\r\nX-Car-Request: 1\r\nContent-Length: 18\r\nConnection: close\r\n\r\n{{\"action\":\"estop\"}}"
+        );
+        // Eight clients without the password announce a body and never send it. Each
+        // used to occupy one of the server's request threads until it hung up.
+        let stalled: Vec<TcpStream> = (0..8)
+            .map(|_| {
+                let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+                s.write_all(b"POST / HTTP/1.1\r\nHost: car\r\nContent-Length: 5000\r\n\r\n").unwrap();
+                s
+            })
+            .collect();
+        thread::sleep(Duration::from_millis(300));
+        let asked = Instant::now();
+        assert_eq!(raw_request(port, &estop, Duration::from_secs(5)).unwrap(), "HTTP/1.1 200 OK");
+        assert!(asked.elapsed() < Duration::from_secs(1), "the emergency stop took {:?}", asked.elapsed());
+        assert_eq!(*drive.0.lock().unwrap(), vec!["estop true"]);
+
+        // A body nobody could send: refused unread. It used to abort the process when
+        // the request was dropped ("memory allocation of 1000000000000 bytes failed").
+        let huge = "POST / HTTP/1.1\r\nHost: car\r\nContent-Length: 1000000000000\r\n\r\n";
+        assert!(raw_request(port, huge, Duration::from_secs(5)).unwrap().starts_with("HTTP/1.1 413"));
+        assert_eq!(raw_request(port, &estop, Duration::from_secs(5)).unwrap(), "HTTP/1.1 200 OK");
+        assert_eq!(drive.0.lock().unwrap().len(), 2);
+        drop(stalled);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
