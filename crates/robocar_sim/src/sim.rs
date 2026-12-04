@@ -533,7 +533,8 @@ mod tests {
 
         // The others are for the stack (`robocar-sim run`): no scripted driver, and a
         // start pose that is clear of everything. Where there is a route the car starts
-        // at its first point; the `teleop-` ones and `stack-idle` have none, the car is
+        // at its first point (in `route-too-far-refused` it must not, by more than
+        // max_route_distance); the `teleop-` ones and `stack-idle` have none, the car is
         // driven by the controller or not at all.
         let stack: Vec<&String> = names.iter().filter(|n| !n.starts_with("bench-")).collect();
         assert!(stack.len() >= 40, "{names:?}");
@@ -544,6 +545,8 @@ mod tests {
             let route = s.route_local();
             if name.starts_with("teleop-") || name == "stack-idle" {
                 assert!(route.is_empty(), "{name}: {route:?}");
+            } else if name == "route-too-far-refused" {
+                assert!(route.len() >= 2 && route[0].dist(v2(s.start.x, s.start.y)) > 500.0, "{name}: {route:?}");
             } else {
                 assert!(route.len() >= 2 && route[0].dist(v2(s.start.x, s.start.y)) < 0.5, "{name}: {route:?}");
             }

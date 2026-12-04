@@ -1,0 +1,25 @@
+# The navigator learns which way the car points by driving straight ahead and watching
+# the GPS. Here that cannot work: the VESC's USB cable is off, so the motor never gets a
+# command and no odometry arrives. The navigator asks for acquire_speed, nothing moves,
+# and after 15 s (ACQUIRE_TIMEOUT) it must give the route up and say what to look at,
+# rather than go on asking for ever and set off the moment the cable is put back.
+name = "drive-no-heading-gives-up"
+description = "a route is started with the VESC unplugged: no heading comes, the navigator gives up after 15 s"
+duration = 30.0
+
+[route]
+points = [
+    [32.8812000, -117.2354000],
+    [32.8812000, -117.2350794],    # 30 m east
+]
+
+[[events]]
+t = 0.0
+action = "unplug"
+device = "vesc"
+
+[criteria]
+max_distance = 0.3
+stopped_at_end = true
+final_mode = "idle"
+nav_said = ["finding the heading: driving straight ahead", "stopped: no heading after driving straight for 15 s"]
