@@ -1875,7 +1875,8 @@ impl Engine {
         let ad = pollster::block_on(inst.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() })).context("no Vulkan adapter")?;
         let info = ad.get_info();
-        if info.device_type == wgpu::DeviceType::Cpu { bail!("only a software Vulkan device ({}) was found", info.name); }
+        // (YVK_CPU=1, not in upstream: accept a software device such as lavapipe, to test without a GPU)
+        if info.device_type == wgpu::DeviceType::Cpu && !std::env::var("YVK_CPU").is_ok_and(|v| v != "0") { bail!("only a software Vulkan device ({}) was found", info.name); }
         if half && !ad.features().contains(wgpu::Features::SHADER_F16) { bail!("this GPU has no f16 shader support"); }
         let mut required_features = if half { wgpu::Features::SHADER_F16 } else { wgpu::Features::empty() };
         // Map the input and output buffers themselves instead of copying through staging buffers (YVK_MAP=0: copy).
