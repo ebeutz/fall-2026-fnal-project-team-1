@@ -197,8 +197,12 @@ COPY --from=oakd-skeleton /src/ /src/
 # The target dir and the cargo registry stay in this layer (no cache mounts): oakd-build-1
 # needs both to find the dependencies up to date. vcpkg's intermediate build trees are
 # deleted to keep the layer small; the installed libraries and DepthAI-Core stay.
+# On failure, show vcpkg's own logs: cargo only reports that the build script failed.
 RUN --mount=type=cache,target=/root/.cache/vcpkg \
-    cargo build --release --locked -p robocar_oakd -j ${BUILD_JOBS} \
+    { cargo build --release --locked -p robocar_oakd -j ${BUILD_JOBS} \
+      || { for f in target/dai-build/*/vcpkg-manifest-install.log \
+                    $(ls -t target/dai-build/*/vcpkg/buildtrees/*/*.log 2>/dev/null | head -n 4); do \
+             echo "===== $f"; tail -n 80 "$f"; done; exit 1; }; } \
  && rm -rf target/dai-build/*/vcpkg/buildtrees target/dai-build/*/vcpkg/downloads \
            target/dai-build/*/vcpkg/packages \
  && du -sh target /root/.cargo/registry

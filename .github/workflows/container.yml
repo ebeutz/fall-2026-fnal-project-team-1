@@ -118,7 +118,7 @@ jobs:
         if: env.WITH_OAKD == 'true'
         env:
           REBUILD: ${{ github.event_name == 'workflow_dispatch' && inputs.rebuild_oakd_deps }}
-        run: echo "ref=$(scripts/ci-oakd-deps.sh "${{ steps.meta.outputs.image }}")" >> "$GITHUB_OUTPUT"
+        run: scripts/ci-oakd-deps.sh "${{ steps.meta.outputs.image }}"
 
       - name: Build runtime with OAK-D
         if: env.WITH_OAKD == 'true'
