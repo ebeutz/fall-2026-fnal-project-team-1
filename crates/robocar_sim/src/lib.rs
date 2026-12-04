@@ -13,4 +13,5 @@
 pub mod geo;
 pub mod geom;
 pub mod rng;
+pub mod vehicle;
 pub mod world;
