@@ -160,6 +160,11 @@ pub struct Tracker {
 
 /// How far ahead of the current progress the projection may jump in one step, m.
 const SEARCH_AHEAD: f64 = 15.0;
+/// How far ahead of the current progress the car normally is in the next step, m. Further
+/// ahead (up to `SEARCH_AHEAD`) only counts if the route is clearly nearer there.
+const SEARCH_NEAR: f64 = 4.0;
+/// "Clearly nearer", m: more than GPS error moves the position sideways.
+const JUMP_ADVANTAGE: f64 = 3.0;
 
 impl Tracker {
     pub fn new(path: Path) -> Self {
@@ -176,14 +181,29 @@ impl Tracker {
 
     pub fn update(&mut self, pos: (f64, f64), yaw: f64, speed: f64, p: &PursuitParams) -> PursuitCommand {
         let len = self.path.length();
+        if !(pos.0.is_finite() && pos.1.is_finite() && yaw.is_finite()) {
+            // No position or heading to steer by (a NaN from upstream): stand still.
+            let remaining = (len - self.progress).max(0.0);
+            return PursuitCommand { steer: 0.0, speed: 0.0, target_angle: 0.0, target: self.path.point_at(self.progress), remaining, cross_track: f64::NAN, arrived: false };
+        }
         let proj = if self.started {
-            self.path.project(pos, self.progress - 1.0, self.progress + SEARCH_AHEAD)
+            // Where the route comes back alongside itself (out and back on one path, a
+            // hairpin), the other leg is within reach of GPS error. The car is on the leg
+            // it was on, unless the route further on is nearer by more than that error.
+            let near = self.path.project(pos, self.progress - 1.0, self.progress + SEARCH_NEAR);
+            let far = self.path.project(pos, self.progress - 1.0, self.progress + SEARCH_AHEAD);
+            if far.offset.abs() + JUMP_ADVANTAGE < near.offset.abs() { far } else { near }
         } else {
             // First update: join the route where it is nearest, but never skip more than
             // the first SEARCH_AHEAD m unless the start is far away.
             self.started = true;
-            let near = self.path.project(pos, 0.0, SEARCH_AHEAD);
-            let any = self.path.project(pos, 0.0, f64::INFINITY);
+            // A loop ends where it starts: joining it in its last metres would count as
+            // having arrived, without a lap driven.
+            let (first, last) = (self.path.point_at(0.0), self.path.point_at(len));
+            let closed = (first.0 - last.0).hypot(first.1 - last.1) < p.goal_tolerance;
+            let cap = if closed { (len - p.goal_tolerance - p.lookahead_max.max(p.lookahead_min) - 0.1).max(0.0) } else { f64::INFINITY };
+            let near = self.path.project(pos, 0.0, SEARCH_AHEAD.min(cap));
+            let any = self.path.project(pos, 0.0, cap);
             if any.offset.abs() + 5.0 < near.offset.abs() { any } else { near }
         };
         self.progress = self.progress.max(proj.s);
@@ -196,7 +216,10 @@ impl Tracker {
         let (tx, ty) = (target.0 - pos.0, target.1 - pos.1);
         let dist = tx.hypot(ty).max(0.3);
         let alpha = wrap_pi(ty.atan2(tx) - yaw);
-        let arrived = to_end < p.goal_tolerance && remaining < p.goal_tolerance + lookahead;
+        // Level with the end counts as there, however far to the side: turning back for a
+        // last waypoint the car has passed by more than the tolerance (GPS error, or a
+        // tolerance smaller than its turning circle) would circle it for good.
+        let arrived = (to_end < p.goal_tolerance && remaining < p.goal_tolerance + lookahead) || remaining <= 1e-6;
 
         let curvature = 2.0 * alpha.sin() / dist;
         let mut steer = (p.wheelbase * curvature).atan();
@@ -239,6 +262,10 @@ impl HeadingEstimator {
 
     /// Carry the heading forward with the odometry's yaw rate (rad/s).
     pub fn predict(&mut self, yaw_rate: f64, dt: f64) {
+        // One NaN from the odometry would stay in the heading for good.
+        if !(yaw_rate * dt).is_finite() {
+            return;
+        }
         if let Some(y) = &mut self.yaw {
             *y = wrap_pi(*y + yaw_rate * dt);
         }
@@ -247,7 +274,8 @@ impl HeadingEstimator {
     /// A GPS velocity (east, north, m/s), trusted above `min_speed` while driving forward.
     /// `gain` (0..1) is how far one measurement pulls the estimate.
     pub fn gps_velocity(&mut self, east: f64, north: f64, min_speed: f64, gain: f64) {
-        if east.hypot(north) < min_speed {
+        // Written so that a NaN speed is not used either.
+        if !(east.hypot(north) >= min_speed) || !east.is_finite() || !north.is_finite() {
             return;
         }
         self.blend(north.atan2(east), gain);
@@ -256,6 +284,9 @@ impl HeadingEstimator {
     /// A GPS position (local plane): the direction of travel since the last position
     /// used, once the car has moved `min_dist` m. Only call it while driving forward.
     pub fn gps_position(&mut self, pos: (f64, f64), min_dist: f64, gain: f64) {
+        if !pos.0.is_finite() || !pos.1.is_finite() {
+            return;
+        }
         match self.last_fix {
             None => self.last_fix = Some(pos),
             Some(prev) => {
@@ -361,5 +392,96 @@ mod tests {
         h.gps_position((0.5, 0.0), 1.0, 1.0); // not far enough yet
         h.gps_position((2.0, 0.0), 1.0, 1.0); // east
         assert!(h.yaw().unwrap().abs() < 1e-9);
+    }
+
+    /// Out along a path and back half a metre beside it. 7 m before the far end the way
+    /// back is within the 15 m the projection may jump, and as near as GPS error: that
+    /// decided, and the car turned round up to 7 m early.
+    #[test]
+    fn out_and_back_goes_all_the_way_out() {
+        let mut t = Tracker::new(Path::new(vec![(0.0, 0.0), (30.0, 0.0), (30.0, 0.5), (0.0, 0.5)]));
+        let p = PursuitParams::default();
+        let mut x = 0.0;
+        let mut k = 0;
+        while x < 27.0 {
+            // The GPS position wanders a metre either side of the path.
+            let y = [0.8, -1.0, 0.3, -0.6, 1.0, -0.2][k % 6];
+            t.update((x, y), 0.0, 1.2, &p);
+            assert!(t.progress() <= x + 0.5, "at {x} m out, progress is {} m", t.progress());
+            x += 0.25;
+            k += 1;
+        }
+        // And back: progress goes on past the far end.
+        t.update((29.8, 0.3), 0.0, 1.2, &p);
+        t.update((29.0, 0.9), std::f64::consts::PI, 1.2, &p);
+        t.update((27.0, 0.5), std::f64::consts::PI, 1.2, &p);
+        assert!((t.progress() - 33.5).abs() < 0.5, "{}", t.progress());
+    }
+
+    /// A real shortcut is still taken: the route is clearly nearer further on.
+    #[test]
+    fn a_corner_cut_far_from_the_route_catches_up() {
+        // 12 m east, 12 m north; the car leaves the first leg early and crosses to the second.
+        let mut t = Tracker::new(Path::new(vec![(0.0, 0.0), (12.0, 0.0), (12.0, 12.0)]));
+        let p = PursuitParams::default();
+        t.update((4.0, 0.0), 0.0, 1.0, &p);
+        t.update((8.0, 4.0), 0.8, 1.0, &p);
+        t.update((11.8, 7.0), 1.2, 1.0, &p);
+        assert!(t.progress() > 18.0, "{}", t.progress());
+    }
+
+    /// Passing the last waypoint 3 m to the side (GPS error) with a 1.5 m tolerance: the
+    /// car used to turn back for it and, with a turning circle wider than the tolerance,
+    /// go round it for good.
+    #[test]
+    fn level_with_the_end_is_arrived() {
+        let mut t = Tracker::new(Path::new(vec![(0.0, 0.0), (20.0, 0.0)]));
+        let p = PursuitParams::default();
+        assert!(!t.update((15.0, 3.0), 0.0, 1.0, &p).arrived);
+        assert!(!t.update((19.5, 3.0), 0.0, 1.0, &p).arrived);
+        let c = t.update((20.1, 3.0), 0.0, 1.0, &p);
+        assert!(c.arrived && c.speed == 0.0, "{c:?}");
+    }
+
+    /// A lap of a short loop, set down just before the start/finish point: that is also
+    /// the loop's last metre, and the car used to report "arrived" without moving.
+    #[test]
+    fn a_loop_is_driven_before_it_is_finished() {
+        let tri = vec![(0.0, 0.0), (4.0, 0.0), (2.0, 3.46), (0.0, 0.0)];
+        let mut t = Tracker::new(Path::new(tri));
+        let p = PursuitParams::default();
+        let c = t.update((0.3, 0.52), -2.1, 0.0, &p);
+        assert!(!c.arrived, "{c:?}");
+        assert!(t.progress() < 1.0);
+        // Round it: arrives back at the start.
+        for pos in [(2.0, 0.0), (3.9, 0.1), (3.0, 1.8), (2.1, 3.3), (1.0, 1.8)] {
+            assert!(!t.update(pos, 0.0, 1.0, &p).arrived, "{pos:?}");
+        }
+        assert!(t.update((0.2, 0.3), 0.0, 1.0, &p).arrived);
+        // An open route joined at its end is finished, as before.
+        let mut t = Tracker::new(Path::new(vec![(0.0, 0.0), (10.0, 0.0)]));
+        assert!(t.update((9.6, 0.2), 0.0, 0.0, &p).arrived);
+    }
+
+    /// One NaN (a bad odometry message, a broken fix) must not stay in the estimate.
+    #[test]
+    fn numbers_that_are_not_numbers_are_ignored() {
+        let mut h = HeadingEstimator::default();
+        h.gps_velocity(1.0, 0.0, 0.5, 1.0);
+        h.predict(f64::NAN, 0.05);
+        h.predict(0.1, f64::NAN);
+        h.gps_velocity(f64::NAN, 1.0, 0.5, 0.3);
+        h.gps_velocity(1.0, f64::INFINITY, 0.5, 0.3);
+        h.gps_position((f64::NAN, 0.0), 1.0, 0.3);
+        assert_eq!(h.yaw(), Some(0.0));
+        let mut t = Tracker::new(l_path());
+        let p = PursuitParams::default();
+        for (pos, yaw) in [((f64::NAN, 0.0), 0.0), ((1.0, 0.0), f64::NAN)] {
+            let c = t.update(pos, yaw, 1.0, &p);
+            assert!(c.speed == 0.0 && c.steer == 0.0 && !c.arrived, "{c:?}");
+        }
+        // And the next good position carries on.
+        let c = t.update((1.0, 0.0), 0.0, 1.0, &p);
+        assert!(c.speed > 0.0 && c.steer.is_finite());
     }
 }
