@@ -22,9 +22,9 @@ seeds = [1, 2, 3]
 [criteria]
 no_collision = true
 # The navigator turns away 2 m before the wall (avoid_distance) to look for a way around
-# and gives up beside it: what the car keeps then is the navigator's margin (0.15 m)
+# and gives up beside it: what the car keeps then is the navigator's avoid_margin (0.30 m)
 # beside itself, not the governor's stop_distance ahead.
-min_clearance = 0.10
+min_clearance = 0.25
 min_distance = 10.0        # it did drive up to the wall
 stopped_at_end = true
 saw_mode = ["avoiding"]

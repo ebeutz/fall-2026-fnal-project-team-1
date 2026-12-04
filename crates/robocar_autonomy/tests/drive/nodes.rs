@@ -286,6 +286,7 @@ pub struct NavConfig {
     pub avoid_horizon: f64,
     pub avoid_min_free: f64,
     pub avoid_max_offset: f64,
+    pub avoid_margin: f64,
     pub off_route_distance: f64,
     pub require_people_check: bool,
     pub cone_radius: f64,
@@ -316,6 +317,7 @@ impl Default for NavConfig {
             avoid_horizon: 4.0,
             avoid_min_free: 1.0,
             avoid_max_offset: 2.0,
+            avoid_margin: 0.30,
             off_route_distance: 10.0,
             require_people_check: true,
             cone_radius: 0.2,
@@ -727,7 +729,10 @@ impl NavNode {
                         let k = pc.steer.tan() / pp.wheelbase.max(0.05);
                         let free_path = lidar::free_along_arc(&points, k, &geo, 10.0);
                         let blocked = free_path < c.avoid_distance;
-                        let clear_again = free_path >= c.avoid_distance + 0.5;
+                        // A detour keeps `avoid_margin` beside the car, and is over when
+                        // the way along the route is clear by as much.
+                        let around = CarGeometry { margin: geo.margin.max(c.avoid_margin), ..geo };
+                        let clear_again = lidar::free_along_arc(&points, k, &around, 10.0) >= c.avoid_distance + 0.5;
                         if self.mode == mode::AVOIDING {
                             if clear_again {
                                 let since = *self.avoid_clear_since.get_or_insert(now);
@@ -762,7 +767,7 @@ impl NavNode {
                             let choice = if self.avoid_far {
                                 None
                             } else {
-                                lidar::best_steering(&points, &geo, pp.wheelbase, pc.steer, self.avoid_steer, pp.max_steer, c.avoid_horizon, c.avoid_min_free)
+                                lidar::best_steering(&points, &around, pp.wheelbase, pc.steer, self.avoid_steer, pp.max_steer, c.avoid_horizon, c.avoid_min_free)
                             };
                             match choice {
                                 Some(s) => {

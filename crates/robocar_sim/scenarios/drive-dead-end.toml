@@ -27,8 +27,8 @@ seeds = [1, 2, 3]
 [criteria]
 no_collision = true
 # The car turns away from the wall to look for a way around before it gives up: what it
-# must keep then is the governor's margin beside the car (0.10 m), not stop_distance.
-min_clearance = 0.10
+# keeps then is the navigator's avoid_margin beside itself (0.30 m), not stop_distance.
+min_clearance = 0.25
 max_distance = 19.0        # 15 m to the wall and the arc beside it; never through it
 stopped_at_end = true
 saw_mode = ["avoiding"]

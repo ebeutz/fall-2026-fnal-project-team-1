@@ -19,7 +19,9 @@ points = [
 
 [criteria]
 no_collision = true
-min_clearance = 0.05
+# A cone the route passes by more than margin (0.15 m) is not gone around; one that is
+# gone around is passed with avoid_margin (0.30 m).
+min_clearance = 0.12
 reach_goal_within = 3.0
 time_limit = 110.0
 max_cross_track = 2.5      # avoid_min_free is 1 m either side

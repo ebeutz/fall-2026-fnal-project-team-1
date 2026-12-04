@@ -271,7 +271,8 @@ fn main() -> Result<()> {
     let cone_radius = params::declare(&node, "cone_radius", 0.2, "radius of a camera-detected cone (m)")?;
     let record_spacing = params::declare(&node, "record_spacing", 2.0, "spacing of recorded waypoints (m)")?;
     let half_width = params::declare(&node, "half_width", 0.15, "half the car's width (m)")?;
-    let margin = params::declare(&node, "margin", 0.15, "clearance kept either side when going around (m)")?;
+    let margin = params::declare(&node, "margin", 0.15, "clearance either side within which something on the route counts as in the way (m)")?;
+    let avoid_margin = params::declare(&node, "avoid_margin", 0.30, "clearance kept either side on the way around it (m; not less than margin)")?;
     let lidar_x = params::declare(&node, "lidar_x", 0.25, "lidar position ahead of the rear axle (m)")?;
     let front_x = params::declare(&node, "front_x", 0.45, "front bumper ahead of the rear axle (m)")?;
     let rear_x = params::declare(&node, "rear_x", 0.10, "rear bumper behind the rear axle (m)")?;
@@ -565,7 +566,10 @@ fn main() -> Result<()> {
                         let k = c.steer.tan() / pp.wheelbase.max(0.05);
                         let free_path = lidar::free_along_arc(&points, k, &geo, 10.0);
                         let blocked = free_path < avoid_distance.get();
-                        let clear_again = free_path >= avoid_distance.get() + 0.5;
+                        // A detour keeps `avoid_margin` beside the car, and is over when
+                        // the way along the route is clear by as much.
+                        let around = CarGeometry { margin: geo.margin.max(avoid_margin.get()), ..geo };
+                        let clear_again = lidar::free_along_arc(&points, k, &around, 10.0) >= avoid_distance.get() + 0.5;
                         if n.mode == mode::AVOIDING {
                             if clear_again {
                                 let since = *n.avoid_clear_since.get_or_insert(now);
@@ -600,11 +604,14 @@ fn main() -> Result<()> {
                             if c.cross_track.abs() > avoid_max_offset.get() {
                                 n.avoid_far = true;
                             }
-                            // The circle to drive, judged the way robocar-safety checks it.
+                            // The circle to drive, judged the way robocar-safety checks it,
+                            // with more room beside the car than the route needs: the
+                            // points are a revolution old and the car does not drive the
+                            // circle exactly.
                             let choice = if n.avoid_far {
                                 None
                             } else {
-                                lidar::best_steering(&points, &geo, pp.wheelbase, c.steer, n.avoid_steer, pp.max_steer, avoid_horizon.get(), avoid_min_free.get())
+                                lidar::best_steering(&points, &around, pp.wheelbase, c.steer, n.avoid_steer, pp.max_steer, avoid_horizon.get(), avoid_min_free.get())
                             };
                             match choice {
                                 Some(s) => {

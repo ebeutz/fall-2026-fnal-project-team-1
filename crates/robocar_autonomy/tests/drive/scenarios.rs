@@ -252,7 +252,8 @@ fn wall_across_the_route() {
             // along the wall whenever its position seemed half a metre nearer the route.
             let late = moved(&sim, 60.0, 300.0);
             println!("wall across the route, {gname}, seed {seed}: nearest {:.2} m, {far:.1} m from the route at most, moved {late:.2} m in the four minutes after the first, ends at ({:.1}, {:.1}): {}", sim.out.min_gap, sim.pose.x, sim.pose.y, sim.nav.message);
-            assert!(sim.out.contact_speed.is_none() && sim.out.min_gap > 0.10, "seed {seed}: gap {}", sim.out.min_gap);
+            // Along the wall with avoid_margin (0.30 m) beside the car; 0.17 m with 0.15 m.
+            assert!(sim.out.contact_speed.is_none() && sim.out.min_gap > 0.25, "seed {seed}: gap {}", sim.out.min_gap);
             assert!(sim.out.arrived_at.is_none(), "seed {seed}");
             assert!(far < limit, "seed {seed}: {far} m from the route");
             assert!(sim.nav.message.contains("blocked"), "seed {seed}: {}", sim.nav.message);
@@ -284,7 +285,8 @@ fn cone_on_the_route() {
             goal = goal.max(sim.dist_to((40.0, 0.0)));
         }
         println!("{label:38} passed at >= {nearest:.2} m, going around for <= {longest:.1} s, stopped <= {goal:.2} m from the goal");
-        assert!(nearest > 0.08, "{label}: {nearest}");
+        // Past the cone with avoid_margin (0.30 m) beside the car; 0.18 m with 0.15 m.
+        assert!(nearest > 0.22, "{label}: {nearest}");
         assert!(goal < 3.0, "{label}: {goal}");
     }
 }

@@ -21,5 +21,7 @@ points = [
 
 [criteria]
 no_collision = true
-min_clearance = 0.05
+# Beside the kerb the car keeps the navigator's avoid_margin (0.30 m), less the scatter of
+# the scan.
+min_clearance = 0.25
 stopped_at_end = true

@@ -250,7 +250,13 @@ avoid_min_free = 1.0
 cone_radius = 0.2
 record_spacing = 2.0
 half_width = 0.15
+# Something counts as in the way of the route when it is within this of the car's side
+# (m). The way around it keeps avoid_margin beside the car, and the detour is over when
+# the route is clear by as much. The scan is a revolution old and the car does not drive
+# the chosen circle exactly: with 0.15 m for both it passed walls, kerbs and cones at
+# 0.12-0.17 m. avoid_margin is not less than margin.
 margin = 0.15
+avoid_margin = 0.30
 lidar_x = 0.25
 front_x = 0.45
 rear_x = 0.10
