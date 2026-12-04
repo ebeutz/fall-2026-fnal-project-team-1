@@ -79,15 +79,21 @@ impl Drive for RosDrive {
             d.safety_online = fresh(*t, 2.0);
             d.safety_state = s.state;
             d.safety_reason = s.reason.clone();
-            d.source = s.source.clone();
-            if let Some((c, t)) = &l.camera_cal {
-            if fresh(*t, 5.0) {
-                d.camera_calibration = c.clone();
+            d.estop = s.estop;
+            if d.safety_online {
+                d.source = s.source.clone();
+                d.speed = s.speed as f64;
             }
         }
-        d.estop = s.estop;
-            if d.safety_online {
-                d.speed = s.speed as f64;
+        if !d.nav_online && !d.safety_online {
+            // Nobody reports a speed: do not show the last one heard as the current one.
+            d.speed = 0.0;
+        }
+        // Independent of the safety status: the detector reports its calibration also
+        // while robocar-safety is not running.
+        if let Some((c, t)) = &l.camera_cal {
+            if fresh(*t, 5.0) {
+                d.camera_calibration = c.clone();
             }
         }
         d.estop |= l.estop_held;
