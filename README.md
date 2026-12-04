@@ -33,11 +33,12 @@ each one is met.
 | `crates/robocar_audio` | `robocar-audio`: situation music, voice announcements and the phone website; grown from [Autonomous-Robocar-Sound](https://github.com/ebeutz/Autonomous-Robocar-Sound) |
 | `crates/robocar_oakd` | `robocar-oakd`: OAK-D Lite node on the experimental `depthai` Rust crate (optional image stage) |
 | `crates/robocar_bringup` | `robocar-bringup`: starts and supervises the nodes from `robocar.toml` (stands in for `ros2 launch`) |
+| `crates/robocar_sim` | `robocar-sim`: a simulated car for testing. It emulates the VESC, the lidar, the GNSS receiver, the camera and the controller, the real nodes drive it through the scenarios in `crates/robocar_sim/scenarios`, and it judges what the car did. Not in the images |
 | `config/robocar.toml` | Device rules and node parameters |
 | `config/fastdds.xml` | Fast DDS profile (UDP only, so other containers on the Pi can see the topics) |
 | `udev/99-robocar.rules` | Host udev rules: `/dev/robocar/<role>` symlinks and permissions |
 | `deploy/robocar.container` | Quadlet unit: start at boot with systemd |
-| `scripts/` | `build-image.sh`, `run.sh`, `install-host.sh`, `regen-ros-repos.sh`; `ci-*.sh` for the CI build |
+| `scripts/` | `build-image.sh`, `run.sh`, `install-host.sh`, `regen-ros-repos.sh`; `ci-*.sh` for the CI build; `sim-matrix.sh` runs every simulator scenario |
 | `.github/workflows/container.yml` | Builds and publishes the arm64 images to ghcr.io (see [Prebuilt images](#prebuilt-images)) |
 
 ## Quick start (on the Pi)
@@ -286,6 +287,11 @@ skips `[nodes.oakd]` with a warning:
 ```bash
 sudo podman pull $IMAGE:no-oakd && sudo podman tag $IMAGE:no-oakd $IMAGE:latest
 ```
+
+Without a camera nobody looks for people, and a route waits ("waiting: the camera's model
+has not loaded yet, nobody is looking for people"). The controller drives as usual. To
+drive routes by lidar alone, set `require_people_check = false` under
+`[nodes.navigator.params]`: the car then steers around a person as it does around a cone.
 
 **At boot.** `sudo IMAGE=$IMAGE scripts/install-host.sh` writes `Image=$IMAGE:latest`
 into the Quadlet unit. Without `IMAGE` the unit runs the locally built
@@ -567,7 +573,7 @@ the navigator would steer around as closely as around one. So when no frame the 
 seen has arrived for 1 s, a running route holds (WAITING, speed 0) with "waiting: the camera
 is not looking for people", or "waiting: the camera's model has not loaded yet, nobody is
 looking for people" before the first such frame, and goes on by itself when the model looks
-again. *Start* is accepted meanwhile. Driving with the controller is not affected.
+again. The car says "Waiting for the camera." *Start* is accepted meanwhile. Driving with the controller is not affected.
 `require_people_check = false` switches this off, for a car that is to drive routes without
 its camera: people are then obstacles and nothing more.
 
@@ -889,9 +895,71 @@ The arm64 images are built and smoke-tested by CI on GitHub's arm64 runners (see
   requests, route formats), with a stub car behind the website and with the real
   `robocar-safety`, `robocar-navigator` and `robocar-audio`. On the loopback interface
   the E-STOP answered within 16 ms with 200 stalled connections open.
+* The whole stack on a simulated car: `robocar-sim` (`crates/robocar_sim`) puts a VESC, an
+  LD06 and a GNSS receiver on ptys, publishes the OAK-D's colour and depth images in
+  `robocar-oakd`'s place, and plays the operator (the website's HTTP API, a controller
+  behind `robocar-joy`). `robocar-bringup` starts the real nodes with the shipped
+  `robocar.toml`, and each run is judged on where the simulated car really was. The
+  emulated VESC does what firmware 6.05 does where it matters: speed 0 brakes, there is no
+  speed below `s_pid_min_erpm`, the motor is released 1 s after the last command, and
+  nothing steers while the servo output is off. 52 scenarios: routes from every source;
+  cones, a kerb, a drop, an overhang, a wall and a dead end on the route; people stepping
+  out, standing on the route and beside it; each node killed and each cable pulled while
+  driving; GNSS outages and a receiver that never reports a course; the controller lost;
+  the E-STOP, pause and resume. Three of them also ran with the real YOLO model (on
+  lavapipe) finding a photographed person. The last matrix, each scenario with three
+  seeds, was 165 runs: 163 passed, and the other 2 are the bystander under
+  [Known limits](#known-limits). Nothing was touched in any run: the nearest obstacle was
+  0.30 m away, the nearest person 0.55 m.
+  * Measured there: the stack is ready 4 to 7 s after `robocar-bringup` starts. The car
+    stops in 0.27 m from 1.2 m/s and in 0.87 m from 2.5 m/s. A tap on the website's E-STOP
+    is a motor command 6 to 47 ms later. With a node other than `robocar-vesc` killed at
+    1.2 m/s the car stands 0.9 m further on. It stands 1.8 to 2.3 m from a person who
+    steps out 3 m ahead, and 2.8 m from one standing on the route.
+  * Five faults showed only here, and were fixed before the last matrix: the governor
+    asked for speeds the VESC cannot hold, and the car stood for up to 26 s reporting
+    "slow" (`min_speed`); a car whose servo output was off drove 45 m away from its route
+    (`off_route_distance`); without the model a person was steered around like a cone,
+    0.16 m away (`require_people_check`); detours passed walls and kerbs at 0.15 m
+    (`avoid_margin`); and a blocked car set off again when its GPS position wandered.
+  * `scripts/sim-matrix.sh <dev image>` runs it again: an hour and forty minutes, three
+    and a half hours with `--seeds 1,2,3`. The emulated devices are as good as what is
+    known about the real ones, no better: the car's braking, the GNSS error and the
+    lidar's returns outdoors are assumptions until measured.
 
 None of this ran on the car. What only the car can settle is listed, in order, in
 [First drive](#first-drive-what-only-the-car-can-settle).
+
+### Known limits
+
+What the tests showed and the software does not solve. Each is a decision for whoever
+drives the car.
+
+* **A silent controller is not a released controller.** If the controller stops sending
+  while its device is still there (out of range, before the link times out), the last
+  stick position stays in force: in the simulator the car drove 19 m on and was stopped
+  by the wall ahead. `idle_timeout` in `[nodes.joy.params]` ends this, but a stick held
+  still sends nothing either, so it is off until tried with the real controller (step 9
+  below).
+* **The website is not a dead-man's switch.** A phone that loses the Wi-Fi does not stop
+  a route. The password travels as HTTP Basic, in clear text: anyone on the same network
+  can read it.
+* **Anything on ROS domain 1 that publishes `cmd_vel` drives the motor** past the safety
+  governor, the old `robocar_team1` container included.
+* **A person next to the path.** The car stops for people within 0.60 m of its path
+  (`half_width` + `person_margin`). The route is where the GPS says it is, 1 to 2 m off:
+  a person standing on the drawn line was passed at 0.55 and 0.87 m in two of three
+  runs, and a bystander 1.8 m beside the line held the car for as long as they stood
+  there in one of three. The car does not drive around people.
+* **A VESC that hears nothing lets go.** If `robocar-vesc` dies or the USB cable comes
+  off, the firmware keeps the last command for its timeout (1 s by default) and then
+  releases the motor without braking: about 2 m at 1.2 m/s. A shorter timeout with a
+  brake current is set in VESC Tool (step 5). The same release leaves the car free to
+  roll on a slope after it has arrived.
+* **The lidar and the depth camera see what reflects.** Glass, black surfaces and direct
+  sunlight read as free space.
+* **Speeds above 2 m/s** rest on a braking distance nobody has measured (step 16), and the
+  VESC's speed controller overshot a 2.5 m/s command to 2.84 m/s in the simulator.
 
 ## First drive: what only the car can settle
 
@@ -919,8 +987,10 @@ it passed. Keep the wheels off the ground until stage 3.
 5. **VESC settings** (VESC Tool). The node logs the firmware version. *Enable Servo Output*
    must be on (it is off by default in firmware 6: no steering at all without it). Note the
    app timeout and its brake current (defaults: 1000 ms, 0 A: if `robocar-vesc` dies or the
-   USB cable comes off, the motor is released after 1 s and the car coasts), and
-   `s_pid_min_erpm` (default 900: below about 0.2 m/s the car does not creep).
+   USB cable comes off, the motor is released after 1 s and the car coasts; a shorter
+   timeout with a brake current stops it instead), and `s_pid_min_erpm` (default 900: no
+   speed below 0.195 m/s). `min_speed` under `[nodes.safety.params]` (0.2) has to be at
+   or just above `s_pid_min_erpm / speed_to_erpm_gain`: change it with either number.
 6. **Directions.** Positive speed turns the wheels forwards, positive steering turns them
    left, and the servo does not bind at either end.
 7. **A stop is a brake.** From 1 m/s to zero, the wheels stop at once instead of spinning
@@ -945,9 +1015,11 @@ it passed. Keep the wheels off the ground until stage 3.
     `safety/status` is CLEAR: if not, a part of the car is outside the outline in
     `[nodes.safety.params]`.
 13. **Camera and YOLO.** The journal says `GPU model ready: V3D ... (Vulkan) f32` (not
-    llvmpipe) and, every 30 s, the model's time per frame (about 110 ms expected). `oakd`
-    reports 15 fps for both streams after a minute. Stand 2 m ahead: `detections` has a
-    person, `in_path`, at the right distance. Unplug and replug the camera: it comes back.
+    llvmpipe) and, every 30 s, the model's time per frame (about 110 ms expected; routes
+    wait whenever it is more than a second, see `require_people_check`). Note how long
+    after boot the model is ready. `oakd` reports 15 fps for both streams after a minute.
+    Stand 2 m ahead: `detections` has a person, `in_path`, at the right distance. Unplug
+    and replug the camera: it comes back.
 14. **Speaker.** `aplay -l` in the container, set `alsa_card`, press a quick phrase.
 
 ### 3. On the floor, by controller
@@ -961,14 +1033,15 @@ it passed. Keep the wheels off the ground until stage 3.
     more than the car really does, `reaction_time` not less than its delay. Until this is
     measured keep `max_speed` and `turbo_speed` at 2.0 or below.
 17. **A wall.** Drive at a cardboard box at 0.5, 1 and 2 m/s with the stick held: the car
-    stops 0.3 to 0.4 m short. The same backwards.
+    stops 0.4 to 0.5 m short and `safety/status` says STOP_OBSTACLE. The same backwards.
 18. **The floor and low things.** Standing on a flat floor for 10 s, `camera/calibration`
     gives the lens height within 1 cm and `scan/depth` is empty; braking and accelerating
     add no phantom obstacles. A 10 cm box at 1.5 to 2 m is in `scan/depth`. A real cone at
     1, 2 and 4 m is a `traffic cone`; somebody in an orange top is not.
 19. **A person.** Walk into the path at 1 m/s: the car slows from about 4 m and stands
     about 3 m away, and drives on by itself when the path is clear. With the camera
-    unplugged while somebody stands there, it stays.
+    unplugged while somebody stands there, it stays. Then walk beside the path, 1 m and
+    2 m from it: note where the car stops for you and where it passes.
 
 ### 4. Outdoors, on a route
 
@@ -978,10 +1051,14 @@ it passed. Keep the wheels off the ground until stage 3.
     waypoints on the website's map before driving them.
 22. **First route** at 0.5 m/s in an open car park: the car first drives a few metres
     straight to find its heading, then follows; it stops within `goal_tolerance` of the end.
+    Unplug the camera on the way: the car stands within 2 s ("waiting: the camera is not
+    looking for people") and goes on when it is back. If the steering does not answer,
+    the route is paused once the car is 10 m further from it than it has been.
 23. **E-STOP on the route**, then walk the phone out of Wi-Fi range while the car drives:
     it keeps driving. The website is not a dead-man's switch; the controller's LB is.
-24. **Cone on the route, then a wall across it:** round the cone and back; at the wall it
-    stops and reports that it is blocked.
+24. **Cone on the route, then a wall across it:** round the cone and back, about 0.3 m
+    from it; at the wall it turns along it, stops 2 to 3 m from the route, reports that it
+    is blocked, and stays there.
 25. **Sunlight, glass and black surfaces:** a lidar beam that does not come back reads as
     free space. Watch `scan` there before trusting it.
 
@@ -996,3 +1073,17 @@ The hardware protocols are unit-tested against fixtures: the CRC-checked sample 
 LD06 manual, CRC-16/XMODEM check values for the VESC, NMEA with interleaved RTCM, and a fake
 sysfs laid out like the Pi's (including the lidar renumbering to `ttyUSB3`). The nodes need
 ROS to build; compile them inside `scripts/run.sh dev`.
+
+The simulator drives the real nodes on a simulated car (see
+[How this was tested](#how-this-was-tested)). It needs the `dev` image and no hardware:
+
+```bash
+scripts/sim-matrix.sh <dev image:tag> target/sim-runs/matrix --seeds 1          # every scenario once
+scripts/sim-matrix.sh <dev image:tag> target/sim-runs/wall --only teleop-wall   # the scenarios with that in their names
+```
+
+One line per run says PASS, KNOWN (only what the scenario lists as a known failure) or FAIL.
+Each run's directory has the nodes' log, the statuses over time and the car's true track. A
+scenario is a TOML file in `crates/robocar_sim/scenarios`: the world, the route, what the
+operator does and when, faults, and the criteria. Run the matrix after changing
+`robocar-safety`, `robocar-navigator` or the defaults in `robocar.toml`.
