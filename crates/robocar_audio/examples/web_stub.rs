@@ -149,6 +149,11 @@ impl Drive for StubDrive {
         let mut s = self.state.lock().unwrap();
         s.estop = on;
         s.safety_state = if on { safety::ESTOP } else { safety::IDLE };
+        // As robocar-navigator: the emergency stop pauses a running route, and it stays
+        // paused when the stop is released ('resume' goes on).
+        if on && matches!(s.mode, nav::FOLLOWING | nav::WAITING | nav::AVOIDING | nav::NO_FIX) {
+            s.mode = nav::PAUSED;
+        }
         say(&format!("safety/estop {on}"));
         Ok(())
     }

@@ -147,6 +147,8 @@ impl Nav {
         self.message = format!("route '{}': {} waypoints, {:.0} m", r.name, r.waypoints.len(), r.length_m());
         log::info!("{}", self.message);
         self.route = Some(r);
+        // How far it is to the end is known again once this route is being driven.
+        self.remaining = f64::NAN;
     }
 
     /// Restart following the loaded route from wherever the car is.
@@ -593,7 +595,8 @@ fn main() -> Result<()> {
                 waypoint_index: idx,
                 waypoint_count: count,
                 route_length: len,
-                distance_remaining: if n.active() || n.mode == mode::ARRIVED { n.remaining } else { len },
+                // Paused (by the emergency stop, too) the car is where it was on the route.
+                distance_remaining: if (n.active() || matches!(n.mode, mode::ARRIVED | mode::PAUSED)) && n.remaining.is_finite() { n.remaining } else { len },
                 cross_track: n.cross_track,
                 latitude: pos.map(|p| p.lat).unwrap_or(f64::NAN),
                 longitude: pos.map(|p| p.lon).unwrap_or(f64::NAN),
@@ -697,7 +700,8 @@ fn handle(n: &mut Nav, c: NavCommand, dir: &FsPath) -> Result<String, String> {
             let path = dir.join(format!("{}.gpx", rec.name));
             std::fs::write(&path, r.to_gpx()).map_err(|e| format!("{}: {e}", path.display()))?;
             let msg = format!("saved '{}': {} waypoints, {:.0} m", r.name, r.waypoints.len(), r.length_m());
-            if !n.active() {
+            // Not while a route is running or paused: 'resume' must go on with that route.
+            if matches!(n.mode, mode::IDLE | mode::ARRIVED) {
                 n.set_route(r);
             }
             Ok(msg)
