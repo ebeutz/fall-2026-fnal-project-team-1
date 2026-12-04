@@ -1,0 +1,22 @@
+[package]
+name = "robocar_vision"
+description = "robocar-detector: YOLO object detection on the Raspberry Pi 5 GPU (yolo_vk, Vulkan) and a traffic-cone colour detector, fused with OAK-D stereo depth."
+version.workspace = true
+edition.workspace = true
+# Links yolo_vk (AGPL-3.0-or-later), so the binary is AGPL-3.0-or-later.
+license = "AGPL-3.0-or-later"
+rust-version.workspace = true
+
+[[bin]]
+name = "robocar-detector"
+path = "src/main.rs"
+
+[dependencies]
+robocar_autonomy.workspace = true
+robocar_nodes = { path = "../robocar_nodes" }
+yolo_vk = { path = "../yolo_vk" }
+anyhow.workspace = true
+image = { version = "0.25", default-features = false }
+log.workspace = true
+rclrs.workspace = true
+ros-env.workspace = true

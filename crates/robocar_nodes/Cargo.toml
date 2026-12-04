@@ -1,6 +1,6 @@
 [package]
 name = "robocar_nodes"
-description = "Robocar ROS 2 nodes in Rust (rclrs): VESC, LD06 lidar, GNSS, joystick, teleop."
+description = "Robocar ROS 2 nodes in Rust (rclrs): VESC, LD06 lidar, GNSS, joystick, teleop, safety governor, GPS navigator."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -26,11 +26,21 @@ path = "src/bin/joy.rs"
 name = "robocar-teleop"
 path = "src/bin/teleop.rs"
 
+[[bin]]
+name = "robocar-safety"
+path = "src/bin/safety.rs"
+
+[[bin]]
+name = "robocar-navigator"
+path = "src/bin/navigator.rs"
+
 [dependencies]
 robocar_hw.workspace = true
+robocar_autonomy.workspace = true
 anyhow.workspace = true
 ctrlc.workspace = true
 env_logger.workspace = true
 log.workspace = true
 rclrs.workspace = true
 ros-env.workspace = true
+libc.workspace = true

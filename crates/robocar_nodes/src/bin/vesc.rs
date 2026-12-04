@@ -184,7 +184,7 @@ fn io_thread(port_param: &str, rx: Receiver<Ctl>, pubs: Pubs, p: Arc<Params>) {
         match run(port.as_mut(), &rx, &pubs, &p, &mut odom) {
             Ok(()) => {
                 log::info!("motor stopped; exiting");
-                std::process::exit(0);
+                robocar_nodes::exit_now(0);
             }
             Err(e) => log::warn!("VESC connection lost ({e}); reconnecting"),
         }

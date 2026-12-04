@@ -1,0 +1,24 @@
+[package]
+name = "yolo_vk"
+description = "YOLO inference on the Raspberry Pi 5 GPU (VideoCore VII) through wgpu/Vulkan with hand-written WGSL kernels. Vendored library part of github.com/ebeutz/yolo_vk."
+version = "0.1.0"
+# Upstream is AGPL-3.0-or-later (see LICENSE and NOTICE); so is every binary linking it
+# (robocar-detector).
+license = "AGPL-3.0-or-later"
+edition = "2024"
+rust-version = "1.88"
+
+[dependencies]
+anyhow = "1.0.105"
+ash = "0.38"
+bytemuck = "1.25.2"
+font8x8 = "0.3.1"
+half = { version = "2.7.1", features = ["bytemuck"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+pollster = "1.0.3"
+prost = "0.14.6"
+wgpu = { version = "30.0.2", default-features = false, features = ["vulkan", "wgsl"] }
+
+# Vendored unchanged from upstream: keep its style, do not lint it here.
+[lints.clippy]
+all = { level = "allow", priority = -1 }

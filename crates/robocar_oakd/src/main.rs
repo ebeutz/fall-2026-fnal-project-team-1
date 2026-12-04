@@ -87,7 +87,7 @@ fn main() -> Result<()> {
         ctrlc::set_handler(move || {
             stop.store(true, Ordering::SeqCst);
             let _ = done_rx.recv_timeout(Duration::from_secs(4));
-            std::process::exit(0);
+            robocar_nodes::exit_now(0);
         })?;
     }
 

@@ -1,0 +1,244 @@
+//! `robocar-safety`: command mux and collision guard, between every driver and the VESC.
+//!
+//! Subscribes:
+//! - `cmd_vel/teleop` (geometry_msgs/Twist): from robocar-teleop; wins while it is fresh
+//! - `cmd_vel/nav` (geometry_msgs/Twist): from robocar-navigator
+//! - `scan` (sensor_msgs/LaserScan): LD06
+//! - `detections` (robocar_interfaces/Detections): robocar-detector
+//! - `safety/estop` (std_msgs/Bool): true engages the emergency stop, false releases it
+//!
+//! Publishes:
+//! - `cmd_vel` (geometry_msgs/Twist) for robocar-vesc: the chosen command with its speed
+//!   limited (never its steering) so the car can stop before the nearest obstacle along
+//!   its steering arc, and zero while a person is in the path or the emergency stop is on
+//! - `clearance` (robocar_interfaces/Clearance): free space around the car
+//! - `safety/status` (robocar_interfaces/SafetyStatus): what it is doing and why
+//!
+//! With nobody commanding, it publishes nothing on `cmd_vel`, so robocar-vesc's own
+//! timeout stops the motor. The emergency stop holds the car (zero speed, sent
+//! continuously) until it is released.
+
+use anyhow::Result;
+use rclrs::*;
+use robocar_autonomy::codes::safety as st;
+use robocar_autonomy::lidar::{self, CarGeometry, Scan};
+use robocar_autonomy::safety::{govern, SafetyParams, Situation};
+use robocar_nodes::{header, init_logging, params};
+use ros_env::geometry_msgs::msg::Twist;
+use ros_env::robocar_interfaces::msg::{Clearance, Detections, SafetyStatus};
+use ros_env::sensor_msgs::msg::LaserScan;
+use ros_env::std_msgs::msg::Bool;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Default)]
+struct Inputs {
+    teleop: Option<(Twist, Instant)>,
+    nav: Option<(Twist, Instant)>,
+    points: Option<(Vec<(f64, f64)>, Instant)>,
+    person: Option<(f64, Instant)>,
+    detections_at: Option<Instant>,
+    estop: bool,
+    /// Last source that commanded, to send one zero when it goes quiet.
+    last_source: &'static str,
+    last_status: Option<Instant>,
+}
+
+fn main() -> Result<()> {
+    init_logging();
+    let context = Context::default_from_env()?;
+    let mut executor = context.create_basic_executor();
+    let node = executor.create_node("safety")?;
+
+    let half_width = params::declare(&node, "half_width", 0.15, "half the car's width (m)")?;
+    let margin = params::declare(&node, "margin", 0.10, "clearance kept either side of the car (m)")?;
+    let lidar_x = params::declare(&node, "lidar_x", 0.25, "lidar position ahead of the rear axle (m)")?;
+    let front_x = params::declare(&node, "front_x", 0.45, "front bumper ahead of the rear axle (m)")?;
+    let rear_x = params::declare(&node, "rear_x", 0.10, "rear bumper behind the rear axle (m)")?;
+    let wheelbase = params::declare(&node, "wheelbase", 0.33, "wheelbase (m), for the steering arc")?;
+    let stop_distance = params::declare(&node, "stop_distance", 0.35, "distance always kept to obstacles (m)")?;
+    let decel = params::declare(&node, "decel", 2.0, "braking deceleration assumed (m/s^2)")?;
+    let reaction = params::declare(&node, "reaction_time", 0.25, "delay before braking (s)")?;
+    let max_speed = params::declare(&node, "max_speed", 3.0, "speed limit (m/s)")?;
+    let max_reverse = params::declare(&node, "max_reverse", 1.0, "reverse speed limit (m/s)")?;
+    let blind_speed = params::declare(&node, "blind_speed", 0.0, "speed limit without lidar data (m/s)")?;
+    let max_range = params::declare(&node, "max_range", 10.0, "clearance beyond this is reported as this (m)")?;
+    let scan_timeout = params::declare(&node, "scan_timeout", 0.5, "a scan older than this counts as no scan (s)")?;
+    let cmd_timeout = params::declare(&node, "cmd_timeout", 0.5, "a command older than this counts as none (s)")?;
+    let person_stop = params::declare(&node, "person_stop_distance", 3.0, "stop for a person in the path this close (m)")?;
+    let person_hold = params::declare(&node, "person_hold", 1.0, "stay stopped this long after the person leaves the path (s)")?;
+    let estop_at_start = params::declare(&node, "estop_at_start", false, "start with the emergency stop engaged")?;
+
+    let cmd_pub = node.create_publisher::<Twist>("cmd_vel")?;
+    let clear_pub = node.create_publisher::<Clearance>("clearance")?;
+    let status_pub = node.create_publisher::<SafetyStatus>("safety/status")?;
+
+    let inputs = Arc::new(Mutex::new(Inputs { estop: estop_at_start.get(), ..Default::default() }));
+    let geometry = {
+        let (half_width, margin, lidar_x, front_x, rear_x) = (half_width.clone(), margin.clone(), lidar_x.clone(), front_x.clone(), rear_x.clone());
+        move || CarGeometry { half_width: half_width.get(), margin: margin.get(), lidar_x: lidar_x.get(), front_x: front_x.get(), rear_x: rear_x.get() }
+    };
+
+    let _teleop = {
+        let i = inputs.clone();
+        node.create_subscription("cmd_vel/teleop", move |t: Twist| i.lock().unwrap().teleop = Some((t, Instant::now())))?
+    };
+    let _nav = {
+        let i = inputs.clone();
+        node.create_subscription("cmd_vel/nav", move |t: Twist| i.lock().unwrap().nav = Some((t, Instant::now())))?
+    };
+    let _scan = {
+        let i = inputs.clone();
+        let geometry = geometry.clone();
+        node.create_subscription("scan".keep_last(2), move |s: LaserScan| {
+            let scan = Scan { angle_min: s.angle_min, angle_increment: s.angle_increment, range_min: s.range_min, range_max: s.range_max, ranges: &s.ranges };
+            let pts = lidar::scan_points(&scan, &geometry());
+            i.lock().unwrap().points = Some((pts, Instant::now()));
+        })?
+    };
+    let _det = {
+        let i = inputs.clone();
+        node.create_subscription("detections", move |d: Detections| {
+            let nearest = d
+                .detections
+                .iter()
+                .filter(|o| o.class_name == "person" && o.in_path && o.distance.is_finite())
+                .map(|o| o.distance as f64)
+                .fold(f64::INFINITY, f64::min);
+            let mut g = i.lock().unwrap();
+            let now = Instant::now();
+            g.detections_at = Some(now);
+            if nearest.is_finite() {
+                g.person = Some((nearest, now));
+            }
+        })?
+    };
+    let _estop = {
+        let i = inputs.clone();
+        node.create_subscription("safety/estop", move |b: Bool| {
+            let mut g = i.lock().unwrap();
+            if g.estop != b.data {
+                if b.data {
+                    log::warn!("EMERGENCY STOP engaged");
+                } else {
+                    log::info!("emergency stop released");
+                }
+            }
+            g.estop = b.data;
+        })?
+    };
+
+    let _timer = node.create_timer_repeating(Duration::from_millis(50), move || {
+        let mut g = inputs.lock().unwrap();
+        let now = Instant::now();
+        let fresh = |t: Instant, timeout: f64| now.duration_since(t).as_secs_f64() <= timeout;
+        let geo = geometry();
+        let range = max_range.get();
+
+        let (cmd, source) = match (&g.teleop, &g.nav) {
+            (Some((t, at)), _) if fresh(*at, cmd_timeout.get()) => (Some(t.clone()), "teleop"),
+            (_, Some((t, at))) if fresh(*at, cmd_timeout.get()) => (Some(t.clone()), "nav"),
+            _ => (None, ""),
+        };
+
+        let points = g.points.as_ref().filter(|(_, at)| fresh(*at, scan_timeout.get())).map(|(p, _)| p);
+        let steer = cmd.as_ref().map(|c| c.angular.z).unwrap_or(0.0);
+        let curvature = steer.tan() / wheelbase.get().max(0.05);
+        let clearance = points.map(|p| lidar::clearance(p, &geo, range));
+        let arc = points.map(|p| lidar::free_along_arc(p, curvature, &geo, range));
+
+        if g.person.is_some_and(|(_, at)| !fresh(at, person_hold.get())) {
+            g.person = None;
+        }
+        let person = g.person.map(|(d, _)| d);
+        let situation = Situation { free_ahead: arc, free_behind: clearance.map(|c| c.rear), person_in_path: person, estop: g.estop };
+        let p = SafetyParams {
+            stop_distance: stop_distance.get(),
+            decel: decel.get(),
+            reaction_time: reaction.get(),
+            max_speed: max_speed.get(),
+            max_reverse: max_reverse.get(),
+            blind_speed: blind_speed.get(),
+        };
+        let requested = cmd.as_ref().map(|c| c.linear.x).unwrap_or(0.0);
+        let d = govern(requested, &situation, &p, person_stop.get());
+
+        match (&cmd, g.estop) {
+            (Some(c), _) => {
+                let mut out = c.clone();
+                out.linear.x = d.speed;
+                let _ = cmd_pub.publish(&out);
+                g.last_source = source;
+            }
+            (None, true) => {
+                let _ = cmd_pub.publish(Twist::default());
+            }
+            (None, false) => {
+                if !g.last_source.is_empty() {
+                    // The driver went quiet: one zero, then silence (VESC timeout).
+                    let _ = cmd_pub.publish(Twist::default());
+                    g.last_source = "";
+                }
+            }
+        }
+
+        // Status and clearance at 10 Hz.
+        if g.last_status.is_some_and(|t| now.duration_since(t) < Duration::from_millis(100)) {
+            return;
+        }
+        g.last_status = Some(now);
+        if let Some(c) = clearance {
+            let _ = clear_pub.publish(&Clearance {
+                header: header("base_link"),
+                front: c.front as f32,
+                rear: c.rear as f32,
+                left: c.left as f32,
+                right: c.right as f32,
+                arc: arc.unwrap_or(range) as f32,
+                nearest: c.nearest as f32,
+                nearest_angle: c.nearest_angle as f32,
+            });
+        }
+        let camera_ok = g.detections_at.is_some_and(|t| fresh(t, 1.0));
+        let reason = match d.state {
+            st::STOP_PERSON => format!("person {:.1} m ahead in the path", person.unwrap_or(f64::NAN)),
+            st::STOP_OBSTACLE => format!("obstacle {:.2} m ahead", arc.unwrap_or(0.0)),
+            st::SLOW => format!("obstacle {:.1} m ahead: limited to {:.2} m/s", arc.unwrap_or(0.0), d.limit),
+            st::NO_SCAN => "no lidar scan".to_string(),
+            st::ESTOP => "emergency stop".to_string(),
+            _ if !camera_ok => "camera detections unavailable: people are not checked".to_string(),
+            _ => String::new(),
+        };
+        let _ = status_pub.publish(&SafetyStatus {
+            header: header("base_link"),
+            state: d.state,
+            source: source.to_string(),
+            requested_speed: requested as f32,
+            speed: d.speed as f32,
+            speed_limit: d.limit as f32,
+            person_distance: person.map(|v| v as f32).unwrap_or(f32::NAN),
+            estop: g.estop,
+            reason,
+        });
+    })?;
+
+    robocar_nodes::exit_on_signal(|| {});
+    executor.spin(SpinOptions::default()).first_error()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codes_match_the_message() {
+        assert_eq!(SafetyStatus::STATE_IDLE, st::IDLE);
+        assert_eq!(SafetyStatus::STATE_CLEAR, st::CLEAR);
+        assert_eq!(SafetyStatus::STATE_SLOW, st::SLOW);
+        assert_eq!(SafetyStatus::STATE_STOP_OBSTACLE, st::STOP_OBSTACLE);
+        assert_eq!(SafetyStatus::STATE_STOP_PERSON, st::STOP_PERSON);
+        assert_eq!(SafetyStatus::STATE_ESTOP, st::ESTOP);
+        assert_eq!(SafetyStatus::STATE_NO_SCAN, st::NO_SCAN);
+    }
+}

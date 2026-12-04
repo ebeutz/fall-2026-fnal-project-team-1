@@ -3,6 +3,8 @@
 #   * udev rules: /dev/robocar/{vesc,lidar,gps,gps_rtcm,joystick} symlinks and permissions
 #     (generated from the same device table the container uses: `robocar-ports udev-rules`)
 #   * /etc/robocar/{robocar.toml,fastdds.xml} (an existing robocar.toml is kept)
+#   * /etc/robocar/web-token: a random password for the phone website (kept if present)
+#   * /var/lib/robocar/{routes,music/<situation>,cache}: data that outlives the container
 #   * Quadlet unit /etc/containers/systemd/robocar.container -> `systemctl start robocar`
 #
 # The unit runs $IMAGE:latest (default localhost/robocar-ros2-rust, the locally built
@@ -24,6 +26,15 @@ else
     install -m 0644 "$REPO/config/robocar.toml" /etc/robocar/robocar.toml
 fi
 install -m 0644 "$REPO/config/fastdds.xml" /etc/robocar/fastdds.xml
+if [ ! -s /etc/robocar/web-token ]; then
+    head -c 18 /dev/urandom | base64 | tr -d "/+=" > /etc/robocar/web-token
+    echo "Website password generated in /etc/robocar/web-token"
+fi
+chmod 0600 /etc/robocar/web-token
+
+install -d /var/lib/robocar/routes /var/lib/robocar/cache
+for m in idle manual cruise caution stopped arrived; do install -d "/var/lib/robocar/music/$m"; done
+echo "Data in /var/lib/robocar: put music in music/<situation>/ (idle, manual, cruise, caution, stopped, arrived)"
 
 IMAGE=${IMAGE:-localhost/robocar-ros2-rust}
 install -d /etc/containers/systemd
@@ -37,6 +48,8 @@ cat <<MSG
 Done. Next:
   sudo systemctl start robocar          # start now (Quadlet unit, restarts on failure)
   sudo journalctl -u robocar -f         # logs
+
+Phone website: http://$(hostname -I 2>/dev/null | cut -d" " -f1):8000  (user: car, password: sudo cat /etc/robocar/web-token)
 The unit starts at boot (WantedBy=multi-user.target in the Quadlet file).
 
 Only one process can own each serial port: stop any driver for the same devices in the

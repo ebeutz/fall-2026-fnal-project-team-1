@@ -87,6 +87,8 @@ autorepeat_rate = 20.0
 
 [nodes.teleop]
 executable = "robocar-teleop"
+# Into the safety governor, which forwards it to the VESC (see [nodes.safety]).
+remap = { cmd_vel = "cmd_vel/teleop" }
 [nodes.teleop.params]
 # Xbox Wireless Controller over Bluetooth with the xpadneo driver: left stick up/down is
 # axis 1, right stick left/right is axis 3, LB is button 4, RB is button 5. The mapping
@@ -125,3 +127,107 @@ rgb_frame_id = "oakd_rgb_optical_frame"
 depth_frame_id = "oakd_right_optical_frame"
 # Reconnect if no frame arrives for this long (s): recovers from X_LINK_ERROR.
 stall_timeout = 5.0
+
+# ---------------------------------------------------------------------------------------
+# Autonomy. Every speed command reaches the VESC through the safety governor:
+#
+#   teleop ──cmd_vel/teleop──┐
+#                            ├─> safety ──cmd_vel──> vesc
+#   navigator ──cmd_vel/nav──┘     ^ scan (lidar), detections (camera), safety/estop (phone)
+#
+# The controller (hold LB) always wins over the navigator. The governor limits the speed so
+# the car can stop before obstacles along its steering arc, and holds it while a person is
+# in the path or the emergency stop is engaged.
+
+[nodes.safety]
+executable = "robocar-safety"
+[nodes.safety.params]
+# Car outline relative to the rear axle (m). Measure these on the car.
+half_width = 0.15
+margin = 0.10
+lidar_x = 0.25
+front_x = 0.45
+rear_x = 0.10
+wheelbase = 0.33
+# Always keep this much room (m); brake at decel (m/s^2) after reaction_time (s).
+stop_distance = 0.35
+decel = 2.0
+reaction_time = 0.25
+max_speed = 3.0
+max_reverse = 1.0
+# Speed allowed when the lidar is not publishing (0 = do not move).
+blind_speed = 0.0
+person_stop_distance = 3.0
+person_hold = 1.0
+estop_at_start = false
+
+[nodes.navigator]
+executable = "robocar-navigator"
+[nodes.navigator.params]
+# Route files (GPX/KML/GeoJSON/links/lat,lon lists); the phone website stores uploads here.
+routes_dir = "/var/lib/robocar/routes"
+route = ""
+cruise_speed = 1.2
+min_speed = 0.4
+wheelbase = 0.33
+max_steering = 0.4
+lookahead_min = 2.0
+lookahead_gain = 1.0
+lookahead_max = 6.0
+goal_tolerance = 2.0
+# Going around obstacles (traffic cones) found on the path within avoid_distance (m).
+avoid_distance = 2.0
+avoid_speed = 0.6
+avoid_max_angle = 0.7
+avoid_horizon = 4.0
+avoid_min_free = 1.0
+record_spacing = 2.0
+half_width = 0.15
+margin = 0.15
+lidar_x = 0.25
+front_x = 0.45
+rear_x = 0.10
+
+[nodes.detector]
+# YOLO26n on the Pi 5 GPU (Vulkan, yolo_vk) on the OAK-D colour image, plus a traffic-cone
+# colour detector; distances from the OAK-D stereo depth.
+executable = "robocar-detector"
+[nodes.detector.params]
+model = "/opt/robocar/models/yolo26n_384x640.onnx"
+# For a custom model (e.g. trained with a cone class): one class name per line.
+class_names = ""
+f16 = true
+conf = 0.35
+classes = "person,bicycle,car,motorcycle,bus,truck,traffic light,stop sign,dog,cat,traffic cone,cone"
+max_rate = 15.0
+hfov_deg = 69.0
+camera_x = 0.40
+half_width = 0.15
+path_margin = 0.15
+person_margin = 0.45
+in_path_range = 4.0
+cone_detector = true
+cone_height = 0.45
+# Publish detections/image (boxes drawn) for debugging; costs some CPU.
+annotate = false
+
+[nodes.audio]
+# Music by driving situation, voice announcements and the phone website
+# (http://<pi>:8000, user "car", password in /etc/robocar/web-token or $CAR_TOKEN).
+executable = "robocar-audio"
+[nodes.audio.params]
+# Music: <music_dir>/<situation>/*.mp3|ogg|wav|flac for idle, manual, cruise, caution,
+# stopped and arrived; files directly in music_dir are used when a folder is empty.
+music_dir = "/var/lib/robocar/music"
+routes_dir = "/var/lib/robocar/routes"
+token_file = "/etc/robocar/web-token"
+listen = "0.0.0.0:8000"
+volume = 0.6
+auto_music = true
+announcements = true
+announce_detections = true
+voice = "en-us"
+speech_rate = 165
+# Speaker: ALSA card name or number (`scripts/run.sh shell` then `aplay -l`). The Pi 5 has
+# no headphone jack: use a USB speaker/DAC ("Device", "UACDemoV10", ...) or HDMI ("vc4hdmi0").
+alsa_card = ""

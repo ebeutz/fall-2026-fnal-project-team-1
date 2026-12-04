@@ -2,19 +2,27 @@
 resolver = "2"
 members = [
     "crates/robocar_hw",
+    "crates/robocar_autonomy",
     "crates/robocar_ports",
     "crates/robocar_bringup",
     "crates/robocar_nodes",
     "crates/robocar_oakd",
+    "crates/robocar_vision",
+    "crates/robocar_audio",
+    "crates/yolo_vk",
 ]
 # robocar_oakd builds DepthAI-Core from source (a long C++ build that needs clang and
 # network access for vcpkg), so a plain `cargo build`/`cargo test` leaves it out. Build it
 # with `cargo build -p robocar_oakd` (the Containerfile's oakd-build stage does).
 default-members = [
     "crates/robocar_hw",
+    "crates/robocar_autonomy",
     "crates/robocar_ports",
     "crates/robocar_bringup",
     "crates/robocar_nodes",
+    "crates/robocar_vision",
+    "crates/robocar_audio",
+    "crates/yolo_vk",
 ]
 
 [workspace.package]
@@ -25,6 +33,7 @@ rust-version = "1.85"
 
 [workspace.dependencies]
 robocar_hw = { path = "crates/robocar_hw" }
+robocar_autonomy = { path = "crates/robocar_autonomy" }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 ctrlc = { version = "3", features = ["termination"] }

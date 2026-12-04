@@ -7,6 +7,11 @@ find_package(std_msgs REQUIRED)
 
 rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/VescState.msg"
+  "msg/Detection.msg"
+  "msg/Detections.msg"
+  "msg/Clearance.msg"
+  "msg/SafetyStatus.msg"
+  "msg/NavStatus.msg"
   DEPENDENCIES std_msgs
 )
 
