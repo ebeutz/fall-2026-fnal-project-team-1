@@ -37,6 +37,8 @@ const MAX_ANNOUNCED_BODY: usize = 64 * 1024 * 1024;
 const PAGE_TEMPLATE: &str = include_str!("index.html");
 const PAGE_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 const ROUTE_EXTENSIONS: [&str; 7] = ["gpx", "kml", "geojson", "json", "csv", "txt", "url"];
+/// Words the navigator reads as a command after "record" (`robocar_autonomy::commands`).
+const RESERVED_RECORD_NAMES: [&str; 4] = ["stop", "save", "cancel", "mark"];
 
 /// Results of driving actions, shown on the page after the redirect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -392,15 +394,43 @@ pub fn list_routes(dir: &Path) -> Vec<String> {
     names
 }
 
+/// The files of the route `name`: the ones `list_routes` lists it for (so also
+/// "Campus.KML", copied to the car by hand), in the order robocar-navigator looks for a
+/// route file. The first one is the route the navigator drives.
+fn route_files(dir: &Path, name: &str) -> Vec<PathBuf> {
+    let (Some(stem), Ok(entries)) = (route::sanitize_name(name), std::fs::read_dir(dir)) else {
+        return Vec::new();
+    };
+    let mut found: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.file_stem().and_then(|s| s.to_str()) == Some(stem.as_str()))
+        .filter(|p| p.extension().and_then(|e| e.to_str()).is_some_and(|e| ROUTE_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str())))
+        .collect();
+    found.sort();
+    found
+}
+
 fn route_path(dir: &Path, name: &str) -> Option<PathBuf> {
-    let stem = route::sanitize_name(name)?;
-    ROUTE_EXTENSIONS.iter().map(|e| dir.join(format!("{stem}.{e}"))).find(|p| p.is_file())
+    route_files(dir, name).into_iter().next()
 }
 
 pub fn load_route(dir: &Path, name: &str) -> Option<Route> {
     let path = route_path(dir, name)?;
     let text = std::fs::read_to_string(path).ok()?;
     route::parse(&text, name).ok()
+}
+
+/// What `Route::reversed` appends to the name of a route.
+const REVERSED_SUFFIX: &str = " (reversed)";
+
+/// The route the navigator reports by `name`: a stored one, or a stored one driven
+/// backwards ("loop (reversed)" after "Drive the route back to its start").
+fn load_named_route(dir: &Path, name: &str) -> Option<Route> {
+    match name.strip_suffix(REVERSED_SUFFIX) {
+        Some(forward) => load_named_route(dir, forward).map(|r| r.reversed()),
+        None => load_route(dir, name),
+    }
 }
 
 /// Parse `text` as a route and store it as `<dir>/<name>.gpx`, replacing any route of
@@ -414,8 +444,8 @@ pub fn save_route(dir: &Path, name: Option<&str>, filename: Option<&str>, text: 
     let wanted = name.filter(|n| !n.trim().is_empty()).map(str::to_string).or_else(|| filename.map(|_| fallback.to_string())).unwrap_or_else(|| r.name.clone());
     let stem = route::sanitize_name(&wanted).ok_or(DriveOutcome::BadName)?;
     std::fs::create_dir_all(dir).map_err(|_| DriveOutcome::Failed)?;
-    for e in ROUTE_EXTENSIONS {
-        let _ = std::fs::remove_file(dir.join(format!("{stem}.{e}")));
+    for old in route_files(dir, &stem) {
+        let _ = std::fs::remove_file(old);
     }
     r.name = stem.clone();
     std::fs::write(dir.join(format!("{stem}.gpx")), r.to_gpx()).map_err(|_| DriveOutcome::Failed)?;
@@ -424,12 +454,12 @@ pub fn save_route(dir: &Path, name: Option<&str>, filename: Option<&str>, text: 
 }
 
 fn delete_route(dir: &Path, name: &str) -> DriveOutcome {
-    let Some(stem) = route::sanitize_name(name) else {
+    if route::sanitize_name(name).is_none() {
         return DriveOutcome::BadName;
-    };
+    }
     let mut any = false;
-    for e in ROUTE_EXTENSIONS {
-        any |= std::fs::remove_file(dir.join(format!("{stem}.{e}"))).is_ok();
+    for file in route_files(dir, name) {
+        any |= std::fs::remove_file(file).is_ok();
     }
     if any { DriveOutcome::RouteDeleted } else { DriveOutcome::UnknownRoute }
 }
@@ -751,14 +781,22 @@ impl App {
                 };
                 self.send(&format!("{action} {stem}"))
             }
-            "pause" | "resume" | "stop" | "reverse" => self.send(action),
+            "pause" | "resume" | "stop" => self.send(action),
+            // "Drive the route back to its start". The navigator's `reverse` only turns
+            // the loaded route around; it drives it only if the car was already driving.
+            // After arriving, the usual moment for this button, the car is not.
+            "reverse" => match self.send("reverse") {
+                DriveOutcome::Sent => self.send("start"),
+                failed => failed,
+            },
             "speed" => match speed.and_then(|s| s.trim().parse::<f64>().ok()).filter(|v| (0.1..=10.0).contains(v)) {
                 Some(v) => self.send(&format!("speed {v}")),
                 None => DriveOutcome::BadRequest,
             },
             "goto" => match target.map(str::trim).filter(|t| !t.is_empty()) {
                 Some(t) => {
-                    // A Google Maps link or "lat,lon": the first position in it.
+                    // A Google Maps link or "lat,lon": the last position in it (of a
+                    // directions link, the destination).
                     match route::parse(t, "goto").ok().and_then(|r| r.waypoints.last().copied()) {
                         Some(p) => self.send(&format!("goto {:.7},{:.7}", p.lat, p.lon)),
                         None => DriveOutcome::RouteInvalid,
@@ -777,7 +815,9 @@ impl App {
 
     fn record_action(&self, action: &str, name: &str) -> DriveOutcome {
         match action {
-            "start" => match route::sanitize_name(name) {
+            // "record stop", "record save", "record cancel" and "record mark" are commands
+            // of their own to the navigator, so a route cannot have one of those names.
+            "start" => match route::sanitize_name(name).filter(|stem| !RESERVED_RECORD_NAMES.contains(&stem.as_str())) {
                 Some(stem) => self.send(&format!("record {stem}")),
                 None => DriveOutcome::BadName,
             },
@@ -920,14 +960,14 @@ fn render_page(status: &Status, d: &DriveSnapshot, routes_dir: &Path, outcome: O
         routes
             .iter()
             .map(|r| {
-                let sel = if *r == d.route { " selected" } else { "" };
+                let sel = if *r == d.route.trim_end_matches(REVERSED_SUFFIX) { " selected" } else { "" };
                 let r = escape_html(r);
                 format!("<option value=\"{r}\"{sel}>{r}</option>")
             })
             .collect()
     };
     let shown = if d.route.is_empty() { routes.first().cloned() } else { Some(d.route.clone()) };
-    let shown_route = shown.as_deref().and_then(|n| load_route(routes_dir, n));
+    let shown_route = shown.as_deref().and_then(|n| load_named_route(routes_dir, n));
     let car = (d.fix && d.latitude.is_finite()).then(|| LatLon::new(d.latitude, d.longitude));
     let (route_map, maps) = match &shown_route {
         Some(r) => (
@@ -987,7 +1027,6 @@ fn render_page(status: &Status, d: &DriveSnapshot, routes_dir: &Path, outcome: O
             ("delete_block", &delete_block),
             ("seen", &seen_html(d)),
             ("camera_calibration", &calibration_html(d)),
-            ("speak_disabled", if status.speaking { " disabled" } else { "" }),
             ("track_options", &track_options),
             ("now_playing", &now_playing),
             ("music_toggle", music_toggle),
@@ -1146,6 +1185,95 @@ mod tests {
         let html = render_page(&app.audio.status(), &engaged, &dir, None, Some(DriveOutcome::ReleaseTooSoon));
         assert!(html.contains("EMERGENCY STOP ENGAGED") && html.contains("value=\"release\"") && html.contains("still engaged: wait 3 seconds"));
         assert_eq!(DriveOutcome::from_code("wait"), Some(DriveOutcome::ReleaseTooSoon));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn drive_the_route_back_turns_the_route_around_and_drives_it() {
+        let (app, drive, dir) = test_app("reverse");
+        save_route(&dir, Some("alpha"), None, "32.87,-117.22\n32.871,-117.221").unwrap();
+        save_route(&dir, Some("loop"), None, "32.8801,-117.2340\n32.8805,-117.2345\n32.8810,-117.2350").unwrap();
+        // The navigator's `reverse` alone leaves a car that has arrived standing.
+        assert_eq!(app.drive_action("reverse", None, None, None), DriveOutcome::Sent);
+        assert_eq!(*drive.0.lock().unwrap(), vec!["reverse", "start"]);
+        for cmd in drive.0.lock().unwrap().iter() {
+            robocar_autonomy::commands::parse(cmd).unwrap();
+        }
+
+        // The navigator then reports the route as "loop (reversed)": the page still draws
+        // it, from its far end, and keeps "loop" chosen in the list (not "alpha").
+        let d = DriveSnapshot { nav_online: true, route: "loop (reversed)".into(), ..Default::default() };
+        let html = render_page(&app.audio.status(), &d, &dir, None, None);
+        assert!(html.contains("<svg"), "no map for a reversed route");
+        assert!(html.contains("https://www.google.com/maps/dir/32.881000,-117.235000/"), "the Maps link does not start at the far end");
+        assert!(html.contains("Open 'loop (reversed)' in Google Maps"));
+        assert!(html.contains("<option value=\"loop\" selected>") && !html.contains("<option value=\"alpha\" selected>"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_route_file_copied_to_the_car_by_hand_can_be_started_and_deleted() {
+        let (app, drive, dir) = test_app("by-hand");
+        let kml = "<kml><LineString><coordinates>-117.2340,32.8801 -117.2345,32.8805</coordinates></LineString></kml>";
+        std::fs::write(dir.join("Campus.KML"), kml).unwrap();
+        assert_eq!(list_routes(&dir), vec!["Campus".to_string()]);
+        // Listed, so it must start (robocar-navigator loads the file whatever its
+        // extension looks like) and show on the map...
+        assert_eq!(app.drive_action("start", Some("Campus"), None, None), DriveOutcome::Sent);
+        assert_eq!(*drive.0.lock().unwrap(), vec!["start Campus"]);
+        assert_eq!(load_route(&dir, "Campus").unwrap().waypoints.len(), 2);
+        // ...be replaced by an upload of the same name, not kept next to it...
+        save_route(&dir, Some("Campus"), None, "32.88,-117.23\n32.881,-117.231\n32.882,-117.232").unwrap();
+        assert!(!dir.join("Campus.KML").exists());
+        assert_eq!(load_route(&dir, "Campus").unwrap().waypoints.len(), 3);
+        // ...and go away when deleted.
+        std::fs::write(dir.join("Campus.KML"), kml).unwrap();
+        assert_eq!(app.drive_action("delete", Some("Campus"), None, None), DriveOutcome::RouteDeleted);
+        assert!(list_routes(&dir).is_empty());
+        // With two files of one name the page shows the one the navigator drives: the
+        // first by file name.
+        std::fs::write(dir.join("two.csv"), "32.88,-117.23\n32.881,-117.231").unwrap();
+        std::fs::write(dir.join("two.gpx"), Route::new("two", vec![LatLon::new(32.0, -117.0), LatLon::new(32.001, -117.0), LatLon::new(32.002, -117.0)]).to_gpx()).unwrap();
+        assert_eq!(load_route(&dir, "two").unwrap().waypoints.len(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_recording_cannot_be_named_like_a_recording_command() {
+        let (app, drive, dir) = test_app("record-names");
+        // "record stop" would stop a recording instead of starting one called "stop".
+        for name in ["stop", "save", "cancel", "mark", " stop ", "stop.gpx"] {
+            assert_eq!(app.record_action("start", name), DriveOutcome::BadName, "{name:?}");
+        }
+        assert!(drive.0.lock().unwrap().is_empty());
+        for name in ["stopover", "Stop sign loop", "marks"] {
+            assert_eq!(app.record_action("start", name), DriveOutcome::Sent, "{name:?}");
+        }
+        for cmd in drive.0.lock().unwrap().iter() {
+            let parsed = robocar_autonomy::commands::parse(cmd).unwrap();
+            assert!(matches!(parsed, robocar_autonomy::commands::NavCommand::Record(_)), "{cmd:?} became {parsed:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn stopping_and_speaking_are_never_greyed_out() {
+        let (app, _drive, dir) = test_app("disabled");
+        // The page does not update itself: what is greyed out when it loads stays so
+        // until it is loaded again.
+        let speaking = Status { speaking: true, ..app.audio.status() };
+        let offline = DriveSnapshot::default();
+        let html = render_page(&speaking, &offline, &dir, None, None);
+        for usable in ["value=\"pause\">Pause", "value=\"stop\">Stop", ">Speak through car<", "value=\"Excuse me, please.\">"] {
+            assert!(html.contains(usable), "{usable} is missing or disabled");
+        }
+        // Without a navigator, only what needs one is greyed out.
+        assert_eq!(html.matches(" disabled>").count(), 5);
+        for greyed in ["value=\"start\" disabled>", "value=\"resume\" disabled>", "value=\"reverse\" disabled>", "value=\"speed\" disabled>", "value=\"goto\" disabled>"] {
+            assert!(html.contains(greyed), "{greyed}");
+        }
+        let online = DriveSnapshot { nav_online: true, ..Default::default() };
+        assert_eq!(render_page(&speaking, &online, &dir, None, None).matches(" disabled").count(), 0);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
