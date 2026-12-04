@@ -384,6 +384,15 @@ fn main() -> Result<()> {
             goal_tolerance: goal_tolerance.get(),
         };
 
+        // The emergency stop ends the drive: releasing it must not set the car off again
+        // (it has to be released before the controller can move the car out of the way).
+        let estop = n.safety.as_ref().filter(|(_, t)| now.duration_since(*t) < Duration::from_millis(500)).is_some_and(|(s, _)| s.estop || s.state == sst::ESTOP);
+        if estop && n.active() {
+            n.mode = mode::PAUSED;
+            n.message = "emergency stop: paused ('resume' to go on once it is released)".into();
+            log::warn!("{}", n.message);
+        }
+
         let cmd = if !n.active() {
             None
         } else if !fix_ok || n.pos.is_none() {

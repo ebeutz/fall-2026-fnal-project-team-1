@@ -458,8 +458,10 @@ while LB is held) or else the navigator's, and limits the speed:
 - **People**: the car slows down for a person the camera reports in the path so as to be
   standing `person_stop_distance` from them, and stays stopped until the camera has shown the
   path clear for `person_hold` s. If the camera stops while a person is in the path the car
-  stays stopped: engage and release the E-stop to go on.
+  stays stopped: engage and release the E-stop (then *Resume* a route) to go on.
 - **E-stop**: `safety/estop` (the website's red button) holds the car at zero until released.
+  It also pauses the route: after the release the car stays where it is (the controller
+  works again) until *Resume*.
 - **No lidar**: if `scan` stops, speed is limited to `blind_speed` (0 by default: no driving).
 
 `safety/status` says what it is doing (CLEAR, SLOW, STOP_OBSTACLE, STOP_PERSON, ESTOP, NO_SCAN)
