@@ -534,7 +534,9 @@ the driving controls added. Open **http://\<pi\>:8000** on a phone on the same n
 `car`, password in `/etc/robocar/web-token` (`scripts/install-host.sh` creates it; or set
 `CAR_TOKEN`). The page has:
 
-- a large **E-STOP** button (and release)
+- a large **E-STOP** button (and release, which works 3 seconds after the last tap on either
+  button: the release button appears where the E-STOP button was, and a double tap must not
+  undo the stop)
 - route start / pause / resume / stop / reverse, cruise speed, go-to point, a route map and a
   Google Maps link, route upload, recording and deleting
 - what the camera sees, with distances, and the camera calibration with a Recalibrate button

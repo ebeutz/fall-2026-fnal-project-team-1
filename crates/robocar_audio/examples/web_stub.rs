@@ -128,7 +128,15 @@ impl Drive for StubDrive {
                     }
                     NavCommand::Mark => s.recorded_points += 1,
                     NavCommand::RecordStop | NavCommand::RecordCancel => s.recording = false,
-                    NavCommand::Reverse | NavCommand::Speed(_) => {}
+                    NavCommand::Reverse => {
+                        if s.route.is_empty() {
+                            note = "; REJECTED: no route loaded".into();
+                        } else {
+                            // The name `Route::reversed` gives it.
+                            s.route = format!("{} (reversed)", s.route);
+                        }
+                    }
+                    NavCommand::Speed(_) => {}
                 }
                 say(&format!("nav/command {cmd:?} -> accepted: {c:?}{note}"));
                 s.message = format!("{c:?}");
