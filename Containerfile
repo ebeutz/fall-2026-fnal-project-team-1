@@ -9,6 +9,9 @@
 #   ros-build      ROS 2 Jazzy core compiled from source (rcl, Fast DDS, messages), with the
 #                  Rust message crates generated. This is the ONLY stage that contains Python:
 #                  colcon and the rosidl generators are Python, and they run once, here.
+#   ros-artifacts  Only what later stages take from ros-build (/opt/ros/<distro> and the
+#                  runtime tree). Cached: CI publishes it as ghcr.io/<repo>:cache-ros-<key>
+#                  and passes it back in with --build-arg ROS_ARTIFACTS=<image>.
 #   dev            Python-free: Rocky 10 minimal + ROS libraries + Rust toolchain (rustc,
 #                  cargo, rustfmt, clippy). Use it to develop and build rclrs nodes with plain
 #                  `cargo build`.
@@ -27,6 +30,9 @@ ARG WITH_OAKD=1
 # Image with robocar-oakd's dependencies already compiled: the oakd-deps stage by default,
 # or a published copy (CI uses ghcr.io/<repo>:cache-oakd-<key>).
 ARG OAKD_DEPS=oakd-deps
+# The ROS 2 build: the ros-artifacts stage by default, or a published copy
+# (CI uses ghcr.io/<repo>:cache-ros-<key>; see scripts/cache-key.sh).
+ARG ROS_ARTIFACTS=ros-artifacts
 
 ###############################################################################
 FROM ${ROCKY_IMAGE} AS ros-build
@@ -100,10 +106,20 @@ RUN cp -a /opt/ros/${ROS_DISTRO} /opt/ros-runtime \
  && rm -rf include lib/*.a share/*/rust share/*/cmake share/*/msg share/*/srv share/*/action
 
 ###############################################################################
+# The products of ros-build alone (no compilers, sources or build trees), small enough to
+# publish and pull as a cache image.
+FROM scratch AS ros-artifacts
+COPY --from=ros-build /opt/ros/ /opt/ros/
+COPY --from=ros-build /opt/ros-runtime/ /opt/ros-runtime/
+
+# ROS_ARTIFACTS is the ros-artifacts stage, or a published copy of it.
+FROM ${ROS_ARTIFACTS} AS ros
+
+###############################################################################
 FROM ${ROCKY_MINIMAL_IMAGE} AS base
 
 ARG ROS_DISTRO=jazzy
-COPY --from=ros-build /opt/ros/${ROS_DISTRO}/.runtime-rpms /tmp/runtime-rpms
+COPY --from=ros /opt/ros/${ROS_DISTRO}/.runtime-rpms /tmp/runtime-rpms
 # install_weak_deps=0 matters: epel-release only *recommends* dnf-plugins-core, which would
 # pull in dnf and Python. The last line fails the build if Python ever sneaks back in.
 RUN microdnf -y --setopt=install_weak_deps=0 install epel-release \
@@ -138,7 +154,7 @@ RUN microdnf -y --setopt=install_weak_deps=0 install \
       vim-minimal tar \
  && microdnf clean all \
  && ! rpm -q python3 python3-libs
-COPY --from=ros-build /opt/ros/${ROS_DISTRO} /opt/ros/${ROS_DISTRO}
+COPY --from=ros /opt/ros/${ROS_DISTRO} /opt/ros/${ROS_DISTRO}
 # Every ROS library must load with only the installed RPMs.
 RUN ! find /opt/ros/${ROS_DISTRO}/lib -name '*.so*' -type f -exec ldd {} + | grep 'not found'
 
@@ -243,7 +259,7 @@ FROM oakd-build-${WITH_OAKD} AS oakd-build
 FROM base AS runtime
 
 ARG ROS_DISTRO=jazzy
-COPY --from=ros-build /opt/ros-runtime /opt/ros/${ROS_DISTRO}
+COPY --from=ros /opt/ros-runtime /opt/ros/${ROS_DISTRO}
 COPY --from=nodes-build /opt/robocar/bin/ /opt/robocar/bin/
 COPY --from=oakd-build /out/ /tmp/oakd/
 RUN if [ -s /tmp/oakd/oakd-rpms ]; then \

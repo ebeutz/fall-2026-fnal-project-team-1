@@ -12,9 +12,15 @@
 # Environment: IMAGE (default localhost/robocar-ros2-rust), PLATFORM (default linux/arm64),
 # BUILD_JOBS (default: number of CPUs; use 2 on a 4 GB Pi), WITH_OAKD (default 1: build
 # the OAK-D node, which compiles DepthAI-Core + OpenCV from source and takes hours on a
-# Pi; 0 leaves it out), OAKD_DEPS (default auto: pull the OAK-D dependencies CI compiled
-# for this exact Containerfile/Cargo.lock, ghcr.io/...:cache-oakd-<key>, and compile only
-# the robocar code; "build" compiles them here; or an image reference).
+# Pi; 0 leaves it out).
+#
+# Cached stages: ROS_ARTIFACTS (the ROS 2 build) and OAKD_DEPS (the OAK-D dependencies:
+# DepthAI-Core, OpenCV, ...) each take
+#   auto   (default) pull the copy CI published for these exact inputs,
+#          $CACHE_IMAGE:cache-ros-<key> / cache-oakd-<key> (scripts/cache-key.sh), and
+#          build only what is left; if there is none, build it here
+#   build  always build it here (ROS: ~1 h on a Pi 5; OAK-D: hours)
+#   <image reference>  use that image
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -23,24 +29,25 @@ PLATFORM=${PLATFORM:-linux/arm64}
 BUILD_JOBS=${BUILD_JOBS:-$(nproc)}
 WITH_OAKD=${WITH_OAKD:-1}
 OAKD_DEPS=${OAKD_DEPS:-auto}
+ROS_ARTIFACTS=${ROS_ARTIFACTS:-auto}
 CACHE_IMAGE=${CACHE_IMAGE:-ghcr.io/ebeutz/fall-2026-fnal-project-team-1}
 # The robocar runs rootful podman (see HARDWARE.md), so build into root's image store.
 SUDO=""; [ "$(id -u)" -eq 0 ] || SUDO="sudo"
 
-resolve_oakd_deps() {
-    [ "$WITH_OAKD" = 1 ] || { OAKD_DEPS=""; return; }
-    case "$OAKD_DEPS" in
-        build) OAKD_DEPS="" ;;
+# resolve_cache <ros|oakd> <current value>: print the image to use, or nothing to build it.
+resolve_cache() {
+    local name=$1 value=$2 ref
+    case "$value" in
+        build) return ;;
         auto)
-            local ref
-            ref="$CACHE_IMAGE:cache-oakd-$(scripts/oakd-deps-key.sh)"
-            echo ">>> looking for prebuilt OAK-D dependencies: $ref"
-            if $SUDO podman pull --platform "$PLATFORM" "$ref"; then
-                OAKD_DEPS=$ref
+            ref="$CACHE_IMAGE:cache-$name-$(scripts/cache-key.sh "$name")"
+            echo ">>> looking for the prebuilt $name stage: $ref" >&2
+            if $SUDO podman pull --platform "$PLATFORM" "$ref" >&2; then
+                echo "$ref"
             else
-                echo ">>> none published for this Containerfile/Cargo.lock: compiling them here (hours)"
-                OAKD_DEPS=""
+                echo ">>> none published for these inputs: building it here" >&2
             fi ;;
+        *) echo "$value" ;;
     esac
 }
 
@@ -52,12 +59,21 @@ build() {
         --build-arg BUILD_JOBS="$BUILD_JOBS" \
         --build-arg WITH_OAKD="$WITH_OAKD" \
         ${OAKD_DEPS:+--build-arg OAKD_DEPS="$OAKD_DEPS"} \
+        ${ROS_ARTIFACTS:+--build-arg ROS_ARTIFACTS="$ROS_ARTIFACTS"} \
         --target "$target" \
         --tag "$IMAGE:$tag" \
         --file Containerfile .
 }
 
-case "${1:-all}" in all|runtime|oakd) resolve_oakd_deps ;; *) OAKD_DEPS="" ;; esac
+case "${1:-all}" in
+    ros-build) ROS_ARTIFACTS="" ;;
+    *)         ROS_ARTIFACTS=$(resolve_cache ros "$ROS_ARTIFACTS") ;;
+esac
+if [ "$WITH_OAKD" = 1 ] && [[ "${1:-all}" =~ ^(all|runtime|oakd)$ ]]; then
+    OAKD_DEPS=$(resolve_cache oakd "$OAKD_DEPS")
+else
+    OAKD_DEPS=""
+fi
 
 case "${1:-all}" in
     all)       build dev dev; build runtime latest ;;

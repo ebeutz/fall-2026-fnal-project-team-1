@@ -5,9 +5,11 @@
 #   :no-oakd    runtime image without the OAK-D node (published before the long OAK-D build)
 #   :latest     runtime image with the OAK-D node (robocar-oakd)
 #   :<tag>-<commit>  the same images pinned to a commit; version tags (v*) also get :<version>
+#   :cache-ros-<key>   internal: the ROS 2 Jazzy build (ros-artifacts stage)
 #   :cache-oakd-<key>  internal: robocar-oakd's compiled dependencies (DepthAI-Core, OpenCV,
-#                      FFmpeg, ...). Built once per key (scripts/oakd-deps-key.sh) and reused,
-#                      so a code change rebuilds only the robocar crates, not DepthAI-Core.
+#                      FFmpeg, ...; oakd-deps stage)
+#   Each cache is built once per key (scripts/cache-key.sh) and reused, so a code change
+#   rebuilds only the robocar crates, not ROS 2 or DepthAI-Core.
 #
 # Pull requests build :dev and :no-oakd to check them, and publish nothing.
 name: container
@@ -25,13 +27,17 @@ on:
         description: "Also build :latest with the OAK-D node (adds hours)"
         type: boolean
         default: true
+      rebuild_ros:
+        description: "Rebuild the cached ROS 2 build even if a cached copy exists"
+        type: boolean
+        default: false
       rebuild_oakd_deps:
         description: "Rebuild the cached OAK-D dependencies even if a cached copy exists"
         type: boolean
         default: false
 
-# A newer push waits for the running build instead of cancelling it, so the OAK-D
-# dependencies (hours) always finish and get cached. Pull request builds are cancelled.
+# A newer push waits for the running build instead of cancelling it, so the cached
+# stages (ROS 2, OAK-D dependencies) always finish and get published. Pull request builds are cancelled.
 concurrency:
   group: container-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -95,8 +101,13 @@ jobs:
           TOKEN: ${{ github.token }}
         run: echo "$TOKEN" | sudo podman login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
 
-      # One podman storage for all steps: the ROS 2 build (ros-build stage) runs once and
-      # its layers are reused by every later target.
+      # Pull the cached ROS 2 build, or build and publish it. Exports ROS_ARTIFACTS, which
+      # every later scripts/ci-build.sh call passes as a build argument.
+      - name: ROS 2 build (cached on ghcr.io)
+        env:
+          REBUILD: ${{ github.event_name == 'workflow_dispatch' && inputs.rebuild_ros }}
+        run: scripts/ci-cache.sh ros "${{ steps.meta.outputs.image }}"
+
       - name: Build dev
         run: scripts/ci-build.sh dev "${{ steps.meta.outputs.image }}:dev" 0
 
@@ -113,17 +124,15 @@ jobs:
             scripts/ci-push.sh "${{ steps.meta.outputs.image }}" "$t" "${{ steps.meta.outputs.short }}" "${{ steps.meta.outputs.version }}"
           done
 
+      # Exports OAKD_DEPS for the next step.
       - name: OAK-D dependencies (cached on ghcr.io)
-        id: oakd_deps
         if: env.WITH_OAKD == 'true'
         env:
           REBUILD: ${{ github.event_name == 'workflow_dispatch' && inputs.rebuild_oakd_deps }}
-        run: scripts/ci-oakd-deps.sh "${{ steps.meta.outputs.image }}"
+        run: scripts/ci-cache.sh oakd "${{ steps.meta.outputs.image }}"
 
       - name: Build runtime with OAK-D
         if: env.WITH_OAKD == 'true'
-        env:
-          OAKD_DEPS: ${{ steps.oakd_deps.outputs.ref }}
         run: scripts/ci-build.sh runtime "${{ steps.meta.outputs.image }}:latest" 1
 
       - name: Test runtime with OAK-D

@@ -68,10 +68,12 @@ sudo systemctl start robocar
 
 To build the images on the Pi instead of pulling them, skip the `export` and `pull` above
 and run the build. `WITH_OAKD=0` leaves the OAK-D node out, and on a 4 GB Pi use
-`BUILD_JOBS=2`. With the OAK-D node, the build first pulls the OAK-D dependencies CI
-compiled for the same `Containerfile` and `Cargo.lock` (`cache-oakd-<key>`, see
-[Prebuilt images](#prebuilt-images)), so only the robocar code is compiled on the Pi.
-`OAKD_DEPS=build` compiles DepthAI-Core and OpenCV locally instead, which takes hours:
+`BUILD_JOBS=2`. The build first pulls the stages CI already compiled for the same inputs
+(see [Prebuilt images](#prebuilt-images)): the ROS 2 build (`cache-ros-<key>`) and, with
+the OAK-D node, its dependencies (`cache-oakd-<key>`). Only the robocar code is then compiled
+on the Pi. `ROS_ARTIFACTS=build` compiles ROS 2 locally instead (about an hour on a Pi 5),
+and `OAKD_DEPS=build` compiles DepthAI-Core and OpenCV locally, which takes hours. Either
+also takes an image reference, to use a copy you built or pulled yourself:
 
 ```bash
 scripts/build-image.sh
@@ -98,23 +100,25 @@ Every image also gets a tag pinned to its commit: `latest-<commit>`, `no-oakd-<c
 `dev-<commit>`, with the first 12 characters of the commit hash. A `v1.2` tag also
 publishes `:v1.2`, `:v1.2-no-oakd` and `:v1.2-dev`. The images are arm64 only.
 
-`cache-oakd-<key>` tags are internal, a build cache rather than something to run. Each holds
-the compiled dependencies of `robocar-oakd` (DepthAI-Core, OpenCV, FFmpeg, rclrs; the
-`oakd-deps` stage). The key, from `scripts/oakd-deps-key.sh`, is a hash of what goes into
-that image:
+The `cache-ros-<key>` and `cache-oakd-<key>` tags are internal, build caches rather than
+something to run:
 
-* the Containerfile up to that stage;
-* the Cargo manifests and `Cargo.lock`;
-* the ROS 2 sources list;
-* the custom interfaces.
+* `cache-ros-<key>` holds the ROS 2 Jazzy build (`/opt/ros`; the `ros-artifacts` stage). Its
+  key covers the Containerfile up to that stage, the ROS 2 sources list and the custom
+  interfaces.
+* `cache-oakd-<key>` holds the compiled dependencies of `robocar-oakd` (DepthAI-Core,
+  OpenCV, FFmpeg, rclrs; the `oakd-deps` stage). Its key covers the Containerfile up to that
+  stage, the Cargo manifests and `Cargo.lock`, the ROS 2 sources list and the custom
+  interfaces.
 
-A code change keeps the key. CI then pulls the cached dependencies and compiles only the
-robocar crates, which takes minutes instead of hours. A new dependency, a different
-`depthai` version or a Containerfile change before that stage makes a new key, and that one
-run rebuilds the dependencies and publishes them. To rebuild them anyway, run the workflow
-by hand with *Rebuild the cached OAK-D dependencies*, or bump `EPOCH` in
-`scripts/oakd-deps-key.sh`. Old `cache-oakd-*` tags can be deleted from the package page
-when they are no longer needed.
+`scripts/cache-key.sh ros` and `scripts/cache-key.sh oakd` print the keys. A code change
+keeps both keys. CI then pulls the cached stages and compiles only the robocar crates, which
+takes minutes instead of hours. A change to what a key covers (a new dependency, a
+different `depthai` version, a Containerfile change before that stage, a new ROS package)
+makes a new key, and that one run rebuilds the stage and publishes it. To rebuild a stage
+anyway, run the workflow by hand with *Rebuild the cached ROS 2 build* or *Rebuild the
+cached OAK-D dependencies*, or bump `EPOCH_ROS` or `EPOCH_OAKD` in `scripts/cache-key.sh`.
+Old `cache-*` tags can be deleted from the package page when they are no longer needed.
 
 **Using them.** `scripts/run.sh` takes the image from `IMAGE`. It runs `$IMAGE:latest`,
 and `$IMAGE:dev` for `scripts/run.sh dev`:
@@ -330,7 +334,8 @@ against stub sources, so its layer is reused as long as the Cargo manifests and 
 don't change. `oakd-build` then compiles only the robocar crates on top of it. Compiling
 the dependencies takes hours and about 15 GB of disk on a Pi 5; add swap on a 4 GB board.
 CI publishes them (`cache-oakd-<key>`), and `scripts/build-image.sh` pulls them instead of
-compiling when a matching copy exists.
+compiling when a matching copy exists. The ROS 2 build is cached the same way
+(`cache-ros-<key>`).
 
 The binary and the two shared libraries depthai-sys links dynamically (FFmpeg, libusb, built
 without udev) go to `/opt/robocar/oakd`. The few system RPMs they need are added to the
@@ -344,6 +349,7 @@ then skips `[nodes.oakd]` with a warning.
 | Target | Contents | Size |
 |---|---|---|
 | `ros-build` | Build stage only: compilers, Python venv, colcon, ROS sources | ~2 GB |
+| `ros-artifacts` | Build stage only: just the installed ROS 2 tree from `ros-build`; published as `cache-ros-<key>` | ~200 MB |
 | `dev` (`:dev`) | Rocky 10 minimal, ROS 2 Jazzy core (with headers and Rust message crates), rustc/cargo/clippy/rustfmt 1.97 from Rocky AppStream | 839 MB |
 | `runtime` (`:latest`) | Rocky 10 minimal, ROS 2 runtime libraries, robocar binaries, `robocar-oakd` with its FFmpeg/libusb libraries | 405 MB (arm64) |
 | `runtime` (`:no-oakd`) | The same without the OAK-D node | 185 MB (arm64) |
