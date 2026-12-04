@@ -85,6 +85,12 @@ executable = "robocar-joy"
 device = "auto"
 deadzone = 0.05
 autorepeat_rate = 20.0
+# The last state is repeated for as long as the js device exists. A controller that is
+# switched off or out of range sends nothing, but its device stays until the Bluetooth
+# stack removes it (BlueZ 5.73 to 5.76 never do). With idle_timeout > 0 the state is no
+# longer repeated after that many seconds without an event, and teleop then stops; a
+# controller held perfectly still sends no events either, so try the value on the car.
+idle_timeout = 0.0
 
 [nodes.teleop]
 executable = "robocar-teleop"
