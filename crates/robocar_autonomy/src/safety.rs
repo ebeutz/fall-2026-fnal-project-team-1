@@ -124,6 +124,52 @@ pub fn govern(speed: f64, s: &Situation, p: &SafetyParams, person_stop_distance:
     Decision { speed: if forward { out } else { -out }, state: st, limit }
 }
 
+/// Remembers a person seen in the path until the camera has shown the path free of people
+/// for the hold time. Times are seconds on any clock that only moves forward.
+///
+/// The release is counted in camera frames, not on the wall clock: if the camera stops
+/// delivering frames while a person is in the path (unplugged, crashed, detector stalled),
+/// nobody has seen them leave, and the car must not set off again a second later.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PersonLatch {
+    /// Distance of the person last seen in the path, and when.
+    seen: Option<(f64, f64)>,
+    /// When the last camera frame arrived.
+    frame_at: Option<f64>,
+}
+
+impl PersonLatch {
+    /// A camera frame arrived at `now`: the nearest person in the path in it, if any.
+    pub fn frame(&mut self, nearest: Option<f64>, now: f64) {
+        self.frame_at = Some(now);
+        if let Some(d) = nearest {
+            self.seen = Some((d, now));
+        }
+    }
+
+    /// The person to stop for: the last one seen, until frames without a person in the
+    /// path have kept coming for `hold` s after that sighting.
+    pub fn person(&mut self, hold: f64) -> Option<f64> {
+        if let (Some((_, seen)), Some(frame)) = (self.seen, self.frame_at) {
+            if frame - seen > hold.max(0.0) {
+                self.seen = None;
+            }
+        }
+        self.seen.map(|(d, _)| d)
+    }
+
+    /// True while a person is held only because the camera went quiet: no frame for
+    /// `quiet` s at `now`.
+    pub fn waiting_for_camera(&self, now: f64, quiet: f64) -> bool {
+        self.seen.is_some() && self.frame_at.is_none_or(|t| now - t > quiet)
+    }
+
+    /// Forget the person: the operator has looked and released the car.
+    pub fn clear(&mut self) {
+        self.seen = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,6 +269,43 @@ mod tests {
         assert_eq!(govern(1.0, &s, &ok, f64::NAN).state, state::STOP_PERSON);
         assert_eq!(stopping_speed(f64::NAN, 2.0, 0.25), 0.0);
         assert_eq!(stopping_speed(f64::INFINITY, 2.0, 0.25), f64::INFINITY);
+    }
+
+    #[test]
+    fn person_latch_releases_on_frames_without_the_person() {
+        let mut l = PersonLatch::default();
+        assert_eq!(l.person(1.0), None);
+        l.frame(Some(2.5), 10.0);
+        assert_eq!(l.person(1.0), Some(2.5));
+        // They step out: frames keep coming without them. Held for the hold time.
+        l.frame(None, 10.5);
+        assert_eq!(l.person(1.0), Some(2.5));
+        l.frame(None, 11.05);
+        assert_eq!(l.person(1.0), None, "released by a frame more than 1 s after the last sighting");
+        // Seen again: the nearest distance is the newest one.
+        l.frame(Some(1.8), 12.0);
+        l.frame(Some(2.2), 12.1);
+        assert_eq!(l.person(1.0), Some(2.2));
+    }
+
+    /// The camera is unplugged (or the detector stalls) while a person stands in the path.
+    /// The old latch timed out on the wall clock and let the car drive on after 1 s.
+    #[test]
+    fn person_latch_holds_while_the_camera_is_silent() {
+        let mut l = PersonLatch::default();
+        l.frame(Some(2.5), 10.0);
+        // No frames for a minute.
+        assert_eq!(l.person(1.0), Some(2.5));
+        assert!(!l.waiting_for_camera(10.5, 1.0));
+        assert!(l.waiting_for_camera(70.0, 1.0));
+        assert_eq!(l.person(1.0), Some(2.5), "nobody saw them leave");
+        // The camera comes back and shows the path clear: released by that frame.
+        l.frame(None, 75.0);
+        assert_eq!(l.person(1.0), None);
+        // Or the operator releases it.
+        l.frame(Some(2.0), 80.0);
+        l.clear();
+        assert_eq!(l.person(1.0), None);
     }
 
     #[test]

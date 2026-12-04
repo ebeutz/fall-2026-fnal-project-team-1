@@ -26,7 +26,7 @@ use anyhow::Result;
 use rclrs::*;
 use robocar_autonomy::codes::safety as st;
 use robocar_autonomy::lidar::{self, CarGeometry, Scan};
-use robocar_autonomy::safety::{govern, SafetyParams, Situation};
+use robocar_autonomy::safety::{govern, PersonLatch, SafetyParams, Situation};
 use robocar_nodes::{header, init_logging, params};
 use ros_env::geometry_msgs::msg::Twist;
 use ros_env::robocar_interfaces::msg::{Clearance, Detections, SafetyStatus};
@@ -35,6 +35,9 @@ use ros_env::std_msgs::msg::Bool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// The camera counts as stopped after this long without a detections message (s).
+const CAMERA_QUIET: f64 = 1.0;
+
 #[derive(Default)]
 struct Inputs {
     teleop: Option<(Twist, Instant)>,
@@ -42,7 +45,8 @@ struct Inputs {
     points: Option<(Vec<(f64, f64)>, Instant)>,
     /// Obstacles from the camera's stereo depth (car frame).
     depth_points: Option<(Vec<(f64, f64)>, Instant)>,
-    person: Option<(f64, Instant)>,
+    /// The person in the path to stop for (times in seconds since the node started).
+    person: PersonLatch,
     detections_at: Option<Instant>,
     estop: bool,
     /// Last source that commanded, to send one zero when it goes quiet.
@@ -83,6 +87,7 @@ fn main() -> Result<()> {
     let status_pub = node.create_publisher::<SafetyStatus>("safety/status")?;
 
     let inputs = Arc::new(Mutex::new(Inputs { estop: estop_at_start.get(), ..Default::default() }));
+    let started = Instant::now();
     let geometry = {
         let (half_width, margin, lidar_x, front_x, rear_x) = (half_width.clone(), margin.clone(), lidar_x.clone(), front_x.clone(), rear_x.clone());
         move || CarGeometry { half_width: half_width.get(), margin: margin.get(), lidar_x: lidar_x.get(), front_x: front_x.get(), rear_x: rear_x.get() }
@@ -130,9 +135,7 @@ fn main() -> Result<()> {
             let mut g = i.lock().unwrap();
             let now = Instant::now();
             g.detections_at = Some(now);
-            if nearest.is_finite() {
-                g.person = Some((nearest, now));
-            }
+            g.person.frame(nearest.is_finite().then_some(nearest), now.duration_since(started).as_secs_f64());
         })?
     };
     let _estop = {
@@ -144,6 +147,13 @@ fn main() -> Result<()> {
                     log::warn!("EMERGENCY STOP engaged");
                 } else {
                     log::info!("emergency stop released");
+                    // The way out when the camera died with a person in view: whoever
+                    // releases the stop has looked. A camera that still runs and still
+                    // sees them keeps the car stopped.
+                    if g.person.waiting_for_camera(started.elapsed().as_secs_f64(), CAMERA_QUIET) {
+                        log::warn!("releasing the stop for a person the camera can no longer confirm");
+                        g.person.clear();
+                    }
                 }
             }
             g.estop = b.data;
@@ -186,10 +196,10 @@ fn main() -> Result<()> {
         let clearance = points.map(|p| lidar::clearance(p, &geo, range));
         let arc = points.map(|p| lidar::free_along_arc(p, curvature, &geo, range));
 
-        if g.person.is_some_and(|(_, at)| !fresh(at, person_hold.get())) {
-            g.person = None;
-        }
-        let person = g.person.map(|(d, _)| d);
+        // Held until the camera shows the path clear for `person_hold`: a camera that
+        // stops sending frames has not seen the person leave.
+        let person = g.person.person(person_hold.get());
+        let person_unconfirmed = g.person.waiting_for_camera(now.duration_since(started).as_secs_f64(), CAMERA_QUIET);
         let situation = Situation { free_ahead: arc, free_behind: clearance.map(|c| c.rear), person_in_path: person, estop: g.estop };
         let p = SafetyParams {
             stop_distance: stop_distance.get(),
@@ -238,8 +248,12 @@ fn main() -> Result<()> {
                 nearest_angle: c.nearest_angle as f32,
             });
         }
-        let camera_ok = g.detections_at.is_some_and(|t| fresh(t, 1.0));
+        let camera_ok = g.detections_at.is_some_and(|t| fresh(t, CAMERA_QUIET));
         let reason = match d.state {
+            st::STOP_PERSON if person_unconfirmed => format!(
+                "person last seen {:.1} m ahead, then the camera stopped: holding (engage and release the emergency stop to go on)",
+                person.unwrap_or(f64::NAN)
+            ),
             st::STOP_PERSON => format!("person {:.1} m ahead in the path", person.unwrap_or(f64::NAN)),
             st::STOP_OBSTACLE => format!("obstacle {:.2} m ahead", arc.unwrap_or(0.0)),
             st::SLOW => format!("obstacle {:.1} m ahead: limited to {:.2} m/s", arc.unwrap_or(0.0), d.limit),
