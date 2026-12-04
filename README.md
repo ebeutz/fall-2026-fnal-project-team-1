@@ -10,14 +10,16 @@ OAK-D Lite, Xbox controller over Bluetooth).
 
 The car drives a GPS route on its own (routes drawn in Google Maps or recorded by driving),
 recognises people, vehicles, signs and traffic cones with the OAK-D Lite and YOLO on the Pi 5
-GPU, stops for people in its path and resumes when they leave, goes around cones, never
-drives into what the lidar sees, plays music that fits the situation, announces what it is
-doing, and is controlled from a phone website. See [Autonomy](#autonomy).
+GPU, stops for people in its path and resumes when they leave, goes around cones, slows and
+stops for what the lidar sees, plays music that fits the situation, announces what it is
+doing, and is controlled from a phone website. See [Autonomy](#autonomy), and
+[OBJECTIVES.md](OBJECTIVES.md) for the project objectives and how each one is met.
 
 ## What's here
 
 | Path | What |
 |---|---|
+| `OBJECTIVES.md` | The project objectives, and how and how far each one is met |
 | `Containerfile` | Multi-stage podman build: ROS 2 Jazzy core from source → Python-free `dev` and `runtime` images |
 | `ros/jazzy-rust-core.repos` | Pinned ROS 2 sources (rcl, Fast DDS, common messages, Rust message generator) |
 | `interfaces/robocar_interfaces` | Custom messages (`VescState`, `Detection(s)`, `Clearance`, `SafetyStatus`, `NavStatus`), compiled into the image with Rust bindings |
