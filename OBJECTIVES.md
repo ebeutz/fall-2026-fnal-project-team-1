@@ -49,7 +49,14 @@ GitHub's arm64 runners).
 
 ## Still to do on the car
 
+The steps, in the order to do them, are in the README:
+[First drive](README.md#first-drive-what-only-the-car-can-settle). In short:
+
+* Stop the old `robocar_team1` container, and check the VESC's own settings (servo output
+  enabled, its timeout).
 * Run the images on the Pi with the real devices (`scripts/run.sh probe`).
+* Set the controller's button and axis numbers, and decide `idle_timeout` after trying what
+  the car does when the controller goes out of range.
 * Calibrate the VESC speed and steering and the car outline in `robocar.toml`.
 * Check YOLO's speed on the Pi 5 GPU.
 * Let the camera calibrate itself with real scenes, and check that `scan/depth` sees curbs
