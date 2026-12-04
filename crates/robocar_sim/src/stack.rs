@@ -636,6 +636,9 @@ impl Companion for Stack<'_> {
         if let Some(want) = &c.final_mode {
             check("final_mode", final_mode == want, format!("the navigator ended in '{final_mode}' (governor: '{final_safety}'); wanted '{want}'"));
         }
+        if let Some(want) = &c.final_safety {
+            check("final_safety", final_safety == want, format!("the governor ended in '{final_safety}' (navigator: '{final_mode}'); wanted '{want}'"));
+        }
         for want in &c.saw_mode {
             check("saw_mode", modes.iter().any(|m| m == want), format!("navigator modes seen: {}; wanted '{want}'", modes.join(", ")));
         }

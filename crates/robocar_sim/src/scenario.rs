@@ -531,6 +531,8 @@ pub struct Criteria {
     /// With the real stack: the governor was in this state at some time ("idle", "clear",
     /// "slow", "stop_obstacle", "stop_person", "estop", "no_scan").
     pub saw_safety: Vec<String>,
+    /// With the real stack: the governor's state when the run ends.
+    pub final_safety: Option<String>,
     /// With the real stack: the navigator's status line ("<mode> [<route>]: <message>")
     /// held each of these texts, one after the other in this order.
     pub nav_said: Vec<String>,
@@ -570,6 +572,7 @@ impl Default for Criteria {
             final_mode: None,
             saw_mode: Vec::new(),
             saw_safety: Vec::new(),
+            final_safety: None,
             nav_said: Vec::new(),
             allow_restarts: false,
             min_rate: Default::default(),

@@ -21,11 +21,15 @@ pub struct SafetyParams {
     pub max_reverse: f64,
     /// Speed limit while no recent lidar scan is available, m/s (0 = stop).
     pub blind_speed: f64,
+    /// Lowest speed the motor controller regulates, m/s. A limit at or below it is a
+    /// stop: asked for less, the VESC brakes, and the car would stand a hand's width
+    /// before the place where it is told to, under "slow" for as long as it takes.
+    pub min_speed: f64,
 }
 
 impl Default for SafetyParams {
     fn default() -> Self {
-        SafetyParams { stop_distance: 0.35, decel: 1.0, reaction_time: 0.5, max_speed: 3.0, max_reverse: 1.0, blind_speed: 0.0 }
+        SafetyParams { stop_distance: 0.35, decel: 1.0, reaction_time: 0.5, max_speed: 3.0, max_reverse: 1.0, blind_speed: 0.0, min_speed: 0.2 }
     }
 }
 
@@ -104,13 +108,15 @@ pub fn govern(speed: f64, s: &Situation, p: &SafetyParams, person_stop_distance:
     let forward = speed >= 0.0;
     let free = if forward { s.free_ahead } else { s.free_behind };
     let max = sane_limit(if forward { p.max_speed } else { p.max_reverse });
+    // A limit this low is a stop. Negative counts as none; NaN allows no speed at all.
+    let floor = if p.min_speed.is_nan() { f64::INFINITY } else { p.min_speed.max(0.0) };
     let (limit, mut st) = match free {
         None => (sane_limit(p.blind_speed).min(max), state::NO_SCAN),
         Some(f) => {
             // A negative stop distance counts as none; NaN leaves no room at all.
             let stop = if p.stop_distance.is_nan() { f64::INFINITY } else { p.stop_distance.max(0.0) };
             let v = stopping_speed(f - stop, p.decel, reaction_after(p.reaction_time, s.age)).min(max);
-            (v, if v <= 0.05 { state::STOP_OBSTACLE } else { state::CLEAR })
+            (v, if v <= floor { state::STOP_OBSTACLE } else { state::CLEAR })
         }
     };
     let mut limit = limit;
@@ -123,25 +129,28 @@ pub fn govern(speed: f64, s: &Situation, p: &SafetyParams, person_stop_distance:
             let v = stopping_speed(d - person_stop_distance, p.decel, reaction_after(p.reaction_time, s.person_age));
             if v <= limit {
                 limit = v;
-                if v <= 0.05 {
+                if v <= floor {
                     st = state::STOP_PERSON;
                 }
             }
         }
+    }
+    // The motor controller does not turn the motor that slowly: it brakes. Say stop, so
+    // that the car stands because it was told to and everybody downstream knows it.
+    if limit <= floor {
+        limit = 0.0;
     }
     let magnitude = speed.abs();
     if magnitude == 0.0 {
         // Holding still is always allowed; report what would block a start.
         return Decision { speed: 0.0, state: if st == state::CLEAR { state::IDLE } else { st }, limit };
     }
+    // What is asked for is passed on when it is within the limit, however little it is:
+    // a gentle stick with nothing in the way is not an obstacle.
     let out = magnitude.min(limit);
     if st == state::CLEAR && out < magnitude - 1e-6 {
         st = state::SLOW;
     }
-    if out <= 0.05 && st != state::STOP_PERSON && st != state::NO_SCAN {
-        st = state::STOP_OBSTACLE;
-    }
-    let out = if out <= 0.05 { 0.0 } else { out };
     Decision { speed: if forward { out } else { -out }, state: st, limit }
 }
 
@@ -247,6 +256,81 @@ mod tests {
         assert_eq!(govern(0.0, &sit(20.0), &p, 3.0).state, state::IDLE);
     }
 
+    /// The limit used to fall all the way to 0.05 m/s before it counted as a stop. The VESC
+    /// regulates no speed below 0.2 m/s (900 ERPM) and brakes instead: the car stood 0.1 m
+    /// before the line with the governor saying "slow", for as long as the wall or the
+    /// person was there, and a person never became a stop that the latch could hold.
+    #[test]
+    fn a_limit_the_motor_cannot_turn_at_is_a_stop() {
+        let p = SafetyParams::default();
+        // 0.35 m stop distance; 0.12 m more room allows 0.2 m/s.
+        let just_over = govern(1.0, &sit(0.35 + 0.13), &p, 3.0);
+        assert_eq!(just_over.state, state::SLOW);
+        assert!(just_over.speed > p.min_speed && just_over.speed < 0.25, "{}", just_over.speed);
+        for room in [0.11, 0.05, 0.0] {
+            let d = govern(1.0, &sit(0.35 + room), &p, 3.0);
+            assert_eq!((d.speed, d.state, d.limit), (0.0, state::STOP_OBSTACLE, 0.0), "{room} m before the line");
+            // Standing there, the reason is the same.
+            assert_eq!(govern(0.0, &sit(0.35 + room), &p, 3.0).state, state::STOP_OBSTACLE);
+        }
+        let mut s = sit(20.0);
+        s.person_in_path = Some(3.1);
+        let d = govern(1.2, &s, &p, 3.0);
+        assert_eq!((d.speed, d.state, d.limit), (0.0, state::STOP_PERSON, 0.0));
+        // Reversing has the same floor.
+        let s = Situation { free_ahead: Some(5.0), free_behind: Some(0.35 + 0.05), ..Default::default() };
+        assert_eq!((govern(-0.5, &s, &p, 3.0).speed, govern(-0.5, &s, &p, 3.0).state), (0.0, state::STOP_OBSTACLE));
+        // Without a scan a blind speed below the floor is no speed.
+        let blind = SafetyParams { blind_speed: 0.1, ..p };
+        let s = Situation::default();
+        assert_eq!((govern(1.0, &s, &blind, 3.0).speed, govern(1.0, &s, &blind, 3.0).state), (0.0, state::NO_SCAN));
+        let blind = SafetyParams { blind_speed: 0.3, ..p };
+        assert_eq!(govern(1.0, &s, &blind, 3.0).speed, 0.3);
+    }
+
+    /// A gentle stick used to be reported as an obstacle: any command of 0.05 m/s or less
+    /// came out as "stop_obstacle" on an open road.
+    #[test]
+    fn a_small_command_with_room_is_not_a_stop() {
+        let p = SafetyParams::default();
+        for v in [0.19, 0.1, 0.04, 0.001] {
+            let d = govern(v, &sit(20.0), &p, 3.0);
+            assert_eq!((d.speed, d.state), (v, state::CLEAR), "{v} m/s forward");
+            let d = govern(-v, &sit(20.0), &p, 3.0);
+            assert_eq!((d.speed, d.state), (-v, state::CLEAR), "{v} m/s back");
+        }
+        // With something in the way it is the limit that decides, not the command.
+        assert_eq!(govern(0.1, &sit(0.4), &p, 3.0).state, state::STOP_OBSTACLE);
+        assert_eq!(govern(0.1, &sit(0.4), &p, 3.0).speed, 0.0);
+    }
+
+    /// A parameter file can say anything. No value of `min_speed` lets the car go where the
+    /// default would stop it for an obstacle's sake.
+    #[test]
+    fn no_min_speed_makes_the_car_less_safe() {
+        for min_speed in [f64::NAN, -1.0, 0.0, 0.05, 0.2, 1.0, f64::INFINITY] {
+            let p = SafetyParams { min_speed, ..SafetyParams::default() };
+            let mut ahead = 0.0;
+            while ahead < 6.0 {
+                let d = govern(3.0, &sit(ahead), &p, 3.0);
+                let plain = stopping_speed(ahead - p.stop_distance, p.decel, p.reaction_time);
+                assert!(d.speed.is_finite() && d.speed >= 0.0 && d.speed <= plain + 1e-9, "min_speed {min_speed}, {ahead} m: {}", d.speed);
+                assert!(d.speed == 0.0 || d.speed > min_speed.max(0.0), "min_speed {min_speed}, {ahead} m: {} is a speed the motor does not turn at", d.speed);
+                if ahead <= p.stop_distance {
+                    assert_eq!((d.speed, d.state), (0.0, state::STOP_OBSTACLE), "min_speed {min_speed}, {ahead} m");
+                }
+                ahead += 0.01;
+            }
+            // A person inside the stop distance is a stop whatever the parameter says.
+            let mut s = sit(20.0);
+            s.person_in_path = Some(2.0);
+            assert_eq!((govern(1.0, &s, &p, 3.0).speed, govern(1.0, &s, &p, 3.0).state), (0.0, state::STOP_PERSON), "min_speed {min_speed}");
+        }
+        // Not a number: no speed at all.
+        let p = SafetyParams { min_speed: f64::NAN, ..SafetyParams::default() };
+        assert_eq!(govern(1.0, &sit(20.0), &p, 3.0).speed, 0.0);
+    }
+
     /// The car used to keep its full speed until the person was `person_stop_distance`
     /// away and only then start to stop: from 3 m/s that takes more than the 3 m left.
     #[test]
@@ -254,7 +338,7 @@ mod tests {
         let p = SafetyParams::default();
         let mut s = sit(20.0);
         let mut last = f64::INFINITY;
-        for d in [8.0, 6.0, 5.0, 4.0, 3.5, 3.1] {
+        for d in [8.0, 6.0, 5.0, 4.0, 3.5, 3.2] {
             s.person_in_path = Some(d);
             let g = govern(3.0, &s, &p, 3.0);
             assert!(g.speed <= last, "never faster as they get nearer");
@@ -264,7 +348,7 @@ mod tests {
             assert_eq!(g.state, if g.speed < 3.0 { state::SLOW } else { state::CLEAR });
             last = g.speed;
         }
-        assert!(last < 0.6, "nearly stopped when they are 3.1 m away: {last}");
+        assert!(last < 0.6, "nearly stopped when they are 3.2 m away: {last}");
         s.person_in_path = Some(3.01);
         assert_eq!(govern(3.0, &s, &p, 3.0), Decision { speed: 0.0, state: state::STOP_PERSON, limit: govern(3.0, &s, &p, 3.0).limit });
         // An old sighting: they may have come closer, and the car has.

@@ -173,6 +173,12 @@ max_speed = 3.0
 max_reverse = 1.0
 # Speed allowed when the lidar is not publishing (0 = do not move).
 blind_speed = 0.0
+# The lowest speed the motor controller regulates (m/s). Asked for less, the VESC brakes:
+# its speed controller starts at s_pid_min_erpm (900 by default), which is 900 / 4614
+# (speed_to_erpm_gain above) = 0.195 m/s. When the room left allows no more than this the
+# governor stops the car and says so (stop_obstacle, stop_person) instead of asking for a
+# speed at which the car stands anyway. Change it with either of the two numbers.
+min_speed = 0.2
 person_stop_distance = 3.0
 person_hold = 1.0
 # Also stop for obstacles in the camera's stereo depth (scan/depth from the detector).

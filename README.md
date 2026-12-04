@@ -462,6 +462,12 @@ while LB is held) or else the navigator's, and limits the speed:
   arrived) is added to `reaction_time`. Reversing is checked against the points behind the
   car. `decel` and `reaction_time` are deliberately cautious: measure how the car really
   brakes before raising `decel` or lowering `reaction_time`.
+- **The last decimetres**: the VESC regulates no speed below `s_pid_min_erpm` (900 by
+  default, 0.195 m/s with the shipped gain) and brakes when asked for less. A limit at or
+  below `min_speed` (0.2 m/s) is therefore a stop: the car stands about 0.12 m before
+  `stop_distance`, or that much before `person_stop_distance`, and the status says
+  STOP_OBSTACLE or STOP_PERSON. A slower command from the stick or the navigator is passed
+  on as it is when nothing limits it.
 - **People**: the car slows down for a person the camera reports in the path so as to be
   standing `person_stop_distance` from them, and stays stopped until the camera has shown the
   path clear for `person_hold` s. If the camera stops while a person is in the path the car

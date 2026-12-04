@@ -86,6 +86,7 @@ fn main() -> Result<()> {
     let max_speed = params::declare(&node, "max_speed", 3.0, "speed limit (m/s)")?;
     let max_reverse = params::declare(&node, "max_reverse", 1.0, "reverse speed limit (m/s)")?;
     let blind_speed = params::declare(&node, "blind_speed", 0.0, "speed limit without lidar data (m/s)")?;
+    let min_speed = params::declare(&node, "min_speed", 0.2, "lowest speed the motor controller regulates (m/s): a limit at or below it is a stop")?;
     let max_range = params::declare(&node, "max_range", 10.0, "clearance beyond this is reported as this (m)")?;
     let scan_timeout = params::declare(&node, "scan_timeout", 0.5, "a scan older than this counts as no scan (s)")?;
     let use_depth = params::declare(&node, "use_depth", true, "also stop for the obstacles robocar-detector finds in the stereo depth (scan/depth)")?;
@@ -248,6 +249,7 @@ fn main() -> Result<()> {
             max_speed: max_speed.get(),
             max_reverse: max_reverse.get(),
             blind_speed: blind_speed.get(),
+            min_speed: min_speed.get(),
         };
         let requested = cmd.as_ref().map(|c| c.linear.x).unwrap_or(0.0);
         let d = govern(requested, &situation, &p, person_stop.get());

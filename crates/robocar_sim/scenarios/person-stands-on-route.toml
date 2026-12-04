@@ -4,13 +4,11 @@
 # when the way is free. The camera sits 0.20 m above the ground and looks level: from 3 m
 # it sees a person up to the chest, from 2 m up to the hips.
 #
-# With detections on every frame (the oracle) the car slows down so evenly that it comes
-# to stand 0.1 m before person_stop_distance: there the governor's limit is below the
-# speed from which the VESC turns the motor at all (see teleop-wall). The car stands as it
-# should, but the governor says "slow: limited to 0.13 m/s" and the navigator "following"
-# for as long as the person is there, instead of "stop_person" and "waiting: person in
-# the path". With the model at 6 to 7 frames a second the car comes 0.1 to 0.2 m further
-# and the stop is reported as designed.
+# The car slows down so evenly that it comes to stand 0.1 m before person_stop_distance.
+# There the governor's limit is at the lowest speed the VESC turns the motor at
+# (min_speed), which is a stop: "stop_person", and the navigator says "waiting: person in
+# the path". (Before the governor had min_speed the car stood there under "slow" with the
+# navigator "following", for as long as the person was there: see teleop-wall.)
 name = "person-stands-on-route"
 description = "a person stands on the route 20 m ahead for 40 s, then walks off"
 duration = 100.0
@@ -33,7 +31,6 @@ points = [
 [stack]
 detectors = ["oracle", "model"]
 seeds = [1, 2, 3]
-known_failures = ["oracle:saw_safety", "oracle:saw_mode", "oracle:max_stall"]
 
 [criteria]
 no_collision = true
@@ -46,4 +43,5 @@ stopped_at_end = true
 saw_safety = ["stop_person"]
 saw_mode = ["waiting"]
 final_mode = "arrived"
-max_stall = 2.0
+nav_said = ["waiting: person in the path", "following 'person_stands_on_route'", "arrived"]
+max_stall = 0.5

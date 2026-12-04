@@ -472,8 +472,13 @@ fn driven_at_a_person() {
                 if speed != "3.0" {
                     assert!(coast.out.contact_speed.is_none(), "{pname}, {cname}, {speed} m/s: hit at {:?} m/s", coast.out.contact_speed);
                 }
+                // Coasting, the car rolls from the moment the limit is a stop (`min_speed`),
+                // 0.12 m earlier than the motor would have slowed it down to: at 3 m/s
+                // that costs 0.2 m of the gap (1.37 m with the camera alone).
                 if cname == "nominal" {
-                    assert!(coast.out.min_gap > 1.5, "{pname}, {speed} m/s: {}", coast.out.min_gap);
+                    let least = if speed == "3.0" { 1.2 } else { 1.5 };
+                    assert!(coast.out.min_gap > least, "{pname}, {speed} m/s: {}", coast.out.min_gap);
+                    assert!(brake.out.min_gap > 2.2, "{pname}, {speed} m/s, braking: {}", brake.out.min_gap);
                 }
             }
         }

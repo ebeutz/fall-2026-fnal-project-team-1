@@ -73,7 +73,7 @@ impl Default for SafetyConfig {
             geo: CarGeometry { half_width: 0.15, margin: 0.10, lidar_x: 0.25, front_x: 0.45, rear_x: 0.10 },
             wheelbase: 0.33,
             max_steering: 0.26,
-            params: SafetyParams { stop_distance: 0.35, decel: 1.0, reaction_time: 0.5, max_speed: 3.0, max_reverse: 1.0, blind_speed: 0.0 },
+            params: SafetyParams { stop_distance: 0.35, decel: 1.0, reaction_time: 0.5, max_speed: 3.0, max_reverse: 1.0, blind_speed: 0.0, min_speed: 0.2 },
             max_range: 10.0,
             scan_timeout: 0.5,
             use_depth: true,
