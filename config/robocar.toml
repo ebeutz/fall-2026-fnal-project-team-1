@@ -195,6 +195,9 @@ lookahead_min = 2.0
 lookahead_gain = 1.0
 lookahead_max = 6.0
 goal_tolerance = 2.0
+# 'start' and 'goto' are refused when the route or the point is further from the car than
+# this (m): the wrong file, or latitude and longitude the wrong way round.
+max_route_distance = 500.0
 # Going around obstacles (traffic cones) found on the path within avoid_distance (m).
 avoid_distance = 2.0
 avoid_speed = 0.6

@@ -515,7 +515,9 @@ Routes live in `/var/lib/robocar/routes` (the website uploads there). Accepted f
   website; a waypoint is stored every `record_spacing` m and saved as GPX.
 
 *Start* drives the route from its nearest point; *Drive the route back* drives it in reverse
-order; *Go to* drives straight to one point. Steering is pure pursuit on a local metric frame,
+order; *Go to* drives straight to one point. A route or a point more than
+`max_route_distance` (500 m) from the car is refused: it is the wrong file, or latitude and
+longitude the wrong way round. Steering is pure pursuit on a local metric frame,
 with a lookahead that grows with speed. The heading comes from the GPS course over ground,
 carried between fixes by the odometry yaw rate; at start the car drives straight at
 `acquire_speed` for a few metres to learn its heading (for 15 s at most: without a GPS course

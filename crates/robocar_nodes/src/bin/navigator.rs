@@ -78,6 +78,10 @@ struct Nav {
     idle_travel: f64,
     /// Since when the car has been driving straight to find its heading.
     acquire_since: Option<Instant>,
+    /// The route was just (re)started: is the car anywhere near it?
+    check_distance: bool,
+    /// `max_route_distance`, for the commands.
+    max_distance: f64,
     points: Option<(Vec<(f64, f64)>, Instant)>,
     depth_points: Option<(Vec<(f64, f64)>, Instant)>,
     cones: Vec<(f64, f64, Instant)>,
@@ -111,6 +115,8 @@ impl Nav {
             vel_at: None,
             idle_travel: 0.0,
             acquire_since: None,
+            check_distance: false,
+            max_distance: 500.0,
             points: None,
             depth_points: None,
             cones: Vec::new(),
@@ -153,10 +159,20 @@ impl Nav {
         }
         self.idle_travel = 0.0;
         self.acquire_since = None;
+        self.check_distance = true;
         self.set_route(r);
         self.mode = mode::FOLLOWING;
         self.avoid_clear_since = None;
         Ok(())
+    }
+}
+
+/// A distance for a message: "730 m", "2800 km".
+fn far_away(m: f64) -> String {
+    if m < 10_000.0 {
+        format!("{m:.0} m")
+    } else {
+        format!("{:.0} km", m / 1000.0)
     }
 }
 
@@ -204,6 +220,7 @@ fn main() -> Result<()> {
     let heading_gain = params::declare(&node, "heading_gain", 0.3, "weight of one GPS course measurement at 10 Hz (0..1); more at a lower rate")?;
     let position_filter = params::declare(&node, "position_filter", 1.5, "time constant with which a GPS fix corrects the dead-reckoned position (s; 0: jump to each fix)")?;
     let acquire_speed = params::declare(&node, "acquire_speed", 0.7, "speed while driving straight to find the heading (m/s)")?;
+    let max_route_distance = params::declare(&node, "max_route_distance", 500.0, "do not drive to a route or a point further away than this (m): the wrong file, or latitude and longitude swapped")?;
     let avoid_distance = params::declare(&node, "avoid_distance", 2.0, "start going around obstacles this close on the path (m)")?;
     let avoid_speed = params::declare(&node, "avoid_speed", 0.6, "speed while going around (m/s)")?;
     let avoid_max_offset = params::declare(&node, "avoid_max_offset", 2.0, "a detour goes no further from the route than this (m, by GPS)")?;
@@ -391,6 +408,26 @@ fn main() -> Result<()> {
             n.mode = mode::PAUSED;
             n.message = "emergency stop: paused ('resume' to go on once it is released)".into();
             log::warn!("{}", n.message);
+        }
+
+        // A route the car is nowhere near is the wrong file, or one with latitude and
+        // longitude the wrong way round (still valid coordinates, on another continent).
+        // "From the nearest point" would be a straight line towards it, for ever.
+        n.max_distance = max_route_distance.get();
+        if n.active() && n.check_distance && fix_ok {
+            let far = match (n.pos, n.tracker.as_ref()) {
+                (Some(pos), Some(t)) => Some(t.path.project(pos, 0.0, f64::INFINITY).offset.abs()),
+                _ => None,
+            };
+            if let Some(far) = far {
+                n.check_distance = false;
+                // Written so that a distance that is not a number does not pass either.
+                if !(far <= n.max_distance) {
+                    n.mode = mode::IDLE;
+                    n.message = format!("not started: the car is {} from the route (the wrong route, or latitude and longitude swapped?)", far_away(far));
+                    log::warn!("{}", n.message);
+                }
+            }
         }
 
         let cmd = if !n.active() {
@@ -597,6 +634,10 @@ fn handle(n: &mut Nav, c: NavCommand, dir: &FsPath) -> Result<String, String> {
             } else {
                 return Err("goto needs a GPS fix".into());
             }
+            let far = robocar_autonomy::geo::distance_m(pts[0], p);
+            if !(far <= n.max_distance) {
+                return Err(format!("goto: that is {} away (latitude and longitude swapped?)", far_away(far)));
+            }
             n.set_route(Route::new("goto", pts).cleaned(0.05));
             n.restart()?;
             Ok(format!("driving to {:.6}, {:.6}", p.lat, p.lon))
@@ -708,6 +749,16 @@ mod tests {
         handle(&mut n, NavCommand::RecordStop, &dir).unwrap();
         let r = load_route(&dir, "walk").unwrap();
         assert_eq!(r.waypoints.len(), 2);
+
+        // "goto" with latitude and longitude the wrong way round is a valid position
+        // (88° south) 14 000 km away: not a place to set off for.
+        n.fix = Some((LatLon::new(41.8401, -88.2573), Instant::now()));
+        let e = handle(&mut n, NavCommand::Goto(LatLon::new(-88.2573, 41.8401)), &dir).unwrap_err();
+        assert!(e.contains("km away"), "{e}");
+        assert_eq!(n.mode, mode::IDLE);
+        handle(&mut n, NavCommand::Goto(LatLon::new(41.8405, -88.2573)), &dir).unwrap();
+        assert_eq!(n.mode, mode::FOLLOWING);
+        assert!(n.check_distance, "a start asks whether the car is near the route");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
