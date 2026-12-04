@@ -164,7 +164,9 @@ impl SafetyNode {
         self.depth_points = Some((pts, now));
     }
 
-    /// `detections` subscription.
+    /// `detections` subscription, for a frame the detector's GPU model saw. The node
+    /// passes only those to the person latch (`inference_ms` > 0): a frame with the cones
+    /// alone does not show the path clear of people, and is to the latch no frame at all.
     pub fn on_detections(&mut self, d: &[DetectionMsg], now: f64) {
         let nearest = d
             .iter()

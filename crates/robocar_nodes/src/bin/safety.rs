@@ -51,12 +51,20 @@ struct Inputs {
     /// The person in the path to stop for (times in seconds since the node started).
     person: PersonLatch,
     detections_at: Option<Instant>,
+    /// When the detector last looked for people: a frame its GPU model saw.
+    people_checked_at: Option<Instant>,
     estop: bool,
     /// Last source that commanded, to send one zero when it goes quiet.
     last_source: &'static str,
     last_status: Option<Instant>,
     /// When a command that is not a number was last reported.
     last_bad_cmd: Option<Instant>,
+}
+
+/// Whether the detector's GPU model saw this frame, that is, whether it looked for people.
+/// robocar-detector sets `inference_ms` to 0 on every frame the model did not see.
+fn people_checked(d: &Detections) -> bool {
+    d.inference_ms > 0.0
 }
 
 fn main() -> Result<()> {
@@ -141,7 +149,15 @@ fn main() -> Result<()> {
             let mut g = i.lock().unwrap();
             let now = Instant::now();
             g.detections_at = Some(now);
-            g.person.frame(nearest.is_finite().then_some(nearest), now.duration_since(started).as_secs_f64());
+            // The detector publishes every frame, also while its GPU model is loading or
+            // has failed: only the cone colours were looked at then (`inference_ms` is 0).
+            // Such a frame does not show the path clear of people. For the person latch
+            // it is no frame at all, so a person seen before stays held, as with a camera
+            // that stopped.
+            if people_checked(&d) {
+                g.people_checked_at = Some(now);
+                g.person.frame(nearest.is_finite().then_some(nearest), now.duration_since(started).as_secs_f64());
+            }
         })?
     };
     let _estop = {
@@ -273,6 +289,7 @@ fn main() -> Result<()> {
             });
         }
         let camera_ok = g.detections_at.is_some_and(|t| fresh(t, CAMERA_QUIET));
+        let people_ok = g.people_checked_at.is_some_and(|t| fresh(t, CAMERA_QUIET));
         let reason = match d.state {
             st::STOP_PERSON if person_unconfirmed => format!(
                 "person last seen {:.1} m ahead, then the camera stopped: holding (engage and release the emergency stop to go on)",
@@ -289,6 +306,7 @@ fn main() -> Result<()> {
             st::NO_SCAN => "no lidar scan".to_string(),
             st::ESTOP => "emergency stop".to_string(),
             _ if !camera_ok => "camera detections unavailable: people are not checked".to_string(),
+            _ if !people_ok => "the camera's GPU model is not running: people are not checked".to_string(),
             _ => String::new(),
         };
         let _ = status_pub.publish(&SafetyStatus {
@@ -322,5 +340,31 @@ mod tests {
         assert_eq!(SafetyStatus::STATE_STOP_PERSON, st::STOP_PERSON);
         assert_eq!(SafetyStatus::STATE_ESTOP, st::ESTOP);
         assert_eq!(SafetyStatus::STATE_NO_SCAN, st::NO_SCAN);
+    }
+
+    #[test]
+    fn a_frame_the_model_did_not_see_does_not_show_the_path_clear() {
+        use robocar_autonomy::safety::PersonLatch;
+        // What the detections subscription does with each frame.
+        fn feed(latch: &mut PersonLatch, inference_ms: f32, person: Option<f64>, now: f64) {
+            let d = Detections { inference_ms, ..Default::default() };
+            if people_checked(&d) {
+                latch.frame(person, now);
+            }
+        }
+        let mut latch = PersonLatch::default();
+        feed(&mut latch, 45.0, Some(2.0), 0.0);
+        // The GPU model fails: frames keep coming at 15 Hz, with the cones only.
+        for i in 1..=45 {
+            feed(&mut latch, 0.0, None, i as f64 / 15.0);
+        }
+        assert_eq!(latch.person(1.0), Some(2.0), "nobody has looked for the person since");
+        assert!(latch.waiting_for_camera(3.0, CAMERA_QUIET));
+        // The model is back and sees the path clear for longer than person_hold.
+        for i in 0..=20 {
+            feed(&mut latch, 45.0, None, 3.0 + i as f64 / 15.0);
+        }
+        assert_eq!(latch.person(1.0), None);
+        assert!(!latch.waiting_for_camera(4.4, CAMERA_QUIET));
     }
 }
