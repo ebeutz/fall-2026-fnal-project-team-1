@@ -451,9 +451,14 @@ while LB is held) or else the navigator's, and limits the speed:
   depth obstacles (see [below](#what-the-lidar-cannot-see-use-the-cameras-depth-too)), through a band as wide as the car plus `margin`. The speed
   is cut to what can still stop `stop_distance` short of the nearest point
   (`v·reaction_time + v²/(2·decel) = room`), so the car slows as it closes in and stops before
-  touching anything. Reversing is checked against the points behind the car.
-- **People**: a person the camera reports in the path within `person_stop_distance` stops the
-  car; it may continue `person_hold` s after they leave.
+  touching anything. The age of the points (a lidar revolution, plus the time since it
+  arrived) is added to `reaction_time`. Reversing is checked against the points behind the
+  car. `decel` and `reaction_time` are deliberately cautious: measure how the car really
+  brakes before raising `decel` or lowering `reaction_time`.
+- **People**: the car slows down for a person the camera reports in the path so as to be
+  standing `person_stop_distance` from them, and stays stopped until the camera has shown the
+  path clear for `person_hold` s. If the camera stops while a person is in the path the car
+  stays stopped: engage and release the E-stop to go on.
 - **E-stop**: `safety/estop` (the website's red button) holds the car at zero until released.
 - **No lidar**: if `scan` stops, speed is limited to `blind_speed` (0 by default: no driving).
 

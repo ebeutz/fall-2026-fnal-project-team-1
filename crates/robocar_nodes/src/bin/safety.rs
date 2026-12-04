@@ -43,6 +43,9 @@ struct Inputs {
     teleop: Option<(Twist, Instant)>,
     nav: Option<(Twist, Instant)>,
     points: Option<(Vec<(f64, f64)>, Instant)>,
+    /// How long the lidar took to measure the points of that scan (s): its first points
+    /// are this old when it arrives.
+    scan_time: f64,
     /// Obstacles from the camera's stereo depth (car frame).
     depth_points: Option<(Vec<(f64, f64)>, Instant)>,
     /// The person in the path to stop for (times in seconds since the node started).
@@ -69,8 +72,8 @@ fn main() -> Result<()> {
     let rear_x = params::declare(&node, "rear_x", 0.10, "rear bumper behind the rear axle (m)")?;
     let wheelbase = params::declare(&node, "wheelbase", 0.33, "wheelbase (m), for the steering arc")?;
     let stop_distance = params::declare(&node, "stop_distance", 0.35, "distance always kept to obstacles (m)")?;
-    let decel = params::declare(&node, "decel", 2.0, "braking deceleration assumed (m/s^2)")?;
-    let reaction = params::declare(&node, "reaction_time", 0.25, "delay before braking (s)")?;
+    let decel = params::declare(&node, "decel", 1.0, "braking deceleration assumed (m/s^2)")?;
+    let reaction = params::declare(&node, "reaction_time", 0.5, "delay before braking, on top of the age of the scan (s)")?;
     let max_speed = params::declare(&node, "max_speed", 3.0, "speed limit (m/s)")?;
     let max_reverse = params::declare(&node, "max_reverse", 1.0, "reverse speed limit (m/s)")?;
     let blind_speed = params::declare(&node, "blind_speed", 0.0, "speed limit without lidar data (m/s)")?;
@@ -107,7 +110,9 @@ fn main() -> Result<()> {
         node.create_subscription("scan".keep_last(2), move |s: LaserScan| {
             let scan = Scan { angle_min: s.angle_min, angle_increment: s.angle_increment, range_min: s.range_min, range_max: s.range_max, ranges: &s.ranges };
             let pts = lidar::scan_points(&scan, &geometry());
-            i.lock().unwrap().points = Some((pts, Instant::now()));
+            let mut g = i.lock().unwrap();
+            g.points = Some((pts, Instant::now()));
+            g.scan_time = if s.scan_time.is_finite() { (s.scan_time as f64).clamp(0.0, 1.0) } else { 0.1 };
         })?
     };
     let _depth_scan = {
@@ -187,10 +192,15 @@ fn main() -> Result<()> {
 
         // The lidar plane plus what the stereo depth sees above and below it. Without the
         // lidar there is no scan: the camera alone does not see the sides and the rear.
-        let depth: &[(f64, f64)] = g.depth_points.as_ref().filter(|(_, at)| fresh(*at, scan_timeout.get())).map(|(p, _)| p.as_slice()).unwrap_or(&[]);
+        let depth_fresh = g.depth_points.as_ref().filter(|(_, at)| fresh(*at, scan_timeout.get()));
+        let depth: &[(f64, f64)] = depth_fresh.map(|(p, _)| p.as_slice()).unwrap_or(&[]);
         let merged: Option<Vec<(f64, f64)>> =
             g.points.as_ref().filter(|(_, at)| fresh(*at, scan_timeout.get())).map(|(p, _)| p.iter().chain(depth).copied().collect());
         let points = merged.as_ref();
+        // How long ago the oldest of these points was measured: the car has driven on
+        // since, so the obstacles are nearer than the points say.
+        let since = |at: Instant| now.duration_since(at).as_secs_f64();
+        let age = g.points.as_ref().map_or(0.0, |(_, at)| since(*at) + g.scan_time).max(depth_fresh.map_or(0.0, |(_, at)| since(*at)));
         let steer = cmd.as_ref().map(|c| c.angular.z).unwrap_or(0.0);
         let curvature = steer.tan() / wheelbase.get().max(0.05);
         let clearance = points.map(|p| lidar::clearance(p, &geo, range));
@@ -198,9 +208,18 @@ fn main() -> Result<()> {
 
         // Held until the camera shows the path clear for `person_hold`: a camera that
         // stops sending frames has not seen the person leave.
+        let now_s = now.duration_since(started).as_secs_f64();
         let person = g.person.person(person_hold.get());
-        let person_unconfirmed = g.person.waiting_for_camera(now.duration_since(started).as_secs_f64(), CAMERA_QUIET);
-        let situation = Situation { free_ahead: arc, free_behind: clearance.map(|c| c.rear), person_in_path: person, estop: g.estop };
+        let person_unconfirmed = g.person.waiting_for_camera(now_s, CAMERA_QUIET);
+        let situation = Situation {
+            free_ahead: arc,
+            free_behind: clearance.map(|c| c.rear),
+            // Seen in the path and then not at all: they can be anywhere by now.
+            person_in_path: if person_unconfirmed { Some(0.0) } else { person },
+            estop: g.estop,
+            age,
+            person_age: g.person.age(now_s),
+        };
         let p = SafetyParams {
             stop_distance: stop_distance.get(),
             decel: decel.get(),
@@ -256,6 +275,9 @@ fn main() -> Result<()> {
             ),
             st::STOP_PERSON => format!("person {:.1} m ahead in the path", person.unwrap_or(f64::NAN)),
             st::STOP_OBSTACLE => format!("obstacle {:.2} m ahead", arc.unwrap_or(0.0)),
+            st::SLOW if person.is_some() => {
+                format!("person {:.1} m and obstacle {:.1} m ahead: limited to {:.2} m/s", person.unwrap_or(f64::NAN), arc.unwrap_or(0.0), d.limit)
+            }
             st::SLOW => format!("obstacle {:.1} m ahead: limited to {:.2} m/s", arc.unwrap_or(0.0), d.limit),
             st::NO_SCAN => "no lidar scan".to_string(),
             st::ESTOP => "emergency stop".to_string(),

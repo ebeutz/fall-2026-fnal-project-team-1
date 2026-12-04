@@ -156,10 +156,14 @@ lidar_x = 0.25
 front_x = 0.45
 rear_x = 0.10
 wheelbase = 0.33
-# Always keep this much room (m); brake at decel (m/s^2) after reaction_time (s).
+# Always keep this much room (m); brake at decel (m/s^2) after reaction_time (s) plus the
+# age of the scan. Cautious until measured on the car: decel must not be more than the car
+# really brakes at when its speed command drops, and reaction_time covers the governor's
+# cycle, the VESC and the motor's lag. With 2.0 and 0.25 a simulated car that brakes at
+# 2 m/s^2 with 0.35 s of lag reached a wall from 2.5 m/s.
 stop_distance = 0.35
-decel = 2.0
-reaction_time = 0.25
+decel = 1.0
+reaction_time = 0.5
 max_speed = 3.0
 max_reverse = 1.0
 # Speed allowed when the lidar is not publishing (0 = do not move).

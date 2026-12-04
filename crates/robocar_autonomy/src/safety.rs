@@ -25,7 +25,7 @@ pub struct SafetyParams {
 
 impl Default for SafetyParams {
     fn default() -> Self {
-        SafetyParams { stop_distance: 0.35, decel: 2.0, reaction_time: 0.25, max_speed: 3.0, max_reverse: 1.0, blind_speed: 0.0 }
+        SafetyParams { stop_distance: 0.35, decel: 1.0, reaction_time: 0.5, max_speed: 3.0, max_reverse: 1.0, blind_speed: 0.0 }
     }
 }
 
@@ -39,6 +39,11 @@ pub struct Situation {
     /// Distance to the nearest person in the path, m.
     pub person_in_path: Option<f64>,
     pub estop: bool,
+    /// How old the measurement behind `free_ahead` and `free_behind` is, s. The car has
+    /// been driving since it was taken, so this adds to the reaction time.
+    pub age: f64,
+    /// How old the sighting behind `person_in_path` is, s.
+    pub person_age: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -64,6 +69,16 @@ pub fn stopping_speed(room: f64, decel: f64, reaction: f64) -> f64 {
         0.0
     } else {
         v.max(0.0)
+    }
+}
+
+/// The reaction time for a measurement that is `age` s old. An age that is not a number
+/// leaves no time at all (the result is infinite, which `stopping_speed` answers with 0).
+fn reaction_after(reaction: f64, age: f64) -> f64 {
+    if age.is_nan() {
+        f64::INFINITY
+    } else {
+        reaction + age.max(0.0)
     }
 }
 
@@ -94,17 +109,23 @@ pub fn govern(speed: f64, s: &Situation, p: &SafetyParams, person_stop_distance:
         Some(f) => {
             // A negative stop distance counts as none; NaN leaves no room at all.
             let stop = if p.stop_distance.is_nan() { f64::INFINITY } else { p.stop_distance.max(0.0) };
-            let v = stopping_speed(f - stop, p.decel, p.reaction_time).min(max);
+            let v = stopping_speed(f - stop, p.decel, reaction_after(p.reaction_time, s.age)).min(max);
             (v, if v <= 0.05 { state::STOP_OBSTACLE } else { state::CLEAR })
         }
     };
     let mut limit = limit;
     if forward {
         if let Some(d) = s.person_in_path {
-            // Written so that a NaN distance or threshold stops the car.
-            if !(d > person_stop_distance) {
-                limit = 0.0;
-                st = state::STOP_PERSON;
+            // Slow down on the way in, to be standing by the time they are
+            // `person_stop_distance` away: stopping only starts to matter there, and from
+            // speed the car would still be rolling when it reaches them. Zero at and inside
+            // that distance, and for a NaN distance or threshold.
+            let v = stopping_speed(d - person_stop_distance, p.decel, reaction_after(p.reaction_time, s.person_age));
+            if v <= limit {
+                limit = v;
+                if v <= 0.05 {
+                    st = state::STOP_PERSON;
+                }
             }
         }
     }
@@ -156,6 +177,11 @@ impl PersonLatch {
             }
         }
         self.seen.map(|(d, _)| d)
+    }
+
+    /// How long ago the person held was last seen, s (0 with nobody held).
+    pub fn age(&self, now: f64) -> f64 {
+        self.seen.map_or(0.0, |(_, t)| (now - t).max(0.0))
     }
 
     /// True while a person is held only because the camera went quiet: no frame for
@@ -219,6 +245,62 @@ mod tests {
         s.estop = true;
         assert_eq!(govern(-1.0, &s, &p, 3.0).state, state::ESTOP);
         assert_eq!(govern(0.0, &sit(20.0), &p, 3.0).state, state::IDLE);
+    }
+
+    /// The car used to keep its full speed until the person was `person_stop_distance`
+    /// away and only then start to stop: from 3 m/s that takes more than the 3 m left.
+    #[test]
+    fn slows_down_on_the_way_to_a_person() {
+        let p = SafetyParams::default();
+        let mut s = sit(20.0);
+        let mut last = f64::INFINITY;
+        for d in [8.0, 6.0, 5.0, 4.0, 3.5, 3.1] {
+            s.person_in_path = Some(d);
+            let g = govern(3.0, &s, &p, 3.0);
+            assert!(g.speed <= last, "never faster as they get nearer");
+            // From this speed the car is standing 3 m from them.
+            let room = g.speed * p.reaction_time + g.speed * g.speed / (2.0 * p.decel);
+            assert!(room <= d - 3.0 + 1e-9, "{d} m: {} m/s needs {room} m", g.speed);
+            assert_eq!(g.state, if g.speed < 3.0 { state::SLOW } else { state::CLEAR });
+            last = g.speed;
+        }
+        assert!(last < 0.6, "nearly stopped when they are 3.1 m away: {last}");
+        s.person_in_path = Some(3.01);
+        assert_eq!(govern(3.0, &s, &p, 3.0), Decision { speed: 0.0, state: state::STOP_PERSON, limit: govern(3.0, &s, &p, 3.0).limit });
+        // An old sighting: they may have come closer, and the car has.
+        s.person_in_path = Some(5.0);
+        let fresh = govern(3.0, &s, &p, 3.0).speed;
+        s.person_age = 0.5;
+        assert!(govern(3.0, &s, &p, 3.0).speed < fresh);
+        // Reversing away from them is not limited.
+        s.person_in_path = Some(1.0);
+        assert_eq!(govern(-0.5, &s, &p, 3.0).speed, -0.5);
+    }
+
+    /// Lidar points are 0.1 to 0.3 s old when they are used, more after a lost revolution.
+    #[test]
+    fn old_measurements_leave_less_room() {
+        let p = SafetyParams::default();
+        let mut s = sit(3.0);
+        let fresh = govern(3.0, &s, &p, 3.0).speed;
+        s.age = 0.3;
+        let old = govern(3.0, &s, &p, 3.0).speed;
+        assert!(old < fresh);
+        // The age counts as reaction time: the car drives on at its speed for that long.
+        let room = old * (p.reaction_time + 0.3) + old * old / (2.0 * p.decel);
+        assert!((room - (3.0 - p.stop_distance)).abs() < 1e-9);
+        // Reversing uses the same points.
+        let mut b = Situation { free_ahead: Some(5.0), free_behind: Some(1.0), ..Default::default() };
+        let fresh = govern(-1.0, &b, &p, 3.0).speed;
+        b.age = 0.3;
+        assert!(govern(-1.0, &b, &p, 3.0).speed > fresh, "slower backwards");
+        // Not numbers: no room.
+        s.age = f64::NAN;
+        assert_eq!(govern(3.0, &s, &p, 3.0).speed, 0.0);
+        s.age = 0.0;
+        s.person_in_path = Some(6.0);
+        s.person_age = f64::NAN;
+        assert_eq!(govern(3.0, &s, &p, 3.0).speed, 0.0);
     }
 
     /// A NaN command used to come out as the full reverse speed (NaN >= 0 is false, and
