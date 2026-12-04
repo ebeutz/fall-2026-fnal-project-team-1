@@ -357,4 +357,69 @@ mod tests {
         assert_eq!(&f[..3], &[0x03, 0x01, 0x2C]);
         assert_eq!(Decoder::default().push(&f), vec![payload]);
     }
+
+    #[test]
+    fn fuzz_never_panics_and_resyncs() {
+        use crate::fuzz::XorShift;
+        let mut rng = XorShift(0x7665_7363_0203_0001);
+        // Start bytes, the terminator and small lengths come up often.
+        let alphabet: &[u8] = &[0x02, 0x02, 0x03, 0x03, 0x00, 0x01, 0x04, 0x05, 0x10, 0x3A, 0xFF];
+        let good = encode(&values_payload());
+        let mut d = Decoder::default();
+        for round in 0..3000 {
+            let len = rng.below(600);
+            let mut data = rng.bytes(len, if round % 2 == 0 { None } else { Some(alphabet) });
+            // A real frame, sometimes with one byte damaged or cut short.
+            let mut f = good.clone();
+            match rng.below(4) {
+                0 => {
+                    let i = rng.below(f.len());
+                    f[i] ^= 1 << rng.below(8);
+                }
+                1 => f.truncate(rng.below(f.len())),
+                _ => {}
+            }
+            data.extend(f);
+            for chunk in rng.chunks(&data, 64) {
+                for payload in d.push(chunk) {
+                    assert!(!payload.is_empty() && payload.len() <= MAX_PAYLOAD);
+                    let _ = Values::parse(&payload);
+                    let _ = FwVersion::parse(&payload);
+                }
+                assert!(d.buf.len() <= 2 * MAX_PAYLOAD + 64, "buffer grows: {}", d.buf.len());
+            }
+            // The reply parsers take any payload, of any length.
+            let cut = rng.below(data.len() + 1);
+            let _ = Values::parse(&data[..cut]);
+            let _ = FwVersion::parse(&data[..cut]);
+            let mut values = vec![comm::GET_VALUES];
+            values.extend(&data[..cut.min(80)]);
+            let _ = Values::parse(&values);
+        }
+        // After any garbage, two intact frames get the decoder back in step: the first
+        // may be swallowed by a false start that claims a long payload.
+        let mut got = d.push(&good);
+        got.extend(d.push(&good));
+        assert!(got.iter().any(|p| Values::parse(p).is_some()));
+    }
+
+    #[test]
+    fn commands_with_absurd_values_encode() {
+        for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e300, -1e300, 0.0, -0.0] {
+            for c in [
+                Command::SetDuty(v),
+                Command::SetCurrent(v),
+                Command::SetCurrentBrake(v),
+                Command::SetRpm(v),
+                Command::SetPos(v),
+                Command::SetServoPos(v),
+            ] {
+                let f = c.frame();
+                assert_eq!(Decoder::default().push(&f), vec![c.payload()]);
+            }
+        }
+        // Rust's float-to-int casts saturate and turn NaN into 0.
+        assert_eq!(Command::SetRpm(f64::NAN).payload(), vec![comm::SET_RPM, 0, 0, 0, 0]);
+        assert_eq!(Command::SetRpm(1e300).payload(), [&[comm::SET_RPM][..], &i32::MAX.to_be_bytes()].concat());
+    }
 }
