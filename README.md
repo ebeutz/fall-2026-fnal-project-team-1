@@ -324,8 +324,10 @@ Notes from HARDWARE.md that this handles:
 * **LD06 echo hang.** Ports are opened in raw mode with an exclusive lock as part of `open()`,
   so echo is never on. Do not run `stty` on the lidar port.
 * **Stale `ld06.yaml` (`/dev/ttyUSB1`, which is the GPS).** Not used here. If the
-  `robocar_team1` container is still running its own drivers, only one process can own each
-  port. This container's nodes then report the port as busy and keep retrying until it is free.
+  `robocar_team1` container is still running its own drivers, stop them first: the lock only
+  keeps out programs that take it too (these nodes and `robocar-ports`, which report the port
+  as busy and keep retrying). A driver that just opens the port gets it as well, and the two
+  then take bytes from each other: both see garbage, and both command the VESC.
 
 ## Nodes and topics
 
