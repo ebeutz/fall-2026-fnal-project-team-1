@@ -130,7 +130,7 @@ fn main() -> Result<()> {
 
     let music_dir = params::string(&node, "music_dir", "/var/lib/robocar/music", "music folder, with one subfolder per driving situation")?;
     let routes_dir = params::string(&node, "routes_dir", "/var/lib/robocar/routes", "route files (shared with robocar-navigator)")?;
-    let listen = params::string(&node, "listen", "0.0.0.0:8000", "website address")?;
+    let listen = params::string(&node, "listen", "[::]:8000", "website address ([::]: IPv6 and IPv4, or IPv4 alone where the machine has no IPv6)")?;
     let volume = params::declare(&node, "volume", 0.6, "start volume (0..1)")?;
     let auto_music = params::declare(&node, "auto_music", true, "play music by driving situation at start")?;
     let announcements = params::declare(&node, "announcements", true, "voice announcements at start")?;
@@ -276,7 +276,6 @@ fn main() -> Result<()> {
     let app = web::App { audio, drive, routes_dir, estop_taps: Default::default() };
     let addr = listen.get().to_string();
     std::thread::Builder::new().name("web".into()).spawn(move || {
-        log::info!("phone website on http://{addr} (user 'car')");
         if let Err(e) = web::serve(app, &addr, 4) {
             log::error!("website: {e}");
             robocar_nodes::exit_now(1);

@@ -324,7 +324,9 @@ executable = "robocar-audio"
 # stopped and arrived; files directly in music_dir are used when a folder is empty.
 music_dir = "/var/lib/robocar/music"
 routes_dir = "/var/lib/robocar/routes"
-listen = "0.0.0.0:8000"
+# Every address, IPv6 and IPv4 (http://[<pi's IPv6 address>]:8000 works too). Where the
+# Pi has no IPv6 the website listens on IPv4 alone. "0.0.0.0:8000": IPv4 only.
+listen = "[::]:8000"
 volume = 0.6
 auto_music = true
 announcements = true

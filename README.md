@@ -136,7 +136,9 @@ scripts/run.sh
 
 **5. Open the website** on a phone on the same network: **http://\<pi-address\>:8000**.
 It asks for no password: anyone who can reach the Pi on that network can use it, the
-route controls and the E-STOP included. Use a network only the team is on.
+route controls and the E-STOP included. Use a network only the team is on. It listens on
+IPv6 as well (`listen = "[::]:8000"`): **http://[\<pi-ipv6-address\>]:8000**. On a Pi
+without IPv6 it listens on IPv4 alone.
 
 **6. Sound.** The Pi 5 has no headphone jack: use a USB speaker or DAC, or HDMI. Find
 its name with `aplay -l` inside the container:

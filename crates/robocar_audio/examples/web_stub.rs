@@ -302,7 +302,7 @@ fn main() {
         });
     }
 
-    say(&format!("website on http://{listen} (user 'car'), scene '{scene_name}', routes in {}", routes_dir.display()));
+    say(&format!("website on http://{listen}, scene '{scene_name}', routes in {}", routes_dir.display()));
     let app = web::App { audio, drive, routes_dir, estop_taps: Default::default() };
     if let Err(e) = web::serve(app, &listen, 4) {
         eprintln!("website: {e}");

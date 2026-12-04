@@ -15,6 +15,7 @@
 use std::error::Error;
 use std::fmt::Write as _;
 use std::io::Read;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -165,20 +166,25 @@ pub struct App {
 /// set of threads a handful of those held up every other request, the emergency stop
 /// included.
 pub fn serve(app: App, addr: &str, workers: usize) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let server = Arc::new(Server::http(addr)?);
     let app = Arc::new(app);
-    let handles: Vec<_> = (0..workers.max(1))
-        .map(|_| {
-            let server = Arc::clone(&server);
+    let handles: Vec<_> = bind(addr)?
+        .into_iter()
+        .flat_map(|server| {
+            log::info!("website: listening on {}", server.server_addr());
+            let server = Arc::new(server);
             let app = Arc::clone(&app);
-            thread::spawn(move || {
-                for request in server.incoming_requests() {
-                    let app = Arc::clone(&app);
-                    // If no thread can be started the request is dropped, which answers 500.
-                    if let Err(e) = thread::Builder::new().name("web-request".into()).spawn(move || app.handle(request)) {
-                        log::error!("website: cannot start a thread for a request: {e}");
+            (0..workers.max(1)).map(move |_| {
+                let server = Arc::clone(&server);
+                let app = Arc::clone(&app);
+                thread::spawn(move || {
+                    for request in server.incoming_requests() {
+                        let app = Arc::clone(&app);
+                        // If no thread can be started the request is dropped, which answers 500.
+                        if let Err(e) = thread::Builder::new().name("web-request".into()).spawn(move || app.handle(request)) {
+                            log::error!("website: cannot start a thread for a request: {e}");
+                        }
                     }
-                }
+                })
             })
         })
         .collect();
@@ -186,6 +192,41 @@ pub fn serve(app: App, addr: &str, workers: usize) -> Result<(), Box<dyn Error +
         let _ = handle.join();
     }
     Ok(())
+}
+
+/// The listening sockets for `addr`.
+///
+/// `[::]:<port>` is meant as "every address, IPv6 and IPv4". On Linux one socket bound
+/// to `[::]` takes IPv4 connections as well, and binding `0.0.0.0` on the same port
+/// then fails: one socket. Where `net.ipv6.bindv6only` is 1 it takes IPv6 only, and
+/// `0.0.0.0` binds as a second socket. On a machine without IPv6 (switched off on the
+/// kernel command line, or a container without it) `[::]` cannot be bound at all:
+/// then `0.0.0.0` alone, rather than no website and no E-STOP button.
+///
+/// Any other address is bound as it is.
+fn bind(addr: &str) -> Result<Vec<Server>, Box<dyn Error + Send + Sync>> {
+    let any_v6 = match addr.parse::<SocketAddr>() {
+        Ok(SocketAddr::V6(a)) if a.ip().is_unspecified() => Some(a.port()),
+        _ => None,
+    };
+    let Some(port) = any_v6 else {
+        return Ok(vec![Server::http(addr)?]);
+    };
+    let v4 = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
+    match Server::http(addr) {
+        Ok(v6) => {
+            // The port the IPv6 socket got (port 0 asks for any free one).
+            let port = v6.server_addr().to_ip().map_or(port, |a| a.port());
+            match Server::http(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))) {
+                Ok(v4) => Ok(vec![v6, v4]),
+                Err(_) => Ok(vec![v6]),
+            }
+        }
+        Err(e) => {
+            log::warn!("website: cannot listen on {addr} ({e}): no IPv6 on this machine, IPv4 only");
+            Ok(vec![Server::http(v4)?])
+        }
+    }
 }
 
 type Reply = Response<std::io::Cursor<Vec<u8>>>;
@@ -1286,6 +1327,35 @@ mod tests {
         assert_eq!(post("Referer: http://car:8000/?drive=sent\r\n"), "HTTP/1.1 303 See Other");
         assert_eq!(*drive.0.lock().unwrap(), vec!["estop true", "estop true"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `[::]` means IPv6 and IPv4. Without IPv6 (this test's machine may have none) the
+    /// website still answers on IPv4.
+    #[test]
+    fn listening_on_every_address_reaches_ipv4_with_or_without_ipv6() {
+        let servers = bind("[::]:0").unwrap();
+        let addrs: Vec<SocketAddr> = servers.iter().map(|s| s.server_addr().to_ip().unwrap()).collect();
+        let port = addrs[0].port();
+        assert!(port != 0 && addrs.iter().all(|a| a.port() == port && a.ip().is_unspecified()), "{addrs:?}");
+        let ipv6 = std::net::TcpListener::bind("[::1]:0").is_ok();
+        assert_eq!(addrs.iter().any(SocketAddr::is_ipv6), ipv6, "{addrs:?}");
+        let answer = |client: SocketAddr| {
+            let mut c = TcpStream::connect(client).unwrap();
+            c.write_all(b"GET / HTTP/1.1\r\nHost: car\r\nConnection: close\r\n\r\n").unwrap();
+            let request = servers.iter().find_map(|s| s.recv_timeout(Duration::from_millis(200)).ok().flatten()).expect("a listener got it");
+            request.respond(text(200, "ok")).unwrap();
+            let mut reply = String::new();
+            c.read_to_string(&mut reply).unwrap();
+            reply.lines().next().unwrap_or_default().to_string()
+        };
+        assert_eq!(answer(SocketAddr::from((Ipv4Addr::LOCALHOST, port))), "HTTP/1.1 200 OK");
+        if ipv6 {
+            assert_eq!(answer(SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port))), "HTTP/1.1 200 OK");
+        }
+        // Any other address as it is.
+        let one = bind("127.0.0.1:0").unwrap();
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].server_addr().to_ip().unwrap().ip(), std::net::IpAddr::V4(Ipv4Addr::LOCALHOST));
     }
 
     #[test]
