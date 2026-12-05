@@ -35,14 +35,9 @@ robocar_core = { path = "crates/robocar_core" }
 robocar_vision = { path = "crates/robocar_vision" }
 robocar_audio = { path = "crates/robocar_audio", default-features = false }
 anyhow = "1"
-clap = { version = "4", features = ["derive"] }
-ctrlc = { version = "3", features = ["termination"] }
-env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
 libc = "0.2"
 log = "0.4"
 serde = { version = "1", features = ["derive"] }
-# No default features: enumeration through libudev is not needed (ports are found through sysfs).
-serialport = { version = "4", default-features = false }
 tempfile = "3"
 toml = "0.9"
 
