@@ -64,7 +64,10 @@ impl LevelFrame {
             return None;
         }
         let cam_h = unit([cam[0] - along * up[0], cam[1] - along * up[1], cam[2] - along * up[2]])?;
-        // The car's forward is the camera's turned back by the mount's yaw about up.
+        // The car's forward is the camera's turned back by the mount's yaw about up. A yaw
+        // that is not a number (`nan` is valid TOML) made every axis NaN, and with them
+        // every reading: no impacts, no stalls, no standing still. Taken as 0 instead.
+        let mount_yaw = if mount_yaw.is_finite() { mount_yaw } else { 0.0 };
         let (c, s) = (mount_yaw.cos(), (-mount_yaw).sin());
         let ux = cross(up, cam_h);
         let forward = [cam_h[0] * c + ux[0] * s, cam_h[1] * c + ux[1] * s, cam_h[2] * c + ux[2] * s];
@@ -432,5 +435,69 @@ mod tests {
         let mut w = MotionWatch::new(MotionParams::default());
         feed(&mut w, 0.0, 1.0, |t| t, |_| [1.0, 0.0, 0.0], 2.0);
         assert!(!w.slipping(0.9));
+    }
+    // ---------------------------------------------------------------------------------
+    // Edges (TEST-NAV's matrix).
+
+    /// A phone without a gyroscope (the yaw rate NaN): standing still is still seen, but
+    /// no bias is measured (there is none to measure).
+    #[test]
+    fn without_a_gyroscope() {
+        let mut w = MotionWatch::new(MotionParams::default());
+        let mut out = Vec::new();
+        for k in 0..400 {
+            let t = k as f64 * 0.01;
+            out.extend(w.on_imu(t, [0.0; 3], f64::NAN));
+            if k % 5 == 0 {
+                out.extend(w.on_wheels(t, 0.0, 0.0));
+            }
+        }
+        assert!(w.standing(), "standing");
+        assert!(out.is_empty(), "no bias from a gyroscope that is not there: {out:?}");
+    }
+
+    /// Readings that are not numbers are ignored; nothing panics, nothing is reported.
+    #[test]
+    fn numbers_that_are_not_numbers() {
+        let mut w = MotionWatch::new(MotionParams::default());
+        let (n, i) = (f64::NAN, f64::INFINITY);
+        let mut out = Vec::new();
+        for k in 0..300 {
+            let t = k as f64 * 0.01;
+            out.extend(w.on_imu(t, [n, 0.0, 0.0], 0.0));
+            out.extend(w.on_imu(t, [0.0, i, 0.0], 0.0));
+            out.extend(w.on_wheels(t, n, 1.0));
+            out.extend(w.on_wheels(t, i, 1.0));
+            out.extend(w.on_wheels(t, 0.0, n));
+        }
+        assert!(out.is_empty(), "{out:?}");
+        assert!(!w.slipping(3.0) && !w.stalled());
+        // Gravity that cannot be: no level frame, or a finite one.
+        for g in [[0.0; 3], [n, 9.8, 0.0], [i, 0.0, 0.0], [1e-9, 0.0, 0.0]] {
+            assert!(LevelFrame::new(g, 0.0).is_none_or(|f| f.forward.iter().chain(f.left.iter()).all(|v| v.is_finite())), "{g:?}");
+        }
+        // A mount yaw that is not a number is taken as 0.
+        assert_eq!(LevelFrame::new([0.0, 9.8, 0.0], n), LevelFrame::new([0.0, 9.8, 0.0], 0.0));
+        assert_eq!(LevelFrame::new([0.0, 9.8, 0.0], i), LevelFrame::new([0.0, 9.8, 0.0], 0.0));
+    }
+
+    /// The phone mounted turned (its forward is the car's left): a wall still stops the
+    /// car, as a jolt sideways.
+    #[test]
+    fn an_impact_with_the_phone_turned_in_its_mount() {
+        let mut w = MotionWatch::new(MotionParams::default());
+        feed(&mut w, 0.0, 1.0, |_| 1.5, |_| [0.0; 3], 1.5);
+        let ms = feed(&mut w, 1.0, 2.0, |t| if t < 1.52 { 1.5 } else { 0.0 }, |t| [0.0, if (1.5..1.54).contains(&t) { 40.0 } else { 0.0 }, 0.0], 1.5);
+        assert!(ms.iter().any(|m| matches!(m, Motion::Impact { .. })), "{ms:?}");
+    }
+
+    /// A stall time of 0 switches the stall watch off; an impact threshold of 0 the impact
+    /// watch.
+    #[test]
+    fn watches_switched_off() {
+        let mut w = MotionWatch::new(MotionParams { stall_time: 0.0, impact_accel: 0.0, ..MotionParams::default() });
+        feed(&mut w, 0.0, 1.0, |_| 1.5, |_| [0.0; 3], 1.5);
+        let ms = feed(&mut w, 1.0, 10.0, |t| if t < 1.52 { 1.5 } else { 0.0 }, |t| [if (1.5..1.54).contains(&t) { -40.0 } else { 0.0 }, 0.0, 0.0], 1.5);
+        assert!(ms.iter().all(|m| matches!(m, Motion::Standing { .. })), "{ms:?}");
     }
 }

@@ -81,6 +81,33 @@ pub fn choose_size(available: &[(i32, i32)], want: (u32, u32)) -> Option<(u32, u
         .map(|c| c.2)
 }
 
+/// The sizes SCALER_AVAILABLE_STREAM_CONFIGURATIONS offers for `format` in `direction`
+/// (OUTPUT, not INPUT): the entry is (format, width, height, direction) quadruples; an
+/// incomplete last quadruple is ignored.
+pub fn stream_sizes(configs: &[i32], format: i32, direction: i32) -> Vec<(i32, i32)> {
+    configs.chunks_exact(4).filter(|c| c[0] == format && c[3] == direction).map(|c| (c[1], c[2])).collect()
+}
+
+/// CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES as (min, max) pairs.
+pub fn fps_ranges(entry: &[i32]) -> Vec<(i32, i32)> {
+    entry.chunks_exact(2).map(|c| (c[0], c[1])).collect()
+}
+
+/// The lens and sensor geometry from LENS_INFO_AVAILABLE_FOCAL_LENGTHS,
+/// SENSOR_INFO_PHYSICAL_SIZE, SENSOR_INFO_PIXEL_ARRAY_SIZE and SENSOR_INFO_ACTIVE_ARRAY_SIZE
+/// (xmin, ymin, width, height); None when one is missing or short.
+pub fn lens_geometry(focal: &[f32], physical: &[f32], pixels: &[i32], active: &[i32]) -> Option<LensGeometry> {
+    match (focal, physical, pixels, active) {
+        ([f, ..], [pw, ph, ..], [nw, nh, ..], [_, _, aw, ah, ..]) => Some(LensGeometry {
+            focal_mm: *f as f64,
+            physical_mm: (*pw as f64, *ph as f64),
+            pixel_array: (*nw as f64, *nh as f64),
+            active: (*aw as f64, *ah as f64),
+        }),
+        _ => None,
+    }
+}
+
 /// The auto-exposure frame-rate range for `fps`: the upper end nearest to `fps` (at or above
 /// it on a tie, since extra frames are dropped), then the highest lower end, so the exposure
 /// stays short on a moving car instead of slowing down in dim light.
@@ -332,8 +359,7 @@ pub use self::ndk::{Camera, CameraFrame};
 
 #[cfg(target_os = "android")]
 mod ndk {
-    use super::{choose_fps_range, choose_size, mean_luma, CameraConfig, CameraInfo, Meter, TorchPolicy};
-    use crate::media::orientation::LensGeometry;
+    use super::{choose_fps_range, choose_size, fps_ranges, lens_geometry, mean_luma, stream_sizes, CameraConfig, CameraInfo, Meter, TorchPolicy};
     use crate::media::yuv::{yuv420_to_rgb, Yuv420, YuvRange};
     use crate::media::{clock_ns, stamp_from_ns};
     use image::RgbImage;
@@ -770,33 +796,16 @@ mod ndk {
             let output =
                 acamera_metadata_enum_acamera_scaler_available_stream_configurations::ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT.0 as i32;
             // (format, width, height, input?) quadruples.
-            let sizes: Vec<(i32, i32)> = self
-                .i32s(T::ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS)
-                .chunks_exact(4)
-                .filter(|c| c[0] == yuv && c[3] == output)
-                .map(|c| (c[1], c[2]))
-                .collect();
+            let sizes = stream_sizes(self.i32s(T::ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS), yuv, output);
             let stream = choose_size(&sizes, (cfg.width, cfg.height))
                 .ok_or_else(|| format!("camera {id} offers no YUV_420_888 stream"))?;
-            let ranges: Vec<(i32, i32)> = self
-                .i32s(T::ACAMERA_CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
-                .chunks_exact(2)
-                .map(|c| (c[0], c[1]))
-                .collect();
-            let focal = self.f32s(T::ACAMERA_LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
-            let physical = self.f32s(T::ACAMERA_SENSOR_INFO_PHYSICAL_SIZE);
-            let pixels = self.i32s(T::ACAMERA_SENSOR_INFO_PIXEL_ARRAY_SIZE);
-            // (xmin, ymin, width, height).
-            let active = self.i32s(T::ACAMERA_SENSOR_INFO_ACTIVE_ARRAY_SIZE);
-            let lens = match (focal, physical, pixels, active) {
-                ([f, ..], [pw, ph, ..], [nw, nh, ..], [_, _, aw, ah, ..]) => Some(LensGeometry {
-                    focal_mm: *f as f64,
-                    physical_mm: (*pw as f64, *ph as f64),
-                    pixel_array: (*nw as f64, *nh as f64),
-                    active: (*aw as f64, *ah as f64),
-                }),
-                _ => None,
-            };
+            let ranges = fps_ranges(self.i32s(T::ACAMERA_CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES));
+            let lens = lens_geometry(
+                self.f32s(T::ACAMERA_LENS_INFO_AVAILABLE_FOCAL_LENGTHS),
+                self.f32s(T::ACAMERA_SENSOR_INFO_PHYSICAL_SIZE),
+                self.i32s(T::ACAMERA_SENSOR_INFO_PIXEL_ARRAY_SIZE),
+                self.i32s(T::ACAMERA_SENSOR_INFO_ACTIVE_ARRAY_SIZE),
+            );
             let continuous_af = self.u8s(T::ACAMERA_CONTROL_AF_AVAILABLE_MODES).contains(&CONTINUOUS_VIDEO);
             let flash_true = acamera_metadata_enum_acamera_flash_info_available::ACAMERA_FLASH_INFO_AVAILABLE_TRUE.0 as u8;
             let flash = self.u8s(T::ACAMERA_FLASH_INFO_AVAILABLE).first() == Some(&flash_true);
@@ -1411,5 +1420,119 @@ mod tests {
         let ranges = [(10, 10), (5, 20), (20, 20)];
         assert_eq!(choose_fps_range(&ranges, 15), Some((20, 20)));
         assert_eq!(choose_fps_range(&[], 15), None);
+    }
+
+    #[test]
+    fn stream_configurations_as_the_camera_lists_them() {
+        const YUV: i32 = 0x23;
+        const JPEG: i32 = 0x100;
+        const OUTPUT: i32 = 0;
+        const INPUT: i32 = 1;
+        let configs = [YUV, 640, 480, OUTPUT, JPEG, 4032, 3024, OUTPUT, YUV, 4032, 3024, INPUT, YUV, 1280, 720, OUTPUT, YUV, 99];
+        assert_eq!(stream_sizes(&configs, YUV, OUTPUT), vec![(640, 480), (1280, 720)]);
+        assert_eq!(stream_sizes(&configs, YUV, INPUT), vec![(4032, 3024)]);
+        assert!(stream_sizes(&[], YUV, OUTPUT).is_empty());
+        assert!(stream_sizes(&[YUV, 640, 480], YUV, OUTPUT).is_empty(), "incomplete");
+        // No YUV output at all: the camera cannot be used (choose_size gives None).
+        assert_eq!(choose_size(&stream_sizes(&[JPEG, 640, 480, OUTPUT], YUV, OUTPUT), (640, 480)), None);
+        assert_eq!(fps_ranges(&[15, 15, 7, 30, 99]), vec![(15, 15), (7, 30)]);
+        assert!(fps_ranges(&[]).is_empty());
+    }
+
+    #[test]
+    fn lens_from_the_characteristics() {
+        let l = lens_geometry(&[4.38, 6.0], &[5.6, 4.2], &[4000, 3000], &[8, 8, 3984, 2984]).unwrap();
+        assert_eq!(l.active, (3984.0, 2984.0));
+        assert!((l.focal_mm - 4.38).abs() < 1e-6, "the first focal length");
+        assert!(l.hfov_deg((640, 480), 0).is_some());
+        // Any entry missing or short: no geometry (and no field of view, so the detector
+        // uses its configured one).
+        assert!(lens_geometry(&[], &[5.6, 4.2], &[4000, 3000], &[0, 0, 4000, 3000]).is_none());
+        assert!(lens_geometry(&[4.4], &[5.6], &[4000, 3000], &[0, 0, 4000, 3000]).is_none());
+        assert!(lens_geometry(&[4.4], &[5.6, 4.2], &[4000], &[0, 0, 4000, 3000]).is_none());
+        assert!(lens_geometry(&[4.4], &[5.6, 4.2], &[4000, 3000], &[0, 0, 4000]).is_none());
+        // Present but zero: a geometry without a field of view.
+        let z = lens_geometry(&[0.0], &[5.6, 4.2], &[4000, 3000], &[0, 0, 4000, 3000]).unwrap();
+        assert_eq!(z.hfov_deg((640, 480), 0), None);
+        let info = CameraInfo { id: "0".into(), sensor_orientation: 90, stream: (640, 480), fps_range: None, continuous_af: false, lens: None, flash: false, fast_noise_reduction: false };
+        assert_eq!(info.hfov_deg(90), None);
+    }
+
+    #[test]
+    fn sizes_in_every_odd_case() {
+        // Nonsense sizes are skipped; a single size is taken whatever it is.
+        assert_eq!(choose_size(&[(0, 480), (-640, 480), (640, 0)], (640, 480)), None);
+        assert_eq!(choose_size(&[(0, 0), (4032, 3024)], (640, 480)), Some((4032, 3024)));
+        // An exact match wins, also among many.
+        let many: Vec<(i32, i32)> = (1..200).map(|i| (i * 16, i * 12)).collect();
+        assert_eq!(choose_size(&many, (640, 480)), Some((640, 480)));
+        // 0 x 0 asked for (a config of zeros): the smallest.
+        assert_eq!(choose_size(&[(320, 240), (176, 144), (640, 480)], (0, 0)), Some((176, 144)));
+        // Asked in portrait: sizes are in the sensor's landscape orientation, so the
+        // nearest by both ratios is taken (there is no portrait size to find).
+        assert_eq!(choose_size(&[(640, 480), (480, 480), (1280, 720)], (480, 640)), Some((480, 480)));
+        // Huge.
+        assert_eq!(choose_size(&[(640, 480), (8000, 6000)], (u32::MAX, u32::MAX)), Some((8000, 6000)));
+        // Equally far: the larger.
+        assert_eq!(choose_size(&[(320, 240), (1280, 960)], (640, 480)), Some((1280, 960)));
+        assert_eq!(choose_size(&[(1280, 960), (320, 240)], (640, 480)), Some((1280, 960)));
+    }
+
+    #[test]
+    fn fps_ranges_in_every_odd_case() {
+        // Inverted, zero and negative ranges are skipped.
+        assert_eq!(choose_fps_range(&[(30, 15), (0, 30), (-5, 15)], 15), None);
+        assert_eq!(choose_fps_range(&[(30, 15), (10, 15)], 15), Some((10, 15)));
+        // 0 fps asked: the lowest upper end.
+        assert_eq!(choose_fps_range(&[(15, 30), (7, 7), (30, 30)], 0), Some((7, 7)));
+        // Far above anything: the highest.
+        assert_eq!(choose_fps_range(&[(15, 30), (30, 60), (60, 60)], 240), Some((60, 60)));
+        // Equally near above and below: above (extra frames are dropped).
+        assert_eq!(choose_fps_range(&[(10, 10), (20, 20)], 15), Some((20, 20)));
+        // Same upper end: the highest lower end (short exposures in dim light).
+        assert_eq!(choose_fps_range(&[(7, 15), (15, 15), (10, 15)], 15), Some((15, 15)));
+        let info = |r| CameraInfo { id: "0".into(), sensor_orientation: 90, stream: (640, 480), fps_range: r, continuous_af: false, lens: None, flash: false, fast_noise_reduction: false };
+        assert_eq!(info(Some((0, 30))).max_exposure_ms(), None);
+    }
+
+    #[test]
+    fn torch_thresholds_that_make_no_sense() {
+        let mut t = Instant::now();
+        // NaN or negative thresholds: auto never lights in the dark ...
+        for on in [f32::NAN, -5.0] {
+            let cfg = CameraConfig { torch_on_lux: on, torch_off_lux: f32::NAN, ..CameraConfig::default() };
+            let mut p = TorchPolicy::new(&cfg);
+            assert!(!hold(&mut p, &mut t, 10.0, Some(0.0), Some(0.0)), "{on}");
+        }
+        // ... an off threshold below the on one is widened to twice it.
+        let cfg = CameraConfig { torch_on_lux: 10.0, torch_off_lux: 1.0, ..CameraConfig::default() };
+        let mut p = TorchPolicy::new(&cfg);
+        assert!(hold(&mut p, &mut t, 2.5, Some(5.0), None));
+        assert!(hold(&mut p, &mut t, 20.0, Some(19.0), None), "under 2 x 10 lux it stays lit");
+        assert!(!hold(&mut p, &mut t, 6.0, Some(21.0), None));
+        // Readings that are not numbers keep it as it is (the meter filters them, the
+        // policy must not light on them either).
+        let mut p = auto();
+        assert!(!hold(&mut p, &mut t, 10.0, Some(f32::NAN), Some(f32::NAN)));
+    }
+
+    #[test]
+    fn meter_ignores_nonsense() {
+        let t = Instant::now();
+        let mut m = Meter::default();
+        m.on_frame(Some(f32::NAN), t);
+        m.on_result(Some(-1.0), Some(-100), None, t);
+        m.set_ambient(Some(f32::INFINITY), t);
+        let l = m.lighting(None, t);
+        assert_eq!((l.image_brightness, l.exposure_ms, l.iso), (None, None, None));
+        assert_eq!(m.ambient_lux(t), None);
+        assert_eq!(m.camera_lux(t), None);
+        m.on_result(Some(f32::NAN), Some(0), Some(true), t);
+        assert!(m.torch(t), "the flash state alone");
+        // Readings from "the future" (another thread's clock) count as fresh.
+        m.on_frame(Some(0.5), t + Duration::from_millis(10));
+        assert_eq!(m.lighting(None, t).image_brightness, Some(0.5));
+        assert_eq!(mean_luma(&[255; 100], 10, 10, 10, 0), Some(1.0), "pixel stride 0 reads the row start");
+        assert_eq!(mean_luma(&[255; 100], 0, 10, 10, 1), None);
     }
 }

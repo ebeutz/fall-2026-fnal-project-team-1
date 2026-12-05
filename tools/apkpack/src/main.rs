@@ -96,6 +96,26 @@ fn parse_build(args: &[String]) -> Result<BuildArgs, String> {
     Ok(b)
 }
 
+/// ABIs Android knows (`lib/<abi>/`).
+const ABIS: [&str; 5] = ["arm64-v8a", "armeabi-v7a", "x86", "x86_64", "riscv64"];
+
+/// An asset name must be a plain relative path. `--asset ../x=...` used to put an entry
+/// `assets/../x` into the APK (outside assets/, where Android does not look and unzip
+/// tools write outside their folder).
+fn check_asset_name(name: &str) -> Result<(), String> {
+    let plain = !name.is_empty()
+        && !name.contains('\\')
+        && !name.chars().any(char::is_control)
+        && name.split('/').all(|p| !p.is_empty() && p != "." && p != "..");
+    if plain {
+        Ok(())
+    } else {
+        Err(format!(
+            "asset name `{name}`: give a relative path such as models/x.tflite (no `..`, no leading, trailing or doubled `/`)"
+        ))
+    }
+}
+
 fn read(path: &Path) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
 }
@@ -168,6 +188,12 @@ fn build(args: BuildArgs) -> Result<(), String> {
     apk.add("resources.arsc", &table, Store::Aligned(4))?;
     apk.add(icon_file, &icon::png(), Store::Aligned(4))?;
     let abi = args.abi.as_deref().unwrap_or("arm64-v8a");
+    if !ABIS.contains(&abi) {
+        return Err(format!("unknown --abi `{abi}` (one of {})", ABIS.join(", ")));
+    }
+    for (name, _) in &args.assets {
+        check_asset_name(name)?;
+    }
     for lib in &args.libs {
         let name = lib
             .file_name()

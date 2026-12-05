@@ -219,4 +219,98 @@ mod tests {
         assert_eq!(gr.grade(20.0), None);
         assert_eq!(gr.describe(20.0), "slope: not known (no barometer)");
     }
+
+    // ---------------------------------------------------------------------------------
+    // Edges (TEST-NAV's matrix).
+
+    /// Drive at `v` over ground of height `h(x)`, the barometer at 10 Hz with `noise` (hPa,
+    /// from a fixed sequence) and `drift` (hPa/s), the tilt at 20 Hz: the grade at the end.
+    fn drive_over(g: &mut Grade, t0: f64, secs: f64, v: f64, h: impl Fn(f64) -> f64, noise: f64, drift: f64, mount: f64) -> (f64, Option<f64>) {
+        let mut seed = 12345u64;
+        let mut x = 0.0;
+        let mut t = t0;
+        let n = (secs / 0.05) as usize;
+        for k in 0..n {
+            t = t0 + k as f64 * 0.05;
+            x += v * 0.05;
+            let slope = (h(x + 0.05) - h(x - 0.05)) / 0.1;
+            g.on_tilt(t, mount - slope.atan());
+            g.on_travel(t, v * 0.05, 0.0);
+            if k % 2 == 0 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let u = (seed >> 11) as f64 / (1u64 << 53) as f64 - 0.5;
+                g.on_pressure(t, pressure(h(x)) + drift * t + noise * 3.4 * u);
+            }
+        }
+        (t, g.grade(t))
+    }
+
+    /// Level ground: a storm front (3 hPa an hour) makes no slope; a sensor with a phone's
+    /// usual noise (0.03 hPa, a quarter of a metre) under 3 %; a poor one (0.1 hPa, almost
+    /// a metre) under 8 % (its height over the 8 m window is good to 0.2 m, 2.5 % rms:
+    /// the slope it gives is that rough, a known limit).
+    #[test]
+    fn weather_and_noise_are_not_a_slope() {
+        for (noise, drift, bound) in [(0.0, 3.0 / 3600.0, 0.01), (0.03, 0.0, 0.03), (0.03, -3.0 / 3600.0, 0.03), (0.1, 0.0, 0.08)] {
+            let mut g = Grade::new();
+            let mut worst = 0f64;
+            let mut t = 0.0;
+            for _ in 0..12 {
+                let (t1, grade) = drive_over(&mut g, t, 10.0, 1.2, |_| 0.0, noise, drift, 0.1);
+                t = t1 + 0.05;
+                worst = worst.max(grade.unwrap_or(0.0).abs());
+            }
+            assert!(worst < bound, "noise {noise}, drift {drift}: {worst}");
+        }
+    }
+
+    /// Reversing down a 15 % slope: the slope ahead (where the car faces) is still uphill.
+    #[test]
+    fn reversing_down_a_slope() {
+        let mut g = Grade::new();
+        let (t, _) = drive_over(&mut g, 0.0, 20.0, -1.0, |x| 0.15 * x, 0.0, 0.0, 0.1);
+        let grade = g.grade(t).expect("known");
+        assert!((grade - 0.15).abs() < 0.03, "{grade}");
+    }
+
+    /// Pressures that cannot be (0, NaN, a sensor that reads 5000 hPa) are not a
+    /// barometer; tilts and distances that are not numbers change nothing.
+    #[test]
+    fn readings_that_cannot_be() {
+        let mut g = Grade::new();
+        for p in [0.0, f64::NAN, f64::INFINITY, -1013.0, 5000.0, 299.0] {
+            g.on_pressure(0.0, p);
+        }
+        assert!(!g.have_barometer());
+        assert_eq!(g.describe(0.0), "slope: not known (no barometer)");
+        g.on_tilt(0.0, f64::NAN);
+        g.on_travel(0.0, f64::NAN, 0.0);
+        g.on_travel(0.0, f64::INFINITY, f64::NAN);
+        assert_eq!(g.grade(0.0), None);
+        // With a barometer, a single wild reading among good ones is no 40 % slope.
+        let mut g = Grade::new();
+        let (t, _) = drive_over(&mut g, 0.0, 20.0, 1.2, |_| 0.0, 0.0, 0.0, 0.1);
+        g.on_pressure(t + 0.05, f64::NAN);
+        let (t, grade) = drive_over(&mut g, t + 0.1, 2.0, 1.2, |_| 0.0, 0.0, 0.0, 0.1);
+        assert!(grade.unwrap_or(0.0).abs() < 0.03, "{grade:?} at {t}");
+    }
+
+    /// Standing for minutes, then off up a slope: the slope before the stop does not
+    /// count, and the weather's drift while standing makes no slope.
+    #[test]
+    fn a_long_stop() {
+        let mut g = Grade::new();
+        let (t, _) = drive_over(&mut g, 0.0, 15.0, 1.2, |_| 0.0, 0.0, 0.0, 0.1);
+        // Five minutes standing, the pressure falling 0.5 hPa (4 m of "height").
+        let mut t2 = t;
+        for k in 0..3000 {
+            t2 = t + k as f64 * 0.1;
+            g.on_pressure(t2, pressure(0.0) - 0.5 * k as f64 / 3000.0);
+            g.on_tilt(t2, 0.1);
+            g.on_travel(t2, 0.0, 0.0);
+        }
+        assert_eq!(g.grade(t2).filter(|g| g.abs() > 0.03), None, "{:?}", g.grade(t2));
+        let (_, grade) = drive_over(&mut g, t2 + 0.1, 3.0, 1.2, |_| 0.0, 0.0, 0.0, 0.1);
+        assert!(grade.unwrap_or(0.0).abs() < 0.03, "{grade:?}");
+    }
 }

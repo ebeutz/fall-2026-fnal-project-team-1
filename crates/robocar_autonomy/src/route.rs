@@ -78,7 +78,8 @@ pub fn parse(text: &str, name: &str) -> Result<Route, String> {
     if t.is_empty() {
         return Err("empty route".into());
     }
-    let (found_name, points, what) = if t.starts_with('<') {
+    // XML, but not a link in angle brackets (as mail and chat programs write them).
+    let (found_name, points, what) = if t.starts_with('<') && !t.starts_with("<http") {
         if t.contains("<kml") || t.contains("<Placemark") {
             let (n, p) = parse_kml(t);
             (n, p, "KML")
@@ -89,7 +90,12 @@ pub fn parse(text: &str, name: &str) -> Result<Route, String> {
     } else if t.starts_with('{') {
         (None, parse_geojson(t)?, "GeoJSON")
     } else if t.starts_with("http") || t.contains("google.") || t.contains("goo.gl") {
-        (None, parse_google_url(t)?, "Google Maps link")
+        match parse_google_url(t) {
+            Ok(p) => (None, p, "Google Maps link"),
+            // No link after all: a list of coordinates that names Google in a comment.
+            Err(_) if !t.contains("http") && !t.contains("goo.gl") && !parse_text(t).is_empty() => (None, parse_text(t), "coordinate list"),
+            Err(e) => return Err(e),
+        }
     } else {
         (None, parse_text(t), "coordinate list")
     };
@@ -363,8 +369,15 @@ fn data_stops(url: &str) -> Option<Vec<Option<LatLon>>> {
     Some(stops)
 }
 
-fn parse_google_url(url: &str) -> Result<Vec<LatLon>, String> {
-    let url = url.split_whitespace().next().unwrap_or("");
+fn parse_google_url(text: &str) -> Result<Vec<LatLon>, String> {
+    // The link itself: the first word that is one. A link saved as a file (Windows'
+    // `.url`: "[InternetShortcut]", then "URL=https://..."), or pasted from a message with
+    // words around it, used to be read from its first word, and had no coordinates.
+    let url = text
+        .split(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"'))
+        .map(|w| w.find("http").map_or(w, |i| &w[i..]))
+        .find(|w| w.starts_with("http") || w.contains("google.") || w.contains("goo.gl"))
+        .unwrap_or("");
     if url.contains("goo.gl") || url.contains("maps.app") {
         return Err("short links cannot be expanded on the car: open the link in a browser and copy the full google.com/maps address".into());
     }
@@ -457,6 +470,11 @@ fn parse_text(t: &str) -> Vec<LatLon> {
     t.lines()
         .filter_map(|line| {
             let line = line.split('#').next()?.trim();
+            // A spreadsheet saved in a European locale writes decimal commas, with the
+            // fields apart by ';' or tabs ("32,88;-117,23"): read as "32;88;-117;23" the
+            // car was given a point in Tibet.
+            let decimal_commas = line.contains(',') && !line.contains('.') && (line.contains(';') || line.contains('\t'));
+            let line = if decimal_commas { line.replace(',', ".") } else { line.to_string() };
             let nums: Vec<f64> = line
                 .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
                 .filter(|s| !s.is_empty())
@@ -700,5 +718,271 @@ mod tests {
         assert_eq!(sanitize_name(" My route.gpx").as_deref(), Some("My_route"));
         assert_eq!(sanitize_name("../../etc/passwd").as_deref(), Some("etcpasswd"));
         assert_eq!(sanitize_name("..."), None);
+    }
+
+    // ---------------------------------------------------------------------------------
+    // Every kind of file and link the website may be given (TEST-NAV's matrix).
+
+    fn latlons(r: &Route) -> Vec<(f64, f64)> {
+        r.waypoints.iter().map(|p| (p.lat, p.lon)).collect()
+    }
+
+    #[test]
+    fn gpx_waypoints_only_and_precedence() {
+        let wpts = "<gpx><wpt lat=\"32.70\" lon=\"-117.10\"><name>A</name></wpt><wpt lat=\"32.71\" lon=\"-117.11\"/></gpx>";
+        let r = parse(wpts, "w").unwrap();
+        assert_eq!(latlons(&r), vec![(32.70, -117.10), (32.71, -117.11)]);
+        // Track points win over route points and waypoints in the same file.
+        let all = "<gpx><wpt lat=\"1.0\" lon=\"1.0\"/><rte><rtept lat=\"2.0\" lon=\"2.0\"/><rtept lat=\"2.1\" lon=\"2.0\"/></rte>\
+                   <trk><trkseg><trkpt lat=\"3.0\" lon=\"3.0\"/><trkpt lat=\"3.1\" lon=\"3.0\"/></trkseg></trk></gpx>";
+        assert_eq!(latlons(&parse(all, "x").unwrap()), vec![(3.0, 3.0), (3.1, 3.0)]);
+        let rte = "<gpx><wpt lat=\"1.0\" lon=\"1.0\"/><rte><rtept lat=\"2.0\" lon=\"2.0\"/><rtept lat=\"2.1\" lon=\"2.0\"/></rte></gpx>";
+        assert_eq!(latlons(&parse(rte, "x").unwrap()), vec![(2.0, 2.0), (2.1, 2.0)]);
+    }
+
+    #[test]
+    fn gpx_segments_attributes_and_bad_points() {
+        // Two segments in order; spaces around '='; an attribute whose name ends in "lat";
+        // a value that mentions lat=; a point without lon; one with a word for a number.
+        let gpx = "<gpx version=\"1.0\"><trk><trkseg>\n<trkpt lat = \"32.70\" lon = \"-117.10\"/>\n<trkpt desc=\"x lat=5\" mylat=\"9\" lat=\"32.701\" lon=\"-117.10\"/>\n</trkseg>\
+                   <trkseg><trkpt lat=\"32.702\"/><trkpt lat=\"north\" lon=\"-117.1\"/><trkpt lat=\"32.703\" lon=\"-117.10\"></trkpt></trkseg></trk></gpx>";
+        let r = parse(gpx, "x").unwrap();
+        assert_eq!(latlons(&r), vec![(32.70, -117.10), (32.701, -117.10), (32.703, -117.10)]);
+        // Empty, no points, nothing but invalid ones: an error each, not a route.
+        for bad in ["<gpx></gpx>", "<gpx><trk><trkseg></trkseg></trk></gpx>", "<gpx><trkpt lat=\"0\" lon=\"0\"/><trkpt lat=\"95\" lon=\"10\"/><trkpt lat=\"NaN\" lon=\"1\"/><trkpt lat=\"inf\" lon=\"1\"/></gpx>"] {
+            let e = parse(bad, "x").unwrap_err();
+            assert!(e.contains("no valid coordinates") && e.contains("GPX"), "{bad}: {e}");
+        }
+        // A file that is not XML at all after its '<'.
+        assert!(parse("<<<>>>", "x").is_err());
+        // A file cut short: the points before the cut are read.
+        let cut = parse("<gpx><trkpt lat=\"32.7\" lon=\"-117.1\"/><trkpt lat=\"32.8\" lon=\"-117.1\"", "x").unwrap();
+        assert_eq!(latlons(&cut), vec![(32.7, -117.1)]);
+    }
+
+    #[test]
+    fn empty_and_blank_files() {
+        for t in ["", "   ", "\u{feff}", "\u{feff}\r\n\r\n", "\n\t\n"] {
+            assert_eq!(parse(t, "x").unwrap_err(), "empty route", "{t:?}");
+        }
+        for t in ["# only a comment\n", "latitude,longitude\n", "hello world", "1\n2\n3", "{}", "[]", "{\"type\":\"FeatureCollection\",\"features\":[]}"] {
+            assert!(parse(t, "x").is_err(), "{t:?}");
+        }
+    }
+
+    #[test]
+    fn one_point_duplicates_and_a_loop() {
+        // One point: a route to drive to.
+        let r = parse("32.88,-117.23", "one").unwrap();
+        assert_eq!(r.waypoints.len(), 1);
+        assert_eq!(r.length_m(), 0.0);
+        // The same point many times over is one point; points 3 cm apart too.
+        let r = parse("32.88,-117.23\n32.88,-117.23\n32.8800001,-117.23\n32.88,-117.23", "d").unwrap();
+        assert_eq!(r.waypoints.len(), 1);
+        // A loop keeps its end at its start (not consecutive: not a duplicate).
+        let r = parse("32.8800,-117.2300\n32.8801,-117.2300\n32.8801,-117.2301\n32.8800,-117.2300", "loop").unwrap();
+        assert_eq!(r.waypoints.len(), 4);
+        assert_eq!(r.waypoints[0], *r.waypoints.last().unwrap());
+        // Out and back over the same points.
+        let r = parse("32.8800,-117.2300\n32.8801,-117.2300\n32.8800,-117.2300", "oab").unwrap();
+        assert_eq!(r.waypoints.len(), 3);
+        assert!((r.length_m() - 22.2).abs() < 0.2, "{}", r.length_m());
+    }
+
+    #[test]
+    fn coordinate_lists_with_odd_separators() {
+        let want = vec![(32.88, -117.23), (32.881, -117.231)];
+        for t in [
+            "32.88,-117.23\n32.881,-117.231",
+            "32.88, -117.23\r\n32.881 , -117.231\r\n",
+            "\u{feff}32.88;-117.23\n32.881;-117.231\n",
+            "32.88\t-117.23\n32.881\t-117.231",
+            "  32.88   -117.23  \n\n\n   32.881  -117.231   ",
+            "lat,lon\n32.88,-117.23,12.5\n32.881,-117.231,13.0 # with altitude",
+            "# my route\n32.88,-117.23 # start\n# turn here\n32.881,-117.231",
+            "+32.88,-117.23\n3.2881e1,-1.17231e2",
+            "-117.23,32.88\n-117.231,32.881",
+            // A spreadsheet in a European locale: decimal commas, fields by ';' or tabs.
+            "32,88;-117,23\n32,881;-117,231",
+            "latitude;longitude\r\n32,88;-117,23\r\n32,881;-117,231\r\n",
+            "32,88\t-117,23\n32,881\t-117,231",
+        ] {
+            let r = parse(t, "t").unwrap_or_else(|e| panic!("{t:?}: {e}"));
+            assert_eq!(latlons(&r), want, "{t:?}");
+        }
+        // Lines that are not coordinates are skipped, the rest kept.
+        let r = parse("32.88,-117.23\nturn left at the tree\n32.881,-117.231\n12\n", "t").unwrap();
+        assert_eq!(latlons(&r), want);
+        // A comment that names Google is still a coordinate list.
+        let r = parse("# copied from google.com/maps\n32.88,-117.23\n32.881,-117.231\n", "t").unwrap();
+        assert_eq!(latlons(&r), want);
+    }
+
+    #[test]
+    fn invalid_coordinates_are_dropped() {
+        let t = "0,0\n91,91\n-91,95\n45,181\n45,-181\nnan,1\n1,inf\n1e400,1\n32.88,-117.23\n90,180\n-90,-180\n";
+        let r = parse(t, "t").unwrap();
+        // -181 is not a longitude and 181 not one either; 1e400 is infinite. (91,10 would
+        // be read as lon,lat: 10° N 91° E, a valid place.)
+        assert_eq!(latlons(&r), vec![(32.88, -117.23), (90.0, 180.0), (-90.0, -180.0)]);
+        assert!(r.waypoints.iter().all(LatLon::is_valid));
+    }
+
+    #[test]
+    fn kml_multigeometry_tracks_and_odd_coordinates() {
+        // Two lines in a MultiGeometry, in document order.
+        let kml = "<kml><Placemark><MultiGeometry><LineString><coordinates>-117.1,32.7 -117.1,32.701</coordinates></LineString>\
+                   <LineString><coordinates>-117.1,32.702\n-117.1,32.703</coordinates></LineString></MultiGeometry></Placemark></kml>";
+        let r = parse(kml, "m").unwrap();
+        assert_eq!(latlons(&r), vec![(32.7, -117.1), (32.701, -117.1), (32.702, -117.1), (32.703, -117.1)]);
+        // Google Earth's gx:Track.
+        let track = "<kml xmlns:gx=\"http://www.google.com/kml/ext/2.2\"><Placemark><gx:Track><when>2026-01-01T00:00:00Z</when>\
+                     <gx:coord>-117.1 32.7 10</gx:coord><gx:coord>-117.1 32.701 10</gx:coord></gx:Track></Placemark></kml>";
+        assert_eq!(latlons(&parse(track, "g").unwrap()), vec![(32.7, -117.1), (32.701, -117.1)]);
+        // A placemark without the kml root; tabs and newlines between tuples.
+        let bare = "<Placemark><LineString><coordinates>\t-117.1,32.7,0\t\t-117.1,32.701,0\n</coordinates></LineString></Placemark>";
+        assert_eq!(parse(bare, "b").unwrap().waypoints.len(), 2);
+        // CDATA and a name with an entity.
+        let named = "<kml><Document><name><![CDATA[Lap & back]]></name><Placemark><LineString><coordinates>-117.1,32.7 -117.1,32.701</coordinates></LineString></Placemark></Document></kml>";
+        assert_eq!(parse(named, "x").unwrap().name, "Lap & back");
+        // An area (polygon) only is not a route; neither is an empty line.
+        let area = "<kml><Placemark><Polygon><outerBoundaryIs><LinearRing><coordinates>-117.1,32.7 -117.1,32.701 -117.11,32.701 -117.1,32.7</coordinates></LinearRing></outerBoundaryIs></Polygon></Placemark></kml>";
+        assert!(parse(area, "a").is_err());
+        assert!(parse("<kml><LineString><coordinates></coordinates></LineString></kml>", "e").is_err());
+        assert!(parse("<kml><LineString><coordinates/></LineString></kml>", "e").is_err());
+        // Invalid tuples inside a good line are dropped, the rest kept.
+        let mixed = "<kml><LineString><coordinates>-117.1,32.7 junk 0,0 -117.1 32.7005 -117.1,32.701</coordinates></LineString></kml>";
+        assert_eq!(latlons(&parse(mixed, "x").unwrap()), vec![(32.7, -117.1), (32.701, -117.1)]);
+    }
+
+    #[test]
+    fn geojson_variants() {
+        let p = |j: &str| parse(j, "g").map(|r| latlons(&r));
+        let two = Ok(vec![(32.7, -117.1), (32.8, -117.2)]);
+        // A bare geometry, a feature, with altitudes, in a GeometryCollection.
+        assert_eq!(p(r#"{"type":"LineString","coordinates":[[-117.1,32.7],[-117.2,32.8]]}"#), two);
+        assert_eq!(p(r#"{"type":"Feature","geometry":{"type":"LineString","coordinates":[[-117.1,32.7,10],[-117.2,32.8,11]]},"properties":null}"#), two);
+        assert_eq!(p(r#"{"type":"GeometryCollection","geometries":[{"type":"Point","coordinates":[-117.3,32.9]},{"type":"LineString","coordinates":[[-117.1,32.7],[-117.2,32.8]]}]}"#), two);
+        // Several lines, in order; points only (MultiPoint and Points).
+        assert_eq!(p(r#"{"type":"MultiLineString","coordinates":[[[-117.1,32.7]],[[-117.2,32.8]]]}"#), two);
+        assert_eq!(p(r#"{"type":"MultiPoint","coordinates":[[-117.1,32.7],[-117.2,32.8]]}"#), two);
+        assert_eq!(p(r#"{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[-117.1,32.7]}},{"type":"Feature","geometry":{"type":"Point","coordinates":[-117.2,32.8]}}]}"#), two);
+        // A feature without geometry, bad positions and nonsense are skipped.
+        assert_eq!(p(r#"{"type":"FeatureCollection","features":[{"type":"Feature","geometry":null},{"type":"Feature","geometry":{"type":"LineString","coordinates":[[-117.1,32.7],["x","y"],[1],[],null,[-117.2,32.8]]}}]}"#), two);
+        // A polygon, an empty collection, bad JSON, JSON that is not GeoJSON: errors.
+        for bad in [r#"{"type":"Polygon","coordinates":[[[-117.1,32.7],[-117.2,32.8],[-117.1,32.8],[-117.1,32.7]]]}"#, r#"{"type":"FeatureCollection"}"#, "{not json", r#"{"lat":32.7,"lon":-117.1}"#] {
+            assert!(p(bad).is_err(), "{bad}");
+        }
+        assert!(p("{not json").unwrap_err().starts_with("GeoJSON"));
+        // Nested collections are read; nested too deep for serde_json (128 levels) is an
+        // error, not a stack overflow.
+        let deep = |n: usize| format!("{}{}{}", r#"{"type":"GeometryCollection","geometries":["#.repeat(n), r#"{"type":"Point","coordinates":[-117.1,32.7]}"#, "]}".repeat(n));
+        assert_eq!(p(&deep(40)), Ok(vec![(32.7, -117.1)]));
+        assert!(p(&deep(5000)).unwrap_err().contains("recursion limit"));
+    }
+
+    #[test]
+    fn google_links_of_every_kind() {
+        let one = |u: &str| parse(u, "g").unwrap_or_else(|e| panic!("{u}: {e}")).waypoints;
+        // Places: ?q=, ?query=, maps.google.com, a search link, a link with a trailing
+        // fragment, surrounding whitespace.
+        for u in [
+            "https://www.google.com/maps?q=32.8805,-117.2345",
+            "https://maps.google.com/?q=32.8805,-117.2345&z=17",
+            "https://www.google.com/maps/search/?api=1&query=32.8805%2C-117.2345",
+            "  https://www.google.com/maps/@32.8805,-117.2345,17z  \n",
+            "https://www.google.com/maps/place/32.8805,-117.2345/@32.80,-117.20,15z#x",
+            "http://google.com/maps?q=32.8805,+-117.2345",
+        ] {
+            let w = one(u);
+            assert_eq!(w.len(), 1, "{u}");
+            assert!(close(w[0], 32.8805, -117.2345), "{u}: {:?}", w[0]);
+        }
+        // Directions: "Your location" as the origin (an empty stop), stops with spaces,
+        // the travel mode and the map position after them.
+        let w = one("https://www.google.com/maps/dir//32.8812,-117.2351/@32.88,-117.23,17z/am=t/data=!4m2!4m1!3e2");
+        assert_eq!(w.len(), 1);
+        let w = one("https://www.google.com/maps/dir/32.8801,%20-117.2340/32.8812,-117.2351/32.8820,-117.2360/");
+        assert_eq!(w.len(), 3);
+        assert!(close(w[2], 32.8820, -117.2360));
+        // ?api=1 with only a destination, and with places by name (an error).
+        assert_eq!(one("https://www.google.com/maps/dir/?api=1&destination=32.8812%2C-117.2351&travelmode=walking").len(), 1);
+        assert!(parse("https://www.google.com/maps/dir/?api=1&origin=Geisel+Library&destination=32.88,-117.23", "g").unwrap_err().contains("names places"));
+        // Short links of both kinds.
+        for u in ["https://goo.gl/maps/abcdef", "https://maps.app.goo.gl/xyz123", "maps.app.goo.gl/xyz123"] {
+            assert!(parse(u, "g").unwrap_err().contains("short links"), "{u}");
+        }
+        // Links without any coordinates.
+        for u in ["https://www.google.com/maps", "https://www.google.com/maps/place/Geisel+Library", "https://www.google.com/maps/dir/Geisel+Library/Price+Center", "https://www.google.com/maps/dir/"] {
+            assert!(parse(u, "g").is_err(), "{u}");
+        }
+        // Coordinates out of range in a link: not used.
+        assert!(parse("https://www.google.com/maps?q=132.88,-117.23", "g").is_err());
+        assert!(parse("https://www.google.com/maps/dir/32.88,-117.23/0,0", "g").is_err());
+        // Broken percent escapes do not panic.
+        for u in ["https://www.google.com/maps?q=32.88%2", "https://www.google.com/maps?q=%zz32.88,-117.23", "https://www.google.com/maps/dir/%E2%82/32.88,-117.23", "https://www.google.com/maps/dir/32.88,-117.23/data=!4m5!4m4!1mx"] {
+            let _ = parse(u, "g");
+        }
+    }
+
+    /// A link saved as a file: Windows' Internet Shortcut (`.url`), or pasted with words
+    /// around it (from a chat message).
+    #[test]
+    fn a_link_inside_a_file_or_a_sentence() {
+        let link = "https://www.google.com/maps/dir/32.8801,-117.2340/32.8812,-117.2351/";
+        for t in [format!("[InternetShortcut]\r\nURL={link}\r\n"), format!("[{{000214A0-0000-0000-C000-000000000046}}]\r\nProp3=19,11\r\n[InternetShortcut]\r\nIDList=\r\nURL={link}\r\n"), format!("Here is the route: {link} see you there"), format!("<{link}>")] {
+            let r = parse(&t, "g").unwrap_or_else(|e| panic!("{t:?}: {e}"));
+            assert_eq!(r.waypoints.len(), 2, "{t:?}");
+            assert!(close(r.waypoints[1], 32.8812, -117.2351));
+        }
+    }
+
+    /// Routes across the 180th meridian, near the poles and on the equator: the points are
+    /// read as written (the local plane is `geo`'s business).
+    #[test]
+    fn antimeridian_poles_and_the_equator() {
+        let r = parse("-16.78,179.9995\n-16.78,-179.9995", "fiji").unwrap();
+        assert_eq!(r.waypoints.len(), 2);
+        // Across the meridian the two points are 107 m apart, not 40 000 km.
+        assert!((r.length_m() - 106.5).abs() < 1.0, "{}", r.length_m());
+        let r = parse("89.9995,0\n89.9995,90\n89.9995,180", "pole").unwrap();
+        assert!(r.length_m() < 200.0, "{}", r.length_m());
+        let r = parse("0.0001,0.0001\n0.0002,0.0001", "equator").unwrap();
+        assert_eq!(r.waypoints.len(), 2);
+    }
+
+    #[test]
+    fn names_from_files() {
+        // The file's own name, unless it has none (blank or whitespace).
+        assert_eq!(parse("<gpx><trk><name>  </name><trkseg><trkpt lat=\"32.7\" lon=\"-117.1\"/></trkseg></trk></gpx>", "fallback").unwrap().name, "fallback");
+        assert_eq!(parse("<gpx><metadata><name>Morning &lt;lap&gt;</name></metadata><trkpt lat=\"32.7\" lon=\"-117.1\"/></gpx>", "f").unwrap().name, "Morning <lap>");
+        // What a name becomes as a file.
+        for (name, want) in [("a/b\\c", Some("abc")), ("   ", None), ("é", None), (".hidden", Some("hidden")), ("lap.GPX", Some("lap.GPX")), ("x.gpx", Some("x")), (".gpx", Some("gpx"))] {
+            assert_eq!(sanitize_name(name).as_deref(), want, "{name}");
+        }
+        assert_eq!(sanitize_name(&"a".repeat(200)).unwrap().len(), 64);
+        // A name with markup survives the GPX it is saved as.
+        let r = Route::new("<a & \"b\">", vec![LatLon::new(32.7, -117.1)]);
+        assert_eq!(parse(&r.to_gpx(), "x").unwrap().name, "<a & \"b\">");
+    }
+
+    /// Nothing panics on any prefix of any accepted format (a file cut short by the upload).
+    #[test]
+    fn truncated_files_never_panic() {
+        let samples = [
+            Route::new("t", vec![LatLon::new(32.7, -117.1), LatLon::new(32.701, -117.1)]).to_gpx(),
+            "<kml><Document><name>x</name><Placemark><LineString><coordinates>-117.1,32.7 -117.1,32.701</coordinates></LineString></Placemark></Document></kml>".to_string(),
+            r#"{"type":"Feature","geometry":{"type":"LineString","coordinates":[[-117.1,32.7],[-117.2,32.8]]}}"#.to_string(),
+            "https://www.google.com/maps/dir/41.8401,-88.2573/Wilson+Hall/@41.84,-88.257,17z/data=!3m1!4b1!4m9!4m8!1m3!2m2!1d-88.2573!2d41.8401!1m3!2m2!1d-88.2619!2d41.8389".to_string(),
+            "https://www.google.com/maps/place/x/@41.8405,-88.2601,17z/data=!3m1!4b1!4m4!3m3!8m2!3d41.8401!4d-88.2573".to_string(),
+            "lat;lon\n32,88;-117,23\n32.881,-117.231\n".to_string(),
+        ];
+        for s in &samples {
+            for end in (0..=s.len()).filter(|&i| s.is_char_boundary(i)) {
+                if let Ok(r) = parse(&s[..end], "t") {
+                    assert!(!r.waypoints.is_empty() && r.waypoints.iter().all(LatLon::is_valid), "{:?}", &s[..end]);
+                }
+            }
+        }
     }
 }

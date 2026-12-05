@@ -46,10 +46,16 @@ impl AudioConfig {
     /// parts of the car and are not looked at). No `[audio]` table: the defaults.
     pub fn from_toml(text: &str) -> Result<AudioConfig, String> {
         let mut table: toml::Table = toml::from_str(text).map_err(|e| format!("robocar.toml: {e}"))?;
-        match table.remove("audio") {
-            None => Ok(AudioConfig::default()),
-            Some(audio) => audio.try_into().map_err(|e| format!("robocar.toml [audio]: {e}")),
+        let cfg: AudioConfig = match table.remove("audio") {
+            None => return Ok(AudioConfig::default()),
+            Some(audio) => audio.try_into().map_err(|e| format!("robocar.toml [audio]: {e}"))?,
+        };
+        // "volume = 60" (meaning 60 %) used to play at full volume without a word, and
+        // "volume = nan" stayed NaN.
+        if !(0.0..=1.0).contains(&cfg.volume) {
+            return Err(format!("robocar.toml [audio]: volume must be from 0 to 1 (0.6 is 60 %), not {}", cfg.volume));
         }
+        Ok(cfg)
     }
 
     pub fn voice(&self) -> Voice {

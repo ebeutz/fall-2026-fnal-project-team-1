@@ -32,6 +32,17 @@ impl Layout {
     pub fn in_bar(&self, y: i32) -> bool {
         y >= self.bar_top && y < self.height
     }
+
+    /// Whether a touch at row `y` of a window `win_h` pixels high is on the bar, when this
+    /// layout was drawn into the window's buffer (which may be smaller: the screen is drawn
+    /// at half resolution and scaled up by the compositor).
+    pub fn window_touch_in_bar(&self, y: f32, win_h: i32) -> bool {
+        if win_h <= 0 || !y.is_finite() {
+            return false;
+        }
+        let by = (y * self.height as f32 / win_h as f32).floor() as i32;
+        self.in_bar(by)
+    }
 }
 
 /// Text size for a screen this wide: about 45-90 characters per line.
@@ -190,5 +201,125 @@ mod tests {
         assert_eq!(label("stop sign", f32::NAN), "stop sign");
         assert_eq!(text_scale(540), 1);
         assert_eq!(text_scale(1080), 2);
+    }
+
+    /// Draws a frame the way the app does: a window `win_w` x `win_h` drawn at half
+    /// resolution (at least 1 x 1), with a buffer stride padded to 64 pixels like gralloc.
+    fn half_res(win_w: i32, win_h: i32, estop: bool, hint: bool, lines: &[String], image: Option<(&[u8], u32, u32)>) -> (Vec<u32>, usize, Layout) {
+        let (w, h) = ((win_w / 2).max(1) as usize, (win_h / 2).max(1) as usize);
+        let stride = w.div_ceil(64) * 64;
+        let mut buf = vec![0x1234_5678u32; stride * h];
+        let mut c = Canvas { px: &mut buf, width: w, height: h, stride };
+        let layout = draw(&mut c, &ScreenModel { image, detections: None, lines, estop, estop_hint: hint });
+        (buf, stride, layout)
+    }
+
+    /// Window sizes: phones in landscape and portrait (the app is sensorLandscape, but
+    /// split screen and freeform windows are any shape), tablets, odd sizes, tiny windows.
+    const WINDOWS: [(i32, i32); 12] = [(2400, 1080), (1080, 2400), (1920, 1080), (2560, 1600), (1600, 2560), (2401, 1079), (1001, 333), (333, 1001), (200, 120), (97, 97), (2, 2), (1, 1)];
+
+    #[test]
+    fn a_touch_hits_the_bar_exactly_where_it_is_drawn() {
+        let lines: Vec<String> = vec!["VESC: connected".into(), "GPS: 41.840000, -88.260000".into()];
+        for (ww, wh) in WINDOWS {
+            for estop in [false, true] {
+                let (buf, stride, l) = half_res(ww, wh, estop, true, &lines, None);
+                let (bg, fg) = if estop { (YELLOW, BLACK) } else { (RED, WHITE) };
+                for y in 0..wh {
+                    // The finger's row in the window, at its middle, mapped like render.rs.
+                    let hit = l.window_touch_in_bar(y as f32 + 0.5, wh);
+                    let by = ((y as f32 + 0.5) * l.height as f32 / wh as f32) as usize;
+                    let row = &buf[by * stride..by * stride + l.width as usize];
+                    if hit {
+                        // Every pixel under the finger is the bar (its colour or its text).
+                        assert!(row.iter().all(|&p| p == bg || p == fg), "{ww}x{wh} estop {estop}: row {y} is a hit but not drawn as the bar");
+                    } else {
+                        assert!(!row.contains(&bg), "{ww}x{wh} estop {estop}: row {y} shows the bar but is no hit");
+                    }
+                }
+                // The bottom edge is always the bar, and the padding beyond the width is
+                // never drawn.
+                assert!(l.window_touch_in_bar(wh as f32 - 0.01, wh), "{ww}x{wh}");
+                for row in 0..l.height as usize {
+                    assert!(buf[row * stride + l.width as usize..(row + 1) * stride].iter().all(|&p| p == 0x1234_5678), "{ww}x{wh}: padding drawn");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_bar_is_a_good_target_and_leaves_room() {
+        for (ww, wh) in WINDOWS {
+            let (_, _, l) = half_res(ww, wh, false, false, &[], None);
+            let bar_rows = (0..wh).filter(|&y| l.window_touch_in_bar(y as f32 + 0.5, wh)).count() as i32;
+            // At least a seventh of the window, or 96 window pixels (48 buffer pixels).
+            assert!(bar_rows >= (wh / 7).min(wh) - 2 && bar_rows >= 96.min(wh), "{ww}x{wh}: {bar_rows} rows");
+            // On a real screen most of it is left for the picture and the text.
+            if wh >= 700 {
+                assert!(bar_rows <= wh / 4, "{ww}x{wh}: {bar_rows} rows");
+            }
+        }
+    }
+
+    #[test]
+    fn touches_outside_the_window_or_nonsense() {
+        let (_, _, l) = half_res(2400, 1080, false, false, &[], None);
+        assert!(!l.window_touch_in_bar(-1.0, 1080));
+        assert!(!l.window_touch_in_bar(0.0, 1080));
+        assert!(!l.window_touch_in_bar(1080.0, 1080), "below the window");
+        assert!(!l.window_touch_in_bar(1e9, 1080));
+        assert!(!l.window_touch_in_bar(f32::NAN, 1080));
+        assert!(!l.window_touch_in_bar(f32::INFINITY, 1080));
+        assert!(!l.window_touch_in_bar(1079.0, 0), "no window size known");
+        assert!(!l.window_touch_in_bar(1079.0, -5));
+        // The same layout, full resolution (no scaling).
+        let l = Layout { width: 100, height: 100, bar_top: 80 };
+        assert!(l.window_touch_in_bar(80.0, 100) && !l.window_touch_in_bar(79.99, 100));
+    }
+
+    #[test]
+    fn text_never_reaches_into_the_bar_or_past_the_edge() {
+        // Long lines, many lines, unicode, control characters, emoji.
+        let mut lines: Vec<String> = (0..200).map(|i| format!("!line {i}: {}", "x".repeat(i * 7))).collect();
+        lines.push("°±é ß → 😀 \u{0301}\u{200b}\t\r\n\0".into());
+        lines.push(String::new());
+        lines.push("!".into());
+        for (ww, wh) in WINDOWS {
+            for estop in [false, true] {
+                let (buf, stride, l) = half_res(ww, wh, estop, true, &lines, None);
+                let (bg, fg) = if estop { (YELLOW, BLACK) } else { (RED, WHITE) };
+                for row in l.bar_top.max(0) as usize..l.height as usize {
+                    assert!(buf[row * stride..row * stride + l.width as usize].iter().all(|&p| p == bg || p == fg), "{ww}x{wh} estop {estop}: row {row}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn huge_and_odd_pictures() {
+        // A picture much bigger than the screen, a 1-pixel one, a strip, and one whose
+        // pixel buffer is too short (drawn as nothing rather than read past its end).
+        let big = vec![200u8; 1920 * 1080 * 3];
+        let one = [10u8, 20, 30];
+        let strip = vec![50u8; 4000 * 3];
+        for (ww, wh) in WINDOWS {
+            for img in [Some((&big[..], 1920, 1080)), Some((&one[..], 1, 1)), Some((&strip[..], 4000, 1)), Some((&strip[..], 1, 4000)), Some((&one[..], 640, 480)), Some((&one[..], 0, 0))] {
+                let (_, _, l) = half_res(ww, wh, false, false, &[], img);
+                assert_eq!(l.height, (wh / 2).max(1));
+            }
+        }
+    }
+
+    #[test]
+    fn labels_for_every_distance() {
+        assert_eq!(label("cone", 0.0), "cone");
+        assert_eq!(label("cone", -1.0), "cone");
+        assert_eq!(label("cone", f32::INFINITY), "cone");
+        assert_eq!(label("cone", 0.04), "cone 0.0 m");
+        assert_eq!(label("cone", 123.456), "cone 123.5 m");
+        assert_eq!(label("", 1.0), " 1.0 m");
+        assert_eq!(text_scale(0), 1);
+        assert_eq!(text_scale(-5), 1);
+        assert_eq!(text_scale(4800), 10);
     }
 }

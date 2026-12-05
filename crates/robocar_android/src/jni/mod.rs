@@ -11,6 +11,8 @@
 //! The descriptor parsing and the usbfs I/O are plain Rust and are tested on any machine.
 
 pub mod gnss;
+pub mod tts;
+pub mod usb_access;
 pub mod usb_desc;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod usbfs;
@@ -21,8 +23,6 @@ pub mod dirs;
 pub mod input_devices;
 #[cfg(target_os = "android")]
 pub mod permissions;
-#[cfg(target_os = "android")]
-pub mod tts;
 #[cfg(target_os = "android")]
 pub mod usb;
 

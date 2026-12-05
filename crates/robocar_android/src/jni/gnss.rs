@@ -85,17 +85,55 @@ pub fn magnetic_reference(declination_deg: f32, inclination_deg: f32, strength_n
     ok.then_some(r)
 }
 
+/// A fix counts as current on the screen for this long.
+pub const SHOWN_FOR: Duration = Duration::from_secs(3);
+
 /// The status line for the screen.
 pub fn status_line(fix: Option<(&Fix, Instant)>, enabled: Option<bool>, now: Instant) -> String {
     match fix {
-        Some((f, t)) if now.saturating_duration_since(t) < Duration::from_secs(3) => {
+        Some((f, t)) if now.saturating_duration_since(t) < SHOWN_FOR => {
             let acc = if f.accuracy.is_finite() { format!(" ±{:.1} m", f.accuracy) } else { String::new() };
             let speed = f.velocity.map_or(String::new(), |(e, n)| format!(", {:.1} m/s", e.hypot(n)));
             format!("GPS: {:.6}, {:.6}{acc}{speed}", f.lat, f.lon)
         }
+        // Location switched off after a fix: say how to get it back, not only that it went.
+        _ if enabled == Some(false) => "GPS: off (turn Location on in the phone's settings)".into(),
         Some(..) => "GPS: fix lost".into(),
-        None if enabled == Some(false) => "GPS: off (turn Location on in the phone's settings)".into(),
         None => "GPS: no fix yet".into(),
+    }
+}
+
+/// What the app does with `getLastKnownLocation`, polled 20 times a second: a location
+/// with a new `elapsed_ns` is a new fix (passed on once, if it is usable), the same one
+/// read again is nothing new.
+#[derive(Debug, Default)]
+pub struct FixTracker {
+    last_ns: Option<i64>,
+    last: Option<(Fix, Instant)>,
+}
+
+impl FixTracker {
+    /// The location read at `now` (`now_boot_ns` on CLOCK_BOOTTIME): the fix for the car,
+    /// when it is new and usable.
+    pub fn on_location(&mut self, loc: &LocationData, now_boot_ns: i64, now: Instant) -> Option<Fix> {
+        if self.last_ns == Some(loc.elapsed_ns) {
+            return None;
+        }
+        self.last_ns = Some(loc.elapsed_ns);
+        let fix = to_fix(loc, now_boot_ns, now)?;
+        self.last = Some((fix, now));
+        Some(fix)
+    }
+
+    /// The screen's line: '!' in front (yellow) while there is no current fix.
+    pub fn status(&self, enabled: Option<bool>, now: Instant) -> String {
+        let line = status_line(self.last.as_ref().map(|(f, t)| (f, *t)), enabled, now);
+        let fresh = self.last.is_some_and(|(_, t)| now.saturating_duration_since(t) < SHOWN_FOR);
+        if fresh {
+            line
+        } else {
+            format!("!{line}")
+        }
     }
 }
 
@@ -303,5 +341,136 @@ mod tests {
         assert_eq!(status_line(Some((&f, now)), None, now + Duration::from_secs(5)), "GPS: fix lost");
         assert_eq!(status_line(None, Some(false), now), "GPS: off (turn Location on in the phone's settings)");
         assert_eq!(status_line(None, None, now), "GPS: no fix yet");
+    }
+
+    #[test]
+    fn clock_skew_and_extreme_times() {
+        let now = Instant::now() + Duration::from_secs(10);
+        let base = loc();
+        let at = |elapsed_ns: i64, now_ns: i64| to_fix(&LocationData { elapsed_ns, ..base }, now_ns, now);
+        // Exactly MAX_AGE old still counts; a nanosecond more does not.
+        assert!(at(0, 2_000_000_000).is_some());
+        assert!(at(0, 2_000_000_001).is_none());
+        // A little ahead (the clocks raced): taken as made now.
+        assert_eq!(at(10_500_000_000, 10_000_000_000).unwrap().time, Some(now));
+        // Far ahead (a receiver whose clock is off): also "now". The caller only passes a
+        // location whose time changed, i.e. a new report, and the last-known cache does
+        // not survive a reboot; refusing these would leave such a phone without GPS.
+        assert_eq!(at(10_000_000_000 + 60_000_000_000, 10_000_000_000).unwrap().time, Some(now));
+        assert_eq!(at(i64::MAX, 10_000_000_000).unwrap().time, Some(now));
+        // No time at all (elapsedRealtimeNanos 0 on an incomplete Location) long after boot.
+        assert!(at(0, 3_600_000_000_000).is_none());
+        // Extremes do not overflow.
+        assert!(at(i64::MIN, i64::MAX).is_none());
+        assert!(at(i64::MAX, i64::MIN).is_some());
+        // An Instant too early to subtract the age from: the fix is "now".
+        let early = Instant::now();
+        let f = to_fix(&LocationData { elapsed_ns: 0, ..base }, 1_999_999_999, early).unwrap();
+        assert!(f.time.unwrap() <= early);
+    }
+
+    #[test]
+    fn every_field_missing_or_not_a_number() {
+        let now = Instant::now();
+        let t = 10_000_000_000;
+        let bare = LocationData { lat: 41.84, lon: -88.26, elapsed_ns: t, ..LocationData::default() };
+        let f = to_fix(&bare, t, now).unwrap();
+        assert!(f.accuracy.is_nan() && f.speed_accuracy.is_nan() && f.course_accuracy.is_nan());
+        assert_eq!(f.velocity, None);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0, 0.0] {
+            let f = to_fix(&LocationData { accuracy: Some(bad), speed_accuracy: Some(bad), bearing_accuracy: Some(bad), ..loc() }, t, now).unwrap();
+            assert!(f.accuracy.is_nan() && f.speed_accuracy.is_nan() && f.course_accuracy.is_nan(), "{bad}");
+            // A speed or bearing that is not a number gives no velocity (the position stays).
+            let f = to_fix(&LocationData { speed: Some(bad), ..loc() }, t, now).unwrap();
+            assert_eq!(f.velocity, None, "speed {bad}");
+            if !bad.is_finite() {
+                assert_eq!(to_fix(&LocationData { bearing: Some(bad), ..loc() }, t, now).unwrap().velocity, None, "bearing {bad}");
+            }
+        }
+        for (lat, lon) in [(f64::NAN, 0.5), (0.5, f64::NAN), (f64::INFINITY, 0.5), (0.5, f64::NEG_INFINITY), (-90.000001, 0.5), (0.5, 180.000001), (0.5, -180.1)] {
+            assert!(to_fix(&LocationData { lat, lon, ..loc() }, t, now).is_none(), "{lat} {lon}");
+        }
+        // The edges of the map are positions.
+        for (lat, lon) in [(90.0, 0.5), (-90.0, 0.5), (0.5, 180.0), (0.5, -180.0), (0.0, 1e-7)] {
+            assert!(to_fix(&LocationData { lat, lon, ..loc() }, t, now).is_some(), "{lat} {lon}");
+        }
+    }
+
+    #[test]
+    fn bearings_all_round() {
+        let now = Instant::now();
+        let t = 10_000_000_000;
+        let v = |b: f32| to_fix(&LocationData { bearing: Some(b), speed: Some(1.0), ..loc() }, t, now).unwrap().velocity.unwrap();
+        let close = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6;
+        assert!(close(v(0.0), (0.0, 1.0)), "north");
+        assert!(close(v(270.0), (-1.0, 0.0)), "west");
+        assert!(close(v(360.0), v(0.0)));
+        assert!(close(v(-90.0), v(270.0)));
+        assert!(close(v(720.0 + 45.0), v(45.0)));
+        // A negative speed is not a speed.
+        assert_eq!(to_fix(&LocationData { speed: Some(-1.0), ..loc() }, t, now).unwrap().velocity, None);
+    }
+
+    #[test]
+    fn tracker_passes_each_fix_once() {
+        let t0 = Instant::now();
+        let ms = |m: u64| t0 + Duration::from_millis(m);
+        let mut tr = FixTracker::default();
+        assert_eq!(tr.status(None, t0), "!GPS: no fix yet");
+        assert_eq!(tr.status(Some(false), t0), "!GPS: off (turn Location on in the phone's settings)");
+        // A fix measured 0.3 s before it was read, then read again and again (20 Hz).
+        let l = LocationData { elapsed_ns: 100_000_000_000, ..loc() };
+        assert!(tr.on_location(&l, 100_300_000_000, ms(0)).is_some());
+        for i in 1..20u64 {
+            assert!(tr.on_location(&l, 100_300_000_000 + i as i64 * 50_000_000, ms(i * 50)).is_none());
+        }
+        assert_eq!(tr.status(Some(true), ms(1000)), "GPS: 41.840000, -88.260000 ±3.5 m, 2.0 m/s");
+        // The next fix.
+        let l2 = LocationData { elapsed_ns: 101_000_000_000, ..loc() };
+        assert!(tr.on_location(&l2, 101_300_000_000, ms(1000)).is_some());
+        // Then the receiver stops (tunnel, provider off): the last location comes back
+        // forever and is not passed on again; the screen says the fix is lost.
+        for i in 0..100u64 {
+            assert!(tr.on_location(&l2, 101_300_000_000 + i as i64 * 50_000_000, ms(1000 + i * 50)).is_none());
+        }
+        assert_eq!(tr.status(Some(true), ms(4100)), "!GPS: fix lost");
+        // Location switched off: the screen says how to get it back.
+        assert_eq!(tr.status(Some(false), ms(4100)), "!GPS: off (turn Location on in the phone's settings)");
+        // While a fix is current the line is the fix, whatever the provider says.
+        assert!(tr.status(Some(false), ms(1500)).starts_with("GPS: 41.84"));
+    }
+
+    #[test]
+    fn tracker_with_stale_and_bogus_locations() {
+        let now = Instant::now();
+        let mut tr = FixTracker::default();
+        // Another app's position from an hour ago: not a fix, and not tried again.
+        let old = LocationData { elapsed_ns: 1_000_000_000, ..loc() };
+        assert!(tr.on_location(&old, 3_601_000_000_000, now).is_none());
+        assert!(tr.on_location(&old, 3_601_000_000_000, now).is_none());
+        assert_eq!(tr.status(Some(true), now), "!GPS: no fix yet");
+        // Null Island, then a real fix.
+        let zero = LocationData { lat: 0.0, lon: 0.0, elapsed_ns: 3_600_900_000_000, ..loc() };
+        assert!(tr.on_location(&zero, 3_601_000_000_000, now).is_none());
+        let good = LocationData { elapsed_ns: 3_600_950_000_000, ..loc() };
+        assert!(tr.on_location(&good, 3_601_000_000_000, now).is_some());
+        // A position with no accuracy or speed reads without them.
+        let mut tr = FixTracker::default();
+        let bare = LocationData { lat: 1.5, lon: 2.5, elapsed_ns: 5, ..LocationData::default() };
+        assert!(tr.on_location(&bare, 5, now).is_some());
+        assert_eq!(tr.status(None, now), "GPS: 1.500000, 2.500000");
+    }
+
+    #[test]
+    fn field_model_edges() {
+        assert!(magnetic_reference(0.0, 90.0, 60_000.0).is_some(), "the magnetic pole");
+        assert!(magnetic_reference(0.0, -90.0, 60_000.0).is_some());
+        assert!(magnetic_reference(0.0, 90.5, 60_000.0).is_none());
+        assert!(magnetic_reference(0.0, 60.0, 10_000.0).is_some());
+        assert!(magnetic_reference(0.0, 60.0, 9_999.0).is_none());
+        assert!(magnetic_reference(0.0, 60.0, 100_000.0).is_none());
+        assert!(magnetic_reference(0.0, f32::NAN, 50_000.0).is_none());
+        assert!(magnetic_reference(0.0, 60.0, f32::NAN).is_none());
+        assert!(magnetic_reference(f32::INFINITY, 60.0, 50_000.0).is_none());
     }
 }

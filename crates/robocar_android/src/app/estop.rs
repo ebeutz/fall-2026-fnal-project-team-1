@@ -124,4 +124,54 @@ mod tests {
         assert_eq!(bar_height(2400), 342);
         assert_eq!(bar_height(100), 48);
     }
+
+    #[test]
+    fn the_hold_to_the_millisecond() {
+        let t0 = Instant::now();
+        let taps = LocalTaps::default();
+        let mut e = ScreenEstop::default();
+        assert_eq!(e.tap(&taps, false, t0), Tap::Engage);
+        assert_eq!(e.tap(&taps, true, t0 + RELEASE_HOLD - Duration::from_millis(1)), Tap::TooSoon);
+        // The refused one counted: exactly 3 s after it goes through.
+        let t1 = t0 + RELEASE_HOLD - Duration::from_millis(1);
+        assert_eq!(e.tap(&taps, true, t1 + RELEASE_HOLD), Tap::Release);
+        // The hint shows for 3 s after the refusal, not longer.
+        assert!(e.show_hint(t1 + RELEASE_HOLD - Duration::from_millis(1)));
+        assert!(!e.show_hint(t1 + RELEASE_HOLD));
+    }
+
+    #[test]
+    fn hammering_never_releases() {
+        // Tapping every half second for a minute while engaged: refused every time.
+        let t0 = Instant::now();
+        let taps = LocalTaps::default();
+        let mut e = ScreenEstop::default();
+        assert_eq!(e.tap(&taps, false, t0), Tap::Engage);
+        for i in 1..120 {
+            assert_eq!(e.tap(&taps, true, t0 + Duration::from_millis(500 * i)), Tap::TooSoon, "tap {i}");
+        }
+    }
+
+    #[test]
+    fn a_tap_while_released_always_engages() {
+        // Engaging is never held back, however recent the last tap.
+        let t0 = Instant::now();
+        let taps = LocalTaps::default();
+        let mut e = ScreenEstop::default();
+        for i in 0..10 {
+            assert_eq!(e.tap(&taps, false, t0 + Duration::from_millis(i)), Tap::Engage);
+        }
+        // A clock reading older than the last tap (two threads) counts as "just now".
+        taps.engaged(t0 + Duration::from_secs(10));
+        assert!(!taps.may_release(t0));
+    }
+
+    #[test]
+    fn bar_heights() {
+        for h in [0, 1, 47, 48, 335, 336, 540, 1080, 1200, 2400, 100_000] {
+            let b = bar_height(h);
+            assert!(b >= 48 && b >= h / 7 && b <= (h / 7).max(48), "{h}: {b}");
+        }
+        assert_eq!(bar_height(-10), 48);
+    }
 }

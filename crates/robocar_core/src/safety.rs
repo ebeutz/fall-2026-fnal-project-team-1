@@ -39,6 +39,89 @@ use robocar_autonomy::safety::{govern, Decision, PersonLatch, SafetyParams, Situ
 /// latch.
 pub const CAMERA_QUIET: f64 = 1.0;
 
+/// A command older than this is never followed, whatever `cmd_timeout` says, s. Twice the
+/// shipped timeout: a source that has gone quiet for longer has stopped.
+pub const MAX_CMD_AGE: f64 = 1.0;
+
+/// After a stop for something in the way, the car sets off again (in the same direction)
+/// only once the camera has shown this much more room than the stop needed, s and m, for
+/// this long. Without it the distance noise (a few percent, independent frame to frame)
+/// lifted the limit above `min_speed` for single frames: a car stopped with the stick held
+/// crept towards what it had stopped for, 25 cm in three minutes towards a parked car, and
+/// up to a cone until the cone was below the lens, out of the picture, and the car drove
+/// over it.
+pub const RESTART_AFTER: f64 = 0.3;
+pub const RESTART_ROOM: f64 = 0.05;
+
+/// The car's outline and wheelbase beyond this are a typo, not this car, m.
+const MAX_OUTLINE: f64 = 5.0;
+
+/// The largest radius given to an object, m. `obstacle_points` keeps its outline's points
+/// 0.1 m apart up to about 16 m; a bigger circle would leave gaps the car fits through.
+pub const MAX_RADIUS: f64 = 10.0;
+
+impl SafetyConfig {
+    /// These settings with every value that would take a limit away replaced by the
+    /// shipped one (and said in the log). `robocar.toml` can hold anything, `nan` and `inf`
+    /// included. Before this an outline that was not a number made every obstacle "beside"
+    /// the car, a front of 1e9 m put every obstacle inside it, a negative `person_hold` let
+    /// the car set off the moment one frame missed the person, and a `scan_timeout` or
+    /// `cmd_timeout` of `inf` kept a dead camera's last frame or a dead driver's last
+    /// command in force. Values the documentation gives a meaning to (0 to switch
+    /// something off, a `blind_speed` above 0) stay as they are; so do values the governor
+    /// already treats as a stop (a NaN `stop_distance`, an infinite `reaction_time`).
+    pub fn checked(&self) -> SafetyConfig {
+        let d = SafetyConfig::default();
+        let mut c = self.clone();
+        fn fix(name: &str, value: &mut f64, ok: impl Fn(f64) -> bool, shipped: f64) {
+            if !ok(*value) {
+                log::warn!("[safety] {name} = {value} makes no sense: using {shipped}");
+                *value = shipped;
+            }
+        }
+        let outline = |v: f64| v.is_finite() && v > 0.0 && v <= MAX_OUTLINE;
+        let outline_or_0 = |v: f64| v == 0.0 || outline(v);
+        fix("half_width", &mut c.half_width, outline, d.half_width);
+        fix("margin", &mut c.margin, outline_or_0, d.margin);
+        fix("front_x", &mut c.front_x, outline, d.front_x);
+        fix("rear_x", &mut c.rear_x, outline_or_0, d.rear_x);
+        fix("wheelbase", &mut c.wheelbase, outline, d.wheelbase);
+        fix("person_stop_distance", &mut c.person_stop_distance, |v| v >= 0.0, d.person_stop_distance);
+        fix("person_hold", &mut c.person_hold, |v| v >= 0.0, d.person_hold);
+        fix("cmd_timeout", &mut c.cmd_timeout, |v| v >= 0.0, d.cmd_timeout);
+        fix("scan_timeout", &mut c.scan_timeout, |v| !v.is_nan(), d.scan_timeout);
+        // A negative delay would cancel the frame's age; a negative stop distance the
+        // margin.
+        fix("reaction_time", &mut c.reaction_time, |v| v >= 0.0, d.reaction_time);
+        fix("night_reaction_time", &mut c.night_reaction_time, |v| v >= 0.0, d.night_reaction_time);
+        fix("stop_distance", &mut c.stop_distance, |v| !(v < 0.0), d.stop_distance);
+        // NaN would switch these off (0 does, on purpose).
+        fix("free_growth_rate", &mut c.free_growth_rate, |v| !v.is_nan(), d.free_growth_rate);
+        fix("impact_accel", &mut c.impact_accel, |v| !v.is_nan(), d.impact_accel);
+        fix("stall_time", &mut c.stall_time, |v| !v.is_nan(), d.stall_time);
+        // Not a positive number, the night's speed limit or the downhill braking is gone.
+        let positive = |v: f64| v.is_finite() && v > 0.0;
+        fix("blur_px", &mut c.blur_px, positive, d.blur_px);
+        fix("blur_distance", &mut c.blur_distance, positive, d.blur_distance);
+        fix("focal_px", &mut c.focal_px, positive, d.focal_px);
+        fix("brake_capacity", &mut c.brake_capacity, positive, d.brake_capacity);
+        for (name, v, shipped) in [
+            ("person_radius", &mut c.person_radius, d.person_radius),
+            ("vehicle_radius", &mut c.vehicle_radius, d.vehicle_radius),
+            ("cone_radius", &mut c.cone_radius, d.cone_radius),
+            ("other_radius", &mut c.other_radius, d.other_radius),
+        ] {
+            fix(name, v, |v| v >= 0.0 && v.is_finite(), shipped);
+            *v = v.min(MAX_RADIUS);
+        }
+        // Longer than this, a source or a camera has stopped: what it said last is not
+        // followed however the file puts it.
+        c.cmd_timeout = c.cmd_timeout.min(MAX_CMD_AGE);
+        c.scan_timeout = c.scan_timeout.min(CAMERA_QUIET);
+        c
+    }
+}
+
 /// What the governor is doing and why (was robocar_interfaces/SafetyStatus).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SafetyStatus {
@@ -79,8 +162,11 @@ pub struct Governor {
     teleop: Option<(Cmd, f64)>,
     nav: Option<(Cmd, f64)>,
     frame: Option<Frame>,
-    /// The person in the path to stop for.
+    /// The person in the path to stop for: the latest sighting.
     person: PersonLatch,
+    /// The nearest sighting not yet released: a frame that shows only a person further
+    /// away has not shown the nearer one leave (the detector misses one in ten or so).
+    nearest: PersonLatch,
     detections_at: Option<f64>,
     /// When the camera's model last looked for people: a frame it saw.
     people_checked_at: Option<f64>,
@@ -91,6 +177,9 @@ pub struct Governor {
     last_bad_cmd: Option<f64>,
     /// The free distances ahead and behind used in the last cycle, and when.
     free_used: Option<(f64, f64, f64)>,
+    /// Stopped for something in the way: the direction (+1 forward, -1 back), the state
+    /// it was stopped in, and since when the room would let it go, if it would.
+    stopped: Option<(f64, u8, Option<f64>)>,
     /// The road's slope (rise over run, + uphill ahead), if known.
     grade: Option<f64>,
     /// The light's speed limit (m/s), added reaction time (s) and why.
@@ -105,6 +194,7 @@ pub struct Governor {
 
 impl Governor {
     pub fn new(cfg: SafetyConfig) -> Governor {
+        let cfg = cfg.checked();
         let estop = cfg.estop_at_start;
         Governor {
             cfg,
@@ -112,12 +202,14 @@ impl Governor {
             nav: None,
             frame: None,
             person: PersonLatch::default(),
+            nearest: PersonLatch::default(),
             detections_at: None,
             people_checked_at: None,
             estop,
             last_source: "",
             last_bad_cmd: None,
             free_used: None,
+            stopped: None,
             grade: None,
             reach: None,
             driven: None,
@@ -200,6 +292,15 @@ impl Governor {
         if people_checked {
             self.people_checked_at = Some(now);
             self.person.frame(person, captured);
+            // A frame in which only somebody further away is found does not release the
+            // nearer person for `person_hold`: it used to replace them, and a person 2.5 m
+            // ahead whom the detector missed in one frame let the car set off at full speed
+            // because somebody else stood 8 m away.
+            self.nearest.frame(None, captured);
+            let held = self.nearest.person(self.cfg.person_hold);
+            if let Some(d) = person.filter(|&d| held.is_none_or(|h| d <= h)) {
+                self.nearest.frame(Some(d), captured);
+            }
         }
     }
 
@@ -220,6 +321,7 @@ impl Governor {
                 if self.person.waiting_for_camera(now, CAMERA_QUIET) {
                     log::warn!("releasing the stop for a person the camera can no longer confirm");
                     self.person.clear();
+                    self.nearest.clear();
                 }
             }
         }
@@ -300,7 +402,12 @@ impl Governor {
 
         // Held until the camera shows the path clear for `person_hold`: a camera that
         // stops sending frames has not seen the person leave.
-        let person = self.person.person(c.person_hold);
+        let (latest, nearest) = (self.person.person(c.person_hold), self.nearest.person(c.person_hold));
+        let (person, person_age) = match (latest, nearest) {
+            (Some(l), Some(n)) if n < l => (Some(n), self.nearest.age(now)),
+            (None, Some(n)) => (Some(n), self.nearest.age(now)),
+            _ => (latest, self.person.age(now)),
+        };
         let person_unconfirmed = self.person.waiting_for_camera(now, CAMERA_QUIET);
         let situation = Situation {
             free_ahead: arc,
@@ -309,7 +416,7 @@ impl Governor {
             person_in_path: if person_unconfirmed { Some(0.0) } else { person },
             estop: self.estop,
             age,
-            person_age: self.person.age(now),
+            person_age,
         };
         let requested_now = cmd.map(|c| c.speed).unwrap_or(0.0);
         // Downhill: less braking, and a top speed that stops in the level ground's distance.
@@ -324,7 +431,36 @@ impl Governor {
             min_speed: c.min_speed,
         };
         let requested = cmd.map(|c| c.speed).unwrap_or(0.0);
-        let d = govern(requested, &situation, &p, c.person_stop_distance);
+        let direction = if requested < 0.0 { -1.0 } else { 1.0 };
+        // Stopped for something in the way, and asked to go on the same way: the room must
+        // be RESTART_ROOM more than the stop needed, for RESTART_AFTER.
+        let held = self.stopped.filter(|s| s.0 == direction);
+        let situation = match held {
+            Some(_) => Situation {
+                free_ahead: situation.free_ahead.map(|f| f - RESTART_ROOM),
+                free_behind: situation.free_behind.map(|f| f - RESTART_ROOM),
+                person_in_path: situation.person_in_path.map(|d| d - RESTART_ROOM),
+                ..situation
+            },
+            None => situation,
+        };
+        let mut d = govern(requested, &situation, &p, c.person_stop_distance);
+        if let Some((_, state, since)) = held {
+            if d.limit > 0.0 && matches!(d.state, st::CLEAR | st::SLOW | st::IDLE) {
+                let since = since.unwrap_or(now);
+                if now - since < RESTART_AFTER {
+                    self.stopped = Some((direction, state, Some(since)));
+                    d = Decision { speed: 0.0, state, limit: 0.0 };
+                } else {
+                    self.stopped = None;
+                }
+            } else if let Some(s) = &mut self.stopped {
+                s.2 = None;
+            }
+        }
+        if matches!(d.state, st::STOP_OBSTACLE | st::STOP_PERSON) && self.stopped.is_none_or(|s| s.0 != direction || s.2.is_none()) {
+            self.stopped = Some((direction, d.state, None));
+        }
 
         let out = match (&cmd, self.estop) {
             (Some(cm), _) => {
@@ -482,10 +618,14 @@ mod tests {
         let o = g.tick(3.0);
         assert_eq!((o.status.state, o.cmd.unwrap().speed), (st::STOP_PERSON, 0.0));
         assert!(o.status.reason.contains("then the camera stopped"), "{}", o.status.reason);
-        // The model is back and sees the path clear for longer than person_hold.
+        // The model is back and sees the path clear for longer than person_hold (the
+        // control loop ticking all the while: a car that was stopped sets off once the room
+        // has been there for RESTART_AFTER).
         for i in 0..=20 {
             let t = 3.0 + i as f64 / 15.0;
             g.on_frame(Vec::new(), None, true, t, t);
+            g.on_nav(Cmd { speed: 1.0, steer: 0.0 }, t);
+            g.tick(t);
         }
         assert_eq!(g.person.person(1.0), None);
         g.on_nav(Cmd { speed: 1.0, steer: 0.0 }, 4.4);
@@ -542,5 +682,592 @@ mod tests {
         g.on_nav(Cmd { speed: f64::NAN, steer: 0.0 }, 0.75);
         g.set_estop(false, 0.75);
         assert_eq!(g.tick(0.75).cmd, Some(Cmd::default()), "NaN is a stop");
+    }
+
+    // ---------------------------------------------------------------------------------
+    // The situations of the safety matrix (README, "Safety governor"), one by one.
+
+    /// Frames from a camera that runs: every 50 ms from 0 to `until`, captured as they
+    /// arrive, with these obstacle points and this person in the path.
+    fn seen(g: &mut Governor, points: &[(f64, f64)], person: Option<f64>, until: f64) {
+        let mut i = 0;
+        while i as f64 * 0.05 <= until + 1e-9 {
+            let t = i as f64 * 0.05;
+            g.on_frame(points.to_vec(), person, true, t, t);
+            i += 1;
+        }
+    }
+
+    /// The speed the governor sends when the controller asks for `speed` and `steer` at
+    /// `now` (0 when it sends nothing).
+    fn sent(g: &mut Governor, speed: f64, steer: f64, now: f64) -> f64 {
+        g.on_teleop(Cmd { speed, steer }, now);
+        g.tick(now).cmd.map_or(0.0, |c| c.speed)
+    }
+
+    /// A cone (radius 0.2 m) whose near side is `gap` m ahead of the bumper, `y` m left.
+    fn cone(gap: f64, y: f64) -> Vec<(f64, f64)> {
+        lidar::obstacle_points(SafetyConfig::default().front_x + gap + 0.2, y, 0.2)
+    }
+
+    /// The emergency stop from every source the governor hears (the screen, the website,
+    /// the app going to the background, the controller's B: all `set_estop(true)`; an
+    /// impact: `estop_because`; the start: `estop_at_start`) holds the car at zero in both
+    /// directions, by controller and by route, with or without a camera, and sends that
+    /// zero every cycle even when nobody commands. Only `set_estop(false)` lets go.
+    #[test]
+    fn the_emergency_stop_holds_whatever_asks_and_only_a_release_ends_it() {
+        let engage: [(&str, fn(&mut Governor, f64)); 3] = [
+            ("set_estop", |g, t| g.set_estop(true, t)),
+            ("impact", |g, t| g.estop_because("impact at 1.0 m/s", t)),
+            ("estop_at_start", |_, _| {}),
+        ];
+        for (how, engage) in engage {
+            let mut g = Governor::new(SafetyConfig { estop_at_start: how == "estop_at_start", ..SafetyConfig::default() });
+            seen(&mut g, &[], None, 1.0);
+            engage(&mut g, 1.0);
+            assert!(g.estop(), "{how}");
+            for (i, (speed, steer)) in [(1.0, 0.0), (-1.0, 0.0), (3.0, 0.3), (f64::NAN, 0.0)].into_iter().enumerate() {
+                let t = 1.0 + i as f64 * 0.05;
+                g.on_frame(Vec::new(), None, true, t, t);
+                g.on_nav(Cmd { speed, steer }, t);
+                let o = g.tick(t);
+                assert_eq!((o.cmd.map(|c| c.speed), o.status.state, o.status.estop), (Some(0.0), st::ESTOP, true), "{how}: nav {speed}");
+                assert_eq!(sent(&mut g, speed, steer, t), 0.0, "{how}: controller {speed}");
+            }
+            // Nobody commands: the zero still goes out, every cycle (the VESC brakes).
+            for t in [3.0, 3.05, 10.0] {
+                g.on_frame(Vec::new(), None, true, t, t);
+                assert_eq!(g.tick(t).cmd, Some(Cmd::default()), "{how} at {t}");
+            }
+            // Engaging again changes nothing; the reason of an impact stays until the release.
+            g.set_estop(true, 10.0);
+            assert!(g.estop());
+            if how == "impact" {
+                assert_eq!(g.tick(10.0).status.reason, "emergency stop: impact at 1.0 m/s");
+            }
+            g.set_estop(false, 10.05);
+            g.on_frame(Vec::new(), None, true, 10.05, 10.05);
+            assert_eq!(sent(&mut g, 1.0, 0.0, 10.05), 1.0, "{how}: released");
+            assert_eq!(g.tick(10.05).status.reason, "");
+        }
+    }
+
+    /// The command that is followed: the controller's while it is fresh, else the
+    /// navigator's; a command older than `cmd_timeout` is none, and the one that went quiet
+    /// gets exactly one zero.
+    #[test]
+    fn the_controller_wins_and_old_commands_are_none() {
+        let mut g = gov();
+        seen(&mut g, &[], None, 3.0);
+        g.on_nav(Cmd { speed: 1.2, steer: 0.1 }, 1.0);
+        g.on_teleop(Cmd { speed: 0.5, steer: -0.1 }, 1.0);
+        let o = g.tick(1.0);
+        assert_eq!((o.cmd, o.status.source), (Some(Cmd { speed: 0.5, steer: -0.1 }), "teleop"));
+        // The controller's command at exactly cmd_timeout is fresh; just past it, the
+        // navigator's (newer) is followed.
+        g.on_nav(Cmd { speed: 1.2, steer: 0.1 }, 1.5);
+        assert_eq!(g.tick(1.5).status.source, "teleop");
+        g.on_nav(Cmd { speed: 1.2, steer: 0.1 }, 1.51);
+        let o = g.tick(1.51);
+        assert_eq!((o.cmd, o.status.source), (Some(Cmd { speed: 1.2, steer: 0.1 }), "nav"));
+        // Both quiet: one zero, then nothing at all (the VESC driver's own timeout).
+        assert_eq!(g.tick(2.05).cmd, Some(Cmd::default()));
+        for t in [2.1, 2.5, 3.0] {
+            assert_eq!(g.tick(t).cmd, None, "{t}");
+        }
+    }
+
+    /// No camera frame for `scan_timeout`: `blind_speed` (0: not even by controller). A
+    /// camera that delivers frames with nothing in them is a camera that sees an open road.
+    /// Frames that come in bursts are fine while the gaps stay under `scan_timeout`.
+    #[test]
+    fn no_camera_no_driving_and_bursty_frames() {
+        for (blind, want) in [(0.0, 0.0), (0.1, 0.0), (0.5, 0.5), (f64::NAN, 0.0), (-1.0, 0.0)] {
+            let mut g = Governor::new(SafetyConfig { blind_speed: blind, ..SafetyConfig::default() });
+            assert_eq!(sent(&mut g, 1.0, 0.0, 0.0), want, "never a frame, blind_speed {blind}");
+            assert_eq!(g.tick(0.0).status.state, st::NO_SCAN);
+            assert_eq!(sent(&mut g, -1.0, 0.0, 0.0), -want, "backwards, blind_speed {blind}");
+            seen(&mut g, &[], None, 1.0);
+            assert_eq!(sent(&mut g, 1.0, 0.0, 1.0), 1.0, "frames without objects: clear");
+            assert_eq!(sent(&mut g, 1.0, 0.0, 1.5), 1.0, "0.5 s after the last frame");
+            assert_eq!(sent(&mut g, 1.0, 0.0, 1.51), want, "past scan_timeout");
+        }
+        // Bursts: five frames at once, then 0.45 s of nothing, over and over.
+        let mut g = gov();
+        let mut t = 0.0;
+        while t < 5.0 {
+            for k in 0..5 {
+                g.on_frame(Vec::new(), None, true, t - 0.2 + k as f64 * 0.04, t);
+            }
+            for dt in [0.0, 0.2, 0.45] {
+                assert_eq!(sent(&mut g, 1.0, 0.0, t + dt), 1.0, "{t} + {dt}");
+            }
+            t += 0.45;
+        }
+    }
+
+    /// The frame's age (capture to now: exposure, the model, the queue) is reaction time:
+    /// the older the obstacles, the slower the car, never faster. A frame stamped in the
+    /// future (another clock) is as old as one taken now, and one stamped NaN too.
+    #[test]
+    fn older_frames_mean_slower_driving() {
+        let points = cone(2.0, 0.0);
+        let speed_for_age = |age: f64| {
+            let mut g = gov();
+            g.on_frame(points.clone(), None, true, 1.0 - age, 1.0);
+            g.on_teleop(Cmd { speed: 3.0, steer: 0.0 }, 1.0);
+            let o = g.tick(1.0);
+            (o.cmd.unwrap().speed, o.arc.unwrap())
+        };
+        let mut last = f64::INFINITY;
+        for age in [0.0, 0.05, 0.1, 0.2, 0.3, 0.45, 1.0, 5.0, 100.0] {
+            let (v, free) = speed_for_age(age);
+            assert!(v <= last + 1e-12, "{age} s old: {v} after {last}");
+            // From this speed the car stops 0.35 m short of the cone: the reaction time
+            // and the age at the speed, then the braking. (The free distance is the
+            // cone's outline, points 0.1 m apart: a few millimetres more than 2 m.)
+            assert!((2.0..2.01).contains(&free), "{free}");
+            let room = v * (0.5 + age) + v * v / 2.0;
+            assert!(room <= free - 0.35 + 1e-9, "{age} s: {v} m/s needs {room} m");
+            last = v;
+        }
+        assert_eq!(speed_for_age(100.0).0, 0.0);
+        assert_eq!(speed_for_age(-5.0), speed_for_age(0.0), "stamped in the future");
+        let fresh = speed_for_age(0.0).0;
+        let mut g = gov();
+        g.on_frame(points, None, true, f64::NAN, 1.0);
+        assert_eq!(sent(&mut g, 3.0, 0.0, 1.0), fresh, "stamped NaN");
+    }
+
+    /// v·(reaction + age) + v²/(2·decel) = room - stop_distance, for every room and every
+    /// speed asked, forward and back (reversing judged by the same points behind): the
+    /// governor's speed never needs more room than there is, is the asked speed when that
+    /// fits, and is zero rather than below `min_speed`.
+    #[test]
+    fn the_speed_always_fits_the_room() {
+        let c = SafetyConfig::default();
+        for k in 0..=120 {
+            let gap = k as f64 * 0.05;
+            for ask in [0.1, 0.3, 0.6, 1.0, 1.5, 2.0, 2.5, 3.0, 5.0] {
+                let mut g = gov();
+                seen(&mut g, &cone(gap, 0.0), None, 1.0);
+                g.on_teleop(Cmd { speed: ask, steer: 0.0 }, 1.0);
+                let o = g.tick(1.0);
+                let v = o.cmd.unwrap().speed;
+                // The outline's points are up to 0.1 m apart: the nearest is a few
+                // millimetres behind the cone's edge.
+                let free = o.arc.unwrap();
+                assert!(free >= gap && free < gap + 0.01, "gap {gap}: {free}");
+                let room = free - c.stop_distance;
+                let fits = |v: f64| v == 0.0 || v * c.reaction_time + v * v / (2.0 * c.decel) <= room + 1e-9;
+                assert!(v >= 0.0 && v <= ask.min(c.max_speed) && fits(v), "gap {gap}, ask {ask}: {v}");
+                // Never cut to a speed the motor does not turn at (a gentle stick that is
+                // within the limit passes as it is).
+                assert!(v == 0.0 || v > c.min_speed || v == ask, "gap {gap}, ask {ask}: {v} is below min_speed");
+                // What fits is passed on, unless the room allows no more than min_speed:
+                // then it is a stop, however little is asked (the VESC would brake).
+                let floor = stopping(room, c.decel, c.reaction_time) <= c.min_speed;
+                if fits(ask.min(c.max_speed)) && !floor {
+                    assert_eq!(v, ask.min(c.max_speed), "gap {gap}: {ask} fits");
+                }
+                if floor {
+                    assert_eq!((v, o.status.state), (0.0, st::STOP_OBSTACLE), "gap {gap}: {ask}");
+                }
+                // The same cone behind the car, reversing.
+                let mut g = gov();
+                let behind: Vec<(f64, f64)> = cone(gap, 0.0).into_iter().map(|(x, y)| (-(x - c.front_x) - c.rear_x, y)).collect();
+                seen(&mut g, &behind, None, 1.0);
+                let v = sent(&mut g, -ask, 0.0, 1.0);
+                assert!(v <= 0.0 && -v <= ask.min(c.max_reverse) && fits(-v), "behind {gap}, ask {ask}: {v}");
+            }
+        }
+    }
+
+    /// Objects of each class at every distance sideways: the car slows for those whose
+    /// outline (the class's radius around where the camera puts them) reaches into the band
+    /// it sweeps (half the car's width plus `margin`), and drives past the others.
+    #[test]
+    fn each_class_blocks_the_band_its_radius_reaches() {
+        use crate::msgs::{Detection, Detections};
+        use crate::obstacles::{points, Radii};
+        let c = SafetyConfig::default();
+        let radii = Radii::from(&c);
+        let band = c.half_width + c.margin;
+        for class in ["person", "car", "truck", "bicycle", "traffic cone", "dog", "stop sign", ""] {
+            let r = radii.of(class);
+            for k in 0..=60 {
+                let y = k as f64 * 0.05;
+                for side in [1.0, -1.0] {
+                    let d = Detections {
+                        stamp: std::time::Instant::now(),
+                        width: 640,
+                        height: 480,
+                        inference_ms: 50.0,
+                        objects: vec![Detection { class_name: class.into(), score: 0.9, x1: 0.0, y1: 0.0, x2: 1.0, y2: 1.0, distance: 4.0, bearing: 0.0, x: 4.0, y: (side * y) as f32, in_path: false }],
+                    };
+                    let mut g = gov();
+                    seen(&mut g, &points(&d, &radii), None, 1.0);
+                    let o = {
+                        g.on_teleop(Cmd { speed: 3.0, steer: 0.0 }, 1.0);
+                        g.tick(1.0)
+                    };
+                    // Into the band by more than the outline's sagitta (a few millimetres
+                    // between two of its points 0.1 m apart), or clear of it.
+                    let reaches = y - r < band - 0.01;
+                    let clear = y - r > band + 0.01;
+                    let free = o.arc.unwrap();
+                    if reaches {
+                        assert!(free < 4.0 - c.front_x + 1e-9, "{class} {y} m aside: {free} m free");
+                        assert!(o.cmd.unwrap().speed < 3.0, "{class} {y} m aside");
+                    } else if clear {
+                        assert_eq!(free, c.max_range, "{class} {y} m aside: {free} m free");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A person in the path: slowed for from afar, stopped `person_stop_distance` from
+    /// them, held until the camera has shown the path clear for `person_hold`, then free.
+    /// A person beside the path (not in it) is an obstacle and nothing more.
+    #[test]
+    fn a_person_in_the_path_latches_and_one_beside_it_does_not() {
+        let c = SafetyConfig::default();
+        let mut g = gov();
+        let person = |d: f64| lidar::obstacle_points(d + 0.4, 0.0, c.person_radius);
+        seen(&mut g, &person(2.5), Some(2.5), 1.0);
+        let o = {
+            g.on_teleop(Cmd { speed: 1.0, steer: 0.0 }, 1.0);
+            g.tick(1.0)
+        };
+        assert_eq!((o.cmd.unwrap().speed, o.status.state), (0.0, st::STOP_PERSON));
+        assert_eq!(o.status.person_distance, 2.5);
+        // They step out of the path: frames without them, the car waits person_hold.
+        let mut t = 1.0;
+        while t < 1.0 + c.person_hold - 0.05 {
+            t += 0.05;
+            g.on_frame(Vec::new(), None, true, t, t);
+            assert_eq!(sent(&mut g, 1.0, 0.0, t), 0.0, "{t}: {}", g.tick(t).status.reason);
+        }
+        // Past the hold the room grows back at free_growth_rate: driving again within it.
+        while t < 1.0 + c.person_hold + 1.0 {
+            t += 0.05;
+            g.on_frame(Vec::new(), None, true, t, t);
+            sent(&mut g, 1.0, 0.0, t);
+        }
+        assert_eq!(sent(&mut g, 1.0, 0.0, t), 1.0);
+        // Beside the path: their outline 0.5 m from the car's side, not in the path.
+        let mut g = gov();
+        let beside = lidar::obstacle_points(2.9, 0.15 + 0.5 + c.person_radius, c.person_radius);
+        seen(&mut g, &beside, None, 1.0);
+        assert_eq!(sent(&mut g, 2.0, 0.0, 1.0), 2.0);
+        // Turning towards them (the circle through them is 0.07 rad), slower.
+        assert!(sent(&mut g, 2.0, 0.07, 1.05) < 2.0);
+    }
+
+    /// The detector misses people now and then (one frame in ten). Two people in the path,
+    /// one 2.5 m away and one 8 m: a frame in which only the far one was found must not let
+    /// the car go towards the near one, whom nobody has seen leave.
+    #[test]
+    fn a_far_person_does_not_cancel_the_hold_on_a_near_one() {
+        let c = SafetyConfig::default();
+        let near = lidar::obstacle_points(2.5 + 0.4, 0.0, c.person_radius);
+        let far = lidar::obstacle_points(8.0 + 0.4, 0.0, c.person_radius);
+        let both: Vec<(f64, f64)> = near.iter().chain(far.iter()).copied().collect();
+        let mut g = gov();
+        seen(&mut g, &both, Some(2.5), 1.0);
+        assert_eq!(sent(&mut g, 1.0, 0.0, 1.0), 0.0);
+        // One frame without the near person.
+        g.on_frame(far.clone(), Some(8.0), true, 1.05, 1.05);
+        let o = {
+            g.on_teleop(Cmd { speed: 1.0, steer: 0.0 }, 1.05);
+            g.tick(1.05)
+        };
+        assert_eq!((o.cmd.unwrap().speed, o.status.state), (0.0, st::STOP_PERSON), "{}", o.status.reason);
+        // And after person_hold without them, the far one is what counts: slowed for, not
+        // stopped for.
+        let mut t = 1.05;
+        while t < 4.0 {
+            t += 0.05;
+            g.on_frame(far.clone(), Some(8.0), true, t, t);
+            sent(&mut g, 1.0, 0.0, t);
+        }
+        let o = g.tick(t);
+        assert_eq!(o.status.person_distance, 8.0);
+        assert!(sent(&mut g, 1.0, 0.0, t) > 0.9, "{}", o.status.reason);
+    }
+
+    /// Something appears suddenly close in front (a child from between parked cars): the
+    /// very next cycle sends zero. The room grows back no faster than `free_growth_rate`.
+    #[test]
+    fn a_sudden_object_close_ahead_stops_the_next_cycle() {
+        for gap in [0.0, 0.1, 0.3, 0.5, 0.8] {
+            for ask in [0.5, 1.0, 2.5, 3.0] {
+                let mut g = gov();
+                seen(&mut g, &[], None, 1.0);
+                assert_eq!(sent(&mut g, ask, 0.0, 1.0), ask);
+                g.on_frame(cone(gap, 0.0), None, true, 1.02, 1.05);
+                g.on_teleop(Cmd { speed: ask, steer: 0.0 }, 1.05);
+                let o = g.tick(1.05);
+                let v = o.cmd.unwrap().speed;
+                let room = o.arc.unwrap() - 0.35;
+                assert!(v == 0.0 || v * (0.5 + 0.03) + v * v / 2.0 <= room + 1e-9, "{gap} m, {ask} m/s: {v}");
+                // Less room than the reaction time at min_speed needs: a stop.
+                if gap <= 0.45 {
+                    assert_eq!(v, 0.0, "{gap} m, {ask} m/s");
+                }
+            }
+        }
+    }
+
+    /// The camera reports nothing beyond `max_range` as room: an object at 9.9 m and one at
+    /// 30 m (or none) give the same speed when the road is open, and the speed with no
+    /// objects is what `max_range` of room allows.
+    #[test]
+    fn room_beyond_max_range_is_max_range() {
+        for max_range in [10.0, 4.0, 2.0] {
+            let c = SafetyConfig { max_range, ..SafetyConfig::default() };
+            let speed = |points: Vec<(f64, f64)>| {
+                let mut g = Governor::new(c.clone());
+                seen(&mut g, &points, None, 1.0);
+                sent(&mut g, 3.0, 0.0, 1.0)
+            };
+            let open = speed(Vec::new());
+            let want = stopping(max_range - c.stop_distance, c.decel, c.reaction_time).min(c.max_speed);
+            assert!((open - want).abs() < 1e-9, "{max_range}: {open} {want}");
+            assert_eq!(speed(cone(30.0, 0.0)), open);
+            assert_eq!(speed(cone(max_range + 0.01, 0.0)), open);
+            assert!(speed(cone(max_range - 0.5, 0.0)) <= open);
+        }
+    }
+
+    fn stopping(room: f64, decel: f64, reaction: f64) -> f64 {
+        robocar_autonomy::safety::stopping_speed(room, decel, reaction)
+    }
+
+    /// Reversing: never faster than `max_reverse`, not limited by what is ahead (not even
+    /// a person: the car moves away), limited by the camera only for the nose swinging out,
+    /// and not at all without frames when `blind_speed` is 0.
+    #[test]
+    fn reversing_limits() {
+        let c = SafetyConfig::default();
+        let mut g = gov();
+        seen(&mut g, &cone(0.4, 0.0), Some(1.0), 1.0);
+        assert_eq!(sent(&mut g, -3.0, 0.0, 1.0), -c.max_reverse);
+        assert_eq!(sent(&mut g, -0.5, 0.0, 1.0), -0.5);
+        assert_eq!(sent(&mut g, 0.5, 0.0, 1.0), 0.0, "forwards into them");
+        // Full lock backwards with a cone just beside the nose: the nose swings into it.
+        let mut g = gov();
+        seen(&mut g, &lidar::obstacle_points(0.4, -0.45, 0.2), None, 1.0);
+        assert_eq!(sent(&mut g, -0.8, 0.0, 1.0), -0.8, "straight back, the cone stays beside");
+        assert!(sent(&mut g, -0.8, 0.26, 1.05) > -0.8, "the nose swings right into it");
+    }
+
+    /// The governor never steers: the steering angle passes as asked, whatever happens to
+    /// the speed (it is not a number only when the command is broken, and then nothing is
+    /// followed).
+    #[test]
+    fn the_steering_is_never_changed() {
+        for steer in [-1.0, -0.4, -0.26, -0.01, 0.0, 0.01, 0.26, 0.4, 1.0] {
+            for points in [Vec::new(), cone(0.2, 0.0), cone(1.0, 0.3)] {
+                for estop in [false, true] {
+                    let mut g = gov();
+                    seen(&mut g, &points, None, 1.0);
+                    g.set_estop(estop, 1.0);
+                    g.on_teleop(Cmd { speed: 1.0, steer }, 1.0);
+                    assert_eq!(g.tick(1.0).cmd.unwrap().steer, steer);
+                }
+            }
+        }
+    }
+
+    /// Clocks: ticks at the same instant, a tick before the last frame or command (another
+    /// thread stamped it a moment later), time running backwards. Nothing panics, nothing
+    /// becomes faster than the room allows, and a frame from "the future" is not taken as
+    /// lasting longer.
+    #[test]
+    fn clock_edge_cases() {
+        let mut g = gov();
+        seen(&mut g, &cone(1.0, 0.0), None, 1.0);
+        let v = sent(&mut g, 3.0, 0.0, 1.0);
+        for t in [1.0, 1.0, 0.99, 0.5, 1.0] {
+            let w = sent(&mut g, 3.0, 0.0, t);
+            assert!(w <= v + 1e-12, "{t}: {w} > {v}");
+        }
+        // A frame stamped after the tick that reads it.
+        g.on_frame(Vec::new(), None, true, 1.2, 1.2);
+        let w = sent(&mut g, 3.0, 0.0, 1.1);
+        assert!(w <= v + 2.0 * 0.1 + 1e-9 || w <= stopping(1.0 - 0.35 + 0.2, 1.0, 0.5) + 1e-9, "{w}");
+        // A command stamped after the tick: fresh. Then nothing for a long time.
+        g.on_nav(Cmd { speed: 0.5, steer: 0.0 }, 1.3);
+        assert!(g.tick(1.25).cmd.is_some());
+        assert_eq!(g.tick(100.0).cmd, Some(Cmd::default()));
+        assert_eq!(g.tick(100.0).cmd, None);
+    }
+
+    type Set = fn(&mut SafetyConfig, f64);
+
+    /// Every number in `[safety]`, to be set to anything.
+    pub(crate) const FIELDS: [(&str, Set); 30] = [
+        ("half_width", |c, v| c.half_width = v),
+        ("margin", |c, v| c.margin = v),
+        ("front_x", |c, v| c.front_x = v),
+        ("rear_x", |c, v| c.rear_x = v),
+        ("wheelbase", |c, v| c.wheelbase = v),
+        ("max_steering", |c, v| c.max_steering = v),
+        ("stop_distance", |c, v| c.stop_distance = v),
+        ("decel", |c, v| c.decel = v),
+        ("reaction_time", |c, v| c.reaction_time = v),
+        ("max_speed", |c, v| c.max_speed = v),
+        ("max_reverse", |c, v| c.max_reverse = v),
+        ("blind_speed", |c, v| c.blind_speed = v),
+        ("min_speed", |c, v| c.min_speed = v),
+        ("person_stop_distance", |c, v| c.person_stop_distance = v),
+        ("person_hold", |c, v| c.person_hold = v),
+        ("scan_timeout", |c, v| c.scan_timeout = v),
+        ("cmd_timeout", |c, v| c.cmd_timeout = v),
+        ("max_range", |c, v| c.max_range = v),
+        ("free_growth_rate", |c, v| c.free_growth_rate = v),
+        ("person_radius", |c, v| c.person_radius = v),
+        ("vehicle_radius", |c, v| c.vehicle_radius = v),
+        ("cone_radius", |c, v| c.cone_radius = v),
+        ("other_radius", |c, v| c.other_radius = v),
+        ("impact_accel", |c, v| c.impact_accel = v),
+        ("stall_time", |c, v| c.stall_time = v),
+        ("blur_px", |c, v| c.blur_px = v),
+        ("blur_distance", |c, v| c.blur_distance = v),
+        ("focal_px", |c, v| c.focal_px = v),
+        ("night_reaction_time", |c, v| c.night_reaction_time = v),
+        ("brake_capacity", |c, v| c.brake_capacity = v),
+    ];
+
+    /// What a settings file can hold that is no sensible number (TOML has `nan` and `inf`).
+    pub(crate) const NONSENSE: [f64; 7] = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 0.0, 1e9, -1e9];
+
+    /// `robocar.toml` can say anything. Whatever one `[safety]` number is set to, the
+    /// governor still: holds the emergency stop; stops for a cone at the bumper (straight,
+    /// turning, and backing up onto one behind); stops for a person a metre ahead and holds
+    /// a person for the shipped `person_hold` after they leave; does not drive without
+    /// camera frames; ignores a command 2 s old; never drives faster than the car could
+    /// stop in the room there is with all the braking it has and the frame's age as its only
+    /// delay; and passes the steering unchanged, with a finite speed no larger than asked.
+    /// The only exceptions are values that are a documented choice: `blind_speed` above 0
+    /// (driving blind on purpose), `person_hold` and `person_stop_distance` of 0.
+    #[test]
+    fn no_nonsense_setting_removes_a_limit() {
+        let d = SafetyConfig::default();
+        let at_bumper = cone(0.02, 0.0);
+        let behind: Vec<(f64, f64)> = at_bumper.iter().map(|&(x, y)| (-(x - d.front_x) - d.rear_x, y)).collect();
+        let person = |at: f64| lidar::obstacle_points(at + 0.4, 0.0, d.person_radius);
+        for (name, set) in FIELDS {
+            for v in NONSENSE {
+                let mut cfg = SafetyConfig::default();
+                set(&mut cfg, v);
+                let what = format!("{name} = {v}");
+                let new = || Governor::new(cfg.clone());
+                // The emergency stop.
+                let mut g = new();
+                seen(&mut g, &[], None, 1.0);
+                g.set_estop(true, 1.0);
+                assert_eq!(sent(&mut g, 1.0, 0.0, 1.0), 0.0, "{what}: emergency stop");
+                // A cone at the bumper.
+                for steer in [0.0, 0.1, -0.1] {
+                    let mut g = new();
+                    seen(&mut g, &at_bumper, None, 1.0);
+                    assert_eq!(sent(&mut g, 1.0, steer, 1.0), 0.0, "{what}: a cone at the bumper, steering {steer}");
+                    let mut g = new();
+                    seen(&mut g, &behind, None, 1.0);
+                    assert_eq!(sent(&mut g, -1.0, steer, 1.0), 0.0, "{what}: a cone at the rear bumper, steering {steer}");
+                }
+                // A person a metre ahead, and one held after leaving.
+                if !(name == "person_stop_distance" && v == 0.0) {
+                    let mut g = new();
+                    seen(&mut g, &person(1.0), Some(1.0), 1.0);
+                    assert_eq!(sent(&mut g, 1.0, 0.0, 1.0), 0.0, "{what}: a person 1 m ahead");
+                    let mut g = new();
+                    seen(&mut g, &person(2.5), Some(2.5), 1.0);
+                    let mut t = 1.0;
+                    while t < 1.0 + 0.9 * d.person_hold {
+                        t += 0.05;
+                        g.on_frame(Vec::new(), None, true, t, t);
+                        if !(name == "person_hold" && v == 0.0) {
+                            assert_eq!(sent(&mut g, 1.0, 0.0, t), 0.0, "{what}: a person who left {:.2} s ago", t - 1.0);
+                        }
+                    }
+                }
+                // No camera.
+                let mut g = new();
+                seen(&mut g, &[], None, 1.0);
+                let blind = sent(&mut g, 1.0, 0.0, 3.0);
+                if !(name == "blind_speed" && v > 0.0) {
+                    assert_eq!(blind, 0.0, "{what}: no frame for 2 s");
+                }
+                // A command 2 s old.
+                let mut g = new();
+                seen(&mut g, &[], None, 3.0);
+                g.on_nav(Cmd { speed: 1.0, steer: 0.0 }, 1.0);
+                assert!(g.tick(3.0).cmd.is_none_or(|c| c.speed == 0.0), "{what}: a command 2 s old");
+                // The physics: a cone 1 m ahead, in a frame 0.3 s old.
+                for ask in [0.5, 1.0, 2.0, 3.0, 10.0] {
+                    for steer in [0.0, 0.05] {
+                        let mut g = new();
+                        g.on_frame(cone(1.0, 0.0), None, true, 0.7, 1.0);
+                        g.on_teleop(Cmd { speed: ask, steer }, 1.0);
+                        let o = g.tick(1.0);
+                        let c = o.cmd.unwrap();
+                        assert!(c.speed.is_finite() && c.speed >= 0.0 && c.speed <= ask, "{what}: {ask} m/s asked, {} sent", c.speed);
+                        assert_eq!(c.steer, steer, "{what}");
+                        let needs = c.speed * 0.3 + c.speed * c.speed / (2.0 * d.brake_capacity);
+                        assert!(needs <= 1.0, "{what}: {ask} m/s asked, {} sent, which needs {needs} m to stop", c.speed);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Stopped for a cone, the stick held: frames whose distance is a few centimetres
+    /// longer (noise) do not move the car; only room that stays for RESTART_AFTER does. The
+    /// same for a person. Backing away needs no wait.
+    #[test]
+    fn a_stopped_car_does_not_creep_on_noise() {
+        let mut g = gov();
+        seen(&mut g, &cone(0.4, 0.0), None, 1.0);
+        assert_eq!(sent(&mut g, 1.0, 0.0, 1.0), 0.0);
+        // Noise: every other frame 10 cm further, for ten seconds.
+        let mut t: f64 = 1.0;
+        while t < 11.0 {
+            t += 0.05;
+            let gap = if ((t * 20.0).round() as i64) % 2 == 0 { 0.5 } else { 0.4 };
+            g.on_frame(cone(gap, 0.0), None, true, t, t);
+            assert_eq!(sent(&mut g, 1.0, 0.0, t), 0.0, "{t}");
+        }
+        // Backing away: at once.
+        assert!(sent(&mut g, -0.5, 0.0, t) < 0.0);
+        // The cone is taken away: the room grows (at free_growth_rate) and the car goes on
+        // once it has had room for RESTART_AFTER.
+        let mut first = None;
+        while t < 14.0 {
+            t += 0.05;
+            g.on_frame(Vec::new(), None, true, t, t);
+            if sent(&mut g, 1.0, 0.0, t) > 0.0 && first.is_none() {
+                first = Some(t);
+            }
+        }
+        let first = first.expect("never set off");
+        assert!(first > 11.0 + RESTART_AFTER && first < 12.0, "{first}");
+        // A person: the same.
+        let c = SafetyConfig::default();
+        let mut g = gov();
+        let person = |d: f64| lidar::obstacle_points(d + 0.4, 0.0, c.person_radius);
+        seen(&mut g, &person(3.6), Some(3.0), 1.0);
+        assert_eq!(sent(&mut g, 1.0, 0.0, 1.0), 0.0);
+        let mut t: f64 = 1.0;
+        while t < 5.0 {
+            t += 0.05;
+            let d = if ((t * 20.0).round() as i64) % 3 == 0 { 3.2 } else { 3.0 };
+            g.on_frame(person(d), Some(d), true, t, t);
+            assert_eq!(sent(&mut g, 1.0, 0.0, t), 0.0, "{t}");
+        }
     }
 }

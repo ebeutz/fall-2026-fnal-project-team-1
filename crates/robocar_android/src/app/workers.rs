@@ -214,8 +214,7 @@ fn gnss_loop(s: Arc<Shared>) {
     // the car at most 50 ms after Android has it.
     const TICKS_PER_S: u32 = 20;
     let mut gnss: Option<Gnss> = None;
-    let mut last_ns: Option<i64> = None;
-    let mut last_fix: Option<(Fix, Instant)> = None;
+    let mut fixes = gnss::FixTracker::default();
     let mut enabled: Option<bool> = None;
     let mut magnetic_reference = false;
     let mut tick: u32 = 0;
@@ -248,26 +247,22 @@ fn gnss_loop(s: Arc<Shared>) {
             enabled = g.enabled();
         }
         match g.last() {
-            Ok(Some(loc)) if last_ns != Some(loc.elapsed_ns) => {
-                last_ns = Some(loc.elapsed_ns);
-                if let Some(fix) = gnss::to_fix(&loc, boottime_ns(), now) {
+            Ok(Some(loc)) => {
+                if let Some(fix) = fixes.on_location(&loc, boottime_ns(), now) {
                     s.car.on_fix(fix);
-                    last_fix = Some((fix, now));
                     if !magnetic_reference {
                         magnetic_reference = set_magnetic_reference(&s, &fix);
                     }
                 }
             }
-            Ok(_) => {}
+            Ok(None) => {}
             Err(e) => {
                 if tick % (5 * TICKS_PER_S) == 0 {
                     log::warn!("GNSS: {e}");
                 }
             }
         }
-        let line = gnss::status_line(last_fix.as_ref().map(|(f, t)| (f, *t)), enabled, now);
-        let fresh = last_fix.is_some_and(|(_, t)| now.saturating_duration_since(t) < Duration::from_secs(3));
-        s.status().gps = if fresh { line } else { format!("!{line}") };
+        s.status().gps = fixes.status(enabled, now);
     }
 }
 

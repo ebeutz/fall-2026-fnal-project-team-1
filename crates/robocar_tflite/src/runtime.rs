@@ -22,7 +22,7 @@
 
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use libloading::Library;
@@ -166,11 +166,14 @@ fn library_path() -> PathBuf {
 
 impl Api {
     fn load() -> Result<Api, String> {
-        let path = library_path();
+        Api::load_from(&library_path())
+    }
+
+    fn load_from(path: &Path) -> Result<Api, String> {
         // SAFETY: loading TensorFlow Lite runs its static initializers, which are fine to
         // run in any thread; every symbol below is declared with its c_api.h signature.
         unsafe {
-            let lib = Library::new(&path).map_err(|e| format!("cannot load {}: {e}", path.display()))?;
+            let lib = Library::new(path).map_err(|e| format!("cannot load {}: {e}", path.display()))?;
             let gpu_names = ("TfLiteGpuDelegateOptionsV2Default", "TfLiteGpuDelegateV2Create", "TfLiteGpuDelegateV2Delete");
             let mut libs = Vec::new();
             let mut gpu = delegate_api(&lib, gpu_names.0, gpu_names.1, gpu_names.2);
@@ -430,6 +433,22 @@ fn left_ops(codes: &[c_int]) -> String {
     counts.iter().map(|&(c, n)| if n == 1 { op_name(c) } else { format!("{} x{n}", op_name(c)) }).collect::<Vec<_>>().join(", ")
 }
 
+/// `attempt` on each choice in `order` until one works: what it made, and why the ones
+/// before it did not (each logged). Err: every reason.
+fn first_that_works<T>(order: &[Choice], mut attempt: impl FnMut(Choice) -> Result<T, String>) -> Result<(T, Vec<String>), String> {
+    let mut skipped = Vec::new();
+    for &choice in order {
+        match attempt(choice) {
+            Ok(t) => return Ok((t, skipped)),
+            Err(why) => {
+                log::warn!("TensorFlow Lite: {why}");
+                skipped.push(why);
+            }
+        }
+    }
+    Err(skipped.join("; "))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Choice {
     Npu,
@@ -455,7 +474,8 @@ unsafe impl Send for Interp {}
 
 /// A .tflite model ready to run. Send + Sync; runs one inference at a time.
 pub struct Model {
-    api: Api,
+    /// Shared with the attempts that came before (see `load`).
+    api: Arc<Api>,
     interp: Mutex<Interp>,
     device: String,
     /// The ONNX model's input, NCHW.
@@ -471,9 +491,10 @@ impl Model {
     /// (falling back as described in the module doc), with `threads` CPU threads for
     /// whatever runs on the CPU. Runs one warm-up inference, whose time `device()` reports.
     pub fn load(path: &Path, accel: Accelerator, threads: usize) -> Result<Model, String> {
-        let api = Api::load()?;
+        let api = Arc::new(Api::load()?);
         let threads = threads.max(1);
-        let cpath = CString::new(path.as_os_str().to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
+        // The path's own bytes: a lossy UTF-8 conversion would name another file.
+        let cpath = CString::new(std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str())).map_err(|e| format!("{}: {e}", path.display()))?;
         let order: &[Choice] = match accel {
             Accelerator::Auto => &[Choice::Npu, Choice::Gpu, Choice::Cpu],
             Accelerator::Npu => &[Choice::Npu, Choice::Cpu],
@@ -481,29 +502,23 @@ impl Model {
             Accelerator::Cpu => &[Choice::Cpu],
         };
         let total = count_ops(&api, &cpath);
-        let mut skipped = Vec::new();
-        for &choice in order {
-            match Self::try_load(&api, &cpath, choice, threads, total) {
-                Ok((interp, mut device)) => {
-                    let mut m = Model { api, interp: Mutex::new(interp), device: String::new(), input_shape: [0; 4] };
-                    m.input_shape = m.check_io()?;
-                    let input = vec![0.5f32; m.input_shape.iter().product()];
-                    let t = Instant::now();
-                    m.run(&input).map_err(|e| format!("{device}: warm-up run failed: {e}"))?;
-                    device += &format!(", {} ms", t.elapsed().as_millis());
-                    if !skipped.is_empty() {
-                        device += &format!(" ({})", skipped.join("; "));
-                    }
-                    m.device = device;
-                    return Ok(m);
-                }
-                Err(why) => {
-                    log::warn!("TensorFlow Lite: {why}");
-                    skipped.push(why);
-                }
-            }
+        let (mut m, skipped) = first_that_works(order, |choice| {
+            let (interp, device) = Self::try_load(&api, &cpath, choice, threads, total)?;
+            let mut m = Model { api: api.clone(), interp: Mutex::new(interp), device, input_shape: [0; 4] };
+            m.input_shape = m.check_io()?;
+            // A delegate can take the graph and still fail when it runs (a driver that
+            // cannot compile a kernel, a GPU out of memory): that one is skipped too, and
+            // the model dropped (freeing its delegate) before the next is tried.
+            let input = vec![0.5f32; m.input_shape.iter().product()];
+            let t = Instant::now();
+            m.run(&input).map_err(|e| format!("{}: warm-up run failed: {e}", m.device))?;
+            m.device += &format!(", {} ms", t.elapsed().as_millis());
+            Ok(m)
+        })?;
+        if !skipped.is_empty() {
+            m.device += &format!(" ({})", skipped.join("; "));
         }
-        Err(skipped.join("; "))
+        Ok(m)
     }
 
     /// Makes the interpreter with the delegate of `choice`. Ok: the interpreter and the
@@ -757,5 +772,42 @@ mod tests {
         });
         assert_eq!(v, 7);
         assert!(log.contains("hello from stderr"), "{log:?}");
+    }
+
+    #[test]
+    fn a_missing_or_wrong_library_is_an_error() {
+        let e = Api::load_from(Path::new("/nonexistent/libtensorflowlite_c.so")).err().unwrap();
+        assert!(e.starts_with("cannot load /nonexistent/libtensorflowlite_c.so"), "{e}");
+        // A library that is not TensorFlow Lite: the first symbol it lacks is named.
+        let e = Api::load_from(Path::new("libc.so.6")).err().unwrap();
+        assert!(e.starts_with("TfLiteModelCreateFromFile"), "{e}");
+    }
+
+    /// The fallback order: each choice is tried until one works (loading, checking and
+    /// the warm-up run all count), and why the ones before failed is kept.
+    #[test]
+    fn the_first_choice_that_works_is_taken() {
+        let mut tried = Vec::new();
+        let (got, skipped) = first_that_works(&[Choice::Npu, Choice::Gpu, Choice::Cpu], |c| {
+            tried.push(c);
+            match c {
+                Choice::Npu => Err("NNAPI: no accelerator".to_string()),
+                Choice::Gpu => Err("GPU delegate: warm-up run failed: Invoke failed".to_string()),
+                Choice::Cpu => Ok("cpu"),
+            }
+        })
+        .unwrap();
+        assert_eq!((got, tried), ("cpu", vec![Choice::Npu, Choice::Gpu, Choice::Cpu]));
+        assert_eq!(skipped, ["NNAPI: no accelerator", "GPU delegate: warm-up run failed: Invoke failed"]);
+        let (_, skipped) = first_that_works(&[Choice::Gpu, Choice::Cpu], |_| Ok::<_, String>(1)).unwrap();
+        assert!(skipped.is_empty());
+        let e = first_that_works(&[Choice::Gpu, Choice::Cpu], |c| Err::<(), _>(format!("{c:?} failed"))).unwrap_err();
+        assert_eq!(e, "Gpu failed; Cpu failed");
+    }
+
+    #[test]
+    fn op_names_for_the_status_line() {
+        assert_eq!(left_ops(&[14, 14, 41, 3, 14, 999]), "LOGISTIC x3, SUB, CONV_2D, op 999");
+        assert_eq!(left_ops(&[]), "");
     }
 }

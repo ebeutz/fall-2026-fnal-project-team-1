@@ -240,7 +240,8 @@ impl Audio {
                 playing: false,
                 paused: false,
                 speaking: false,
-                volume: volume.clamp(0.0, 1.0),
+                // NaN (`volume = nan` in robocar.toml) would stay NaN through clamp.
+                volume: if volume.is_nan() { 0.0 } else { volume.clamp(0.0, 1.0) },
                 auto_music,
                 announcements,
                 mood: None,
@@ -389,7 +390,9 @@ impl Audio {
         let mut s = self.lock();
         s.announcements = on;
         if !on {
-            s.queue.clear();
+            // The car's own announcements wait no more; what a person typed is still said
+            // (it used to be dropped with them).
+            s.queue.retain(|q| q.expires.is_none());
         }
         Outcome::Accepted
     }
@@ -513,8 +516,13 @@ impl Audio {
                     }
                 }
             };
-            if let Err(e) = self.say(&text) {
-                log::warn!("speech failed: {e}");
+            // A panic in the synthesizer (a JNI binding, say) used to end this thread
+            // with `speaking` still set: the music stayed paused, every track was refused
+            // ("Speech in progress") and nothing was said again until a restart.
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.say(&text))) {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => log::warn!("speech failed: {e}"),
+                Err(_) => log::error!("speech failed: the text-to-speech engine panicked"),
             }
         }
     }

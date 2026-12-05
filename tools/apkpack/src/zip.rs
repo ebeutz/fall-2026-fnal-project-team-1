@@ -48,6 +48,11 @@ impl ZipWriter {
         if self.entries.iter().any(|e| e.name == name) {
             return Err(format!("{name} is in the APK twice"));
         }
+        // The name's length is a u16 in the headers: a longer one used to be cut there,
+        // which broke the zip.
+        if name.len() > u16::MAX as usize {
+            return Err(format!("{}...: entry name too long", &name[..name.floor_char_boundary(40)]));
+        }
         let size = u32::try_from(data.len()).map_err(|_| format!("{name} is over 4 GiB"))?;
         let crc = crc32fast::hash(data);
         let (method, payload, align) = match store {

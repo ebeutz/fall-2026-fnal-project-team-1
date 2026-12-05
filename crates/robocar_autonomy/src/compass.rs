@@ -282,6 +282,11 @@ impl Compass {
     /// sectors' means): its centre is the horizontal hard iron, and the vertical part is
     /// what the mean vertical reading has over the model's.
     fn try_calibrate(&mut self) {
+        // Not before the reference (the first GPS fix): without it neither the circle's
+        // size nor the vertical part can be told. A calibration made without it took the
+        // vertical hard iron as 0 and was saved; every reading after was "disturbed".
+        // The readings are kept until it comes.
+        let Some(r) = self.reference else { return };
         let means: Vec<[f64; 3]> = self.bins.iter().filter(|b| b.1 >= 3).map(|b| [b.0[0] / b.1 as f64, b.0[1] / b.1 as f64, b.0[2] / b.1 as f64]).collect();
         if means.len() < BINS_NEEDED {
             return;
@@ -303,19 +308,14 @@ impl Compass {
         let (a, b) = (sol[0], sol[1]);
         let radius = (sol[2] + a * a + b * b).max(0.0).sqrt();
         let mean_up = means.iter().map(|m| m[2]).sum::<f64>() / means.len() as f64;
-        let up = match self.reference {
-            Some(r) => {
-                // The circle's radius is the horizontal intensity, if this is the earth's
-                // field and not a disturbance turned along.
-                let h = r.strength * r.inclination.cos();
-                if (radius - h).abs() > 0.25 * h {
-                    self.bins = [([0.0; 3], 0); BINS];
-                    return;
-                }
-                mean_up + r.strength * r.inclination.sin()
-            }
-            None => 0.0,
-        };
+        // The circle's radius is the horizontal intensity, if this is the earth's field and
+        // not a disturbance turned along.
+        let h = r.strength * r.inclination.cos();
+        if (radius - h).abs() > 0.25 * h {
+            self.bins = [([0.0; 3], 0); BINS];
+            return;
+        }
+        let up = mean_up + r.strength * r.inclination.sin();
         self.offset = Some([a, b, up]);
         self.learned = true;
         self.bins = [([0.0; 3], 0); BINS];
@@ -458,5 +458,206 @@ mod tests {
             assert!(c.on_field(k as f64 * 0.02, [20.0, 0.0, -38.0], 0.0, 0.0).is_none());
         }
         assert_eq!(c.quality(), &Quality::NoReference);
+    }
+
+    // ---------------------------------------------------------------------------------
+    // Edges (TEST-NAV's matrix).
+
+    /// Turn by `angle` at 0.5 rad/s from `yaw0`, readings at 50 Hz, with the motor current
+    /// given: (time, yaw) after.
+    fn turn_by(c: &mut Compass, t0: f64, yaw0: f64, angle: f64, offset: [f64; 3], amps: f64) -> (f64, f64) {
+        let r = san_diego();
+        let (mut t, mut yaw) = (t0, yaw0);
+        let rate = 0.5 * angle.signum();
+        while (yaw - yaw0).abs() < angle.abs() {
+            c.on_gyro(t, rate);
+            let f = field_for(&r, yaw);
+            c.on_field(t, [f[0] + offset[0], f[1] + offset[1], f[2] + offset[2]], amps, 0.0);
+            t += 0.02;
+            yaw += rate * 0.02;
+        }
+        (t, yaw)
+    }
+
+    /// Standing at `yaw` for a second: the last heading the compass gave, if any.
+    fn stand(c: &mut Compass, t0: f64, yaw: f64, offset: [f64; 3]) -> Option<(f64, f64)> {
+        let f = field_for(&san_diego(), yaw);
+        let mut got = None;
+        for k in 0..50 {
+            let t = t0 + k as f64 * 0.02;
+            c.on_gyro(t, 0.0);
+            got = c.on_field(t, [f[0] + offset[0], f[1] + offset[1], f[2] + offset[2]], 0.0, 0.0).or(got);
+        }
+        got
+    }
+
+    /// The circle driven before the first GPS fix (no declination, no field strength yet):
+    /// the readings are kept and the calibration made once the reference comes. It used to
+    /// be made at once with the vertical part unknown (taken as 0), saved, and from then on
+    /// every reading was "disturbed" (the strength 40 % off) until calibrated again.
+    #[test]
+    fn a_circle_before_the_first_fix() {
+        let offset = [18.0, -7.0, 30.0];
+        let mut c = Compass::new(CompassParams::default());
+        let (t, yaw) = turn(&mut c, 0.0, 0.3, offset);
+        assert_eq!(c.offset(), None, "not without the reference");
+        c.set_reference(san_diego());
+        let got = stand(&mut c, t, yaw, offset);
+        let o = c.offset().expect("learned once the reference came");
+        assert!((0..3).all(|k| (o[k] - offset[k]).abs() < 1.0), "{o:?}");
+        assert!(c.take_learned().is_some(), "and handed out to be saved");
+        let (h, _) = got.expect("a heading");
+        assert!(wrap_pi(h - yaw).abs() < 2f64.to_radians(), "{h} {yaw}");
+        assert!(matches!(c.quality(), Quality::Good(_)), "{:?}", c.quality());
+    }
+
+    /// The circle in pieces, with stops between (and the car standing for long): the
+    /// sectors seen are kept until the circle is complete.
+    #[test]
+    fn a_circle_in_pieces() {
+        let offset = [10.0, 12.0, -4.0];
+        let mut c = Compass::new(CompassParams::default());
+        c.set_reference(san_diego());
+        let (t, yaw) = turn_by(&mut c, 0.0, 0.0, 2.0, offset, 0.0);
+        let half = c.progress();
+        assert!(half > 0.3 && half < 0.8, "{half}");
+        assert!(matches!(c.quality(), Quality::Uncalibrated(_)), "{:?}", c.quality());
+        assert!(stand(&mut c, t, yaw, offset).is_none());
+        let (t, yaw) = (t + 60.0, yaw);
+        assert!(stand(&mut c, t, yaw, offset).is_none());
+        let (t, yaw) = turn_by(&mut c, t + 1.0, yaw, 2.0, offset, 0.0);
+        assert!(c.offset().is_none() || c.progress() < 1.0);
+        let (t, yaw) = turn_by(&mut c, t, yaw, 2.5, offset, 0.0);
+        let o = c.offset().expect("learned from three pieces");
+        assert!((0..2).all(|k| (o[k] - offset[k]).abs() < 1.0), "{o:?}");
+        assert!(stand(&mut c, t, yaw, offset).is_some());
+        // Back and forth over the same half circle is not a circle.
+        let mut c = Compass::new(CompassParams::default());
+        c.set_reference(san_diego());
+        let (mut t, mut yaw) = (0.0, 0.0);
+        for _ in 0..5 {
+            (t, yaw) = turn_by(&mut c, t, yaw, 2.5, offset, 0.0);
+            (t, yaw) = turn_by(&mut c, t, yaw, -2.5, offset, 0.0);
+        }
+        assert_eq!(c.offset(), None);
+    }
+
+    /// With the motor drawing current the readings are not learned from (its field turns
+    /// with the car too).
+    #[test]
+    fn no_calibration_with_the_motor_on() {
+        let mut c = Compass::new(CompassParams::default());
+        c.set_reference(san_diego());
+        turn_by(&mut c, 0.0, 0.0, TAU + 0.5, [5.0, 5.0, 5.0], 8.0);
+        assert_eq!(c.offset(), None);
+        assert_eq!(c.progress(), 0.0);
+    }
+
+    /// A circle that is not the earth's field (a steel bench under the car, the field
+    /// twice as strong) is not taken as a calibration.
+    #[test]
+    fn a_circle_of_the_wrong_size_is_not_a_calibration() {
+        let mut c = Compass::new(CompassParams::default());
+        c.set_reference(san_diego());
+        let r = san_diego();
+        let (mut t, mut yaw) = (0.0, 0.0);
+        while yaw < TAU + 0.5 {
+            c.on_gyro(t, 0.5);
+            let f = field_for(&r, yaw);
+            c.on_field(t, [2.0 * f[0], 2.0 * f[1], f[2]], 0.0, 0.0);
+            t += 0.02;
+            yaw += 0.01;
+        }
+        assert_eq!(c.offset(), None);
+    }
+
+    /// "calibrate compass": forgotten, no heading until a new circle.
+    #[test]
+    fn calibrating_again() {
+        let mut c = Compass::new(CompassParams::default());
+        c.set_reference(san_diego());
+        c.set_offset([0.0; 3]);
+        assert!(stand(&mut c, 0.0, 1.0, [0.0; 3]).is_some());
+        c.restart_calibration();
+        assert_eq!(c.offset(), None);
+        assert!(stand(&mut c, 2.0, 1.0, [0.0; 3]).is_none());
+        assert!(matches!(c.quality(), Quality::Uncalibrated(_)), "{:?}", c.quality());
+        assert!(c.quality().describe().contains("turn a full circle"));
+        let (t, yaw) = turn(&mut c, 4.0, 1.0, [0.0; 3]);
+        assert!(c.offset().is_some());
+        assert!(stand(&mut c, t, yaw, [0.0; 3]).is_some());
+    }
+
+    /// The saved calibration: a file with numbers that are not numbers is not used; one
+    /// with numbers far off (another phone's, a corrupt file) gives "disturbed", never a
+    /// heading, until calibrated again.
+    #[test]
+    fn a_bad_saved_calibration() {
+        let mut c = Compass::new(CompassParams::default());
+        c.set_reference(san_diego());
+        for bad in [[f64::NAN, 0.0, 0.0], [0.0, f64::INFINITY, 0.0], [0.0, 0.0, f64::NEG_INFINITY]] {
+            c.set_offset(bad);
+            assert_eq!(c.offset(), None);
+        }
+        c.set_offset([300.0, -500.0, 1e6]);
+        assert!(stand(&mut c, 0.0, 0.5, [0.0; 3]).is_none());
+        assert!(matches!(c.quality(), Quality::Disturbed(_)), "{:?}", c.quality());
+        c.restart_calibration();
+        let (t, yaw) = turn(&mut c, 2.0, 0.5, [0.0; 3]);
+        assert!(stand(&mut c, t, yaw, [0.0; 3]).is_some_and(|(h, _)| wrap_pi(h - yaw).abs() < 2f64.to_radians()));
+    }
+
+    /// A reading uncalibrated never gives a heading, however good it looks; references
+    /// and readings that are not numbers are ignored.
+    #[test]
+    fn nothing_from_numbers_that_are_not_numbers() {
+        let mut c = Compass::new(CompassParams::default());
+        for r in [Reference { strength: 0.0, ..san_diego() }, Reference { strength: f64::NAN, ..san_diego() }, Reference { declination: f64::INFINITY, ..san_diego() }, Reference { inclination: f64::NAN, ..san_diego() }, Reference { strength: -45.0, ..san_diego() }] {
+            c.set_reference(r);
+            assert_eq!(c.reference(), None, "{r:?}");
+        }
+        c.set_reference(san_diego());
+        assert!(stand(&mut c, 0.0, 0.5, [0.0; 3]).is_none(), "not calibrated");
+        c.set_offset([0.0; 3]);
+        for t in [1.0, 1.02, 1.04] {
+            assert!(c.on_field(t, [f64::NAN, 0.0, 0.0], 0.0, 0.0).is_none());
+            assert!(c.on_field(t, [0.0, f64::INFINITY, 0.0], 0.0, 0.0).is_none());
+            c.on_gyro(t, f64::NAN);
+        }
+        let got = stand(&mut c, 2.0, 0.5, [0.0; 3]).unwrap();
+        assert!(wrap_pi(got.0 - 0.5).abs() < 1e-6 && got.1.is_finite());
+        // Motor current and speed that are absurd: a heading with a large error, finite.
+        let f = field_for(&san_diego(), 0.5);
+        let mut var = None;
+        for k in 0..20 {
+            let t = 4.0 + k as f64 * 0.02;
+            c.on_gyro(t, 0.0);
+            var = c.on_field(t, f, 1e9, 0.0).map(|h| h.1).or(var);
+        }
+        assert!(var.is_some_and(|v| v.is_finite() && v.sqrt() > 40f64.to_radians()), "{var:?}");
+        for k in 0..20 {
+            let t = 5.0 + k as f64 * 0.02;
+            c.on_gyro(t, 0.0);
+            if let Some((h, v)) = c.on_field(t, f, f64::NAN, f64::NAN) {
+                assert!(h.is_finite(), "{h} {v}");
+            }
+        }
+    }
+
+    /// The field's dip gives a disturbance away when its strength does not.
+    #[test]
+    fn a_wrong_dip_is_a_disturbance() {
+        let mut c = Compass::new(CompassParams::default());
+        c.set_reference(san_diego());
+        c.set_offset([0.0; 3]);
+        let r = Reference { inclination: 48f64.to_radians(), ..san_diego() };
+        let f = field_for(&r, 0.5);
+        let mut got = None;
+        for k in 0..20 {
+            c.on_gyro(k as f64 * 0.02, 0.0);
+            got = got.or(c.on_field(k as f64 * 0.02, f, 0.0, 0.0));
+        }
+        assert!(got.is_none());
+        assert!(matches!(c.quality(), Quality::Disturbed(_)), "{:?}", c.quality());
     }
 }

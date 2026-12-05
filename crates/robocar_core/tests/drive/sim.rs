@@ -519,6 +519,11 @@ impl Sim {
         self.at(t)
     }
 
+    /// The folder the navigator keeps its routes in (recordings are saved there).
+    pub fn routes_dir(&self) -> std::path::PathBuf {
+        self._routes.path().to_path_buf()
+    }
+
     pub fn nav_mode(&self) -> u8 {
         self.control.navigator.mode
     }

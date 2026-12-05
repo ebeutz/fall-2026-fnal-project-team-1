@@ -39,6 +39,13 @@ pub fn is_controller(source: u32) -> bool {
     source & SOURCE_GAMEPAD == SOURCE_GAMEPAD || source & SOURCE_JOYSTICK == SOURCE_JOYSTICK
 }
 
+/// Whether a KeyEvent is one of a controller's buttons: from a controller, or a gamepad
+/// button code from a device that says only "keyboard" (some controllers report their
+/// buttons that way).
+pub fn is_controller_key(source: u32, keycode: i32) -> bool {
+    is_controller(source) || (KEYCODE_BUTTON_A..=KEYCODE_BUTTON_MODE).contains(&keycode)
+}
+
 /// Whether an event's source is the touch screen.
 pub fn is_touchscreen(source: u32) -> bool {
     source & SOURCE_TOUCHSCREEN == SOURCE_TOUCHSCREEN
@@ -68,11 +75,18 @@ pub const REPEAT: Duration = Duration::from_millis(50);
 #[derive(Debug, Default)]
 pub struct PadState {
     pad: Gamepad,
-    /// The input device the controller events come from.
+    /// The input device the controller events came from last.
     device: Option<i32>,
+    /// Every input device that has sent controller events since the last disconnect: the
+    /// state is one for all of them, so any of them going away resets it.
+    devices: Vec<i32>,
     last_publish: Option<Instant>,
     /// A "disconnected" state is still to be sent once.
     send_disconnect: bool,
+    /// B went down since the last state sent: the next state says B, even if it was
+    /// released in between (a press and release in one batch of events would otherwise
+    /// never reach the car, and B is the emergency stop).
+    b_pressed: bool,
 }
 
 fn clean(v: f32) -> f32 {
@@ -127,6 +141,9 @@ impl PadState {
             _ => return false,
         };
         *button = down;
+        if keycode == KEYCODE_BUTTON_B && down {
+            self.b_pressed = true;
+        }
         self.seen(device);
         true
     }
@@ -136,8 +153,21 @@ impl PadState {
             log::info!("controller: input device {device}");
         }
         self.device = Some(device);
+        if !self.devices.contains(&device) {
+            self.devices.push(device);
+        }
         self.pad.connected = true;
         self.send_disconnect = false;
+    }
+
+    /// The input devices that exist now (`InputDevice.getDeviceIds`): if one that sent
+    /// controller events is gone, the controller is disconnected. With two controllers
+    /// the state is shared, so either going away resets it: a button held on the one
+    /// that went (LB, the dead-man) is not left held.
+    pub fn check_devices(&mut self, present: &[i32]) {
+        if self.devices.iter().any(|d| !present.contains(d)) {
+            self.device_gone();
+        }
     }
 
     /// Nothing pressed, sticks centred (the app lost the screen: releases would be missed).
@@ -148,31 +178,44 @@ impl PadState {
 
     /// The list of input devices no longer has the controller.
     pub fn device_gone(&mut self) {
+        self.devices.clear();
         if self.device.take().is_some() {
             log::warn!("controller disconnected");
             self.pad = Gamepad::default();
             self.send_disconnect = true;
+            self.b_pressed = false;
         }
+    }
+
+    /// The "disconnected" state, once, if it is still to be sent (while the app has no
+    /// focus nothing else is sent, and a pending B press is kept for later).
+    pub fn take_disconnect(&mut self, now: Instant) -> Option<Gamepad> {
+        if !self.send_disconnect {
+            return None;
+        }
+        self.send_disconnect = false;
+        self.last_publish = Some(now);
+        Some(Gamepad { stamp: Some(now), ..Gamepad::default() })
     }
 
     /// The state to send to the car now, if any: every `REPEAT` while a controller is
     /// connected, once more when it disconnects, nothing before one has been seen. With
     /// `force` the current state goes out at once (it just changed).
     pub fn publish(&mut self, now: Instant, force: bool) -> Option<Gamepad> {
-        if self.send_disconnect {
-            self.send_disconnect = false;
-            self.last_publish = Some(now);
-            return Some(Gamepad { stamp: Some(now), ..Gamepad::default() });
+        if let Some(p) = self.take_disconnect(now) {
+            return Some(p);
         }
         if !self.pad.connected {
             return None;
         }
-        let due = force || self.last_publish.is_none_or(|t| now.saturating_duration_since(t) >= REPEAT);
+        let due = force || self.b_pressed || self.last_publish.is_none_or(|t| now.saturating_duration_since(t) >= REPEAT);
         if !due {
             return None;
         }
         self.last_publish = Some(now);
-        Some(Gamepad { stamp: Some(now), ..self.pad })
+        let pressed = std::mem::take(&mut self.b_pressed);
+        let b = self.pad.b || pressed;
+        Some(Gamepad { stamp: Some(now), b, ..self.pad })
     }
 }
 
@@ -244,5 +287,219 @@ mod tests {
         s.reset();
         let p = s.publish(Instant::now(), true).unwrap();
         assert!(p.connected && !p.lb && p.left_y == 0.0);
+    }
+
+    use robocar_core::config::TeleopConfig;
+    use robocar_core::teleop::Teleop;
+
+    #[test]
+    fn every_button_code() {
+        let t = Instant::now();
+        let field = |p: &Gamepad| [p.a, p.b, p.x, p.y, p.lb, p.rb, p.start, p.select];
+        let mapped = [
+            KEYCODE_BUTTON_A,
+            KEYCODE_BUTTON_B,
+            KEYCODE_BUTTON_X,
+            KEYCODE_BUTTON_Y,
+            KEYCODE_BUTTON_L1,
+            KEYCODE_BUTTON_R1,
+            KEYCODE_BUTTON_START,
+            KEYCODE_BUTTON_SELECT,
+        ];
+        for (i, &code) in mapped.iter().enumerate() {
+            let mut s = PadState::default();
+            assert!(s.on_key(1, code, true));
+            let p = s.publish(t, true).unwrap();
+            let want: Vec<bool> = (0..8).map(|j| j == i).collect();
+            assert_eq!(field(&p).to_vec(), want, "key {code}");
+            s.on_key(1, code, false);
+            assert_eq!(field(&s.publish(t, true).unwrap()), [false; 8], "key {code} released");
+        }
+        // The controller's other buttons are consumed (an unhandled one could come back as
+        // a system key) but change nothing: C, Z, L2/R2 as buttons (triggers on some
+        // controllers), the stick clicks, the Xbox/home button.
+        for code in [KEYCODE_BUTTON_C, KEYCODE_BUTTON_Z, KEYCODE_BUTTON_L2, KEYCODE_BUTTON_R2, KEYCODE_BUTTON_THUMBL, KEYCODE_BUTTON_THUMBR, KEYCODE_BUTTON_MODE] {
+            let mut s = PadState::default();
+            assert!(s.on_key(2, code, true), "key {code}");
+            let p = s.publish(t, true).unwrap();
+            assert!(p.connected && field(&p) == [false; 8] && p.left_trigger == 0.0 && p.right_trigger == 0.0, "key {code}");
+        }
+        // Not the controller's: BACK (4), the D-pad (19-23, a hat switch as keys), volume,
+        // letters. Left to Android, and they do not make a controller "seen".
+        for code in [4, 19, 20, 21, 22, 23, 24, 25, 29, 62, 0, -1, 111, 188] {
+            let mut s = PadState::default();
+            assert!(!s.on_key(2, code, true), "key {code}");
+            assert_eq!(s.publish(t, true), None, "key {code}");
+        }
+        // Gamepad codes also from a device that says "keyboard"; other keys only from a
+        // controller source.
+        assert!(is_controller_key(0x0000_0101, KEYCODE_BUTTON_B));
+        assert!(is_controller_key(0x0000_0101, KEYCODE_BUTTON_MODE));
+        assert!(!is_controller_key(0x0000_0101, 4));
+        assert!(!is_controller_key(0x0000_0101, KEYCODE_BUTTON_A - 1));
+        assert!(!is_controller_key(0x0000_0101, KEYCODE_BUTTON_MODE + 1));
+        assert!(is_controller_key(SOURCE_GAMEPAD | 0x0000_0101, 4));
+    }
+
+    #[test]
+    fn triggers_as_either_axis_pair() {
+        let t = Instant::now();
+        let mut s = PadState::default();
+        let tr = |s: &mut PadState, a: Axes| {
+            s.on_axes(1, a);
+            let p = s.publish(t, true).unwrap();
+            (p.left_trigger, p.right_trigger)
+        };
+        // LTRIGGER/RTRIGGER (most), BRAKE/GAS (Xbox on some Android versions), or both
+        // (the larger counts).
+        assert_eq!(tr(&mut s, Axes { ltrigger: 0.4, rtrigger: 0.6, ..Axes::default() }), (0.4, 0.6));
+        assert_eq!(tr(&mut s, Axes { brake: 0.4, gas: 0.6, ..Axes::default() }), (0.4, 0.6));
+        assert_eq!(tr(&mut s, Axes { ltrigger: 0.2, brake: 0.7, rtrigger: 0.9, gas: 0.1, ..Axes::default() }), (0.7, 0.9));
+        // Out of range, negative (a trigger centred at -1 on a badly mapped controller),
+        // not a number.
+        assert_eq!(tr(&mut s, Axes { ltrigger: 1.5, rtrigger: -1.0, ..Axes::default() }), (1.0, 0.0));
+        assert_eq!(tr(&mut s, Axes { ltrigger: f32::NAN, rtrigger: f32::INFINITY, ..Axes::default() }), (0.0, 0.0));
+    }
+
+    #[test]
+    fn sticks_at_every_extreme() {
+        let t = Instant::now();
+        let mut s = PadState::default();
+        for v in [-1.0f32, -0.5, 0.0, 0.5, 1.0] {
+            s.on_axes(1, Axes { x: v, y: v, z: v, rz: v, ..Axes::default() });
+            let p = s.publish(t, true).unwrap();
+            assert_eq!([p.left_x, p.left_y, p.right_x, p.right_y], [-v; 4]);
+        }
+        for (v, want) in [(f32::NEG_INFINITY, 0.0), (-7.0, 1.0), (7.0, -1.0), (-0.0, 0.0)] {
+            s.on_axes(1, Axes { y: v, ..Axes::default() });
+            assert_eq!(s.publish(t, true).unwrap().left_y, want, "{v}");
+        }
+        // A joystick event (the sticks) does not touch the buttons.
+        s.on_key(1, KEYCODE_BUTTON_L1, true);
+        s.on_axes(1, Axes { y: -1.0, ..Axes::default() });
+        assert!(s.publish(t, true).unwrap().lb);
+    }
+
+    #[test]
+    fn b_is_the_emergency_stop_even_when_tapped_between_two_states() {
+        // Android delivers the controller's events in batches; the state goes out after
+        // each batch. A B press and release in one batch used to leave B false in every
+        // state sent, so the car never saw it.
+        let c = TeleopConfig::default();
+        let t0 = Instant::now();
+        let mut s = PadState::default();
+        let mut teleop = Teleop::default();
+        s.on_axes(1, Axes::default());
+        assert!(!teleop.on_gamepad(s.publish(t0, true).unwrap(), 0.0));
+        s.on_key(1, KEYCODE_BUTTON_B, true);
+        s.on_key(1, KEYCODE_BUTTON_B, false);
+        let p = s.publish(t0 + REPEAT, true).unwrap();
+        assert!(p.b, "the press is in the next state");
+        assert!(teleop.on_gamepad(p, 0.05), "and engages the stop");
+        // Only once: the state after says B is up again.
+        let p = s.publish(t0 + 2 * REPEAT, false).unwrap();
+        assert!(!p.b);
+        assert!(!teleop.on_gamepad(p, 0.1));
+        // Held down: one stop, then nothing new while held (the rising edge counts).
+        s.on_key(1, KEYCODE_BUTTON_B, true);
+        assert!(teleop.on_gamepad(s.publish(t0 + 3 * REPEAT, true).unwrap(), 0.15));
+        for i in 4..10 {
+            assert!(!teleop.on_gamepad(s.publish(t0 + i * REPEAT, false).unwrap(), 0.05 * i as f64));
+        }
+        // B with LB held still stops; the dead-man alone drives.
+        s.on_key(1, KEYCODE_BUTTON_B, false);
+        s.on_key(1, KEYCODE_BUTTON_L1, true);
+        s.on_axes(1, Axes { y: -1.0, ..Axes::default() });
+        teleop.on_gamepad(s.publish(t0 + 10 * REPEAT, true).unwrap(), 0.5);
+        assert!(teleop.tick(&c, 0.5).is_some_and(|cmd| cmd.speed > 0.0));
+        s.on_key(1, KEYCODE_BUTTON_B, true);
+        assert!(teleop.on_gamepad(s.publish(t0 + 11 * REPEAT, true).unwrap(), 0.55));
+    }
+
+    #[test]
+    fn a_b_press_before_the_car_listens_is_kept() {
+        // While the car is starting (or the app has no focus) nothing is sent; a B pressed
+        // then still reaches the car with the first state sent.
+        let t0 = Instant::now();
+        let mut s = PadState::default();
+        s.on_key(1, KEYCODE_BUTTON_B, true);
+        s.on_key(1, KEYCODE_BUTTON_B, false);
+        s.reset(); // focus lost and back
+        assert_eq!(s.take_disconnect(t0), None);
+        assert!(s.publish(t0 + Duration::from_secs(5), false).unwrap().b);
+        // A disconnect forgets it (the controller is gone, the car stops on its own).
+        s.on_key(1, KEYCODE_BUTTON_B, true);
+        s.on_key(1, KEYCODE_BUTTON_B, false);
+        s.device_gone();
+        assert!(!s.publish(t0, false).unwrap().b);
+    }
+
+    #[test]
+    fn disconnect_mid_press() {
+        // LB (the dead-man) and the throttle held when the controller is switched off: the
+        // car gets one "disconnected" state, nothing held.
+        let c = TeleopConfig::default();
+        let t0 = Instant::now();
+        let mut s = PadState::default();
+        let mut teleop = Teleop::default();
+        s.on_key(5, KEYCODE_BUTTON_L1, true);
+        s.on_axes(5, Axes { y: -1.0, ..Axes::default() });
+        teleop.on_gamepad(s.publish(t0, true).unwrap(), 0.0);
+        assert!(teleop.tick(&c, 0.0).is_some_and(|cmd| cmd.speed > 0.0));
+        s.check_devices(&[1, 2, 5]);
+        assert!(s.publish(t0 + REPEAT, false).unwrap().lb, "still there");
+        s.check_devices(&[1, 2]);
+        let p = s.publish(t0 + 2 * REPEAT, false).unwrap();
+        assert!(!p.connected && !p.lb && p.left_y == 0.0);
+        teleop.on_gamepad(p, 0.1);
+        assert_eq!(teleop.tick(&c, 0.1).map(|cmd| cmd.speed), Some(0.0), "one stop command");
+        assert_eq!(teleop.tick(&c, 0.15), None);
+        // Then silence until it comes back.
+        assert_eq!(s.publish(t0 + Duration::from_secs(1), false), None);
+        s.on_axes(5, Axes::default());
+        assert!(s.publish(t0 + Duration::from_secs(2), false).unwrap().connected);
+    }
+
+    #[test]
+    fn two_controllers_share_one_state() {
+        // Controller 3 holds LB, controller 4 moves a stick (so it is the latest device).
+        // Controller 3 is switched off: LB must not stay held. Regression: only the latest
+        // device was checked, so controller 3 leaving went unnoticed and LB stayed down.
+        let t0 = Instant::now();
+        let mut s = PadState::default();
+        s.on_key(3, KEYCODE_BUTTON_L1, true);
+        s.on_axes(4, Axes { y: -0.5, ..Axes::default() });
+        assert_eq!(s.device(), Some(4));
+        let p = s.publish(t0, true).unwrap();
+        assert!(p.lb && p.left_y == 0.5);
+        s.check_devices(&[4]);
+        let p = s.publish(t0 + REPEAT, false).unwrap();
+        assert!(!p.connected && !p.lb);
+        // Controller 4 carries on from a clean state.
+        s.on_axes(4, Axes { y: -0.25, ..Axes::default() });
+        let p = s.publish(t0 + 2 * REPEAT, true).unwrap();
+        assert!(p.connected && !p.lb && p.left_y == 0.25);
+        // Its own release counts as usual; both present: nothing happens.
+        s.on_key(3, KEYCODE_BUTTON_L1, true);
+        s.check_devices(&[3, 4, 9]);
+        assert!(s.publish(t0 + 3 * REPEAT, true).unwrap().lb);
+    }
+
+    #[test]
+    fn nothing_sent_while_unfocused_but_the_disconnect() {
+        let t0 = Instant::now();
+        let mut s = PadState::default();
+        s.on_key(1, KEYCODE_BUTTON_L1, true);
+        assert!(s.publish(t0, true).is_some());
+        assert_eq!(s.take_disconnect(t0), None);
+        s.device_gone();
+        assert!(!s.take_disconnect(t0 + REPEAT).unwrap().connected);
+        assert_eq!(s.take_disconnect(t0 + 2 * REPEAT), None);
+        assert_eq!(s.publish(t0 + 3 * REPEAT, false), None, "sent once only");
+        // A device gone that was never seen changes nothing.
+        let mut s = PadState::default();
+        s.check_devices(&[]);
+        s.device_gone();
+        assert_eq!(s.publish(t0, true), None);
     }
 }

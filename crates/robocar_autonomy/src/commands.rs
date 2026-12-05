@@ -50,7 +50,9 @@ pub fn parse(s: &str) -> Result<NavCommand, String> {
         "pause" => NavCommand::Pause,
         "resume" | "continue" => NavCommand::Resume,
         "stop" | "cancel" => NavCommand::Stop,
-        "record" => match rest {
+        // Any case, as the command word: "Record Stop" typed by hand started a new
+        // recording called "Stop", and the one being made was lost.
+        "record" => match rest.to_ascii_lowercase().as_str() {
             "stop" | "save" => NavCommand::RecordStop,
             "cancel" => NavCommand::RecordCancel,
             "mark" => NavCommand::Mark,
@@ -86,5 +88,66 @@ mod tests {
         assert_eq!(parse("SPEED 1.2"), Ok(NavCommand::Speed(1.2)));
         assert!(parse("speed fast").is_err());
         assert!(parse("fly").is_err());
+    }
+
+    /// Every command word, its synonyms, case and spacing, and every kind of bad argument.
+    #[test]
+    fn every_command_and_nonsense() {
+        use NavCommand::*;
+        let ok = [
+            ("go", Start(None)),
+            ("START", Start(None)),
+            ("\tstart\t lap  1 \r\n", Start(Some("lap  1".into()))),
+            ("load lap", Load("lap".into())),
+            ("reverse", Reverse),
+            ("Return", Reverse),
+            ("pause", Pause),
+            ("resume", Resume),
+            ("continue", Resume),
+            ("stop", Stop),
+            ("cancel", Stop),
+            ("record  my lap ", Record("my lap".into())),
+            ("record save", RecordStop),
+            ("record cancel", RecordCancel),
+            ("record mark", Mark),
+            ("record_stop", RecordStop),
+            ("save", RecordStop),
+            ("record_cancel", RecordCancel),
+            ("mark", Mark),
+            ("waypoint", Mark),
+            ("speed 0.1", Speed(0.1)),
+            ("speed 10", Speed(10.0)),
+            ("speed 1e0", Speed(1.0)),
+            ("goto 32.88 -117.23", Goto(LatLon::new(32.88, -117.23))),
+            ("goto 32.88,-117.23,15.0", Goto(LatLon::new(32.88, -117.23))),
+            ("goto  32.88 ,  -117.23 ", Goto(LatLon::new(32.88, -117.23))),
+            ("goto -16.78,-179.9995", Goto(LatLon::new(-16.78, -179.9995))),
+        ];
+        for (text, want) in ok {
+            assert_eq!(parse(text), Ok(want), "{text:?}");
+        }
+        let bad = [
+            "", "   ", "\n", "fly", "start\u{0}", "stopp", "drive", "calibrate compass", "reset steering",
+            "load", "load   ", "goto", "goto 32.88", "goto 32.88,", "goto ,-117.23", "goto north,east", "goto 0,0", "goto 91,10",
+            "goto -117.23,32.88", "goto 32.88,181", "goto nan,nan", "goto inf,1", "goto 1e400,1", "goto 32.88;-117.23",
+            "record", "record   ", "speed", "speed fast", "speed 0", "speed 0.09", "speed 10.01", "speed -1", "speed nan",
+            "speed inf", "speed -inf", "speed 1,5", "speed 1.2 m/s",
+        ];
+        for text in bad {
+            let e = parse(text).expect_err(text);
+            assert!(!e.is_empty(), "{text:?}");
+        }
+        // The words of a command that is not one are named back.
+        assert!(parse("fly to the moon").unwrap_err().contains("'fly'"));
+        assert!(parse("goto 32.88").unwrap_err().contains("32.88"));
+        // "record stop" is the command, "record stopwatch" a recording called so.
+        assert_eq!(parse("record stopwatch"), Ok(Record("stopwatch".into())));
+        assert_eq!(parse("RECORD STOP"), Ok(RecordStop));
+        assert_eq!(parse("Record Cancel"), Ok(RecordCancel));
+        assert_eq!(parse("record Lap"), Ok(Record("Lap".into())), "the name keeps its case");
+        // Very long input and odd characters do not panic.
+        let _ = parse(&"x".repeat(1_000_000));
+        let _ = parse("start \u{1F697}\u{200B}");
+        let _ = parse("goto \u{FF13}\u{FF12},\u{FF11}");
     }
 }

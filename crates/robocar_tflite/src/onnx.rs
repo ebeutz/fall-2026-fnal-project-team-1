@@ -192,7 +192,15 @@ pub fn decode_tensor(t: &TensorProto) -> Result<Const, String> {
     if t.data_location == 1 {
         return Err(format!("tensor {}: external data is not supported", t.name));
     }
+    // A negative or absurd dimension is a damaged file, not a shape: an error, rather than
+    // a wrapped-around size (or an overflowing product) that panics further on.
+    if t.dims.iter().any(|&d| d < 0) {
+        return Err(format!("tensor {}: negative dimension in {:?}", t.name, t.dims));
+    }
     let shape: Vec<usize> = t.dims.iter().map(|&d| d as usize).collect();
+    let Some(want) = shape.iter().try_fold(1usize, |a, &d| a.checked_mul(d)) else {
+        return Err(format!("tensor {}: shape {:?} is too large", t.name, t.dims));
+    };
     let raw = &t.raw_data[..];
     let have_raw = !raw.is_empty();
     let data = match t.data_type {
@@ -210,7 +218,6 @@ pub fn decode_tensor(t: &TensorProto) -> Result<Const, String> {
         dt => return Err(format!("tensor {}: unsupported data type {dt}", t.name)),
     };
     let c = Const { shape, data };
-    let want: usize = c.shape.iter().product();
     if c.len() != want {
         return Err(format!("tensor {}: {} values for shape {:?}", t.name, c.len(), c.shape));
     }
@@ -239,8 +246,8 @@ pub fn parse(bytes: &[u8]) -> Result<Graph, String> {
     let mut nodes = Vec::new();
     for n in g.node {
         if n.op_type == "Constant" {
-            let t = n.attribute.iter().find_map(|a| a.t.as_ref()).ok_or_else(|| format!("Constant {} has no tensor value", n.name))?;
-            consts.insert(n.output[0].clone(), decode_tensor(t)?);
+            let out = n.output.first().ok_or_else(|| format!("Constant {} has no output", n.name))?;
+            consts.insert(out.clone(), constant_value(&n)?);
         } else {
             nodes.push(n);
         }
@@ -248,12 +255,36 @@ pub fn parse(bytes: &[u8]) -> Result<Graph, String> {
     let mut inputs = Vec::new();
     for v in g.input.iter().filter(|v| !consts.contains_key(&v.name)) {
         let dims = v.r#type.as_ref().and_then(|t| t.tensor_type.as_ref()).and_then(|t| t.shape.as_ref()).ok_or_else(|| format!("input {} has no shape", v.name))?;
+        // TFLite stores dimensions as int32.
+        if dims.dim.iter().any(|d| d.dim_value.is_some_and(|v| v > i32::MAX as i64)) {
+            return Err(format!("input {} is too large", v.name));
+        }
         // A dynamic dimension (a name, or no value) is 0 here, for the caller to fix.
         let shape = dims.dim.iter().map(|d| d.dim_value.filter(|&v| v > 0).unwrap_or(0) as usize).collect();
         inputs.push((v.name.clone(), shape));
     }
     let outputs = g.output.iter().map(|v| v.name.clone()).collect();
     Ok(Graph { nodes, consts, inputs, outputs, opset })
+}
+
+/// The value of a Constant node: its `value` tensor, or (opset 12+) one of `value_float`,
+/// `value_floats`, `value_int`, `value_ints`, as other exporters than PyTorch write them.
+fn constant_value(n: &NodeProto) -> Result<Const, String> {
+    for a in &n.attribute {
+        match a.name.as_str() {
+            "value" => {
+                if let Some(t) = &a.t {
+                    return decode_tensor(t);
+                }
+            }
+            "value_float" => return Ok(Const::f32(vec![], vec![a.f])),
+            "value_floats" => return Ok(Const::f32(vec![a.floats.len()], a.floats.clone())),
+            "value_int" => return Ok(Const::i64(vec![], vec![a.i])),
+            "value_ints" => return Ok(Const::i64(vec![a.ints.len()], a.ints.clone())),
+            _ => {}
+        }
+    }
+    Err(format!("Constant {} has no value this reader understands", n.name))
 }
 
 impl NodeProto {

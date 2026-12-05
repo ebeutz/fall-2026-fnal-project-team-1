@@ -74,7 +74,7 @@ impl LocalFrame {
 
     pub fn to_local(&self, p: LatLon) -> (f64, f64) {
         (
-            (p.lon - self.origin.lon) * self.m_per_deg_lon,
+            wrap_deg(p.lon - self.origin.lon) * self.m_per_deg_lon,
             (p.lat - self.origin.lat) * self.m_per_deg_lat,
         )
     }
@@ -82,9 +82,19 @@ impl LocalFrame {
     pub fn to_global(&self, x: f64, y: f64) -> LatLon {
         LatLon::new(
             self.origin.lat + y / self.m_per_deg_lat,
-            self.origin.lon + x / self.m_per_deg_lon.max(1e-9),
+            wrap_deg(self.origin.lon + x / self.m_per_deg_lon.max(1e-9)),
         )
     }
+}
+
+/// Degrees of longitude wrapped to [-180, 180). Across the 180th meridian (Fiji,
+/// Chukotka) two points 100 m apart differ by 359.999° of longitude: unwrapped, the local
+/// plane put them 40 000 km apart and the car steered for the far side of the earth.
+fn wrap_deg(d: f64) -> f64 {
+    if (-180.0..180.0).contains(&d) {
+        return d;
+    }
+    (d + 180.0).rem_euclid(360.0) - 180.0
 }
 
 #[cfg(test)]
@@ -123,5 +133,84 @@ mod tests {
         assert!(!LatLon::new(0.0, 0.0).is_valid());
         assert!(!LatLon::new(f64::NAN, 1.0).is_valid());
         assert!(!LatLon::new(91.0, 1.0).is_valid());
+    }
+
+    /// A route across the 180th meridian is as long in the local plane as on the earth,
+    /// and comes back to the same longitudes.
+    #[test]
+    fn across_the_antimeridian() {
+        let a = LatLon::new(-16.78, 179.9995);
+        let b = LatLon::new(-16.78, -179.9995);
+        let d = distance_m(a, b);
+        assert!((d - 106.5).abs() < 1.0, "{d}");
+        for origin in [a, b, LatLon::new(-16.78, 179.0), LatLon::new(-16.78, -179.0)] {
+            let f = LocalFrame::new(origin);
+            let (pa, pb) = (f.to_local(a), f.to_local(b));
+            let local = (pa.0 - pb.0).hypot(pa.1 - pb.1);
+            assert!((local - d).abs() < 0.01 * d, "origin {origin:?}: {local} vs {d}");
+            // East is east: b is east of a.
+            assert!(pb.0 > pa.0, "{pa:?} {pb:?}");
+            for p in [a, b] {
+                let (x, y) = f.to_local(p);
+                let back = f.to_global(x, y);
+                assert!(back.is_valid() && distance_m(back, p) < 1e-3, "{p:?} -> {back:?}");
+            }
+        }
+        // Points either side of the meridian in degrees off by whole turns are the same.
+        let f = LocalFrame::new(a);
+        let (x1, _) = f.to_local(LatLon::new(-16.78, -179.9995));
+        let (x2, _) = f.to_local(LatLon::new(-16.78, 180.0005));
+        assert!((x1 - x2).abs() < 1e-6, "{x1} {x2}");
+        // Bearings across it too.
+        assert!((bearing_deg(a, b) - 90.0).abs() < 0.01);
+        assert!((bearing_deg(b, a) - 270.0).abs() < 0.01);
+    }
+
+    /// Near the poles the plane still works for a car's few hundred metres (11 km from the
+    /// pole: within 1 %); at the pole itself it is useless but never NaN.
+    #[test]
+    fn near_and_at_the_poles() {
+        for lat in [89.9, -89.9, 80.0] {
+            let o = LatLon::new(lat, 10.0);
+            let f = LocalFrame::new(o);
+            // A 100 m square around the origin.
+            for (x, y) in [(100.0, 0.0), (100.0, 100.0), (0.0, 100.0), (-100.0, -100.0)] {
+                let p = f.to_global(x, y);
+                assert!(p.is_valid(), "{p:?}");
+                let d = distance_m(o, p);
+                assert!((d - f64::hypot(x, y)).abs() < 0.01 * d, "lat {lat}, ({x}, {y}): {d}");
+            }
+        }
+        for lat in [90.0, -90.0] {
+            let f = LocalFrame::new(LatLon::new(lat, 0.0));
+            let (x, y) = f.to_local(LatLon::new(lat - 0.001, 90.0));
+            assert!(x.is_finite() && y.is_finite());
+            let p = f.to_global(5.0, -5.0);
+            assert!(p.lat.is_finite() && p.lon.is_finite() && p.lon.abs() <= 180.0, "{p:?}");
+        }
+    }
+
+    #[test]
+    fn numbers_that_are_not_numbers() {
+        let nan = LatLon::new(f64::NAN, f64::NAN);
+        // Not a number is never near: half the earth away (`min` drops the NaN), which
+        // every distance check refuses.
+        assert!(!(distance_m(A, nan) <= 1e6), "{}", distance_m(A, nan));
+        assert!(!nan.is_valid() && !LatLon::new(1.0, f64::INFINITY).is_valid() && !LatLon::new(-90.0001, 0.0).is_valid());
+        assert!(LatLon::new(-90.0, -180.0).is_valid() && LatLon::new(0.0, 1e-9).is_valid());
+        let f = LocalFrame::new(A);
+        let (x, y) = f.to_local(nan);
+        assert!(x.is_nan() && y.is_nan());
+        assert!(!f.to_global(f64::NAN, 0.0).is_valid());
+        // Opposite sides of the earth: half its circumference, not NaN (the haversine's
+        // argument is kept within its domain).
+        let far = distance_m(LatLon::new(10.0, 20.0), LatLon::new(-10.0, -160.0));
+        assert!((far - std::f64::consts::PI * 6_371_008.8).abs() < 1.0, "{far}");
+        for c in [0.0, 359.999, 360.0, -0.001, 720.0] {
+            let y = course_to_yaw(c);
+            assert!(y.abs() <= std::f64::consts::PI + 1e-12);
+            assert!((0.0..360.0).contains(&yaw_to_course(y)));
+        }
+        assert!(course_to_yaw(f64::NAN).is_nan() && yaw_to_course(f64::NAN).is_nan());
     }
 }

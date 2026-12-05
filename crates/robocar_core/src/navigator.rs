@@ -84,7 +84,14 @@ pub struct NavStatus {
 struct Recording {
     name: String,
     points: Vec<LatLon>,
+    /// When the last point was added, s.
+    last_at: f64,
 }
+
+/// A recorded point further from the last one than this speed (m/s) allows is a fix that
+/// jumped (multipath, 10-40 m off for a few seconds), not the car: it is left out. The
+/// car drives at 3 m/s at most and is carried at walking pace.
+const RECORD_MAX_SPEED: f64 = 5.0;
 
 pub struct Navigator {
     pub cfg: NavConfig,
@@ -113,12 +120,18 @@ pub struct Navigator {
     reach: Option<(f64, f64)>,
     /// Latest fix (position, time).
     fix: Option<(LatLon, f64)>,
+    /// The latest time any input or cycle came with, s: how old the latest fix is when a
+    /// command needs it.
+    clock: f64,
     odom_speed: f64,
     odom_at: Option<f64>,
     /// How far the car has moved (by odometry) while the navigator was not driving it.
     idle_travel: f64,
-    /// Since when the car has been driving straight to find its heading.
+    /// Since when the car has been driving straight to find its heading (moved on by the
+    /// time it stood without a fix since).
     acquire_since: Option<f64>,
+    /// The time of the last cycle, s.
+    last_tick: Option<f64>,
     /// The route was just (re)started: is the car anywhere near it?
     check_distance: bool,
     /// The camera's latest frame.
@@ -178,16 +191,21 @@ fn far_away(m: f64) -> String {
     }
 }
 
-fn route_file(dir: &FsPath, name: &str) -> Option<PathBuf> {
-    let stem = route::sanitize_name(name)?;
-    let entries = std::fs::read_dir(dir).ok()?;
+/// Every file of the route called `name` in `dir` (whatever its format), sorted.
+fn route_files(dir: &FsPath, name: &str) -> Vec<PathBuf> {
+    let Some(stem) = route::sanitize_name(name) else { return Vec::new() };
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut found: Vec<PathBuf> = entries
         .flatten()
         .map(|e| e.path())
         .filter(|p| p.is_file() && p.file_stem().and_then(|s| s.to_str()) == Some(stem.as_str()))
         .collect();
     found.sort();
-    found.into_iter().next()
+    found
+}
+
+fn route_file(dir: &FsPath, name: &str) -> Option<PathBuf> {
+    route_files(dir, name).into_iter().next()
 }
 
 /// Read the route called `name` from `dir`, whatever its format.
@@ -224,10 +242,12 @@ impl Navigator {
             dark: None,
             reach: None,
             fix: None,
+            clock: f64::NEG_INFINITY,
             odom_speed: 0.0,
             odom_at: None,
             idle_travel: 0.0,
             acquire_since: None,
+            last_tick: None,
             check_distance: false,
             points: None,
             travelled: 0.0,
@@ -343,13 +363,18 @@ impl Navigator {
     /// A GPS fix (was `fix` and `vel`), measured at `measured` and arrived at `now`.
     pub fn on_fix(&mut self, f: &Fix, measured: f64, now: f64) {
         let p = LatLon::new(f.lat, f.lon);
-        if !p.is_valid() {
+        if !p.is_valid() || !now.is_finite() {
             return;
         }
-        self.fix = Some((p, now));
+        self.clock = self.clock.max(now);
+        // Measured after it arrived, or at no time: it was measured on arrival at the
+        // latest. (A fix stamped in the future put the estimator's clock ahead, and every
+        // fix after it was "too old" to use until the real time caught up.)
+        let measured = if measured.is_finite() { measured.min(now) } else { now };
         let frame = *self.frame.get_or_insert_with(|| LocalFrame::new(p));
         let local = frame.to_local(p);
-        match self.est.gps_position(measured, local, f.accuracy) {
+        let verdict = self.est.gps_position(measured, local, f.accuracy);
+        match verdict {
             FixVerdict::Used => self.settled += 1,
             FixVerdict::Reacquired => {
                 self.settled = 1;
@@ -359,20 +384,38 @@ impl Navigator {
                 self.settled = 0;
                 log::info!("GPS: a fix {:.0} m (±{:.0} m) from the estimate was not used", self.est.position().map_or(f64::NAN, |q| (q.0 - local.0).hypot(q.1 - local.1)), f.accuracy)
             }
-            FixVerdict::TooOld => {}
+            // A fix measured seconds ago (delivered late, a cached position) is not where
+            // the car is now: it neither counts as a fix nor is recorded.
+            FixVerdict::TooOld => return,
         }
+        self.fix = Some((p, now));
         if let Some((east, north)) = f.velocity {
             self.est.gps_velocity(measured, east, north, f.speed_accuracy, f.course_accuracy);
         }
+        // Not a fix that jumped further than the car can go: multipath (10-40 m off for a
+        // few seconds) was recorded as it came, and the route driven later went out to it
+        // and back. (Not the estimator's verdict: a recording may be carried, without
+        // odometry, and the estimator rejects such fixes until it reacquires.)
         if let Some(rec) = &mut self.recording {
-            if rec.points.last().is_none_or(|&q| robocar_autonomy::geo::distance_m(q, p) >= self.cfg.record_spacing) {
+            let spacing = self.cfg.record_spacing;
+            let far = rec.points.last().map_or(f64::INFINITY, |&q| robocar_autonomy::geo::distance_m(q, p));
+            if far >= spacing && (rec.points.is_empty() || far <= spacing.max(RECORD_MAX_SPEED * (now - rec.last_at))) {
                 rec.points.push(p);
+                rec.last_at = now;
             }
         }
     }
 
+    /// The latest fix, if it is no older than `fix_timeout`.
+    fn recent_fix(&self) -> Option<LatLon> {
+        self.fix.filter(|(_, t)| self.clock - t <= self.cfg.fix_timeout).map(|(p, _)| p)
+    }
+
     /// Odometry: speed (m/s) and yaw rate (rad/s, counter-clockwise).
     pub fn on_odom(&mut self, speed: f64, yaw_rate: f64, gyro: bool, slip: bool, now: f64) {
+        if now.is_finite() {
+            self.clock = self.clock.max(now);
+        }
         let dt = self.odom_at.map(|t| now - t).unwrap_or(0.0).clamp(0.0, 0.5);
         self.odom_at = Some(now);
         // A speed that is not a number would stay in the position for good.
@@ -477,7 +520,8 @@ impl Navigator {
                 Ok(self.message.clone())
             }
             NavCommand::Goto(p) => {
-                let Some((here, _)) = self.fix else {
+                // A fix from minutes ago (lost under a bridge since) is not where the car is.
+                let Some(here) = self.recent_fix() else {
                     return Err("goto needs a GPS fix".into());
                 };
                 let far = robocar_autonomy::geo::distance_m(here, p);
@@ -527,13 +571,19 @@ impl Navigator {
             }
             NavCommand::Record(name) => {
                 let name = route::sanitize_name(&name).ok_or("invalid route name")?;
-                self.recording = Some(Recording { name: name.clone(), points: Vec::new() });
+                // A second 'record' (the button pressed twice) threw the recording away.
+                if let Some(rec) = &self.recording {
+                    return Err(format!("already recording '{}': 'record stop' or 'record cancel' first", rec.name));
+                }
+                self.recording = Some(Recording { name: name.clone(), points: Vec::new(), last_at: self.clock });
                 Ok(format!("recording '{name}': drive the route (with the controller), then 'record stop'"))
             }
             NavCommand::Mark => {
-                let (p, _) = self.fix.ok_or("no GPS fix")?;
+                // Not the last fix from before the GPS was lost: that is somewhere else.
+                let p = self.recent_fix().ok_or("no GPS fix")?;
                 let rec = self.recording.as_mut().ok_or("not recording")?;
                 rec.points.push(p);
+                rec.last_at = self.clock;
                 Ok(format!("waypoint {} marked", rec.points.len()))
             }
             NavCommand::RecordStop => {
@@ -543,6 +593,13 @@ impl Navigator {
                     return Err("recording discarded: fewer than 2 waypoints (no GPS fix?)".into());
                 }
                 let path = self.dir.join(format!("{}.gpx", rec.name));
+                // It replaces any route of that name, as an upload does: a `lap.csv` left
+                // there was the one 'start lap' loaded (the first by name), not the recording.
+                for old in route_files(&self.dir, &rec.name).into_iter().filter(|f| *f != path) {
+                    if let Err(e) = std::fs::remove_file(&old) {
+                        log::warn!("{}: {e}", old.display());
+                    }
+                }
                 std::fs::write(&path, r.to_gpx()).map_err(|e| format!("{}: {e}", path.display()))?;
                 let msg = format!("saved '{}': {} waypoints, {:.0} m", r.name, r.waypoints.len(), r.length_m());
                 // Not while a route is running or paused: 'resume' must go on with that route.
@@ -588,6 +645,11 @@ impl Navigator {
     /// One control cycle: the command to give the governor, if any (after the last one
     /// the navigator gave, a zero).
     pub fn tick(&mut self, now: f64) -> Option<Cmd> {
+        if now.is_finite() {
+            self.clock = self.clock.max(now);
+        }
+        let dt = self.last_tick.map_or(0.0, |t| (now - t).clamp(0.0, 1.0));
+        self.last_tick = Some(now).filter(|t| t.is_finite()).or(self.last_tick);
         let c = self.cfg.clone();
         let fix_ok = self.fix.is_some_and(|(_, t)| now - t <= c.fix_timeout);
         let pp = PursuitParams {
@@ -642,6 +704,10 @@ impl Navigator {
         } else if !fix_ok || self.est.position().is_none() {
             self.mode = mode::NO_FIX;
             self.hold_up("no GPS fix: waiting for one");
+            // Standing for the GPS is no time spent finding the heading: a fix lost for
+            // a few seconds while the car drove straight to find it made it give up
+            // "after driving straight for 15 s" when it had driven for less.
+            self.acquire_since = self.acquire_since.map(|t| t + dt);
             Some((0.0, 0.0))
         } else if let Some(why) = gps_wait {
             // A position worse than the route can be followed by: stand until the GPS is
@@ -649,6 +715,7 @@ impl Navigator {
             // are: the car may still be rolling.
             self.mode = mode::NO_FIX;
             self.hold_up(&why);
+            self.acquire_since = self.acquire_since.map(|t| t + dt);
             Some((0.0, self.last_cmd.1))
         } else if let Some(why) = self.dark.clone() {
             self.mode = mode::WAITING;
@@ -925,9 +992,10 @@ mod tests {
         n.command("record walk").unwrap();
         assert!(n.command("record stop").is_err(), "no fixes");
         n.command("record walk").unwrap();
+        // Walking pace: 2.2 m a second (record_spacing 2 m).
         n.on_fix(&fix(32.88, -117.23), 0.0, 0.0);
-        n.on_fix(&fix(32.8801, -117.23), 1.0, 1.0);
-        n.on_fix(&fix(32.8802, -117.23), 2.0, 2.0);
+        n.on_fix(&fix(32.88002, -117.23), 1.0, 1.0);
+        n.on_fix(&fix(32.88004, -117.23), 2.0, 2.0);
         assert_eq!(n.status(2.0).recorded_points, 3);
         n.command("record stop").unwrap();
         let r = load_route(&dir, "walk").unwrap();
@@ -980,5 +1048,683 @@ mod tests {
         n.on_safety(sst::ESTOP, true, 3.25);
         n.tick(3.25);
         assert_eq!(n.mode, mode::PAUSED);
+    }
+
+    // ---------------------------------------------------------------------------------
+    // Every command in every state, and inputs as they may come (TEST-NAV's matrix).
+    // A car that does at once what the navigator asks, with a perfect gyroscope and
+    // odometry, a fix every `period` s, and the camera's model looking.
+
+    const HOME: LatLon = LatLon { lat: 32.8801, lon: -117.2340 };
+
+    struct Car {
+        n: Navigator,
+        _dir: tempfile::TempDir,
+        dir: PathBuf,
+        world: LocalFrame,
+        t: f64,
+        x: f64,
+        y: f64,
+        yaw: f64,
+        v: f64,
+        steer: f64,
+        /// Fixes: how often, whether at all, and how late.
+        period: f64,
+        gps: bool,
+        latency: f64,
+        next_fix: f64,
+        frames: bool,
+        governor: u8,
+        /// Largest speed asked while the newest fix was older than `fix_timeout`.
+        blind: f64,
+        driven: f64,
+        /// The fixes carry a velocity (speed and course).
+        velocity: bool,
+        /// The car's past poses (t, x, y, yaw, v), for late fixes.
+        past: std::collections::VecDeque<(f64, f64, f64, f64, f64)>,
+    }
+
+    impl Car {
+        fn new(cfg: NavConfig, routes: &[(&str, Vec<(f64, f64)>)]) -> Car {
+            let dir = tempfile::tempdir().unwrap();
+            let world = LocalFrame::new(HOME);
+            for (name, pts) in routes {
+                let text: String = pts.iter().map(|&(x, y)| world.to_global(x, y)).map(|p| format!("{:.9},{:.9}\n", p.lat, p.lon)).collect();
+                std::fs::write(dir.path().join(format!("{name}.txt")), text).unwrap();
+            }
+            let path = dir.path().to_path_buf();
+            Car {
+                n: Navigator::new(cfg, path.clone()),
+                _dir: dir,
+                dir: path,
+                world,
+                t: 0.0,
+                x: 0.0,
+                y: 0.0,
+                yaw: 0.0,
+                v: 0.0,
+                steer: 0.0,
+                period: 1.0,
+                gps: true,
+                latency: 0.0,
+                next_fix: 0.0,
+                frames: true,
+                governor: sst::CLEAR,
+                blind: 0.0,
+                driven: 0.0,
+                velocity: true,
+                past: std::collections::VecDeque::new(),
+            }
+        }
+
+        fn at(mut self, x: f64, y: f64, yaw: f64) -> Car {
+            (self.x, self.y, self.yaw) = (x, y, yaw);
+            self
+        }
+
+        fn fix_here(&self) -> Fix {
+            self.fix_of(self.t, self.x, self.y, self.yaw, self.v)
+        }
+
+        fn fix_of(&self, _t: f64, x: f64, y: f64, yaw: f64, v: f64) -> Fix {
+            let p = self.world.to_global(x, y);
+            let moving = v.abs() > 0.3;
+            Fix {
+                accuracy: 3.0,
+                velocity: (moving && self.velocity).then(|| (v * yaw.cos(), v * yaw.sin())),
+                speed_accuracy: 0.1,
+                course_accuracy: if moving { 0.05 } else { f64::NAN },
+                ..Fix::new(Instant::now(), p.lat, p.lon)
+            }
+        }
+
+        fn step(&mut self) {
+            const DT: f64 = 0.05;
+            self.t += DT;
+            let rate = self.v * self.steer.tan() / 0.33;
+            self.yaw = robocar_autonomy::wrap_pi(self.yaw + rate * DT);
+            self.x += self.v * self.yaw.cos() * DT;
+            self.y += self.v * self.yaw.sin() * DT;
+            self.driven += self.v.abs() * DT;
+            let t = self.t;
+            self.past.push_back((t, self.x, self.y, self.yaw, self.v));
+            while self.past.front().is_some_and(|p| p.0 < t - 5.0) {
+                self.past.pop_front();
+            }
+            self.n.on_odom(self.v, rate, true, false, t);
+            if self.frames {
+                self.n.on_frame(Vec::new(), 80.0, t);
+            }
+            self.n.on_safety(self.governor, false, t);
+            if self.gps && t + 1e-9 >= self.next_fix {
+                self.next_fix = t + self.period;
+                // Where the car was `latency` ago.
+                let &(tm, x, y, yaw, v) = self.past.iter().rev().find(|p| p.0 <= t - self.latency + 1e-9).unwrap_or(&self.past[0]);
+                let f = self.fix_of(tm, x, y, yaw, v);
+                self.n.on_fix(&f, tm, t);
+            }
+            if let Some(c) = self.n.tick(t) {
+                assert!(c.speed.is_finite() && c.steer.is_finite(), "{c:?} at {t}");
+                (self.v, self.steer) = (c.speed, c.steer);
+            }
+            let fresh = self.n.fix.is_some_and(|(_, at)| t - at <= self.n.cfg.fix_timeout);
+            if !fresh {
+                self.blind = self.blind.max(self.v.abs());
+            }
+        }
+
+        fn run(&mut self, secs: f64) {
+            let end = self.t + secs;
+            while self.t < end {
+                self.step();
+            }
+        }
+
+        /// Run until the navigator is in `m` (and the car stands, for ARRIVED), at most `secs`.
+        fn run_to(&mut self, m: u8, secs: f64) -> bool {
+            let end = self.t + secs;
+            while self.t < end {
+                self.step();
+                if self.n.mode == m && (m != mode::ARRIVED || self.v == 0.0) {
+                    return true;
+                }
+            }
+            false
+        }
+
+        fn command(&mut self, c: &str) -> Result<String, String> {
+            self.n.command(c)
+        }
+
+        fn dist_to(&self, p: (f64, f64)) -> f64 {
+            (self.x - p.0).hypot(self.y - p.1)
+        }
+    }
+
+    fn straight() -> Vec<(f64, f64)> {
+        vec![(0.0, 0.0), (30.0, 0.0)]
+    }
+
+    /// A `goto` command to the world point (x, y).
+    fn goto(c: &Car, x: f64, y: f64) -> String {
+        let p = c.world.to_global(x, y);
+        format!("goto {:.8},{:.8}", p.lat, p.lon)
+    }
+
+    /// Every command in every state the navigator can be in: what it answers, and what it
+    /// does next. The car is driven on for a few seconds after each: never a command that
+    /// is not a number.
+    #[test]
+    fn every_command_in_every_state() {
+        const STATES: [&str; 7] = ["idle, no route", "idle, route loaded", "following", "no fix", "waiting", "paused", "arrived"];
+        fn build(state: &str) -> Car {
+            let mut c = Car::new(NavConfig::default(), &[("r", straight())]);
+            c.run(2.0);
+            match state {
+                "idle, no route" => {}
+                "idle, route loaded" => {
+                    c.command("load r").unwrap();
+                }
+                _ => {
+                    c.command("start r").unwrap();
+                    assert!(c.run_to(mode::FOLLOWING, 10.0));
+                    c.run(5.0);
+                    assert!(c.v > 0.3, "{state}: {}", c.n.message());
+                }
+            }
+            match state {
+                "no fix" => {
+                    c.gps = false;
+                    assert!(c.run_to(mode::NO_FIX, 5.0), "{}", c.n.message());
+                    c.run(1.0);
+                }
+                "waiting" => {
+                    c.frames = false;
+                    assert!(c.run_to(mode::WAITING, 3.0), "{}", c.n.message());
+                }
+                "paused" => {
+                    c.command("pause").unwrap();
+                }
+                "arrived" => assert!(c.run_to(mode::ARRIVED, 60.0), "{}", c.n.message()),
+                _ => {}
+            }
+            c
+        }
+        let active = |s: &str| matches!(s, "following" | "no fix" | "waiting");
+        for state in STATES {
+            let has_route = state != "idle, no route";
+            let has_fix = state != "no fix";
+            let before = build(state).n.mode;
+            let probe = build(state);
+            let near = goto(&probe, 10.0, 5.0);
+            let far = goto(&probe, 600.0, 0.0);
+            drop(probe);
+            let cases: Vec<(String, bool, Option<u8>)> = vec![
+                ("start".into(), has_route, Some(if has_route { mode::FOLLOWING } else { before })),
+                ("start r".into(), true, Some(mode::FOLLOWING)),
+                ("start nowhere".into(), false, Some(before)),
+                ("load r".into(), true, Some(if active(state) { mode::FOLLOWING } else { mode::IDLE })),
+                ("load nowhere".into(), false, Some(before)),
+                ("reverse".into(), has_route, Some(if has_route && active(state) { mode::FOLLOWING } else { before })),
+                ("pause".into(), active(state), Some(if active(state) { mode::PAUSED } else { before })),
+                ("resume".into(), state == "paused", Some(if state == "paused" { mode::FOLLOWING } else { before })),
+                ("stop".into(), true, Some(mode::IDLE)),
+                (near, has_fix, Some(if has_fix { mode::FOLLOWING } else { before })),
+                (far, false, Some(before)),
+                ("speed 2".into(), true, Some(before)),
+                ("speed 0".into(), false, Some(before)),
+                ("record x".into(), true, Some(before)),
+                ("mark".into(), false, Some(before)),
+                ("record stop".into(), false, Some(before)),
+                ("record cancel".into(), false, Some(before)),
+                ("calibrate compass".into(), false, Some(before)),
+                ("".into(), false, Some(before)),
+            ];
+            for (cmd, ok, after) in cases {
+                let mut c = build(state);
+                let r = c.command(&cmd);
+                assert_eq!(r.is_ok(), ok, "{state}: '{cmd}' -> {r:?}");
+                // The answer is the status message.
+                assert_eq!(c.n.message(), r.as_ref().map_or_else(|e| e.as_str(), |m| m.as_str()), "{state}: '{cmd}'");
+                if let Some(m) = after {
+                    assert_eq!(c.n.mode, m, "{state}: '{cmd}' -> {r:?}");
+                }
+                c.run(3.0);
+                let st = c.n.status(c.t);
+                assert!(st.route_length.is_finite() && st.distance_remaining.is_finite() && st.position_error.is_finite(), "{state}: '{cmd}': {st:?}");
+                assert!(st.speed.is_finite() && st.steering.is_finite());
+            }
+        }
+    }
+
+    /// Recording: twice, marks, too few points, cancelling, saving over a route of the same
+    /// name in another format, and while a route is driven.
+    #[test]
+    fn recording_in_every_way() {
+        let mut c = Car::new(NavConfig::default(), &[("r", straight())]);
+        std::fs::write(c.dir.join("lap.csv"), "32.0,-117.0\n32.001,-117.0\n").unwrap();
+        c.run(1.5);
+        assert!(c.command("record stop").is_err() && c.command("mark").is_err() && c.command("record cancel").is_err());
+        assert_eq!(c.command("record").unwrap_err(), "'record' needs a route name");
+        assert_eq!(c.command("record ...").unwrap_err(), "invalid route name");
+        c.command("record lap").unwrap();
+        // A second 'record' does not throw the first away.
+        assert!(c.command("record other").unwrap_err().contains("already recording 'lap'"));
+        // The first point is the next fix.
+        assert_eq!(c.n.status(c.t).recorded_points, 0);
+        c.run(1.1);
+        assert_eq!(c.command("mark").unwrap(), "waypoint 2 marked");
+        assert_eq!(c.n.status(c.t).recorded_points, 2, "the first fix, and the mark");
+        // Standing: no more points (the fix does not move).
+        c.run(5.0);
+        assert_eq!(c.n.status(c.t).recorded_points, 2);
+        // Both points at the same place: fewer than two once cleaned.
+        assert!(c.command("record stop").unwrap_err().contains("fewer than 2"));
+        assert!(!c.n.status(c.t).recording, "discarded");
+        assert!(c.dir.join("lap.csv").exists());
+        // Driving along the route, recorded every 2 m.
+        c.command("record lap").unwrap();
+        c.command("start r").unwrap();
+        c.run(15.0);
+        let n = c.n.status(c.t).recorded_points;
+        assert!(n >= 3, "{n}");
+        let msg = c.command("record stop").unwrap();
+        assert!(msg.starts_with("saved 'lap'"), "{msg}");
+        assert_eq!(c.n.status(c.t).route, "r", "the route driven stays loaded");
+        assert_eq!(c.n.mode, mode::FOLLOWING);
+        // The old lap.csv is gone: 'lap' is the recording now.
+        assert!(!c.dir.join("lap.csv").exists() && c.dir.join("lap.gpx").exists());
+        let lap = load_route(&c.dir, "lap").unwrap();
+        assert_eq!(lap.waypoints.len(), n as usize);
+        assert!(lap.waypoints.windows(2).all(|w| robocar_autonomy::geo::distance_m(w[0], w[1]) >= 1.99));
+        // Cancelled: nothing saved.
+        c.command("record gone").unwrap();
+        c.run(5.0);
+        assert_eq!(c.command("record cancel").unwrap(), "recording cancelled");
+        assert!(route_file(&c.dir, "gone").is_none());
+        // While idle, the recording saved is the route loaded.
+        c.command("stop").unwrap();
+        c.command("record back").unwrap();
+        c.command("reverse").unwrap();
+        c.command("start").unwrap();
+        c.run(10.0);
+        c.command("stop").unwrap();
+        c.run(2.0);
+        c.command("record stop").unwrap();
+        assert_eq!(c.n.status(c.t).route, "back");
+    }
+
+    /// 'mark' and 'goto' need a fix of now, not the last one from before the GPS was lost.
+    #[test]
+    fn a_lost_fix_is_no_position() {
+        let mut c = Car::new(NavConfig::default(), &[]);
+        c.run(2.0);
+        c.command("record r").unwrap();
+        c.gps = false;
+        c.run(5.0);
+        assert_eq!(c.command("mark").unwrap_err(), "no GPS fix");
+        let g = goto(&c, 10.0, 0.0);
+        assert_eq!(c.command(&g).unwrap_err(), "goto needs a GPS fix");
+        c.gps = true;
+        c.run(1.5);
+        assert!(c.command("mark").is_ok());
+        assert!(c.command(&g).is_ok());
+    }
+
+    /// Fixes as they may come: not numbers, at (0, 0), stamped in the future, at no time,
+    /// long ago, twice, out of order, without accuracy or velocity. The car drives the
+    /// route all the same, and never drives on a fix older than `fix_timeout`.
+    #[test]
+    fn fixes_as_they_may_come() {
+        let mut c = Car::new(NavConfig::default(), &[("r", straight())]);
+        c.run(2.0);
+        c.command("start r").unwrap();
+        let mut held: Option<(Fix, f64)> = None;
+        let end = c.t + 90.0;
+        let mut k = 0;
+        c.gps = false;
+        while c.t < end && !(c.n.mode == mode::ARRIVED && c.v == 0.0) {
+            c.step();
+            k += 1;
+            if k % 20 != 0 {
+                continue;
+            }
+            let t = c.t;
+            let good = c.fix_here();
+            let bad = [
+                Fix { lat: f64::NAN, ..good },
+                Fix { lon: f64::INFINITY, ..good },
+                Fix { lat: 0.0, lon: 0.0, ..good },
+                Fix { lat: 91.0, ..good },
+                Fix { velocity: Some((f64::NAN, f64::INFINITY)), ..good },
+            ];
+            for b in bad {
+                c.n.on_fix(&b, t, t);
+            }
+            match (k / 20) % 6 {
+                // Stamped in the future and at no time: taken as measured on arrival.
+                0 => c.n.on_fix(&good, t + 100.0, t),
+                1 => c.n.on_fix(&Fix { accuracy: f64::NAN, speed_accuracy: f64::NAN, course_accuracy: f64::NAN, ..good }, f64::NAN, t),
+                // Twice.
+                2 => {
+                    c.n.on_fix(&good, t, t);
+                    c.n.on_fix(&good, t, t);
+                }
+                // Held back, given after the next.
+                3 => held = Some((good, t)),
+                4 => {
+                    c.n.on_fix(&Fix { accuracy: 0.0, velocity: None, ..good }, t, t);
+                    if let Some((f, at)) = held.take() {
+                        c.n.on_fix(&f, at, t);
+                    }
+                }
+                // A position from a minute ago (Android's last known location).
+                _ => {
+                    c.n.on_fix(&good, t - 60.0, t);
+                    c.n.on_fix(&Fix { accuracy: -1.0, ..good }, t - 0.5, t);
+                }
+            }
+        }
+        assert_eq!(c.n.mode, mode::ARRIVED, "{}", c.n.message());
+        assert!(c.dist_to((30.0, 0.0)) < 3.0, "{} {}", c.x, c.y);
+        let (x, y) = c.n.position().unwrap();
+        assert!(x.is_finite() && y.is_finite());
+        // Only fixes from long ago: no position now, the car stands.
+        let mut c = Car::new(NavConfig::default(), &[("r", straight())]);
+        c.gps = false;
+        c.command("start r").unwrap();
+        for k in 0..200 {
+            c.step();
+            if k % 20 == 0 {
+                let f = c.fix_here();
+                c.n.on_fix(&f, c.t - 60.0, c.t);
+            }
+        }
+        assert!(c.n.position().is_none() || c.n.estimator().fixes_in_a_row() <= 1, "{:?}", c.n.position());
+        assert_eq!(c.driven, 0.0, "{}", c.n.message());
+        // They are not "a fix" either: the status says there is none.
+        assert!(!c.n.status(c.t).fix, "{:?}", c.n.status(c.t));
+        assert_eq!(c.n.mode, mode::NO_FIX);
+    }
+
+    /// Recording through multipath: fixes 25 m off for three seconds are not recorded,
+    /// and the recording goes on along the car's path after them. Carried (no odometry),
+    /// the fixes are recorded all the same.
+    #[test]
+    fn multipath_is_not_recorded() {
+        let mut c = Car::new(NavConfig::default(), &[("r", vec![(0.0, 0.0), (40.0, 0.0)])]);
+        c.run(2.0);
+        c.command("record rec").unwrap();
+        c.command("start r").unwrap();
+        c.gps = false;
+        let mut k = 0;
+        while !(c.n.mode == mode::ARRIVED && c.v == 0.0) && c.t < 90.0 {
+            c.step();
+            k += 1;
+            if k % 20 == 0 {
+                let mut f = c.fix_here();
+                if (20.0..23.0).contains(&c.t) {
+                    let p = c.world.to_global(c.x, c.y + 25.0);
+                    (f.lat, f.lon) = (p.lat, p.lon);
+                }
+                c.n.on_fix(&f, c.t, c.t);
+            }
+        }
+        assert_eq!(c.n.mode, mode::ARRIVED);
+        c.command("record stop").unwrap();
+        let r = load_route(&c.dir, "rec").unwrap();
+        let off = r.waypoints.iter().map(|p| c.world.to_local(*p).1.abs()).fold(0.0, f64::max);
+        assert!(off < 0.5, "a recorded point {off:.1} m off the path");
+        assert!(r.length_m() > 30.0 && r.length_m() < 45.0, "{}", r.length_m());
+        // Carried at walking pace (1.4 m a fix), the wheels still: every second fix
+        // (2.8 m) is at least record_spacing from the last point.
+        let mut c = Car::new(NavConfig::default(), &[]);
+        c.gps = false;
+        c.command("record walk").unwrap();
+        for k in 0..30 {
+            let p = c.world.to_global(1.4 * k as f64, 0.0);
+            c.n.on_odom(0.0, 0.0, true, false, k as f64);
+            c.n.on_fix(&Fix { accuracy: 3.0, ..Fix::new(Instant::now(), p.lat, p.lon) }, k as f64, k as f64);
+        }
+        assert_eq!(c.n.status(30.0).recorded_points, 15);
+    }
+
+    /// A receiver at 10 Hz, at 1 Hz, and one whose fixes are 2.5 s late: each arrives. One
+    /// with a fix every 5 s (slower than `fix_timeout`) drives in stops and starts, and only
+    /// with the compass's heading: by the GPS course alone (only while it moves) it never
+    /// finds one, and stops after 15 s of driving straight. None drives on a fix older than
+    /// `fix_timeout`.
+    #[test]
+    fn receivers_fast_slow_and_late() {
+        for (name, period, latency, compass) in [("10 Hz", 0.1, 0.0, false), ("1 Hz", 1.0, 0.3, false), ("0.2 Hz, compass", 5.0, 0.0, true), ("1 Hz, 2.5 s late", 1.0, 2.5, false)] {
+            let mut c = Car::new(NavConfig::default(), &[("r", vec![(0.0, 0.0), (30.0, 0.0), (30.0, 20.0)])]);
+            c.period = period;
+            c.latency = latency;
+            c.run(6.0);
+            if compass {
+                c.n.on_compass(c.t, 0.0, 4f64.to_radians().powi(2));
+            }
+            c.command("start r").unwrap();
+            let arrived = c.run_to(mode::ARRIVED, 200.0);
+            assert!(arrived && c.dist_to((30.0, 20.0)) < 3.0, "{name}: {} at ({:.1}, {:.1})", c.n.message(), c.x, c.y);
+            assert_eq!(c.blind, 0.0, "{name}");
+        }
+        let mut c = Car::new(NavConfig::default(), &[("r", vec![(0.0, 0.0), (30.0, 0.0)])]);
+        c.period = 5.0;
+        c.run(6.0);
+        c.command("start r").unwrap();
+        c.run(60.0);
+        assert_eq!(c.n.mode, mode::IDLE);
+        assert!(c.n.message().starts_with("stopped: no heading"), "{}", c.n.message());
+        assert_eq!(c.blind, 0.0);
+        // 15 s of driving at acquire_speed, not 15 s of standing and driving.
+        assert!((c.driven - 15.0 * 0.7).abs() < 1.5, "{:.1} m", c.driven);
+    }
+
+    /// The fix lost for 6 s while the car drives straight to find its heading: the time it
+    /// stood does not count towards giving up.
+    #[test]
+    fn a_dropout_while_finding_the_heading() {
+        let mut c = Car::new(NavConfig::default(), &[("r", vec![(0.0, 0.0), (60.0, 0.0)])]).at(0.0, 0.0, 0.3);
+        // No course in the fixes at first: the heading is not found.
+        c.velocity = false;
+        c.run(2.0);
+        c.command("start r").unwrap();
+        c.run(9.0);
+        assert!(c.n.message().starts_with("finding the heading"), "{}", c.n.message());
+        assert!(c.driven > 3.0, "{}", c.driven);
+        c.gps = false;
+        c.run(12.0);
+        assert_eq!(c.n.mode, mode::NO_FIX);
+        c.gps = true;
+        c.velocity = true;
+        assert!(c.run_to(mode::ARRIVED, 120.0), "{}", c.n.message());
+    }
+
+    /// Odometry, compass, gyroscope bias, camera points, the governor's state and the
+    /// steering's reach that are not numbers (or not codes): the car drives on.
+    #[test]
+    fn other_inputs_that_are_not_numbers() {
+        let mut c = Car::new(NavConfig::default(), &[("r", straight())]);
+        c.run(2.0);
+        c.command("start r").unwrap();
+        let (n, i) = (f64::NAN, f64::INFINITY);
+        for k in 0..1500 {
+            c.step();
+            let t = c.t;
+            if k % 10 == 0 {
+                c.n.on_odom(n, 0.0, true, false, t);
+                c.n.on_odom(1.0, n, true, false, t);
+                c.n.on_odom(i, -i, false, true, t);
+                c.n.on_odom(c.v, 0.0, true, false, n);
+                c.n.on_compass(t, n, 0.01);
+                c.n.on_compass(n, 0.0, 0.01);
+                c.n.on_compass(t, 0.0, i);
+                c.n.on_standing(t, n, 1e-6);
+                c.n.on_standing(t, 0.0, i);
+                c.n.on_frame(vec![(n, 0.0), (1.0, i), (n, n)], f32::NAN, t);
+                c.n.on_frame(Vec::new(), 80.0, t);
+                c.n.set_steering_reach(Some((n, 0.2)));
+                c.n.set_steering_reach(Some((0.2, -0.2)));
+                c.n.set_steering_reach(Some((-i, i)));
+                c.n.on_safety(250, false, t - 1.0);
+            }
+            if c.n.mode == mode::ARRIVED && c.v == 0.0 {
+                break;
+            }
+        }
+        assert_eq!(c.n.mode, mode::ARRIVED, "{}", c.n.message());
+        assert!(c.dist_to((30.0, 0.0)) < 3.0);
+        assert_eq!(c.n.steering_limits(), (-c.n.cfg.max_steering, c.n.cfg.max_steering));
+    }
+
+    /// Where the car is at 'start': at the beginning, beside it, half way along, at the end,
+    /// past the end facing away, 400 m away (driven to) and 600 m away (refused).
+    #[test]
+    fn starting_from_anywhere() {
+        let route = vec![(0.0, 0.0), (40.0, 0.0)];
+        for (name, x, y, yaw, most) in [
+            ("at the start", 0.0, 0.0, 0.0, 45.0),
+            ("3 m beside it", 5.0, 3.0, 0.0, 42.0),
+            ("half way along", 20.0, 0.0, 0.0, 25.0),
+            ("half way, facing back", 20.0, 0.5, std::f64::consts::PI, 35.0),
+            ("at the end", 40.0, 0.0, 0.0, 3.0),
+            ("past the end, facing away", 44.0, 0.0, 0.0, 15.0),
+        ] {
+            let mut c = Car::new(NavConfig::default(), &[("r", route.clone())]).at(x, y, yaw);
+            c.run(2.0);
+            c.command("start r").unwrap();
+            assert!(c.run_to(mode::ARRIVED, 120.0), "{name}: {}", c.n.message());
+            // Past the end counts as arrived within goal_tolerance + the lookahead (by
+            // design: turning back for a passed end would circle it).
+            let tolerance = if name.starts_with("past") { 2.0 + 2.0 + 1.0 * 0.7 + 0.1 } else { 3.0 };
+            assert!(c.dist_to((40.0, 0.0)) < tolerance, "{name}: ({:.1}, {:.1})", c.x, c.y);
+            assert!(c.driven < most, "{name}: drove {:.1} m", c.driven);
+        }
+        // 400 m away: within max_route_distance, set off towards it.
+        let mut c = Car::new(NavConfig::default(), &[("r", route.clone())]).at(-400.0, 0.0, 0.0);
+        c.run(2.0);
+        c.command("start r").unwrap();
+        c.run(10.0);
+        assert_eq!(c.n.mode, mode::FOLLOWING, "{}", c.n.message());
+        assert!(c.driven > 1.0);
+        // 600 m away: refused, the car does not move.
+        let mut c = Car::new(NavConfig::default(), &[("r", route)]).at(600.0, 0.0, 0.0);
+        c.run(2.0);
+        c.command("start r").unwrap();
+        c.run(10.0);
+        assert_eq!(c.n.mode, mode::IDLE);
+        assert!(c.n.message().contains("560 m from the route"), "{}", c.n.message());
+        assert_eq!(c.driven, 0.0);
+    }
+
+    /// A loop (its end at its start): a whole lap from the start, and another on 'start'
+    /// after arriving. A route that is not a loop is not driven again from its end.
+    #[test]
+    fn loops_and_starting_again_at_the_end() {
+        let square = vec![(0.0, 0.0), (15.0, 0.0), (15.0, 15.0), (0.0, 15.0), (0.0, 0.0)];
+        let mut c = Car::new(NavConfig::default(), &[("sq", square), ("r", straight())]);
+        c.run(2.0);
+        c.command("start sq").unwrap();
+        assert!(c.run_to(mode::ARRIVED, 150.0), "{}", c.n.message());
+        assert!(c.driven > 50.0 && c.dist_to((0.0, 0.0)) < 3.0, "{:.1} m, ({:.1}, {:.1})", c.driven, c.x, c.y);
+        let lap = c.driven;
+        c.command("start").unwrap();
+        assert!(c.run_to(mode::ARRIVED, 150.0));
+        assert!(c.driven - lap > 50.0, "a second lap: {:.1} m", c.driven - lap);
+        // Not a loop: at its end, 'start' arrives again where the car stands.
+        c.command("start r").unwrap();
+        assert!(c.run_to(mode::ARRIVED, 150.0));
+        let there = c.driven;
+        c.command("start").unwrap();
+        assert!(c.run_to(mode::ARRIVED, 30.0));
+        assert!(c.driven - there < 1.0, "{:.1} m", c.driven - there);
+    }
+
+    /// 'goto' a point: where the car stands (arrived at once), 499 m (accepted) and 501 m
+    /// (refused) away.
+    #[test]
+    fn goto_near_and_far() {
+        let mut c = Car::new(NavConfig::default(), &[]);
+        c.run(2.0);
+        let here = goto(&c, 0.0, 0.0);
+        c.command(&here).unwrap();
+        assert!(c.run_to(mode::ARRIVED, 20.0), "{}", c.n.message());
+        assert!(c.driven < 1.0);
+        let g = goto(&c, 499.0, 0.0);
+        assert!(c.command(&g).is_ok());
+        let g = goto(&c, 0.0, -501.0);
+        assert!(c.command(&g).unwrap_err().contains("m away"));
+        let g = goto(&c, 20.0, 0.0);
+        c.command(&g).unwrap();
+        assert!(c.run_to(mode::ARRIVED, 60.0));
+        assert!(c.dist_to((20.0, 0.0)) < 3.0);
+    }
+
+    /// Without frames from the camera's model: waits with `require_people_check`, drives
+    /// without it.
+    #[test]
+    fn the_people_check_on_and_off() {
+        for check in [true, false] {
+            let mut c = Car::new(NavConfig { require_people_check: check, ..Default::default() }, &[("r", straight())]);
+            c.frames = false;
+            c.run(2.0);
+            c.command("start r").unwrap();
+            c.run(20.0);
+            if check {
+                assert_eq!(c.n.mode, mode::WAITING);
+                assert!(robocar_autonomy::watch::nobody_looking(c.n.message()), "{}", c.n.message());
+                assert_eq!(c.driven, 0.0);
+            } else {
+                assert!(c.driven > 10.0, "{}", c.n.message());
+            }
+        }
+    }
+
+    /// The governor holds the car for a person: WAITING, the car creeps no faster than
+    /// min_speed, and the route goes on alone once it lets go. An emergency stop pauses.
+    #[test]
+    fn held_by_the_governor() {
+        let mut c = Car::new(NavConfig::default(), &[("r", straight())]);
+        c.run(2.0);
+        c.command("start r").unwrap();
+        c.run(8.0);
+        c.governor = sst::STOP_PERSON;
+        c.run(2.0);
+        assert_eq!(c.n.mode, mode::WAITING);
+        assert_eq!(c.n.message(), "waiting: person in the path");
+        c.governor = sst::CLEAR;
+        c.run(1.0);
+        assert_eq!(c.n.mode, mode::FOLLOWING);
+        assert_eq!(c.n.message(), "following 'r'");
+        c.governor = sst::ESTOP;
+        c.run(1.0);
+        assert_eq!(c.n.mode, mode::PAUSED);
+        assert!(c.n.message().starts_with("emergency stop"));
+        // The governor's state stops coming (its thread stalled): taken as nothing known,
+        // the estop no longer counts, the route stays paused until 'resume'.
+        c.governor = sst::CLEAR;
+        c.run(2.0);
+        assert_eq!(c.n.mode, mode::PAUSED);
+        c.command("resume").unwrap();
+        assert!(c.run_to(mode::ARRIVED, 60.0));
+    }
+
+    /// A route of a two days' recording (200 000 points): loaded, and each cycle quick.
+    #[test]
+    fn a_huge_route_is_followed_in_time() {
+        let pts: Vec<(f64, f64)> = (0..200_000).map(|k| (k as f64 * 0.1, 0.0)).collect();
+        let mut c = Car::new(NavConfig::default(), &[("big", pts)]);
+        c.run(2.0);
+        c.command("start big").unwrap();
+        let t0 = std::time::Instant::now();
+        c.run(30.0);
+        let per_cycle = t0.elapsed().as_secs_f64() / 600.0;
+        assert!(c.driven > 20.0, "{}", c.n.message());
+        // 50 ms a cycle is all there is; unoptimised, a tenth of it.
+        assert!(per_cycle < 0.005, "{:.1} ms a cycle", per_cycle * 1000.0);
+        let st = c.n.status(c.t);
+        assert_eq!(st.waypoint_count, 200_000);
+        assert!(st.waypoint_index > 100);
     }
 }

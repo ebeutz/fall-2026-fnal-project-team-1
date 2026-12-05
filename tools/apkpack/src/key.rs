@@ -58,7 +58,9 @@ impl SigningKey {
             std::fs::read(cert_path).map_err(|e| format!("{}: {e}", cert_path.display()))?;
         let private =
             parse_private(&key_text).map_err(|e| format!("{}: {e}", key_path.display()))?;
-        let cert = if cert_bytes.starts_with(b"-----") || cert_bytes.starts_with(b"\n") {
+        // PEM wherever its block starts: after `openssl pkcs12`'s "Bag Attributes" lines,
+        // or a blank line and CRLFs pasted into a CI secret (these were read as DER).
+        let cert = if cert_bytes.windows(11).any(|w| w == b"-----BEGIN ") {
             pem_decode(&cert_bytes, "CERTIFICATE")
                 .map_err(|e| format!("{}: {e}", cert_path.display()))?
         } else {

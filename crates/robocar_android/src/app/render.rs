@@ -45,11 +45,8 @@ impl Screen {
     /// the whole width).
     pub fn touch_in_bar(&self, y: f32) -> bool {
         match *lock(&self.layout) {
-            Some((l, _win_w, win_h)) if win_h > 0 => {
-                let by = (y * l.height as f32 / win_h as f32) as i32;
-                l.in_bar(by)
-            }
-            _ => false,
+            Some((l, _win_w, win_h)) => l.window_touch_in_bar(y, win_h),
+            None => false,
         }
     }
 }
@@ -84,11 +81,8 @@ fn run(process: &'static Process, screen: Arc<Screen>) {
 
 /// The status lines, most important first. Lines starting with '!' are drawn yellow.
 fn lines(process: &Process, shared: Option<&Shared>, estop: bool) -> Vec<String> {
-    if !estop {
-        process.stopped_by_pause.store(false, Ordering::Relaxed);
-    }
     let mut v = Vec::new();
-    if estop && process.stopped_by_pause.load(Ordering::Relaxed) {
+    if process.stopped_by_pause(estop) {
         v.push("!The app was in the background: emergency stop engaged".to_string());
     }
     let Some(shared) = shared else {

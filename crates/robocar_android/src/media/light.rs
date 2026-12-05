@@ -292,4 +292,40 @@ mod tests {
         assert_eq!(l.ambient_lux(), None);
         assert_eq!(l.status(), "light sensor: not on Android");
     }
+
+    #[test]
+    fn limits_and_long_runs() {
+        let t = Instant::now();
+        let mut f = LuxFilter::default();
+        f.on_lux(MAX_LUX, t);
+        assert!((f.lux(t).unwrap() - MAX_LUX).abs() / MAX_LUX < 1e-3);
+        f.on_lux(MAX_LUX * 1.01, t + s(1.0));
+        assert!((f.lux(t + s(100.0)).unwrap() - MAX_LUX).abs() / MAX_LUX < 1e-3, "an impossible reading is ignored");
+        f.on_lux(f32::INFINITY, t + s(2.0));
+        f.on_lux(-0.0, t + s(3.0));
+        // Darkness reached, after a long time no drift and no NaN.
+        let late = f.lux(t + s(1e6)).unwrap();
+        assert!(late.abs() < 1e-3, "{late}");
+        // A reading before every other one only sets the held value.
+        let mut f = LuxFilter::default();
+        f.on_lux(10.0, t + s(5.0));
+        f.on_lux(1000.0, t);
+        assert!((f.lux(t + s(5.0)).unwrap() - 10.0).abs() < 1e-3);
+        assert!(f.lux(t + s(60.0)).unwrap() > 900.0);
+        // Asked about a time before the last reading: the level as it was then.
+        assert!(f.lux(t).unwrap().is_finite());
+    }
+
+    #[test]
+    fn flicker_averages_on_the_log_scale() {
+        // Light flickering between 1 and 10 000 lux every 100 ms (a strobe, sun through
+        // trees): the level settles near the geometric middle, not the arithmetic one.
+        let t = Instant::now();
+        let mut f = LuxFilter::default();
+        for i in 0..600 {
+            f.on_lux(if i % 2 == 0 { 1.0 } else { 10_000.0 }, t + s(i as f64 * 0.1));
+        }
+        let l = f.lux(t + s(60.0)).unwrap();
+        assert!((30.0..300.0).contains(&l), "{l}");
+    }
 }

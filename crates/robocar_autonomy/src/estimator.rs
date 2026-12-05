@@ -239,7 +239,9 @@ impl Estimator {
         if self.too_old(t) {
             return FixVerdict::TooOld;
         }
-        let acc = if accuracy.is_finite() && accuracy > 0.0 { accuracy } else { 10.0 };
+        // Bounded: an absurd accuracy (1e300 m) squared is infinite, and an infinite variance
+        // made the reacquisition's covariance infinite and then NaN.
+        let acc = if accuracy.is_finite() && accuracy > 0.0 { accuracy.min(1e4) } else { 10.0 };
         let sigma = acc / ACCURACY_PER_SIGMA;
         // Half of what the receiver reports is the fix's own noise; the rest wanders
         // slowly and is the filter's bias states.
@@ -261,10 +263,15 @@ impl Estimator {
         self.used_in_a_row = 0;
         self.rejected.push((t, nu.0, nu.1, var));
         let window = self.params.reacquire_time.max(0.5);
-        // The rejected run is long enough: those of the last `window` seconds decide.
-        self.rejected.retain(|r| r.0 >= t - 2.0 * window);
+        // The rejected run is long enough: those of the last `window` seconds decide, and
+        // at least the last three. (Only those of the window: with a window shorter than
+        // three fixes' spacing, reacquire_time 1 s at 1 Hz, there were never three of them
+        // and an estimate that was off stayed off for good.)
+        let three = self.rejected.len().saturating_sub(3);
+        let old = self.rejected.iter().position(|r| r.0 >= t - 2.0 * window).unwrap_or(self.rejected.len()).min(three);
+        self.rejected.drain(..old);
         let long = t - self.rejected[0].0 >= window;
-        let from = self.rejected.iter().position(|r| r.0 >= t - window).unwrap_or(0);
+        let from = self.rejected.iter().position(|r| r.0 >= t - window).unwrap_or(0).min(self.rejected.len().saturating_sub(3));
         let n = self.rejected.len() - from;
         if long && n >= 3 {
             let last = &self.rejected[from..];
@@ -386,7 +393,7 @@ impl Estimator {
     /// Standing still at `t`: the gyroscope's mean yaw rate (rad/s) over the time it stood
     /// is its bias, with the given variance.
     pub fn standing(&mut self, t: f64, mean_rate: f64, var: f64) {
-        if mean_rate.is_finite() && var > 0.0 && !self.too_old(t) {
+        if mean_rate.is_finite() && var.is_finite() && var > 0.0 && !self.too_old(t) {
             self.push(t, Ev::ZeroRate { z: mean_rate, var });
         }
     }
@@ -680,7 +687,9 @@ fn update(st: &mut State, h: &V, nu: f64, r: f64) {
     let p = &st.p;
     let ph: V = std::array::from_fn(|i| (0..N).map(|k| p[i][k] * h[k]).sum());
     let s: f64 = (0..N).map(|k| h[k] * ph[k]).sum::<f64>() + r;
-    if !(s > 0.0) || !nu.is_finite() {
+    // An infinite variance (a measurement worth nothing) is no update either: its gain is
+    // 0, and 0 times infinity put NaN into P, and from there everywhere.
+    if !(s > 0.0 && s.is_finite()) || !nu.is_finite() {
         return;
     }
     let k: V = std::array::from_fn(|i| ph[i] / s);
@@ -874,5 +883,318 @@ mod tests {
             }
         }
         assert!((e.odometry_scale() - 1.1).abs() < 0.02, "{}", e.odometry_scale());
+    }
+
+    // ---------------------------------------------------------------------------------
+    // Edges (TEST-NAV's matrix).
+
+    fn finite(e: &Estimator) -> bool {
+        e.s.x.iter().all(|v| v.is_finite()) && e.s.p.iter().flatten().all(|v| v.is_finite()) && e.history.iter().all(|h| h.2.x.iter().all(|v| v.is_finite()))
+    }
+
+    /// Not-a-number and infinite inputs, everywhere: nothing of them reaches the state.
+    #[test]
+    fn numbers_that_are_not_numbers_never_reach_the_state() {
+        let mut e = Estimator::new(EstimatorParams::default());
+        drive(&mut e, 10.0, 0.0, |t| Some((t, 0.0)));
+        let before = e.position().unwrap();
+        let (n, i) = (f64::NAN, f64::INFINITY);
+        e.odometry(n, 1.0, 0.0, true, false);
+        e.odometry(10.05, n, 0.0, true, false);
+        e.odometry(10.05, 1.0, i, true, false);
+        e.odometry(10.05, -i, 0.0, true, false);
+        assert_eq!(e.gps_position(n, (10.0, 0.0), 3.0), FixVerdict::Rejected);
+        assert_eq!(e.gps_position(10.0, (n, 0.0), 3.0), FixVerdict::Rejected);
+        assert_eq!(e.gps_position(10.0, (10.0, i), 3.0), FixVerdict::Rejected);
+        // An accuracy that is not a number, none, below zero or absurd: the fix still
+        // counts, as a poor one.
+        for acc in [n, i, -3.0, 0.0, 1e300, f64::MAX, f64::MIN_POSITIVE] {
+            let v = e.gps_position(10.0, (10.0, 0.0), acc);
+            assert_ne!(v, FixVerdict::TooOld, "{acc}");
+        }
+        e.gps_velocity(10.0, n, 0.0, 0.1, 0.1);
+        e.gps_velocity(10.0, 1.0, i, 0.1, 0.1);
+        e.gps_velocity(10.0, 1.0, 0.0, n, n);
+        e.gps_velocity(10.0, 1.0, 0.0, i, i);
+        e.gps_velocity(10.0, 1.0, 0.0, -1.0, 0.0);
+        e.gps_velocity(n, 1.0, 0.0, 0.1, 0.1);
+        for (yaw, var) in [(n, 0.01), (0.0, n), (0.0, i), (i, 0.01), (0.0, 0.0), (0.0, -1.0)] {
+            assert!(!e.compass(10.0, yaw, var), "{yaw} {var}");
+        }
+        e.compass(n, 0.0, 0.01);
+        for (mean, var) in [(n, 1e-6), (i, 1e-6), (0.0, n), (0.0, i), (0.0, 0.0), (0.0, -1.0)] {
+            e.standing(10.0, mean, var);
+        }
+        e.standing(n, 0.0, 1e-6);
+        assert!(finite(&e), "{:?}", e.s);
+        e.odometry(10.1, 1.0, 0.0, true, false);
+        let after = e.position().unwrap();
+        assert!((after.0 - before.0).abs() < 1.0 && (after.1 - before.1).abs() < 1.0, "{before:?} {after:?}");
+        assert!(e.position_error().is_finite() && e.yaw_sigma().is_finite() && e.gyro_bias().is_finite() && e.odometry_scale().is_finite());
+        // And it goes on working.
+        let mut t = 10.1;
+        for k in 1..=200 {
+            t = 10.1 + k as f64 * 0.05;
+            e.odometry(t, 1.0, 0.0, true, false);
+            if k % 20 == 0 {
+                e.gps_velocity(t, 1.0, 0.0, 0.1, f64::NAN);
+                e.gps_position(t, (t, 0.0), 3.0);
+            }
+        }
+        let (x, y) = e.position().unwrap();
+        assert!((x - t).abs() < 1.5 && y.abs() < 1.5, "{x} {y} at {t}");
+    }
+
+    /// Fixes that arrive out of order (a slow fix overtaken by a newer one) are each put
+    /// where the car was when they were measured.
+    #[test]
+    fn fixes_out_of_order() {
+        let mut e = Estimator::new(EstimatorParams::default());
+        let mut held = None;
+        for k in 1..=600 {
+            let t = k as f64 * 0.05;
+            e.odometry(t, 1.0, 0.0, true, false);
+            if k % 20 == 0 {
+                e.gps_velocity(t, 1.0, 0.0, 0.1, f64::NAN);
+                // Every other fix is held back and given after the next one.
+                if (k / 20) % 2 == 1 {
+                    held = Some(t);
+                } else {
+                    assert_eq!(e.gps_position(t, (t, 0.0), 3.0), FixVerdict::Used);
+                    if let Some(tm) = held.take() {
+                        assert_eq!(e.gps_position(tm, (tm, 0.0), 3.0), FixVerdict::Used, "{tm}");
+                    }
+                }
+            }
+        }
+        let (x, y) = e.position().unwrap();
+        assert!((x - 30.0).abs() < 0.3 && y.abs() < 0.3, "{x} {y}");
+    }
+
+    /// The history kept for late measurements: 3 s. Later than that is not used.
+    #[test]
+    fn late_fixes_at_the_edge_of_the_history() {
+        let mut e = Estimator::new(EstimatorParams::default());
+        drive(&mut e, 20.0, 0.0, |t| Some((t, 0.0)));
+        assert_eq!(e.gps_position(20.0 - HISTORY, (20.0 - HISTORY, 0.0), 3.0), FixVerdict::Used);
+        assert_eq!(e.gps_position(20.0 - HISTORY - 0.01, (17.0, 0.0), 3.0), FixVerdict::TooOld);
+        assert_eq!(e.gps_position(-1e9, (17.0, 0.0), 3.0), FixVerdict::TooOld);
+        // A late velocity or compass reading is dropped the same way, without effect.
+        let before = e.s;
+        e.gps_velocity(10.0, 0.0, 1.0, 0.1, 0.05);
+        assert!(!e.compass(10.0, 1.5, 0.01));
+        e.standing(10.0, 0.2, 1e-8);
+        assert_eq!(e.s, before);
+        // A fix measured exactly when the last odometry came.
+        assert_eq!(e.gps_position(20.0, (20.0, 0.0), 3.0), FixVerdict::Used);
+    }
+
+    /// A fix stamped later than anything else (a clock that jumped): applied then, and
+    /// the next fixes, which are older than it, are still used if within the history.
+    #[test]
+    fn a_fix_from_the_future() {
+        let mut e = Estimator::new(EstimatorParams::default());
+        drive(&mut e, 10.0, 0.0, |t| Some((t, 0.0)));
+        assert_eq!(e.gps_position(11.0, (11.0, 0.0), 3.0), FixVerdict::Used);
+        // The odometry of 10.05 .. 11 comes after it, inserted before it in time.
+        for k in 1..=40 {
+            let t = 10.0 + k as f64 * 0.05;
+            e.odometry(t, 1.0, 0.0, true, false);
+        }
+        assert!(finite(&e));
+        let (x, _) = e.position().unwrap();
+        assert!((x - 12.0).abs() < 0.5, "{x}");
+    }
+
+    /// Multipath that jumps about (left, right, left) never agrees with itself: never a
+    /// reacquisition, however long it lasts. The same offset for less than
+    /// `reacquire_time` is not one either.
+    #[test]
+    fn multipath_that_jumps_about_is_never_followed() {
+        let mut e = Estimator::new(EstimatorParams::default());
+        drive(&mut e, 20.0, 0.0, |t| Some((t, 0.0)));
+        let mut k = 0;
+        drive_from(&mut e, 20.0, 30.0, |t| {
+            k += 1;
+            Some((t, if k % 2 == 0 { 25.0 } else { -25.0 }))
+        });
+        assert_eq!(e.reacquisitions(), 0);
+        assert!(e.position().unwrap().1.abs() < 1.0, "{:?}", e.position());
+        // 7 s of the same offset: still not.
+        drive_from(&mut e, 50.0, 7.0, |t| Some((t, 20.0)));
+        assert_eq!(e.reacquisitions(), 0);
+        // Good fixes again: used at once.
+        drive_from(&mut e, 57.0, 2.0, |t| Some((t, 0.0)));
+        assert_eq!(e.fixes_in_a_row(), 2);
+        // reacquire_time 0 still needs three fixes and half a second.
+        let mut e = Estimator::new(EstimatorParams { reacquire_time: 0.0, ..EstimatorParams::default() });
+        drive(&mut e, 20.0, 0.0, |t| Some((t, 0.0)));
+        let v: Vec<FixVerdict> = (1..=3).map(|k| {
+            let t = 20.0 + 0.3 * k as f64;
+            e.odometry(t, 1.0, 0.0, true, false);
+            e.gps_position(t, (t, 30.0), 3.0)
+        }).collect();
+        assert_eq!(v, [FixVerdict::Rejected, FixVerdict::Rejected, FixVerdict::Reacquired]);
+        // A receiver at 1 Hz with reacquire_time 1 s: the third fix in a row.
+        let mut e = Estimator::new(EstimatorParams { reacquire_time: 1.0, ..EstimatorParams::default() });
+        drive(&mut e, 20.0, 0.0, |t| Some((t, 0.0)));
+        let mut v = Vec::new();
+        drive_from(&mut e, 20.0, 4.0, |t| {
+            v.push(t);
+            Some((t, 30.0))
+        });
+        assert_eq!(e.reacquisitions(), 1, "{v:?}");
+        assert!((e.position().unwrap().1 - 30.0).abs() < 2.0, "{:?}", e.position());
+    }
+
+    /// Drive on from `t0` for `secs` (as `drive`, at a clock that goes on).
+    fn drive_from(e: &mut Estimator, t0: f64, secs: f64, mut fix: impl FnMut(f64) -> Option<(f64, f64)>) {
+        for k in 1..=(secs * 20.0) as u64 {
+            let t = t0 + k as f64 * 0.05;
+            e.odometry(t, 1.0, 0.0, true, false);
+            if k % 20 == 0 {
+                if let Some(z) = fix(t) {
+                    e.gps_velocity(t, 1.0, 0.0, 0.1, f64::NAN);
+                    e.gps_position(t, z, 3.0);
+                }
+            }
+        }
+    }
+
+    /// Under trees (accuracy 20 m) the wandering error grows; out in the open again
+    /// (accuracy four times better) it is forgotten, so good fixes are used at once.
+    #[test]
+    fn the_gps_error_is_forgotten_when_the_sky_opens() {
+        let mut e = Estimator::new(EstimatorParams::default());
+        drive(&mut e, 10.0, 0.0, |t| Some((t, 0.0)));
+        // Under trees: fixes 12 m north, saying ±20 m.
+        for k in 1..=20 {
+            let t = 10.0 + k as f64;
+            for j in 1..=20 {
+                e.odometry(t - 1.0 + j as f64 * 0.05, 1.0, 0.0, true, false);
+            }
+            e.gps_position(t, (t, 12.0), 20.0);
+        }
+        assert!(e.position_error() > 3.0, "{}", e.position_error());
+        // In the open: the first good fix is used, and the estimate is on it soon.
+        let mut verdicts = Vec::new();
+        for k in 1..=5 {
+            let t = 30.0 + k as f64;
+            for j in 1..=20 {
+                e.odometry(t - 1.0 + j as f64 * 0.05, 1.0, 0.0, true, false);
+            }
+            verdicts.push(e.gps_position(t, (t, 0.0), 3.0));
+        }
+        assert!(verdicts.iter().all(|v| *v == FixVerdict::Used), "{verdicts:?}");
+        assert!(e.position().unwrap().1.abs() < 2.5, "{:?}", e.position());
+        assert!(e.position_error() < 4.0, "{}", e.position_error());
+    }
+
+    /// Reversing: the GPS course points backwards, the heading does not turn round.
+    #[test]
+    fn reversing_does_not_turn_the_heading() {
+        let mut e = Estimator::new(EstimatorParams::default());
+        drive(&mut e, 10.0, 0.0, |t| Some((t, 0.0)));
+        let mut t = 10.0;
+        for k in 1..=200 {
+            t = 10.0 + k as f64 * 0.05;
+            e.odometry(t, -1.0, 0.0, true, false);
+            if k % 20 == 0 {
+                e.gps_velocity(t, -1.0, 0.0, 0.1, 0.1);
+                e.gps_position(t, (20.0 - t, 0.0), 3.0);
+            }
+        }
+        assert!(e.yaw().unwrap().abs() < 0.1, "{:?}", e.yaw());
+        assert!((e.position().unwrap().0 - (20.0 - t)).abs() < 1.0, "{:?}", e.position());
+    }
+
+    /// Three courses in a row that disagree with the heading: the heading is what is
+    /// wrong (it was set by a disturbed compass), and it is set to the course.
+    #[test]
+    fn a_wrong_heading_is_reset_by_the_course() {
+        let mut e = Estimator::new(EstimatorParams::default());
+        assert!(e.compass(0.0, FRAC_PI_2, 3f64.to_radians().powi(2)));
+        let mut t = 0.0;
+        for k in 1..=100 {
+            t = k as f64 * 0.05;
+            e.odometry(t, 1.0, 0.0, true, false);
+            if k % 20 == 0 {
+                e.gps_velocity(t, 1.0, 0.0, 0.1, 0.05);
+            }
+        }
+        assert!(e.yaw().unwrap().abs() < 0.1, "{:?} at {t}", e.yaw());
+    }
+
+    /// The odometry's scale stays within 0.5..2 whatever the GPS speed says (a GPS that
+    /// says 0 while the wheels spin on a stand).
+    #[test]
+    fn the_scale_is_bounded() {
+        let mut e = Estimator::new(EstimatorParams::default());
+        for k in 1..=4000 {
+            let t = k as f64 * 0.05;
+            e.odometry(t, 1.0, 0.0, true, false);
+            if k % 20 == 0 {
+                e.gps_velocity(t, 0.6, 0.0, 0.01, f64::NAN);
+            }
+        }
+        let s = e.odometry_scale();
+        assert!((0.5..=2.0).contains(&s), "{s}");
+        // Standing (no odometry speed) the GPS speed is not used for it.
+        let mut e = Estimator::new(EstimatorParams::default());
+        e.odometry(0.05, 0.0, 0.0, true, false);
+        e.gps_velocity(0.05, 3.0, 0.0, 0.1, f64::NAN);
+        assert_eq!(e.odometry_scale(), 1.0);
+    }
+
+    /// Without the gyroscope the heading follows the steering's yaw rate, with an
+    /// uncertainty that grows much faster than with it.
+    #[test]
+    fn without_the_gyroscope_the_heading_is_less_sure() {
+        let run = |gyro: bool| {
+            let mut e = Estimator::new(EstimatorParams::default());
+            e.compass(0.0, 0.0, 2f64.to_radians().powi(2));
+            for k in 1..=200 {
+                e.odometry(k as f64 * 0.05, 1.0, 0.1, gyro, false);
+            }
+            (e.yaw().unwrap(), e.yaw_sigma())
+        };
+        let (with, s_with) = run(true);
+        let (without, s_without) = run(false);
+        assert!((with - 1.0).abs() < 0.05 && (without - 1.0).abs() < 0.05, "{with} {without}");
+        assert!(s_without > 3.0 * s_with, "{s_with} {s_without}");
+    }
+
+    /// The heading forgotten (the car was carried): unknown, the position kept, and the
+    /// next course or compass reading starts it again.
+    #[test]
+    fn forgetting_the_heading() {
+        let mut e = Estimator::new(EstimatorParams::default());
+        drive(&mut e, 10.0, 0.0, |t| Some((t, 0.0)));
+        let p = e.position().unwrap();
+        e.forget_heading();
+        assert_eq!(e.yaw(), None);
+        assert!(e.yaw_sigma().is_infinite());
+        assert_eq!(e.position(), Some(p));
+        e.odometry(10.05, 1.0, 0.0, true, false);
+        let q = e.position().unwrap();
+        assert!((q.0 - p.0).abs() < 1e-9 && (q.1 - p.1).abs() < 1e-9, "without a heading the position does not move along one");
+        assert!(e.position_error() > 0.0);
+        e.gps_velocity(10.05, 0.0, -1.0, 0.1, 0.05);
+        assert!((e.yaw().unwrap() + FRAC_PI_2).abs() < 1e-9);
+        e.reset();
+        assert_eq!((e.position(), e.yaw()), (None, None));
+    }
+
+    /// A long gap in the odometry (the VESC unplugged): the car is not carried on for more
+    /// than a second of it at the last speed.
+    #[test]
+    fn a_gap_in_the_odometry() {
+        let mut e = Estimator::new(EstimatorParams::default());
+        drive(&mut e, 10.0, 0.0, |t| Some((t, 0.0)));
+        let x0 = e.position().unwrap().0;
+        e.odometry(40.0, 0.0, 0.0, true, false);
+        let x1 = e.position().unwrap().0;
+        assert!(x1 - x0 < 1.1, "{x0} -> {x1}");
+        assert!(finite(&e));
     }
 }

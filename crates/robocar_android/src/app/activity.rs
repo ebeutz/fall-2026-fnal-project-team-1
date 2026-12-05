@@ -116,10 +116,9 @@ pub fn run(app: AndroidApp) {
         let now = Instant::now();
         if now.duration_since(last_device_check) >= Duration::from_secs(1) {
             last_device_check = now;
-            if let Some(dev) = pad.device() {
+            if pad.device().is_some() {
                 match input_devices::device_ids() {
-                    Ok(ids) if !ids.contains(&dev) => pad.device_gone(),
-                    Ok(_) => {}
+                    Ok(ids) => pad.check_devices(&ids),
                     Err(e) => log::warn!("InputDevice.getDeviceIds: {e}"),
                 }
             }
@@ -130,7 +129,7 @@ pub fn run(app: AndroidApp) {
                 if let Some(p) = pad.publish(now, pad_changed) {
                     shared.car.on_gamepad(p);
                 }
-            } else if let Some(p) = pad.publish(now, false).filter(|p| !p.connected) {
+            } else if let Some(p) = pad.take_disconnect(now) {
                 shared.car.on_gamepad(p);
             }
         }
@@ -183,8 +182,7 @@ fn handle_input(event: &InputEvent, pad: &mut PadState, process: &Process, scree
             };
             // The controller's buttons, also when the source says only "keyboard"
             // (some controllers report their buttons that way).
-            let controller = gamepad::is_controller(source) || (gamepad::KEYCODE_BUTTON_A..=gamepad::KEYCODE_BUTTON_MODE).contains(&(keycode as i32));
-            if controller && pad.on_key(k.device_id(), keycode as i32, down) {
+            if gamepad::is_controller_key(source, keycode as i32) && pad.on_key(k.device_id(), keycode as i32, down) {
                 return (InputStatus::Handled, k.repeat_count() == 0);
             }
             (InputStatus::Unhandled, false)

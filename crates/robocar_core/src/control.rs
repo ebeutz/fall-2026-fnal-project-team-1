@@ -41,6 +41,10 @@ use robocar_autonomy::steering::{HeadingHold, SideSlope, SteerInput, SteeringLoo
 use std::path::PathBuf;
 use std::time::Instant;
 
+/// A command slower than this is not "driving" for the stall watch, m/s: the wheels' speed
+/// cannot tell it from standing still.
+pub const STALL_MIN_SPEED: f64 = 0.1;
+
 /// The phone's gyroscope is used for the yaw rate while it reported within this long, s.
 pub const GYRO_FRESH: f64 = 0.2;
 
@@ -100,7 +104,11 @@ fn steering_params(c: &Config) -> SteeringParams {
 impl Control {
     /// Route files are read from and recordings saved to `routes`. `epoch` is the start of
     /// the clock: any Instant before every one passed in.
-    pub fn new(cfg: Config, routes: PathBuf, epoch: Instant) -> Control {
+    pub fn new(mut cfg: Config, routes: PathBuf, epoch: Instant) -> Control {
+        // Every part reads the safety settings as the governor does: a value that would
+        // take a limit away is the shipped one (the obstacles' radii, the impact and stall
+        // watch, the night's limits).
+        cfg.safety = cfg.safety.checked();
         Control {
             epoch,
             teleop: Teleop::default(),
@@ -109,7 +117,16 @@ impl Control {
             radii: Radii::from(&cfg.safety),
             gyro: None,
             safety: SafetyStatus::default(),
-            motion: MotionWatch::new(MotionParams { impact_accel: cfg.safety.impact_accel, stall_time: cfg.safety.stall_time, min_speed: cfg.safety.min_speed, ..MotionParams::default() }),
+            // The stall watch counts a command of its `min_speed` or more as driving: with a
+            // `min_speed` of 0 (a VESC that regulates every speed) a car standing still with
+            // nothing asked was "stalled" after `stall_time`, said so and paused its route.
+            // Less than STALL_MIN_SPEED is not driving, whatever the VESC can do.
+            motion: MotionWatch::new(MotionParams {
+                impact_accel: cfg.safety.impact_accel,
+                stall_time: cfg.safety.stall_time,
+                min_speed: cfg.safety.min_speed.max(STALL_MIN_SPEED),
+                ..MotionParams::default()
+            }),
             compass: Compass::new(CompassParams::default()),
             grade: Grade::new(),
             light: LightWatch::default(),

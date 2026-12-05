@@ -37,7 +37,9 @@
 
 mod rng;
 mod gnss;
+mod nav_matrix;
 mod scenarios;
+mod safety_matrix;
 mod sensors;
 mod sim;
 mod steering;

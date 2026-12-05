@@ -128,28 +128,43 @@ pub struct Verified {
     pub cert_sha256: String,
 }
 
+fn bad_block() -> String {
+    "malformed APK Signing Block".to_string()
+}
+
 fn take_lp<'a>(data: &mut &'a [u8]) -> Result<&'a [u8], String> {
-    let len = u32::from_le_bytes(
-        data.get(..4)
-            .ok_or("truncated signature block")?
-            .try_into()
-            .unwrap(),
-    ) as usize;
-    let out = data.get(4..4 + len).ok_or("truncated signature block")?;
+    let len = u32_le(data).ok_or_else(bad_block)? as usize;
+    let out = data.get(4..).and_then(|d| d.get(..len)).ok_or("truncated signature block")?;
     *data = &data[4 + len..];
     Ok(out)
 }
 
-/// Checks the v2 and v3 signatures of a signed APK: digests and signatures, and that both
-/// schemes name the same certificate.
+fn u32_le(data: &[u8]) -> Option<u32> {
+    Some(u32::from_le_bytes(data.get(..4)?.try_into().ok()?))
+}
+
+fn u64_le(data: &[u8]) -> Option<u64> {
+    Some(u64::from_le_bytes(data.get(..8)?.try_into().ok()?))
+}
+
+/// Checks the v2 and v3 signatures of a signed APK: digests and signatures, that both
+/// schemes are there and that they name the same certificate.
+///
+/// Every length and offset in the APK is checked before it is used: a damaged file is an
+/// error, never a panic (it used to panic on short or out-of-range lengths in the block).
 pub fn verify(apk: &[u8]) -> Result<Verified, String> {
     let (eocd, cd, _, _) = zip::find_eocd(apk).ok_or("not a zip file")?;
-    if cd < 16 + 8 || &apk[cd - 16..cd] != MAGIC {
+    if cd < 16 + 8 || cd > eocd || &apk[cd - 16..cd] != MAGIC {
         return Err("no APK Signing Block".into());
     }
-    let size = u64::from_le_bytes(apk[cd - 24..cd - 16].try_into().unwrap()) as usize;
-    let start = cd.checked_sub(size + 8).ok_or("bad signing block size")?;
-    if u64::from_le_bytes(apk[start..start + 8].try_into().unwrap()) as usize != size {
+    // The block: its size (u64), the pairs, its size again, the magic. The size counts
+    // everything but the first size field.
+    let size = usize::try_from(u64_le(&apk[cd - 24..]).ok_or_else(bad_block)?).map_err(|_| bad_block())?;
+    if size < 24 || size > cd - 8 {
+        return Err("bad signing block size".into());
+    }
+    let start = cd - size - 8;
+    if u64_le(&apk[start..]) != Some(size as u64) {
         return Err("signing block sizes disagree".into());
     }
     let mut eocd_copy = apk[eocd..].to_vec();
@@ -162,11 +177,10 @@ pub fn verify(apk: &[u8]) -> Result<Verified, String> {
         cert_sha256: String::new(),
     };
     while !pairs.is_empty() {
-        let len =
-            u64::from_le_bytes(pairs.get(..8).ok_or("bad pair")?.try_into().unwrap()) as usize;
-        let pair = pairs.get(8..8 + len).ok_or("bad pair")?;
+        let len = usize::try_from(u64_le(pairs).ok_or("bad pair")?).map_err(|_| "bad pair")?;
+        let pair = pairs.get(8..).and_then(|p| p.get(..len)).ok_or("bad pair")?;
         pairs = &pairs[8 + len..];
-        let id = u32::from_le_bytes(pair[..4].try_into().unwrap());
+        let id = u32_le(pair).ok_or("bad pair")?;
         let v3 = match id {
             V2_ID => false,
             V3_ID => true,
@@ -177,12 +191,12 @@ pub fn verify(apk: &[u8]) -> Result<Verified, String> {
         let mut signer = take_lp(&mut signers)?;
         let signed = take_lp(&mut signer)?;
         if v3 {
-            signer = &signer[8..];
+            signer = signer.get(8..).ok_or_else(bad_block)?;
         }
         let mut sigs = take_lp(&mut signer)?;
         let public_key = take_lp(&mut signer)?;
         let mut sig = take_lp(&mut sigs)?;
-        let alg = u32::from_le_bytes(sig[..4].try_into().unwrap());
+        let alg = u32_le(sig).ok_or_else(bad_block)?;
         sig = &sig[4..];
         let sig = take_lp(&mut sig)?;
         let verifier = key::verification_algorithm(alg).ok_or("unsupported signature algorithm")?;
@@ -193,7 +207,7 @@ pub fn verify(apk: &[u8]) -> Result<Verified, String> {
         let mut s = signed;
         let mut digests = take_lp(&mut s)?;
         let mut d = take_lp(&mut digests)?;
-        d = &d[4..];
+        d = d.get(4..).ok_or_else(bad_block)?;
         if take_lp(&mut d)? != digest.as_slice() {
             return Err("content digest mismatch: the APK was changed after signing".into());
         }
@@ -209,8 +223,12 @@ pub fn verify(apk: &[u8]) -> Result<Verified, String> {
         result.cert_sha256 = hash;
         result.schemes.push(if v3 { "v3" } else { "v2" });
     }
-    if result.schemes.is_empty() {
-        return Err("no v2 or v3 signature".into());
+    // apkpack always writes both. One missing (its pair id damaged, or the pair cut out)
+    // used to pass as "v3 verified".
+    for scheme in ["v2", "v3"] {
+        if !result.schemes.contains(&scheme) {
+            return Err(format!("no {scheme} signature"));
+        }
     }
     Ok(result)
 }

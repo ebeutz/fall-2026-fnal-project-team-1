@@ -117,12 +117,14 @@ impl Graph {
     /// GPU delegate and XNNPACK fold these DEQUANTIZEs and keep the weights in float16 or
     /// float32 as they prefer; the arithmetic stays float32 (or the GPU's float16). Scalars
     /// stay float32: they are no size, and some (the attention scale) are not exact in
-    /// float16.
+    /// float16. So does a constant with a value beyond float16's range (65504), which
+    /// would turn into infinity and every output that depends on it into inf or NaN.
     pub fn fp16_weights(&mut self) {
+        let fits = |x: f32| !x.is_finite() || x.abs() <= half::f16::MAX.to_f32();
         let mut dequantize = Vec::new();
         for t in 0..self.tensors.len() {
             let half: Vec<u16> = match &self.tensors[t].data {
-                Some(Data::F32(v)) if v.len() > 1 => v.iter().map(|&x| half::f16::from_f32(x).to_bits()).collect(),
+                Some(Data::F32(v)) if v.len() > 1 && v.iter().all(|&x| fits(x)) => v.iter().map(|&x| half::f16::from_f32(x).to_bits()).collect(),
                 _ => continue,
             };
             let name = format!("{}/fp16", self.tensors[t].name);

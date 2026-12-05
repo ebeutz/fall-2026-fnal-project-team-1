@@ -579,4 +579,152 @@ mod tests {
         assert_eq!(status_text(cheap), "sensors: accelerometer, compass; no gyroscope, no barometer");
         assert_eq!(status_text(Found::default()), "sensors: no accelerometer, no gyroscope, no compass, no barometer");
     }
+
+    #[test]
+    fn timestamps_out_of_order_repeated_or_far_apart() {
+        let t = Instant::now();
+        let mut f = Fusion::default();
+        f.on_accel([0.0, 9.81, 0.0], 1_000 * MS, t, true);
+        // An older sample (two batches crossed) or the same time again: no step at all.
+        f.on_accel([0.0, 0.0, 9.81], 900 * MS, t, true);
+        f.on_accel([0.0, 0.0, 9.81], 900 * MS, t, true);
+        assert_eq!(f.gravity(t).unwrap(), [0.0, 9.81, 0.0]);
+        // After ten seconds without samples one sample moves the fused gravity almost all
+        // the way (the gap counts as at most a second), the raw low-pass two thirds.
+        f.on_accel([0.0, 0.0, 9.81], 10_900 * MS, t, true);
+        assert!(f.gravity(t).unwrap()[2] > 9.8);
+        let mut raw = Fusion::default();
+        raw.on_accel([0.0, 9.81, 0.0], 0, t, false);
+        raw.on_accel([0.0, 0.0, 9.81], 10_000 * MS, t, false);
+        let z = raw.gravity(t).unwrap()[2];
+        assert!((z - 9.81 * (1.0 - (-1.0f32).exp())).abs() < 1e-3, "{z}");
+        // Gyro samples out of order are not blended backwards.
+        f.on_gyro([0.0, 0.0, 1.0], 11_000 * MS, t);
+        let first = f.yaw_rate(t).unwrap().0;
+        assert!((first - 1.0).abs() < 1e-6, "{first}");
+        f.on_gyro([0.0, 0.0, 5.0], 10_990 * MS, t);
+        assert_eq!(f.yaw_rate(t).unwrap().0, first);
+    }
+
+    #[test]
+    fn samples_that_are_not_numbers() {
+        let t = Instant::now();
+        let mut f = Fusion::default();
+        for bad in [f64::NAN, f64::INFINITY] {
+            f.on_accel([bad, 9.81, 0.0], 0, t, true);
+            f.on_gyro([bad, 0.0, 0.0], 0, t);
+            f.on_raw_accel([0.0, bad, 0.0], t);
+            f.on_magnetic([0.0, 0.0, bad], t);
+            f.on_pressure(bad, t);
+        }
+        assert!(f.gravity(t).is_none() && f.yaw_rate(t).is_none());
+        assert!(f.imu.is_empty() && f.magnetic.is_empty() && f.pressure.is_empty());
+        f.on_accel([0.0, 9.81, 0.0], 0, t, true);
+        f.on_gyro([f64::NAN, 0.0, 0.0], 0, t);
+        assert!(f.yaw_rate(t).is_none());
+        f.on_raw_accel([f64::NAN, 9.81, 0.0], t);
+        assert!(f.imu.is_empty());
+        // A zero accelerometer (free fall, a broken sensor) gives no direction: the
+        // orientation stays, and nothing is queued in a level frame that does not exist.
+        let mut f = Fusion::default();
+        f.on_accel([0.0, 0.0, 0.0], 0, t, true);
+        assert_eq!(f.image_rotation(90), 90);
+        f.on_raw_accel([0.0, 0.0, 0.0], t);
+        f.on_magnetic([1.0, 2.0, 3.0], t);
+        f.on_gyro([0.0, 0.0, 1.0], 0, t);
+        assert!(f.imu.is_empty() && f.magnetic.is_empty() && f.yaw_rate(t).is_none());
+        assert!(f.camera_pitch_deg(t).is_none());
+    }
+
+    #[test]
+    fn gyro_before_gravity_and_gravity_going_stale() {
+        let t = Instant::now();
+        let mut f = Fusion::default();
+        f.on_gyro([0.0, 0.5, 0.0], 0, t);
+        assert!(f.yaw_rate(t).is_none(), "no vertical yet");
+        f.on_accel([0.0, 9.81, 0.0], 0, t, true);
+        f.on_gyro([0.0, 0.5, 0.0], 0, t);
+        assert_eq!(f.yaw_rate(t).unwrap().0, 0.5);
+        // The accelerometer stops (sensor thread stalled): after 2 s nothing is queued in
+        // a level frame from an old gravity.
+        let late = t + Duration::from_millis(2_001);
+        f.on_raw_accel([0.0, 9.81, 0.0], late);
+        f.on_magnetic([0.0, 20.0, -40.0], late);
+        assert!(f.imu.is_empty() && f.magnetic.is_empty());
+        assert!(f.gravity(late).is_none() && f.camera_pitch_deg(late).is_none());
+        // A gyro sample after a gap starts afresh instead of blending with the old rate.
+        f.on_accel([0.0, 9.81, 0.0], 3_000 * MS, late, true);
+        f.on_gyro([0.0, -2.0, 0.0], 3_000 * MS, late);
+        assert_eq!(f.yaw_rate(late).unwrap().0, -2.0);
+    }
+
+    #[test]
+    fn without_a_gravity_sensor_a_steady_push_fades() {
+        // Only the raw accelerometer: gravity is its 1 s low-pass, so a long steady
+        // acceleration (a ramp) leaks into "gravity" and fades out of the IMU, while a
+        // short jolt comes through.
+        let t0 = Instant::now();
+        let mut f = Fusion::default();
+        let up = [0.0, 9.81, 0.0];
+        for i in 0..200 {
+            f.on_accel(up, i * 10 * MS, t0, false);
+        }
+        // Forward is the camera's -z in portrait: a push of 2 m/s² forward.
+        let pushed = [0.0, 9.81, -2.0];
+        f.on_accel(pushed, 2_010 * MS, t0, false);
+        f.on_raw_accel(pushed, t0);
+        let first = f.imu.pop_back().unwrap().accel[0];
+        assert!((first - 2.0).abs() < 0.1, "{first}");
+        for i in 0..500 {
+            f.on_accel(pushed, (2_020 + i * 10) * MS, t0, false);
+        }
+        f.on_raw_accel(pushed, t0);
+        let later = f.imu.pop_back().unwrap().accel[0];
+        assert!(later.abs() < 0.05, "faded after 5 s: {later}");
+    }
+
+    #[test]
+    fn the_queues_keep_the_newest() {
+        let t = Instant::now();
+        let mut f = Fusion::default();
+        f.on_accel([0.0, 9.81, 0.0], 0, t, true);
+        for i in 0..(MAX_QUEUED + 50) {
+            f.on_magnetic([i as f64, 0.0, 0.0], t);
+            f.on_pressure(1000.0 + i as f64 * 1e-3, t);
+        }
+        assert_eq!(f.magnetic.len(), MAX_QUEUED);
+        assert_eq!(f.pressure.len(), MAX_QUEUED);
+        assert!((f.pressure.back().unwrap().0 - (1000.0 + (MAX_QUEUED + 49) as f64 * 1e-3)).abs() < 1e-9);
+        // The edges of the pressure range.
+        let mut f = Fusion::default();
+        for (p, kept) in [(300.0, true), (1100.0, true), (299.99, false), (1100.01, false), (-5.0, false)] {
+            f.on_pressure(p, t);
+            assert_eq!(f.pressure.drain(..).count() == 1, kept, "{p}");
+        }
+    }
+
+    #[test]
+    fn off_android_the_sensors_say_so() {
+        let s = Sensors::start();
+        assert_eq!(s.status(), "sensors: not on Android");
+        assert!(s.gravity().is_none() && s.yaw_rate().is_none() && s.camera_pitch_deg().is_none());
+        assert_eq!(s.image_rotation(90), 90);
+        s.set_mount_yaw(f64::NAN);
+        s.set_mount_yaw(0.2);
+        assert!(s.take_imu().is_empty() && s.take_magnetic().is_empty() && s.take_pressure().is_empty());
+    }
+
+    #[test]
+    fn event_clock_edges() {
+        use crate::media::stamp_from_ns;
+        let now = Instant::now() + Duration::from_secs(5);
+        assert_eq!(stamp_from_ns(0, 999_999_999, now), now - Duration::from_nanos(999_999_999));
+        assert_eq!(stamp_from_ns(0, 1_000_000_000, now), now, "a second old: another clock");
+        assert_eq!(stamp_from_ns(i64::MIN, i64::MAX, now), now);
+        assert_eq!(stamp_from_ns(i64::MAX, i64::MIN, now), now);
+        assert_eq!(stamp_from_ns(5, 5, now), now);
+        // An Instant too early to go back from.
+        let early = Instant::now();
+        assert!(stamp_from_ns(0, 900_000_000, early) <= early);
+    }
 }

@@ -7,7 +7,8 @@
 //! interfaces, forcing the kernel's cdc_acm driver off them. The bytes then go through the
 //! connection's file descriptor ([`super::usbfs`]).
 
-use super::usb_desc::{find_cdc, CdcPorts};
+use super::usb_access::{AccessPrompt, Next};
+use super::usb_desc::{find_cdc, interfaces_to_claim, CdcPorts};
 use super::usbfs::UsbSerial;
 use super::{app_context, broadcast_intent, caught, system_service, to_string, with_env, JResult};
 use ::jni::objects::{JByteArray, JObject, JObjectArray};
@@ -35,8 +36,8 @@ pub enum Found {
 
 pub struct UsbHost {
     manager: Global<JObject<'static>>,
-    /// The device name the permission dialog was shown for (asked once per plug-in).
-    asked: Option<String>,
+    /// When to show the permission dialog (once per plug-in).
+    prompt: AccessPrompt,
 }
 
 /// An open VESC: the Java connection (kept open while the link is used) and the serial
@@ -56,11 +57,11 @@ impl UsbHost {
             if m.is_null() {
                 return Err(crate::jni::fail("no USB host service on this phone"));
             }
-            Ok(UsbHost { manager: env.new_global_ref(&m)?, asked: None })
+            Ok(UsbHost { manager: env.new_global_ref(&m)?, prompt: AccessPrompt::default() })
         })
     }
 
-    /// Look for the VESC; ask for access once per plug-in.
+    /// Look for the VESC; ask for access once per plug-in (see [`AccessPrompt`]).
     pub fn find(&mut self) -> Result<Found, String> {
         let found = with_env(|env| {
             let Some(device) = find_device(env, self.manager.as_obj())? else { return Ok(None) };
@@ -76,19 +77,18 @@ impl UsbHost {
                 .z()?;
             Ok(Some((name, allowed, env.new_global_ref(&device)?)))
         })?;
-        let Some((name, allowed, device)) = found else {
-            self.asked = None;
-            return Ok(Found::None);
-        };
-        if allowed {
-            return Ok(Found::Ready { name, device });
+        let next = self.prompt.next(found.as_ref().map(|(name, allowed, _)| (name.as_str(), *allowed)));
+        let Some((name, _, device)) = found else { return Ok(Found::None) };
+        match next {
+            Next::Open => Ok(Found::Ready { name, device }),
+            Next::Ask => {
+                self.request_permission(&device)?;
+                self.prompt.asked(&name);
+                log::info!("VESC {name}: asked the user for USB access");
+                Ok(Found::NoPermission { name })
+            }
+            Next::Wait | Next::Absent => Ok(Found::NoPermission { name }),
         }
-        if self.asked.as_deref() != Some(name.as_str()) {
-            self.asked = Some(name.clone());
-            self.request_permission(&device)?;
-            log::info!("VESC {name}: asked the user for USB access");
-        }
-        Ok(Found::NoPermission { name })
     }
 
     /// Show the "allow access to the USB device" dialog. The answer is not received (no
@@ -181,7 +181,7 @@ fn setup(env: &mut Env, device: &JObject, conn: &JObject) -> JResult<(i32, CdcPo
         log::error!("VESC descriptors: {e}");
         crate::jni::fail("the VESC's USB descriptors show no serial port")
     })?;
-    let wanted: Vec<u8> = ports.comm.into_iter().chain(std::iter::once(ports.data)).collect();
+    let wanted = interfaces_to_claim(&ports);
     let count = env.call_method(device, jni_str!("getInterfaceCount"), jni_sig!("()I"), &[])?.i()?;
     let mut claimed = Vec::new();
     for i in 0..count {

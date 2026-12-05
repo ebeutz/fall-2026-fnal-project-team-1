@@ -217,4 +217,104 @@ mod tests {
         assert!((border.hfov_deg((640, 480), 0).unwrap() - want).abs() < 1e-9);
         assert!(LensGeometry { focal_mm: 0.0, ..lens }.hfov_deg((640, 480), 0).is_none());
     }
+
+    #[test]
+    fn every_sensor_and_device_orientation() {
+        // (SENSOR_ORIENTATION + device orientation) mod 360 for a back camera, also for
+        // sensors that are not 90 (some tablets 0, some phones 270, a few 180).
+        for so in [0, 90, 180, 270] {
+            for dev in [0, 90, 180, 270] {
+                assert_eq!(image_rotation(so, dev), ((so as u32) + dev) % 360, "{so} {dev}");
+            }
+        }
+        // Odd values are rounded to a quarter turn; negative and over 360 wrap.
+        assert_eq!(image_rotation(89, 0), 90);
+        assert_eq!(image_rotation(-90, 0), 270);
+        assert_eq!(image_rotation(450, 90), 180);
+        assert_eq!(image_rotation(44, 0), 0);
+        assert_eq!(image_rotation(i32::MAX, 0) % 90, 0);
+        assert_eq!(image_rotation(i32::MIN, 0) % 90, 0);
+    }
+
+    #[test]
+    fn turning_a_full_circle_both_ways() {
+        // The device angle swept in 1° steps, clockwise then back: each orientation is
+        // entered 15° past its 45° boundary, left 15° past the next, and there is never a
+        // jump of more than a quarter turn.
+        let at = |deg: f64| {
+            let r = deg.to_radians();
+            [-r.sin(), r.cos(), 0.0]
+        };
+        let mut o = 0;
+        let mut changes = Vec::new();
+        for step in (0..=720).chain((0..=720).rev()) {
+            let deg = step as f64;
+            let next = device_orientation(o, at(deg));
+            if next != o {
+                let d = (next as i32 - o as i32).rem_euclid(360);
+                assert!(d == 90 || d == 270, "jump {o} -> {next} at {deg}");
+                // It switched once the phone was more than 60° (45 + 15) from the
+                // orientation it had: in 1° steps at 61°, or at 60° when the sine and
+                // cosine of the test angle round to just past it.
+                let from_prev = ((deg - o as f64 + 180.0).rem_euclid(360.0) - 180.0).abs();
+                assert!(from_prev == 61.0 || from_prev == 60.0, "{o} -> {next} at {deg}: {from_prev}");
+                changes.push((step, next));
+                o = next;
+            }
+        }
+        // Clockwise: 90 at 61°, 180 at 151°, ...; then the way back.
+        assert_eq!(&changes[..4], &[(61, 90), (151, 180), (241, 270), (331, 0)]);
+        assert!(changes.len() >= 16, "{changes:?}");
+    }
+
+    #[test]
+    fn tilted_but_not_flat_and_flat_at_any_heading() {
+        // Up to about 63° back from upright the orientation still follows the edges...
+        for tilt in [0.0f64, 30.0, 60.0] {
+            let t = tilt.to_radians();
+            assert_eq!(device_orientation(0, [-t.cos(), 0.0, t.sin()]), 90, "{tilt}");
+        }
+        // ...flatter than that it keeps the last answer, whatever way the phone faces.
+        for prev in [0, 90, 180, 270] {
+            for heading in (0..360).step_by(30) {
+                let h = (heading as f64).to_radians();
+                let up = [0.3 * h.sin(), 0.3 * h.cos(), 1.0];
+                assert_eq!(device_orientation(prev, up), prev, "{prev} {heading}");
+                assert_eq!(device_orientation(prev, [up[0], up[1], -1.0]), prev, "face down");
+            }
+        }
+    }
+
+    #[test]
+    fn up_vector_edges() {
+        assert!(up_vector([0.0, 0.0, 0.0]).is_none());
+        assert!(up_vector([f64::NAN, 9.8, 0.0]).is_none());
+        assert!(up_vector([f64::INFINITY, 0.0, 0.0]).is_none());
+        assert!(up_vector([0.0, 0.99, 0.0]).is_none(), "free fall");
+        let u = up_vector([0.0, 1.0, 0.0]).unwrap();
+        assert_eq!(u, [0.0, 1.0, 0.0]);
+        // Hard bumps (3 g) still give a direction.
+        let u = up_vector([0.0, 29.4, 0.0]).unwrap();
+        assert!((u[1] - 1.0).abs() < 1e-12);
+        // The pitch never leaves -90..90, even for a slightly unnormalised vector.
+        assert_eq!(camera_pitch_deg([0.0, 0.0, 1.0000001]), 90.0);
+        assert_eq!(camera_pitch_deg([0.0, 0.0, -1.5]), -90.0);
+    }
+
+    #[test]
+    fn field_of_view_edges() {
+        let lens = LensGeometry { focal_mm: 4.4, physical_mm: (6.4, 4.8), pixel_array: (4000.0, 3000.0), active: (4000.0, 3000.0) };
+        assert!(lens.hfov_deg((0, 480), 0).is_none());
+        assert!(lens.hfov_deg((640, 0), 0).is_none());
+        assert!(LensGeometry { active: (0.0, 3000.0), ..lens }.hfov_deg((640, 480), 0).is_none());
+        assert!(LensGeometry { pixel_array: (0.0, 0.0), ..lens }.hfov_deg((640, 480), 0).is_none());
+        assert!(LensGeometry { physical_mm: (0.0, 0.0), ..lens }.hfov_deg((640, 480), 0).is_none());
+        assert!(LensGeometry { focal_mm: f64::NAN, ..lens }.hfov_deg((640, 480), 0).is_none());
+        assert!(LensGeometry { focal_mm: -4.4, ..lens }.hfov_deg((640, 480), 0).is_none());
+        // Rotations past 360 count like their remainder.
+        assert_eq!(lens.hfov_deg((640, 480), 450), lens.hfov_deg((640, 480), 90));
+        // A very wide lens stays under 180°.
+        let wide = LensGeometry { focal_mm: 0.5, ..lens };
+        assert!(wide.hfov_deg((640, 480), 0).unwrap() < 180.0);
+    }
 }

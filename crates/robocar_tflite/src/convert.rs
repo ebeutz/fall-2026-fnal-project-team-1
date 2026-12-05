@@ -107,6 +107,29 @@ fn merged_layout(from: &[usize], to: &[usize], layout: &[usize]) -> Option<Layou
     Some(order)
 }
 
+/// A Transpose's `perm` (default: the axes reversed), which must be a permutation of the
+/// `rank` axes.
+fn perm(n: &NodeProto, rank: usize) -> Result<Vec<usize>, String> {
+    let p: Vec<usize> = match n.ints("perm") {
+        Some(p) => p.iter().map(|&a| norm_axis(a, rank)).collect::<Result<_, _>>()?,
+        None => (0..rank).rev().collect(),
+    };
+    let mut sorted = p.clone();
+    sorted.sort();
+    if sorted != (0..rank).collect::<Vec<_>>() {
+        return Err(format!("perm {p:?} is not a permutation of {rank} axes"));
+    }
+    Ok(p)
+}
+
+/// Slice's starts, ends, axes and steps must be as many each.
+fn slice_lengths(starts: &[i64], ends: &[i64], axes: &[i64], steps: &[i64]) -> Result<(), String> {
+    if ends.len() != starts.len() || axes.len() != starts.len() || steps.len() != starts.len() {
+        return Err(format!("Slice with {} starts, {} ends, {} axes and {} steps", starts.len(), ends.len(), axes.len(), steps.len()));
+    }
+    Ok(())
+}
+
 fn norm_axis(a: i64, rank: usize) -> Result<usize, String> {
     let r = rank as i64;
     if a < -r || a >= r {
@@ -227,6 +250,9 @@ fn tail_input(g: &onnx::Graph) -> Option<String> {
 /// output's shape says which it is. Also returns each output's layout (stored axis i is
 /// ONNX axis `layout[i]`).
 pub fn convert(src: &onnx::Graph) -> Result<(Graph, Vec<Vec<usize>>), String> {
+    if src.inputs.is_empty() || src.outputs.is_empty() {
+        return Err(format!("the graph has {} inputs and {} outputs: nothing to run", src.inputs.len(), src.outputs.len()));
+    }
     let values = src.consts.iter().map(|(k, v)| (k.clone(), Value::Const(v.clone()))).collect();
     let mut c = Converter { src, g: Graph::default(), values, relaid: HashMap::new() };
     for (name, shape) in &src.inputs {
@@ -369,6 +395,15 @@ impl Converter<'_> {
     }
 
     fn node(&mut self, n: &NodeProto) -> Result<(), String> {
+        // The inputs every op below reads without asking (a damaged or hand-made graph may
+        // leave them out: an error, not an index out of bounds).
+        let needed = match n.op_type.as_str() {
+            "Conv" | "Add" | "Sub" | "Mul" | "Div" | "MatMul" | "Reshape" | "Gather" => 2,
+            _ => 1,
+        };
+        if n.input.len() < needed || n.input.iter().all(|i| i.is_empty()) {
+            return Err(format!("{} input(s), {needed} needed", n.input.len()));
+        }
         if let Some(outs) = self.fold(n)? {
             for (name, c) in n.output.iter().zip(outs) {
                 self.values.insert(name.clone(), Value::Const(c));
@@ -521,6 +556,9 @@ impl Converter<'_> {
             Some(b) => b.as_f32(),
             None => vec![0.0; o],
         };
+        if bias.len() != o {
+            return Err(format!("{} biases for {o} output channels", bias.len()));
+        }
         let stride = Self::kernel_attrs(n)?;
         let (padding, pads, [oh, ow]) = Self::padding(n, [x.shape[2], x.shape[3]], [kh, kw], stride)?;
         let group = n.int("group", 1) as usize;
@@ -646,15 +684,16 @@ impl Converter<'_> {
         let axis = norm_axis(n.int("axis", 0), x.shape.len())?;
         let dim = x.shape[axis];
         let parts = n.output.len();
-        let sizes: Vec<usize> = match (self.opt_const(n, 1)?, n.ints("split")) {
-            (Some(c), _) => c.as_i64()?.iter().map(|&v| v as usize).collect(),
-            (None, Some(s)) => s.iter().map(|&v| v as usize).collect(),
-            (None, None) if dim % parts == 0 => vec![dim / parts; parts],
+        let sizes: Vec<i64> = match (self.opt_const(n, 1)?, n.ints("split")) {
+            (Some(c), _) => c.as_i64()?,
+            (None, Some(s)) => s,
+            (None, None) if dim % parts == 0 => vec![(dim / parts) as i64; parts],
             _ => return Err(format!("{dim} does not split into {parts} equal parts")),
         };
-        if sizes.len() != parts || sizes.iter().sum::<usize>() != dim {
+        if sizes.len() != parts || sizes.iter().any(|&s| s <= 0) || sizes.iter().sum::<i64>() != dim as i64 {
             return Err(format!("split sizes {sizes:?} do not fit {dim}"));
         }
+        let sizes: Vec<usize> = sizes.iter().map(|&s| s as usize).collect();
         let ax = stored_axis(axis, &x.layout);
         let stored = stored_shape(&x.shape, &x.layout);
         let equal = sizes.iter().all(|&s| s == sizes[0]);
@@ -697,6 +736,7 @@ impl Converter<'_> {
         let ends = get(self.opt_const(n, 2)?, "ends")?.ok_or("no ends")?;
         let axes = get(self.opt_const(n, 3)?, "axes")?.unwrap_or_else(|| (0..starts.len() as i64).collect());
         let steps = self.opt_const(n, 4)?.map(|c| c.as_i64()).transpose()?.unwrap_or_else(|| vec![1; starts.len()]);
+        slice_lengths(&starts, &ends, &axes, &steps)?;
         let (mut begin, mut end, mut stride) = ((0..r).map(|_| 0).collect::<Vec<i64>>(), x.shape.iter().map(|&d| d as i64).collect::<Vec<_>>(), vec![1i64; r]);
         let mut shape = x.shape.clone();
         for (i, &a) in axes.iter().enumerate() {
@@ -815,7 +855,15 @@ impl Converter<'_> {
                 Ok(s.iter().map(|&v| v as usize).collect())
             }
             "Flatten" => {
-                let a = norm_axis(n.int("axis", 1), x.len() + 1)?;
+                // axis is in [-r, r]: a negative one counts from the rank (-1 is r - 1), not
+                // from r + 1 as norm_axis(_, r + 1) would.
+                let r = x.len() as i64;
+                let a = n.int("axis", 1);
+                let a = if a < 0 { a + r } else { a };
+                if !(0..=r).contains(&a) {
+                    return Err(format!("Flatten axis {} out of range for rank {r}", n.int("axis", 1)));
+                }
+                let a = a as usize;
                 Ok(vec![x[..a].iter().product(), x[a..].iter().product()])
             }
             "Squeeze" => {
@@ -837,10 +885,7 @@ impl Converter<'_> {
     fn transpose(&mut self, n: &NodeProto) -> Result<(), String> {
         let x = self.dyn_of(&n.input[0])?;
         let r = x.shape.len();
-        let perm: Vec<usize> = match n.ints("perm") {
-            Some(p) => p.iter().map(|&a| norm_axis(a, r)).collect::<Result<_, _>>()?,
-            None => (0..r).rev().collect(),
-        };
+        let perm = perm(n, r)?;
         let shape: Vec<usize> = perm.iter().map(|&p| x.shape[p]).collect();
         // No op: the same tensor, with ONNX axis a of the input being axis inverse[a] of
         // the output. A TRANSPOSE is made where (if) an op needs another layout.
@@ -960,14 +1005,13 @@ impl Converter<'_> {
             }
             "Reshape" | "Squeeze" | "Unsqueeze" | "Flatten" => {
                 let s = self.reshaped(n, &x.shape)?;
+                if s.iter().product::<usize>() != x.len() {
+                    return Err(format!("cannot reshape {:?} to {s:?}", x.shape));
+                }
                 make(s, vals(x), int)
             }
             "Transpose" => {
-                let r = x.shape.len();
-                let perm: Vec<usize> = match n.ints("perm") {
-                    Some(p) => p.iter().map(|&a| norm_axis(a, r)).collect::<Result<_, _>>()?,
-                    None => (0..r).rev().collect(),
-                };
+                let perm = perm(n, x.shape.len())?;
                 let (v, s) = nd::transpose(&vals(x), &x.shape, &perm);
                 make(s, v, int)
             }
@@ -998,7 +1042,11 @@ impl Converter<'_> {
                 let s: Vec<usize> = x.as_i64()?.iter().map(|&d| d as usize).collect();
                 let value = n.attr("value").and_then(|a| a.t.as_ref()).map(onnx::decode_tensor).transpose()?.unwrap_or(Const::f32(vec![1], vec![0.0]));
                 let int = matches!(value.data, onnx::Data::I64(_));
-                make(s.clone(), vec![vals(&value)[0]; s.iter().product()], int)
+                let &[v] = &vals(&value)[..] else { return Err("ConstantOfShape: the value must be one number".into()) };
+                if x.as_i64()?.iter().any(|&d| d < 0) {
+                    return Err(format!("ConstantOfShape of {:?}", x.as_i64()?));
+                }
+                make(s.clone(), vec![v; s.iter().product()], int)
             }
             "Slice" => {
                 let get = |i: usize| ins.get(i).copied().flatten().map(|c| c.as_i64()).transpose();
@@ -1007,6 +1055,7 @@ impl Converter<'_> {
                 let ends = get(2)?.ok_or("no ends")?;
                 let axes = get(3)?.unwrap_or_else(|| (0..starts.len() as i64).collect());
                 let steps = get(4)?.unwrap_or_else(|| vec![1; starts.len()]);
+                slice_lengths(&starts, &ends, &axes, &steps)?;
                 let (mut begin, mut step, mut count) = (vec![0; r], vec![1; r], x.shape.clone());
                 for (i, &a) in axes.iter().enumerate() {
                     let a = norm_axis(a, r)?;

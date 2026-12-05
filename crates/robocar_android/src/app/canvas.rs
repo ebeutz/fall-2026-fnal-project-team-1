@@ -127,7 +127,10 @@ impl Canvas<'_> {
     /// Draw a packed RGB image (3 bytes per pixel, `iw` x `ih`) into `f`, nearest
     /// neighbour.
     pub fn image(&mut self, rgb_px: &[u8], iw: u32, ih: u32, f: Fit) {
-        if rgb_px.len() < (iw * ih * 3) as usize || f.w <= 0 || f.h <= 0 {
+        // In usize and checked: `iw * ih * 3` in u32 overflowed for big sizes (a debug
+        // build panicked, a release build wrapped and then sliced out of bounds).
+        let need = (iw as usize).checked_mul(ih as usize).and_then(|n| n.checked_mul(3));
+        if need.is_none_or(|n| rgb_px.len() < n) || iw == 0 || ih == 0 || f.w <= 0 || f.h <= 0 {
             return;
         }
         // Source column for each destination column, computed once per frame.
@@ -222,5 +225,91 @@ mod tests {
         c.image(&img, 2, 1, f);
         let (r, b) = (rgb(255, 0, 0), rgb(0, 0, 255));
         assert_eq!(buf, vec![r, r, b, b, r, r, b, b]);
+    }
+
+    #[test]
+    fn image_with_sizes_that_overflow_or_lie() {
+        let mut buf = vec![0u32; 16];
+        let mut c = canvas(&mut buf, 4, 4);
+        let f = Fit { x: 0, y: 0, w: 4, h: 4, scale: 1.0 };
+        // 40000 x 40000 x 3 does not fit in a u32 (regression: overflow panic in a debug
+        // build, a wrapped size and an out-of-bounds slice in a release build).
+        c.image(&[1, 2, 3], 40_000, 40_000, f);
+        c.image(&[1, 2, 3], u32::MAX, u32::MAX, f);
+        // A zero-sized image with a Fit made by hand.
+        c.image(&[], 0, 0, f);
+        c.image(&[], 0, 5, f);
+        assert!(buf.iter().all(|&p| p == 0));
+        // A Fit with a nonsense scale still stays inside the image and the canvas.
+        let mut buf = vec![0u32; 16];
+        let mut c = canvas(&mut buf, 4, 4);
+        for scale in [0.0, f32::NAN, f32::INFINITY, 1e-30, 1e30] {
+            c.image(&[9, 9, 9, 8, 8, 8], 2, 1, Fit { x: -3, y: -3, w: 10, h: 10, scale });
+        }
+    }
+
+    #[test]
+    fn canvas_edges() {
+        // An empty canvas and rectangles of every odd shape.
+        let mut buf: Vec<u32> = Vec::new();
+        let mut c = canvas(&mut buf, 0, 0);
+        c.fill(0, 0, 10, 10, 1);
+        c.text(0, 0, 3, 1, Some(2), "hello");
+        c.outline(-5, -5, 20, 20, 3, 1);
+        let mut buf = vec![0u32; 6 * 4];
+        let mut c = canvas(&mut buf, 6, 4);
+        c.fill(2, 1, -3, 2, 5);
+        c.fill(2, 1, 2, -3, 5);
+        c.fill(i32::MIN, i32::MIN, i32::MAX, i32::MAX, 5);
+        c.fill(i32::MAX - 1, 0, i32::MAX, 1, 5);
+        assert!(buf.iter().all(|&p| p == 0), "nothing of these is on the canvas");
+        let mut c = canvas(&mut buf, 6, 4);
+        c.fill(i32::MIN, i32::MIN, i32::MAX, i32::MAX, 5);
+        c.fill(-1, -1, i32::MAX, i32::MAX, 6);
+        assert!(buf.iter().all(|&p| p == 6));
+        // Text at scale 0 or negative is drawn at scale 1; far off the canvas, nothing.
+        let mut buf = vec![0u32; 8 * 8];
+        let mut c = canvas(&mut buf, 8, 8);
+        assert_eq!(c.text(0, 0, 0, 1, None, "I"), 8);
+        assert_eq!(c.text(0, 0, -4, 1, None, "I"), 8);
+        let lit = buf.iter().filter(|&&p| p == 1).count();
+        let mut c = canvas(&mut buf, 8, 8);
+        c.text(-100, 500, 2, 7, Some(7), "far away");
+        assert_eq!(buf.iter().filter(|&&p| p == 7).count(), 0);
+        assert!(lit > 0);
+    }
+
+    #[test]
+    fn unicode_text() {
+        // Characters, not bytes: multi-byte characters are cut whole and counted once.
+        assert_eq!(ellipsize("°±°±°±", 4), "°...");
+        assert_eq!(ellipsize("ééé", 3), "ééé");
+        assert_eq!(ellipsize("😀😀😀😀", 3), "😀😀😀");
+        assert_eq!(ellipsize("😀😀😀😀😀", 4), "😀...");
+        assert_eq!(ellipsize("", 0), "");
+        assert_eq!(ellipsize("abc", 0), "");
+        assert_eq!(text_width("°±😀", 1), 24);
+        // Control characters, the C1 range and everything past Latin-1 are '?'; Latin-1
+        // has its own glyphs.
+        for c in ['\0', '\t', '\n', '\u{1b}', '\u{80}', '\u{9f}', '\u{100}', '→', '😀', '\u{fffd}'] {
+            assert_eq!(glyph(c), BASIC_LEGACY[b'?' as usize], "{c:?}");
+        }
+        assert_eq!(glyph('\u{7f}'), BASIC_LEGACY[0x7f]);
+        assert_eq!(glyph('é'), LATIN_LEGACY[0xe9 - 0xa0]);
+        assert_eq!(glyph('ÿ'), LATIN_LEGACY[0xff - 0xa0]);
+        assert_eq!(glyph(' '), BASIC_LEGACY[0x20]);
+    }
+
+    #[test]
+    fn fit_in_every_shape() {
+        for (iw, ih) in [(1, 1), (640, 480), (480, 640), (4000, 1), (1, 4000), (u32::MAX, 1)] {
+            for (aw, ah) in [(1, 1), (100, 100), (3000, 7), (7, 3000), (i32::MAX - 10, 10)] {
+                let f = fit(iw, ih, 5, 6, aw, ah).unwrap();
+                assert!(f.w >= 1 && f.h >= 1 && f.w <= aw && f.h <= ah, "{iw}x{ih} in {aw}x{ah}: {f:?}");
+                let (x, y, w, h) = (f.x as i64, f.y as i64, f.w as i64, f.h as i64);
+                assert!(x >= 5 && y >= 6 && x + w <= 5 + aw as i64 && y + h <= 6 + ah as i64, "{iw}x{ih} in {aw}x{ah}: {f:?}");
+            }
+        }
+        assert!(fit(640, 480, 0, 0, -1, 100).is_none());
     }
 }

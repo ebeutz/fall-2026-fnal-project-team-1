@@ -343,4 +343,132 @@ mod tests {
         v.u = &v.u[..v.u.len() - 1];
         assert!(yuv420_to_rgb(&v, 0, YuvRange::Full).is_err());
     }
+
+    #[test]
+    fn every_small_size_layout_and_padding() {
+        for w in 1..=9 {
+            for h in 1..=9 {
+                for layout in [Layout::Planar, Layout::Nv12, Layout::Nv21] {
+                    for pad in [0, 1, 3, 16] {
+                        check(w, h, layout, pad);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Any strides at all: Y pixel stride `yps` and row stride `yrs`, chroma pixel stride
+    /// `cps` and row stride `crs`, U and V in separate buffers each cut to exactly the
+    /// length YUV_420_888 promises (no byte after the last sample).
+    fn check_strides(w: usize, h: usize, yps: usize, yrs: usize, cps: usize, crs: usize) {
+        let p = picture(w, h);
+        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+        let mut y = vec![0x55u8; needed(h, w, yrs, yps)];
+        for row in 0..h {
+            for x in 0..w {
+                y[row * yrs + x * yps] = to_yuv(p[row * w + x])[0];
+            }
+        }
+        let clen = needed(ch, cw, crs, cps);
+        let (mut u, mut v) = (vec![0x66u8; clen], vec![0x77u8; clen]);
+        for cy in 0..ch {
+            for cx in 0..cw {
+                let yuv = to_yuv(p[(2 * cy) * w + 2 * cx]);
+                u[cy * crs + cx * cps] = yuv[1];
+                v[cy * crs + cx * cps] = yuv[2];
+            }
+        }
+        let src = Yuv420 { width: w, height: h, y: &y, y_row_stride: yrs, y_pixel_stride: yps, u: &u, v: &v, uv_row_stride: crs, uv_pixel_stride: cps };
+        for rotation in [0, 90, 180, 270] {
+            let (ow, oh, rgb) = yuv420_to_rgb(&src, rotation, YuvRange::Full).unwrap();
+            assert_eq!(rgb.len(), w * h * 3);
+            for yy in 0..h {
+                for x in 0..w {
+                    let (ox, oy) = rotate_xy(x, yy, w, h, rotation);
+                    let got = &rgb[(oy * ow + ox) * 3..][..3];
+                    let want = p[yy * w + x];
+                    for c in 0..3 {
+                        assert!((got[c] as i32 - want[c] as i32).abs() <= 2, "{w}x{h} strides {yps}/{yrs} {cps}/{crs} rot {rotation} at ({x},{yy})");
+                    }
+                }
+            }
+            assert_eq!((ow, oh), rotated_size(w, h, rotation));
+        }
+        // One byte less in any plane is refused, never read past.
+        let short = |b: &[u8]| b[..b.len() - 1].to_vec();
+        let (ys, us, vs) = (short(&y), short(&u), short(&v));
+        assert!(yuv420_to_rgb(&Yuv420 { y: &ys, ..src }, 0, YuvRange::Full).is_err());
+        assert!(yuv420_to_rgb(&Yuv420 { u: &us, ..src }, 0, YuvRange::Full).is_err());
+        assert!(yuv420_to_rgb(&Yuv420 { v: &vs, ..src }, 0, YuvRange::Full).is_err());
+    }
+
+    #[test]
+    fn unusual_strides() {
+        for (w, h) in [(1usize, 1usize), (2, 2), (3, 5), (6, 4), (7, 7), (16, 9)] {
+            // Planar and semi-planar as phones have them, row strides rounded up to 16, 64.
+            check_strides(w, h, 1, w.next_multiple_of(16), 1, w.div_ceil(2).next_multiple_of(16));
+            check_strides(w, h, 1, w.next_multiple_of(64), 2, w.next_multiple_of(64));
+            // A row stride exactly the width; a Y pixel stride of 2 (Y interleaved with
+            // something else); chroma pixel strides of 3 and 4 (exotic packed layouts).
+            check_strides(w, h, 1, w, 1, w.div_ceil(2));
+            check_strides(w, h, 2, 2 * w + 1, 3, 3 * w.div_ceil(2) + 2);
+            check_strides(w, h, 3, 3 * w, 4, 4 * w.div_ceil(2));
+        }
+    }
+
+    #[test]
+    fn camera_sizes_convert_quickly_enough_to_test() {
+        // Real stream sizes, odd ones included, with Android's NV21 layout and a padded
+        // row: the output has the right size and the corners the right colour.
+        for (w, h) in [(640usize, 480usize), (176, 144), (1280, 720), (1920, 1080), (720, 480), (1440, 1080), (4, 3), (5, 3)] {
+            let ys = w.next_multiple_of(64);
+            let y = vec![200u8; needed(h, w, ys, 1)];
+            let c = vec![128u8; needed(h.div_ceil(2), w.div_ceil(2), ys, 2) + 1];
+            let src = Yuv420 { width: w, height: h, y: &y, y_row_stride: ys, y_pixel_stride: 1, u: &c[1..], v: &c[..c.len() - 1], uv_row_stride: ys, uv_pixel_stride: 2 };
+            for rotation in [0, 90, 180, 270] {
+                let (ow, oh, rgb) = yuv420_to_rgb(&src, rotation, YuvRange::Full).unwrap();
+                assert_eq!((ow, oh), rotated_size(w, h, rotation));
+                assert_eq!(rgb.len(), w * h * 3);
+                assert!(rgb.iter().all(|&b| b == 200), "{w}x{h} rotation {rotation}: grey everywhere");
+            }
+        }
+    }
+
+    #[test]
+    fn nonsense_is_refused() {
+        let b = [128u8; 64];
+        let ok = Yuv420 { width: 4, height: 4, y: &b, y_row_stride: 4, y_pixel_stride: 1, u: &b, v: &b, uv_row_stride: 2, uv_pixel_stride: 1 };
+        assert!(yuv420_to_rgb(&ok, 0, YuvRange::Full).is_ok());
+        assert!(yuv420_to_rgb(&Yuv420 { width: 0, ..ok }, 0, YuvRange::Full).is_err());
+        assert!(yuv420_to_rgb(&Yuv420 { height: 0, ..ok }, 0, YuvRange::Full).is_err());
+        assert!(yuv420_to_rgb(&Yuv420 { y_pixel_stride: 0, ..ok }, 0, YuvRange::Full).is_err());
+        assert!(yuv420_to_rgb(&Yuv420 { uv_pixel_stride: 0, ..ok }, 0, YuvRange::Full).is_err());
+        assert!(yuv420_to_rgb(&Yuv420 { y: &[], ..ok }, 0, YuvRange::Full).is_err());
+        assert!(yuv420_to_rgb(&Yuv420 { width: 100_000, height: 100_000, ..ok }, 0, YuvRange::Full).is_err());
+        for r in [1, 45, 360, 450, u32::MAX] {
+            assert!(yuv420_to_rgb(&ok, r, YuvRange::Full).is_err(), "{r}");
+        }
+        // A row stride of 0 (every row the same bytes) is odd but in bounds.
+        assert!(yuv420_to_rgb(&Yuv420 { y_row_stride: 0, uv_row_stride: 0, ..ok }, 0, YuvRange::Full).is_ok());
+        assert_eq!(rotated_size(3, 5, 450), (5, 3));
+    }
+
+    #[test]
+    fn colours_at_the_extremes_clamp() {
+        // Saturated chroma with black and white luma: no wrap-around in the fixed point.
+        for (yv, uv, vv) in [(0u8, 0u8, 0u8), (255, 255, 255), (0, 255, 0), (255, 0, 255), (16, 128, 128), (235, 128, 128)] {
+            let (y, u, v) = ([yv], [uv], [vv]);
+            for range in [YuvRange::Full, YuvRange::Limited] {
+                let src = Yuv420 { width: 1, height: 1, y: &y, y_row_stride: 1, y_pixel_stride: 1, u: &u, v: &v, uv_row_stride: 1, uv_pixel_stride: 1 };
+                let (_, _, rgb) = yuv420_to_rgb(&src, 0, range).unwrap();
+                // Grey chroma gives grey; full-range Y 0 / 255 with grey chroma is black / white.
+                if uv == 128 && vv == 128 {
+                    assert!(rgb[0] == rgb[1] && rgb[1] == rgb[2], "{yv} {range:?}: {rgb:?}");
+                }
+            }
+        }
+        let (y, c) = ([255u8], [128u8]);
+        let src = Yuv420 { width: 1, height: 1, y: &y, y_row_stride: 1, y_pixel_stride: 1, u: &c, v: &c, uv_row_stride: 1, uv_pixel_stride: 1 };
+        assert_eq!(yuv420_to_rgb(&src, 0, YuvRange::Full).unwrap().2, vec![255, 255, 255]);
+    }
 }

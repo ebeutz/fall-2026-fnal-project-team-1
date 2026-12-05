@@ -1,0 +1,601 @@
+//! The safety matrix, closed loop: the situations of the README's "Safety governor" and
+//! "What the camera cannot see", driven on the simulated car, each asserting on what the car
+//! physically did. The unit tests beside the code (`safety.rs`, `teleop.rs`, `control.rs`,
+//! `vesc.rs`, `car.rs`) take each rule alone; here they act together, with the actuator's
+//! lag, the camera's latency and frame rate, missed detections and noisy distances.
+//!
+//! The numbers printed are what the car did; run with `--nocapture` to see them.
+
+use crate::sim::*;
+use crate::world::*;
+use robocar_autonomy::codes::safety as st;
+use robocar_core::msgs::Gamepad;
+
+/// Distance the car moved between two times, from the trace.
+fn moved(sim: &Sim, from: f64, until: f64) -> f64 {
+    let s: Vec<&Sample> = sim.out.trace.iter().filter(|s| s.t >= from && s.t <= until).collect();
+    s.windows(2).map(|w| (w[1].pose.x - w[0].pose.x).hypot(w[1].pose.y - w[0].pose.y)).sum()
+}
+
+/// Highest speed between two times.
+fn fastest(sim: &Sim, from: f64, until: f64) -> f64 {
+    sim.out.trace.iter().filter(|s| s.t >= from && s.t <= until).map(|s| s.v.abs()).fold(0.0, f64::max)
+}
+
+fn said(sim: &Sim, what: &str) -> Option<f64> {
+    sim.out.alerts.iter().find(|(_, a)| a.contains(what)).map(|(t, _)| *t)
+}
+
+fn imu() -> ImuModel {
+    ImuModel { enabled: true, ..Default::default() }
+}
+
+/// A gyroscope without its bias: with the accelerometer off nothing measures the bias
+/// standing still, and the heading hold drifts with it (README, "Known limits"), so a car
+/// driven "straight" passes a little to the side of what it was aimed at. The scenarios
+/// about braking aim the car straight at things.
+fn true_gyro() -> GyroModel {
+    GyroModel { bias: 0.0, ..Default::default() }
+}
+
+/// Stick functions for `Setup::teleop`: full stick straight ahead from 1 s on, at a speed.
+fn at_05(t: f64) -> Option<(f64, f64)> {
+    (t >= 1.0).then_some((0.5, 0.0))
+}
+fn at_10(t: f64) -> Option<(f64, f64)> {
+    (t >= 1.0).then_some((1.0, 0.0))
+}
+fn at_15(t: f64) -> Option<(f64, f64)> {
+    (t >= 1.0).then_some((1.5, 0.0))
+}
+fn at_20(t: f64) -> Option<(f64, f64)> {
+    (t >= 1.0).then_some((2.0, 0.0))
+}
+fn at_25(t: f64) -> Option<(f64, f64)> {
+    (t >= 1.0).then_some((2.5, 0.0))
+}
+fn at_30(t: f64) -> Option<(f64, f64)> {
+    (t >= 1.0).then_some((3.0, 0.0))
+}
+const SPEEDS: [(f64, Stick); 6] = [(0.5, at_05), (1.0, at_10), (1.5, at_15), (2.0, at_20), (2.5, at_25), (3.0, at_30)];
+
+// ------------------------------------------------------------------------------------
+// Braking distance against speed, the camera's latency and frame rate.
+
+/// Full stick at a parked car and at a cone, at every controller speed, with cameras from
+/// fast to slow (frame rate, capture-to-detections latency) and three seeds (distance noise,
+/// missed detections). The frame's age is reaction time: a later camera must make the car
+/// slower, never let it touch. The car stops `stop_distance` short or a little less (the
+/// actuator's lag, distance noise).
+#[test]
+fn braking_distance_across_speeds_and_cameras() {
+    for (what, obstacle, radius) in [("parked car", Obstacle::vehicle((13.0, 0.0)), 0.9), ("cone", Obstacle::cone((12.0, 0.0), 0.15), 0.15)] {
+        for (rate, latency) in [(30.0, 0.05), (15.0, 0.1), (10.0, 0.15), (10.0, 0.3), (5.0, 0.45)] {
+            let mut line = String::new();
+            for (speed, stick) in SPEEDS {
+                let mut nearest = f64::INFINITY;
+                for seed in 1..=3 {
+                    let mut setup = Setup { seed, obstacles: vec![obstacle], teleop: Some(stick), gyro: true_gyro(), ..Default::default() };
+                    setup.camera.rate_hz = rate;
+                    setup.camera.latency = latency;
+                    let mut sim = Sim::new(setup);
+                    sim.run_until(30.0);
+                    assert!(sim.out.contact_speed.is_none(), "{what}, {rate} Hz, {latency} s, {speed} m/s, seed {seed}: touched at {:?} m/s", sim.out.contact_speed);
+                    assert_eq!(sim.v, 0.0, "{what}, {rate} Hz, {latency} s, {speed} m/s, seed {seed}: still rolling");
+                    nearest = nearest.min(sim.out.min_gap);
+                }
+                // The governor gives the cone 0.2 m of radius (it is 0.15) and the car 1.0 m
+                // (it is 0.9): 0.05 and 0.1 m more than stop_distance, less what the noise
+                // and the lag take.
+                assert!(nearest > 0.15, "{what}, {rate} Hz, {latency} s, {speed} m/s: {nearest}");
+                line += &format!(" {speed:.1} m/s {nearest:4.2} m;");
+            }
+            println!("at a {what} ({radius} m), camera {rate:2} Hz {latency:.2} s late:{line}");
+        }
+    }
+}
+
+/// The camera only finds an object from so far away (a cone that is 15 pixels tall, a
+/// person in the dark). The governor takes everything not seen within `max_range` (10 m) as
+/// open road, so the car is only as safe as the detector's real range: printed here is how
+/// near the car came to a cone that the camera finds from 4, 6, 8 and 15 m, at each speed.
+/// From 8 m on, the shipped settings hold at every speed; nearer than that the top speeds
+/// touch (README, "Known limits": check the detector's range on the phone).
+#[test]
+fn the_detector_must_see_as_far_as_the_car_needs_to_stop() {
+    for range in [4.0, 6.0, 8.0, 15.0] {
+        let mut line = String::new();
+        let mut touched_from = None;
+        for (speed, stick) in SPEEDS {
+            let mut setup = Setup { obstacles: vec![Obstacle::cone((25.0, 0.0), 0.15)], teleop: Some(stick), gyro: true_gyro(), ..Default::default() };
+            setup.camera.range = range;
+            setup.camera.miss = 0.0;
+            let mut sim = Sim::new(setup);
+            sim.run_until(30.0);
+            if sim.out.contact_speed.is_some() && touched_from.is_none() {
+                touched_from = Some(speed);
+            }
+            line += &match sim.out.contact_speed {
+                Some(v) => format!(" {speed:.1} m/s: HIT at {v:.2};"),
+                None => format!(" {speed:.1} m/s: {:.2} m;", sim.out.min_gap),
+            };
+        }
+        println!("cone found from {range:4.1} m:{line}");
+        if range >= 8.0 {
+            assert_eq!(touched_from, None, "found from {range} m");
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------
+// People.
+
+/// A person steps out in front of the car (from between parked cars) at 1.5 to 8 m, while
+/// it drives by hand at 1 to 3 m/s. When the car can still stop (the camera's period and
+/// latency, a control cycle, the VESC's lag, and braking at 4 m/s²) it must not touch them;
+/// when it cannot, it must have been braking hard for all it could.
+#[test]
+fn a_person_steps_out_in_front() {
+    for (speed, stick) in [(1.0, at_10 as Stick), (2.0, at_20), (3.0, at_30)] {
+        let mut line = String::new();
+        for ahead in [1.5, 2.5, 4.0, 6.0, 8.0] {
+            // The car is at full speed by 4 s; the person appears `ahead` m in front of
+            // its bumper at 6 s.
+            let mut probe = Sim::new(Setup { teleop: Some(stick), gyro: true_gyro(), ..Default::default() });
+            probe.run_until(6.0);
+            let x = probe.pose.x + 0.45 + ahead + 0.25;
+            let setup = Setup { teleop: Some(stick), gyro: true_gyro(), obstacles: vec![Obstacle::person((x, probe.pose.y), 6.0, 1e9)], ..Default::default() };
+            let mut sim = Sim::new(setup);
+            sim.run_until(20.0);
+            let v0 = probe.v;
+            // The worst delay: a frame period, the latency, a cycle, the VESC's command
+            // latency and its speed loop starting to brake.
+            let delay = 0.1 + 0.15 + 0.05 + 0.02 + 0.1;
+            let can_stop = v0 * delay + v0 * v0 / (2.0 * 4.0) < ahead;
+            // When the governor first held the car back for them: within a frame period,
+            // the latency and a cycle (the camera calls a person "in the path" within 4 m;
+            // inside person_stop_distance, 3 m, that is a stop).
+            let first = |states: &[u8]| sim.out.trace.iter().find(|s| s.t >= 6.0 && states.contains(&s.safety_state)).map(|s| s.t - 6.0);
+            let soon = |t: Option<f64>| t.is_some_and(|t| t <= 0.1 + 0.15 + 0.05 + 0.01);
+            line += &match sim.out.contact_speed {
+                Some(v) => format!(" {ahead} m: HIT at {v:.2} m/s;"),
+                None => format!(" {ahead} m: {:.2} m;", sim.out.min_gap),
+            };
+            if can_stop {
+                assert!(sim.out.contact_speed.is_none(), "{speed} m/s, {ahead} m: hit at {:?}", sim.out.contact_speed);
+            } else if let Some(v) = sim.out.contact_speed {
+                assert!(v < v0, "{speed} m/s, {ahead} m: did not brake ({v})");
+            }
+            if ahead + 0.25 < 3.0 {
+                assert!(soon(first(&[st::STOP_PERSON])), "{speed} m/s, {ahead} m: first stop {:?} s after they appeared", first(&[st::STOP_PERSON]));
+            } else if ahead + 0.25 < 4.0 {
+                assert!(soon(first(&[st::SLOW, st::STOP_PERSON])), "{speed} m/s, {ahead} m: slowed {:?} s after they appeared", first(&[st::SLOW, st::STOP_PERSON]));
+            }
+            assert_eq!(sim.v, 0.0);
+        }
+        println!("person steps out in front of the car at {speed} m/s:{line}");
+    }
+}
+
+/// People beside the path (the drawn line of a footpath, a crowd on the pavement): not in
+/// the path, so not stopped for, and the car passes at its speed without touching them.
+/// Turning towards them it slows.
+#[test]
+fn people_beside_the_path_are_passed() {
+    fn straight(t: f64) -> Option<(f64, f64)> {
+        (t >= 1.0).then_some((1.5, 0.0))
+    }
+    // The camera calls a person in the path within 0.6 m of the centre line (their near
+    // side): 1.0 m to their centre is 0.15 m outside that, with the distance noise.
+    for side in [1.0, 1.5, 2.0] {
+        let obstacles = (1..=4).map(|k| Obstacle::person((6.0 + 4.0 * k as f64, if k % 2 == 0 { side } else { -side }), 0.0, 1e9)).collect();
+        let setup = Setup { teleop: Some(straight), obstacles, gyro: true_gyro(), ..Default::default() };
+        let mut sim = Sim::new(setup);
+        sim.run_until(20.0);
+        let slowest = sim.out.trace.iter().filter(|s| s.t > 3.0 && s.pose.x < 22.0).map(|s| s.v).fold(f64::INFINITY, f64::min);
+        let stopped_for_person = sim.out.trace.iter().any(|s| s.safety_state == st::STOP_PERSON);
+        println!("people {side} m beside the line: slowest {slowest:.2} m/s, nearest {:.2} m, stopped for them: {stopped_for_person}", sim.out.min_gap);
+        assert!(sim.out.contact_speed.is_none() && !stopped_for_person);
+        assert!(slowest > 1.4, "{side} m: slowed to {slowest}");
+    }
+}
+
+/// A person walks across the path at 1.2 m/s, 12 m ahead, while the car drives by hand at
+/// 2 m/s: it stops more than 2 m from them, waits until they are across and `person_hold`
+/// more, then goes on by itself (the stick still held).
+#[test]
+fn a_person_crosses_the_path() {
+    fn stick(t: f64) -> Option<(f64, f64)> {
+        (t >= 1.0).then_some((2.0, 0.0))
+    }
+    for seed in 1..=3 {
+        // Positions every 0.1 s, from 3 m right of the path to 3 m left, from 4 s.
+        let obstacles = (0..=50).map(|k| Obstacle::person((14.0, -3.0 + 0.12 * k as f64), 4.0 + 0.1 * k as f64, 4.1 + 0.1 * k as f64)).collect();
+        let setup = Setup { seed, teleop: Some(stick), obstacles, gyro: true_gyro(), ..Default::default() };
+        let mut sim = Sim::new(setup);
+        sim.run_until(20.0);
+        let resumed = sim.out.trace.iter().find(|s| s.t > 9.1 && s.v > 0.5).map(|s| s.t);
+        println!("person crossing 12 m ahead at 2 m/s, seed {seed}: nearest {:.2} m, going again at {resumed:?} s (across at 9.1 s)", sim.out.min_gap);
+        assert!(sim.out.contact_speed.is_none() && sim.out.min_gap > 2.0, "{}", sim.out.min_gap);
+        assert!(resumed.is_some_and(|t| t < 12.0), "{resumed:?}");
+    }
+}
+
+// ------------------------------------------------------------------------------------
+// What the camera reports, and how the car's outline meets it.
+
+/// A cone, a parked car and an object the model has no special radius for, at every
+/// distance beside the car's straight path: the car never touches them; it stops for those
+/// in its band and passes the others.
+#[test]
+fn objects_of_each_kind_beside_and_in_the_path() {
+    fn stick(t: f64) -> Option<(f64, f64)> {
+        (t >= 1.0).then_some((1.5, 0.0))
+    }
+    for (what, make) in [("cone", (|y| Obstacle::cone((12.0, y), 0.15)) as fn(f64) -> Obstacle), ("parked car", |y| Obstacle::vehicle((14.0, y))), ("person", |y| Obstacle::person((12.0, y), 0.0, 1e9))] {
+        let mut line = String::new();
+        for k in 0..=8 {
+            let y = k as f64 * 0.25;
+            let setup = Setup { teleop: Some(stick), obstacles: vec![make(y)], gyro: true_gyro(), ..Default::default() };
+            let mut sim = Sim::new(setup);
+            sim.run_until(20.0);
+            assert!(sim.out.contact_speed.is_none(), "{what} {y} m aside: touched at {:?}", sim.out.contact_speed);
+            line += &format!(" {y:.2}:{}", if sim.pose.x < 12.0 { "stop" } else { "pass" });
+        }
+        println!("{what:10} beside the path:{line}");
+    }
+}
+
+// ------------------------------------------------------------------------------------
+// The controller.
+
+/// LB let go at 2.5 m/s: one zero, the VESC brakes, and the car stands still from then on
+/// although the stick stays forward.
+#[test]
+fn the_dead_man_button_let_go_mid_drive() {
+    fn stick(t: f64) -> Option<(f64, f64)> {
+        (1.0..6.0).contains(&t).then_some((2.5, 0.0))
+    }
+    let mut sim = Sim::new(Setup { teleop: Some(stick), ..Default::default() });
+    sim.run_until(15.0);
+    let rolled = moved(&sim, 6.0, 15.0);
+    println!("LB let go at 2.5 m/s: rolled {rolled:.2} m, standing from {:.2} s", sim.out.trace.iter().rev().find(|s| s.v > 0.0).map_or(0.0, |s| s.t));
+    assert!(rolled < 2.0 && sim.v == 0.0, "{rolled}");
+    assert!(fastest(&sim, 8.0, 15.0) == 0.0);
+}
+
+/// The controller goes silent (out of range: the app stops hearing it) with LB held and
+/// the stick forward; or Android says it disconnected. Either way the car stops within
+/// `joy_timeout` plus its braking. Heard again with LB held: it drives again.
+#[test]
+fn the_controller_goes_silent_or_disconnects_mid_drive() {
+    for how in ["silent", "disconnected"] {
+        let mut sim = Sim::new(Setup::default());
+        let full = sim.setup.cfg.teleop.turbo_speed;
+        let pad = Gamepad { connected: true, lb: true, rb: true, left_y: (2.0 / full) as f32, ..Default::default() };
+        let mut next = 0.0;
+        while sim.t() < 15.0 {
+            let t = sim.t();
+            if t + 1e-9 >= next {
+                next += 0.05;
+                let p = match t {
+                    t if t < 5.0 || t >= 10.0 => Some(pad),
+                    _ if how == "disconnected" => Some(Gamepad { connected: false, ..pad }),
+                    _ => None,
+                };
+                if let Some(p) = p {
+                    sim.control.on_gamepad(p, sim.instant(t));
+                }
+            }
+            sim.step();
+        }
+        let rolled = moved(&sim, 5.0, 10.0);
+        let again = fastest(&sim, 11.0, 15.0);
+        println!("controller {how} at 2 m/s: rolled {rolled:.2} m, driving again when heard: {again:.2} m/s");
+        assert!(rolled < 2.5 && fastest(&sim, 7.0, 10.0) == 0.0, "{how}: {rolled}");
+        assert!(again > 1.9, "{how}: {again}");
+    }
+}
+
+/// Turning by hand at cones on the circle the car drives: with the stick at 0.1 and 0.2
+/// of full lock (a circle of 8 and 4 m) at 1.5 m/s the camera sees the cones on the circle
+/// in time and the car stops short of them.
+#[test]
+fn turning_at_cones_on_the_circle() {
+    fn gentle(t: f64) -> Option<(f64, f64)> {
+        (t >= 1.0).then_some((1.5, -0.04))
+    }
+    fn firmer(t: f64) -> Option<(f64, f64)> {
+        (t >= 1.0).then_some((1.5, 0.08))
+    }
+    for (name, stick, steer) in [("0.04 rad right", gentle as Stick, -0.04f64), ("0.08 rad left", firmer, 0.08)] {
+        let r = 0.33 / steer.tan();
+        for deg in [45.0f64, 90.0] {
+            let a = deg.to_radians();
+            let at = (r.abs() * a.sin(), r * (1.0 - a.cos()));
+            let setup = Setup { teleop: Some(stick), gyro: true_gyro(), obstacles: vec![Obstacle::cone(at, 0.15)], ..Default::default() };
+            let mut sim = Sim::new(setup);
+            sim.run_until(25.0);
+            println!("steering {name} at 1.5 m/s, a cone {deg}° round the {:.1} m circle: nearest {:.2} m, touched at {:?}", r.abs(), sim.out.min_gap, sim.out.contact_speed);
+            assert!(sim.out.contact_speed.is_none(), "{name} {deg}: {:?}", sim.out.contact_speed);
+        }
+    }
+}
+
+/// Full lock at a cone on the circle the car really drives. The camera's 65° see none of a
+/// circle tighter than about 13° of steering (1.4 m): the cone stays 37-56° off the
+/// camera's axis right up to the bumper, the governor never hears of it, and allows full
+/// speed. The servo reaches 15° right and 18° left. Limiting the speed to what stops within
+/// the part of the circle the camera sees would mean no driving at all beyond 13° (and no
+/// detours at the navigator's `max_steering`): a decision for the team, not a fix here.
+#[test]
+#[ignore = "design: the camera sees none of a circle tighter than ~13° of steering; the governor allows full speed along it (see the report)"]
+fn full_lock_at_a_cone_on_the_circle() {
+    fn right(t: f64) -> Option<(f64, f64)> {
+        (t >= 1.0).then_some((1.0, -0.4))
+    }
+    fn left(t: f64) -> Option<(f64, f64)> {
+        (t >= 1.0).then_some((1.0, 0.4))
+    }
+    let v = robocar_core::config::VescConfig::default();
+    for (name, stick, reach) in [("right", right as Stick, v.angle_for_servo(v.servo_max)), ("left", left, v.angle_for_servo(v.servo_min))] {
+        let r = 0.33 / reach.tan();
+        for deg in [90.0f64, 180.0] {
+            let a = deg.to_radians();
+            let at = (r.abs() * a.sin(), r * (1.0 - a.cos()));
+            let setup = Setup { teleop: Some(stick), gyro: true_gyro(), obstacles: vec![Obstacle::cone(at, 0.15)], ..Default::default() };
+            let mut sim = Sim::new(setup);
+            sim.run_until(15.0);
+            println!("full lock {name} at 1 m/s, a cone {deg}° round the {:.2} m circle: nearest {:.2} m, touched at {:?}", r.abs(), sim.out.min_gap, sim.out.contact_speed);
+            assert!(sim.out.contact_speed.is_none(), "{name} {deg}: {:?}", sim.out.contact_speed);
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------
+// The emergency stop.
+
+/// The emergency stop by each source while driving by hand at 2.5 m/s (the website and the
+/// screen, B, the app going to the background: all the same call; an impact; on at the
+/// start): the car stops, B cannot release it, and only a release lets the controller
+/// drive again.
+#[test]
+fn the_emergency_stop_by_hand_from_every_source() {
+    fn stick(t: f64) -> Option<(f64, f64)> {
+        (t >= 1.0).then_some((2.5, 0.0))
+    }
+    for source in ["website", "B", "at start"] {
+        let mut setup = Setup { teleop: Some(stick), ..Default::default() };
+        match source {
+            "website" => setup.events = vec![(5.0, Event::Estop(true)), (7.0, Event::ButtonB), (9.0, Event::Estop(false))],
+            "B" => setup.events = vec![(5.0, Event::ButtonB), (7.0, Event::ButtonB), (9.0, Event::Estop(false))],
+            _ => {
+                setup.cfg.safety.estop_at_start = true;
+                setup.events = vec![(7.0, Event::ButtonB), (9.0, Event::Estop(false))];
+            }
+        }
+        let mut sim = Sim::new(setup);
+        sim.run_until(12.0);
+        let rolled = moved(&sim, 5.0, 9.0);
+        println!("emergency stop by {source} at 2.5 m/s: rolled {rolled:.2} m; standing until the release; then {:.2} m/s", sim.v);
+        assert!(fastest(&sim, 7.0, 9.0) == 0.0, "{source}: moving while stopped");
+        if source == "at start" {
+            assert!(sim.out.distance < 2.5 * 9.0 && fastest(&sim, 0.0, 9.0) == 0.0);
+        } else {
+            assert!(rolled < 4.5, "{source}: {rolled}");
+        }
+        assert!(sim.v > 2.0, "{source}: not driving again after the release");
+    }
+}
+
+/// An impact (a post the camera does not see) at 1 m/s by hand: the emergency stop, the
+/// car says so, and the controller drives again only after a release.
+#[test]
+fn an_impact_by_hand_holds_until_released() {
+    fn stick(t: f64) -> Option<(f64, f64)> {
+        (t >= 1.0).then_some((1.0, 0.0))
+    }
+    let setup = Setup { teleop: Some(stick), imu: imu(), obstacles: vec![Obstacle::post((8.0, 0.0), 0.1)], events: vec![(14.0, Event::Estop(false))], ..Default::default() };
+    let mut sim = Sim::new(setup);
+    sim.run_until(13.0);
+    let impact = said(&sim, "Impact!");
+    println!("post hit by hand at 1 m/s: \"Impact!\" at {impact:?}, {}", sim.control.safety_status().reason);
+    assert!(impact.is_some() && sim.control.governor.estop() && sim.v == 0.0);
+    // Released (whoever releases has looked): the stick is still forward, into the post;
+    // the car pushes against it and the stall watch cuts the throttle.
+    sim.run_until(20.0);
+    assert!(!sim.control.governor.estop());
+}
+
+// ------------------------------------------------------------------------------------
+// Impacts and stalls: what they are and what they are not.
+
+/// A fast, tight turn is not an impact: at turbo speed and full lock the car's sideways
+/// acceleration (v²/r, about 8 m/s² at 3 m/s on a 1.1 m circle) is as large as a jolt, and
+/// letting go of the stick in the turn loses half the wheels' speed within 0.3 s, which is
+/// what confirms an impact.
+#[test]
+fn a_fast_tight_turn_is_not_an_impact() {
+    fn turn(t: f64) -> Option<(f64, f64)> {
+        (1.0..6.0).contains(&t).then_some((3.0, 0.4))
+    }
+    fn turn_right(t: f64) -> Option<(f64, f64)> {
+        (1.0..6.0).contains(&t).then_some((3.0, -0.4))
+    }
+    for (name, stick) in [("left", turn as Stick), ("right", turn_right)] {
+        for seed in 1..=3 {
+            let mut sim = Sim::new(Setup { seed, teleop: Some(stick), imu: imu(), ..Default::default() });
+            sim.run_until(10.0);
+            let lateral = sim.out.trace.iter().filter(|s| s.t > 3.0 && s.t < 6.0).map(|s| s.v * s.v * s.steer.tan().abs() / 0.33).fold(0.0, f64::max);
+            println!("full lock {name} at 3 m/s, seed {seed}, then let go: sideways {lateral:.1} m/s², alerts {:?}", sim.out.alerts);
+            assert!(said(&sim, "Impact").is_none() && !sim.control.governor.estop(), "{:?}", sim.out.alerts);
+        }
+    }
+}
+
+/// Up a 15 % slope the stall watch waits twice as long (the motor needs longer to get
+/// going); on the level `stall_time`. The car crawls (0.25 m/s, below the impact watch's
+/// 0.3 m/s) and is held (a kerb). A wall (a post the camera does not see) touched at a crawl
+/// is found the same way, and by controller the throttle is cut until let go.
+#[test]
+fn stalls_on_a_slope_and_against_a_wall() {
+    fn up(x: f64, _y: f64) -> f64 {
+        0.15 * x.max(0.0)
+    }
+    fn crawl(t: f64) -> Option<(f64, f64)> {
+        (t >= 1.0).then_some((0.25, 0.0))
+    }
+    // Up the slope at 1 m/s for 10 m (long enough for the slope to be known), then at a
+    // crawl, then held.
+    fn up_then_crawl(t: f64) -> Option<(f64, f64)> {
+        match t {
+            t if t < 1.0 => None,
+            t if t < 11.0 => Some((1.0, 0.0)),
+            _ => Some((0.25, 0.0)),
+        }
+    }
+    let mut when = Vec::new();
+    for (name, ground) in [("level", None), ("15 % up", Some(up as fn(f64, f64) -> f64))] {
+        let setup = Setup { teleop: Some(up_then_crawl), imu: imu(), gyro: true_gyro(), baro: BaroModel { enabled: true, ..Default::default() }, ground, events: vec![(13.0, Event::Blocked(true))], ..Default::default() };
+        let mut sim = Sim::new(setup);
+        sim.run_until(12.9);
+        let slope = sim.control.sensor_lines(sim.instant(sim.t())).into_iter().find(|l| l.starts_with("slope")).unwrap_or_default();
+        sim.run_until(25.0);
+        let stall = said(&sim, "Stalled").map(|t| t - 13.0);
+        println!("crawling, held at 13 s, {name} (\"{slope}\"): \"Stalled\" {stall:?} s later, alerts {:?}", sim.out.alerts);
+        assert!(said(&sim, "Impact").is_none());
+        when.push(stall);
+    }
+    let (level, up) = (when[0].expect("level"), when[1].expect("uphill"));
+    assert!((1.9..3.0).contains(&level), "{level}");
+    assert!(up > level + 1.5, "{up} {level}");
+
+    let setup = Setup { teleop: Some(crawl), imu: imu(), obstacles: vec![Obstacle::post((3.0, 0.0), 0.1)], ..Default::default() };
+    let mut sim = Sim::new(setup);
+    sim.run_until(20.0);
+    let touched = sim.out.trace.iter().find(|s| s.gap <= 0.0).map(|s| s.t);
+    let stall = said(&sim, "Stalled");
+    println!("a wall at a crawl: touched at {touched:?} s, \"Stalled\" at {stall:?}, impact: {:?}", said(&sim, "Impact"));
+    assert!(stall.is_some_and(|s| touched.is_some_and(|t| s - t < 3.0)), "{:?}", sim.out.alerts);
+    assert!(sim.control.safety_status().reason.starts_with("stalled"), "{}", sim.control.safety_status().reason);
+}
+
+/// `min_speed = 0` (a VESC that regulates every speed): standing still, told nothing, is
+/// not a stall. The stall watch compared the command with `min_speed` by `>=`, so with 0 a
+/// car waiting for a person said "Stalled" and paused its route.
+#[test]
+fn standing_still_is_not_a_stall_whatever_min_speed_is() {
+    for min_speed in [0.0, -1.0, 0.2] {
+        let mut setup = Setup { imu: imu(), ..Default::default() };
+        setup.cfg.safety.min_speed = min_speed;
+        fn stick(t: f64) -> Option<(f64, f64)> {
+            (2.0..4.0).contains(&t).then_some((1.0, 0.0))
+        }
+        setup.teleop = Some(stick);
+        let mut sim = Sim::new(setup);
+        sim.run_until(15.0);
+        println!("min_speed {min_speed}: alerts {:?}", sim.out.alerts);
+        assert!(said(&sim, "Stalled").is_none(), "min_speed {min_speed}: {:?}", sim.out.alerts);
+    }
+}
+
+/// The wheels spin for a moment (wet grass, gravel: the odometry reads three times the true
+/// speed for half a second while the car speeds up): not an impact, not a stall, and the car
+/// still stops for a parked car ahead.
+#[test]
+fn wheel_slip_is_neither_an_impact_nor_a_stall() {
+    for seed in 1..=3 {
+        let setup = Setup { seed, teleop: Some(at_20), imu: imu(), gyro: true_gyro(), slip: vec![(1.2, 1.7, 3.0), (4.0, 4.3, 2.0)], obstacles: vec![Obstacle::vehicle((20.0, 0.0))], ..Default::default() };
+        let mut sim = Sim::new(setup);
+        sim.run_until(20.0);
+        println!("slipping wheels, seed {seed}: alerts {:?}, stopped {:.2} m from the car", sim.out.alerts, sim.out.min_gap);
+        assert!(sim.out.alerts.is_empty() && sim.out.contact_speed.is_none() && sim.v == 0.0);
+    }
+}
+
+// ------------------------------------------------------------------------------------
+// The slope and the light.
+
+/// Up a 15 % slope at a parked car: gravity helps the brakes, the governor does not count
+/// on it, and the car stops short. Reversing down a slope: the governor plans with less
+/// braking, as for driving down it.
+#[test]
+fn uphill_at_a_parked_car() {
+    fn up(x: f64, _y: f64) -> f64 {
+        0.15 * (x.clamp(5.0, 35.0) - 5.0)
+    }
+    for (speed, stick) in [(1.0, at_10 as Stick), (2.0, at_20), (3.0, at_30)] {
+        let setup = Setup { teleop: Some(stick), imu: imu(), gyro: true_gyro(), baro: BaroModel { enabled: true, ..Default::default() }, ground: Some(up), obstacles: vec![Obstacle::vehicle((25.0, 0.0))], ..Default::default() };
+        let mut sim = Sim::new(setup);
+        sim.run_until(30.0);
+        println!("15 % up at a parked car at {speed} m/s: stopped {:.2} m short, alerts {:?}", sim.out.min_gap, sim.out.alerts);
+        assert!(sim.out.contact_speed.is_none() && sim.out.min_gap > 0.2);
+        assert!(said(&sim, "Impact").is_none());
+    }
+}
+
+/// At night by hand at turbo speed towards a parked car: the light limits the speed (the
+/// camera's exposure smears the picture), the night's reaction time is added, and the car
+/// stops further from the car than by day.
+#[test]
+fn at_night_at_a_parked_car() {
+    fn day(_t: f64) -> f64 {
+        2.5
+    }
+    fn night(_t: f64) -> f64 {
+        -0.5
+    }
+    let mut gaps = Vec::new();
+    for (name, light) in [("day", day as fn(f64) -> f64), ("night", night)] {
+        let setup = Setup { teleop: Some(at_30), light: Some(light), gyro: true_gyro(), obstacles: vec![Obstacle::vehicle((30.0, 0.0))], ..Default::default() };
+        let mut sim = Sim::new(setup);
+        sim.run_until(40.0);
+        let top = fastest(&sim, 0.0, 40.0);
+        println!("{name}, 3 m/s asked at a parked car: top speed {top:.2} m/s, stopped {:.2} m short, light {}", sim.out.min_gap, sim.control.light_line(sim.instant(sim.t())));
+        assert!(sim.out.contact_speed.is_none());
+        if name == "night" {
+            assert!(top < 1.2, "{top}");
+        } else {
+            assert!(top > 2.9, "{top}");
+        }
+        gaps.push(sim.out.min_gap);
+    }
+    assert!(gaps[1] >= gaps[0] - 0.05, "{gaps:?}");
+}
+
+/// Stopped for a parked car, a cone and a person with the stick held for three minutes:
+/// the car stays where it stopped. It used to creep on the distance noise (each frame a
+/// few percent off lifted the limit above `min_speed` now and then): 25 cm towards a parked
+/// car, and towards a cone until the cone was below the lens and out of the picture, and
+/// then over it.
+#[test]
+fn stopped_with_the_stick_held_the_car_stays_put() {
+    for (what, obstacle) in [("parked car", Obstacle::vehicle((20.0, 0.0))), ("cone", Obstacle::cone((20.0, 0.0), 0.15)), ("person", Obstacle::person((20.0, 0.0), 0.0, 1e9))] {
+        for seed in 1..=3 {
+            let setup = Setup { seed, teleop: Some(at_20), obstacles: vec![obstacle], gyro: true_gyro(), ..Default::default() };
+            let mut sim = Sim::new(setup);
+            sim.run_until(15.0);
+            let stopped = sim.gap();
+            sim.run_until(180.0);
+            let twitches = sim.out.trace.iter().filter(|s| s.t > 15.0 && s.v > 0.01).count();
+            println!("stopped for a {what} with the stick held, seed {seed}: {stopped:.3} m at 15 s, {:.3} m at 180 s, moving in {twitches} samples", sim.gap());
+            assert!(sim.out.contact_speed.is_none() && sim.gap() > stopped - 0.03, "{what}, seed {seed}");
+        }
+    }
+}
+
+
+#[test]
+fn zz_debug_probe() {
+    let mut setup = Setup { seed: 1, obstacles: vec![Obstacle::cone((12.0, 0.0), 0.15)], teleop: Some(at_30), gyro: true_gyro(), ..Default::default() };
+    setup.camera.rate_hz = 5.0;
+    setup.camera.latency = 0.45;
+    let mut sim = Sim::new(setup);
+    while sim.t() < 12.0 && sim.out.contact_speed.is_none() {
+        sim.step();
+        if sim.tick % 10 == 0 && sim.t() > 3.0 {
+            let s = sim.control.safety_status();
+            println!("DBG t={:.2} x={:.2} v={:.2} gap={:.2} state {} lim {:.2} sent {:.2} {}", sim.t(), sim.pose.x, sim.v, sim.gap(), s.state, s.speed_limit, s.speed, s.reason);
+        }
+    }
+}

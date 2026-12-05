@@ -147,6 +147,27 @@ impl EstopTaps {
         }
         true
     }
+
+    /// A tap that engages: noted, and `engage` run while no release is between its check
+    /// and its effect (see `release_with`).
+    pub fn engage_with<T>(&self, now: Instant, engage: impl FnOnce() -> T) -> T {
+        let mut last = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        *last = Some(now);
+        engage()
+    }
+
+    /// A tap that releases: `release` runs only if allowed, and under the same lock as the
+    /// check. With the check and the release apart, an emergency stop tapped (by someone
+    /// else, on another phone) between them was undone by the release that followed it,
+    /// while that person's page said "EMERGENCY STOP engaged". None: refused (a tap).
+    pub fn release_with<T>(&self, now: Instant, release: impl FnOnce() -> T) -> Option<T> {
+        let mut last = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if last.is_some_and(|t| now.saturating_duration_since(t) < ESTOP_RELEASE_HOLD) {
+            *last = Some(now);
+            return None;
+        }
+        Some(release())
+    }
 }
 
 pub struct App {
@@ -256,14 +277,58 @@ fn same_origin(request: &Request) -> bool {
     request_header(request, "Referer").is_some_and(from_this_host)
 }
 
-fn read_bytes(request: &mut Request, limit: u64) -> Vec<u8> {
-    let mut body = Vec::new();
-    let _ = request.as_reader().take(limit).read_to_end(&mut body);
-    body
+/// Whether a Host header names the phone in a way no web site elsewhere can: an IP address,
+/// `localhost`, a name without a dot or a name under a suffix only the local network
+/// resolves. A site whose public DNS name an attacker points at the phone's address (DNS
+/// rebinding) is the same origin as the phone to the browser: it could read the status
+/// (where the car is) and post with a matching Origin. Its requests name its own domain.
+fn local_host(host: &str) -> bool {
+    if host.starts_with('[') {
+        return true; // An IPv6 literal.
+    }
+    let name = host.rsplit_once(':').map_or(host, |(name, port)| if port.bytes().all(|b| b.is_ascii_digit()) { name } else { host });
+    let name = name.trim_end_matches('.').to_ascii_lowercase();
+    const LOCAL_SUFFIXES: [&str; 7] = [".local", ".lan", ".home", ".internal", ".localdomain", ".home.arpa", ".localhost"];
+    name.parse::<std::net::Ipv4Addr>().is_ok() || !name.contains('.') || LOCAL_SUFFIXES.iter().any(|s| name.ends_with(s))
 }
 
-fn read_body(request: &mut Request) -> String {
-    String::from_utf8(read_bytes(request, MAX_BODY_BYTES)).unwrap_or_default()
+/// A body that cannot be used whole.
+enum BodyError {
+    /// Longer than the limit. It used to be cut at the limit and the rest used: a route
+    /// or a coordinate cut in the middle read as a shorter one.
+    TooLarge,
+    /// Shorter than announced (the client hung up): half a route is not the route.
+    Incomplete,
+}
+
+impl BodyError {
+    fn reply(self) -> Reply {
+        match self {
+            BodyError::TooLarge => text(413, "Request body too large"),
+            BodyError::Incomplete => text(400, "Incomplete request body"),
+        }
+    }
+}
+
+fn read_bytes(request: &mut Request, limit: u64) -> Result<Vec<u8>, BodyError> {
+    let announced = request.body_length().map(|n| n as u64);
+    if announced.is_some_and(|n| n > limit) {
+        return Err(BodyError::TooLarge);
+    }
+    let mut body = Vec::new();
+    let read = request.as_reader().take(limit + 1).read_to_end(&mut body);
+    if body.len() as u64 > limit {
+        return Err(BodyError::TooLarge);
+    }
+    if read.is_err() || announced.is_some_and(|n| (body.len() as u64) < n) {
+        return Err(BodyError::Incomplete);
+    }
+    Ok(body)
+}
+
+/// A form or JSON body as text; not UTF-8 reads as empty (and so as invalid).
+fn read_body(request: &mut Request) -> Result<String, BodyError> {
+    Ok(String::from_utf8(read_bytes(request, MAX_BODY_BYTES)?).unwrap_or_default())
 }
 
 fn form_field(body: &str, name: &str) -> Option<String> {
@@ -389,19 +454,19 @@ pub fn list_routes(dir: &Path) -> Vec<String> {
     names
 }
 
-/// The files of the route `name`: the ones `list_routes` lists it for (so also
-/// "Campus.KML", copied to the phone by hand), in the order the navigator looks for a
-/// route file. The first one is the route the navigator drives.
+/// The files of the route `name` (so also "Campus.KML", copied to the phone by hand), in
+/// the order the navigator looks for a route file. The first one is the route the
+/// navigator drives.
+///
+/// The navigator (`robocar_core::navigator::route_file`) takes any file with that stem,
+/// whatever its extension, so this does too: with only route extensions, a "loop.bak" (or
+/// "loop" without one) left in the folder was driven as "loop" after the page had
+/// replaced or deleted the route of that name, while the page showed the upload.
 fn route_files(dir: &Path, name: &str) -> Vec<PathBuf> {
     let (Some(stem), Ok(entries)) = (route::sanitize_name(name), std::fs::read_dir(dir)) else {
         return Vec::new();
     };
-    let mut found: Vec<PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_file() && p.file_stem().and_then(|s| s.to_str()) == Some(stem.as_str()))
-        .filter(|p| p.extension().and_then(|e| e.to_str()).is_some_and(|e| ROUTE_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str())))
-        .collect();
+    let mut found: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file() && p.file_stem().and_then(|s| s.to_str()) == Some(stem.as_str())).collect();
     found.sort();
     found
 }
@@ -431,7 +496,9 @@ fn load_named_route(dir: &Path, name: &str) -> Option<Route> {
 /// Parse `text` as a route and store it as `<dir>/<name>.gpx`, replacing any route of
 /// that name. The name comes from `name`, else the file name, else the route itself.
 pub fn save_route(dir: &Path, name: Option<&str>, filename: Option<&str>, text: &str) -> Result<Route, DriveOutcome> {
-    let fallback = filename.and_then(|f| Path::new(f).file_stem()).and_then(|s| s.to_str()).unwrap_or("route");
+    // Some browsers send the whole path of the file, a Windows one with backslashes.
+    let base = filename.map(|f| f.rsplit(['/', '\\']).next().unwrap_or(f));
+    let fallback = base.and_then(|f| Path::new(f).file_stem()).and_then(|s| s.to_str()).unwrap_or("route");
     let mut r = route::parse(text, fallback).map_err(|e| {
         log::warn!("route upload rejected: {e}");
         DriveOutcome::RouteInvalid
@@ -642,6 +709,9 @@ impl App {
     }
 
     fn route(&self, request: &mut Request) -> Reply {
+        if request_header(request, "Host").is_some_and(|h| !local_host(h)) {
+            return text(403, "Forbidden: open the car's page by the phone's address");
+        }
         let is_post = *request.method() == Method::Post;
         if is_post && request_header(request, "X-Car-Request") != Some("1") && !same_origin(request) {
             return text(403, "Forbidden");
@@ -649,23 +719,32 @@ impl App {
         let url = request.url().to_owned();
         let (path, query) = url.split_once('?').unwrap_or((&url, ""));
         let method = request.method().clone();
+        // The body of a post, or the reply that refuses it.
+        macro_rules! body {
+            () => {
+                match read_body(request) {
+                    Ok(body) => body,
+                    Err(e) => return e.reply(),
+                }
+            };
+        }
         match (path, method) {
             ("/", Method::Get | Method::Head) => self.page(query),
             ("/api/status", Method::Get | Method::Head) => self.status_json(),
             ("/speak", Method::Post) => {
-                let body = read_body(request);
+                let body = body!();
                 let text = form_field(&body, "preset").or_else(|| form_field(&body, "text")).unwrap_or_default();
                 redirect_audio(self.audio.speak(&text), "speech")
             }
             ("/music", Method::Post) => {
-                let body = read_body(request);
+                let body = body!();
                 let action = form_field(&body, "action").unwrap_or_default();
                 let track = form_field(&body, "track");
                 let volume = form_field(&body, "value").and_then(|v| v.trim().parse::<f64>().ok()).map(|v| v / 100.0);
                 redirect_audio(self.music(&action, track.as_deref(), volume), "music")
             }
             ("/auto", Method::Post) => {
-                let body = read_body(request);
+                let body = body!();
                 let mut outcome = Outcome::UnknownAction;
                 if let Some(v) = form_field(&body, "music") {
                     outcome = self.audio.set_auto_music(v == "on");
@@ -676,7 +755,7 @@ impl App {
                 redirect_audio(outcome, "music")
             }
             ("/drive", Method::Post) => {
-                let body = read_body(request);
+                let body = body!();
                 let get = |k| form_field(&body, k);
                 let outcome = self.drive_action(&get("action").unwrap_or_default(), get("route").as_deref(), get("speed").as_deref(), get("target").as_deref());
                 let anchor = match outcome {
@@ -687,35 +766,42 @@ impl App {
                 redirect_drive(outcome, anchor)
             }
             ("/record", Method::Post) => {
-                let body = read_body(request);
+                let body = body!();
                 let action = form_field(&body, "action").unwrap_or_default();
                 let name = form_field(&body, "name").unwrap_or_default();
                 redirect_drive(self.record_action(&action, &name), "routes")
             }
             ("/route", Method::Post) => {
-                let outcome = self.route_upload(request);
-                redirect_drive(outcome, "routes")
+                let ctype = request_header(request, "Content-Type").unwrap_or_default().to_string();
+                match read_bytes(request, MAX_UPLOAD_BYTES) {
+                    Ok(body) => redirect_drive(self.route_upload(&ctype, &body), "routes"),
+                    Err(e) => e.reply(),
+                }
             }
             ("/api/speak", Method::Post) => {
-                let data: Value = serde_json::from_str(&read_body(request)).unwrap_or(Value::Null);
+                let data: Value = serde_json::from_str(&body!()).unwrap_or(Value::Null);
                 let text = data.get("text").and_then(Value::as_str);
                 outcome_json(text.map_or(Outcome::SpeechRejected, |t| self.audio.speak(t)))
             }
             ("/api/music", Method::Post) => {
-                let data: Value = serde_json::from_str(&read_body(request)).unwrap_or(Value::Null);
+                let data: Value = serde_json::from_str(&body!()).unwrap_or(Value::Null);
                 let action = data.get("action").and_then(Value::as_str).unwrap_or_default();
                 let track = data.get("track").and_then(Value::as_str);
                 let volume = json_volume(data.get("value"));
                 outcome_json(self.music(action, track, volume))
             }
             ("/api/drive", Method::Post) => {
-                let data: Value = serde_json::from_str(&read_body(request)).unwrap_or(Value::Null);
-                let s = |k: &str| data.get(k).map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()));
+                let data: Value = serde_json::from_str(&body!()).unwrap_or(Value::Null);
+                // A value as text; null is no value (as a missing key), not the text "null".
+                let s = |k: &str| data.get(k).filter(|v| !v.is_null()).map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()));
                 drive_json(self.drive_action(&s("action").unwrap_or_default(), s("route").as_deref(), s("speed").as_deref(), s("target").as_deref()))
             }
             ("/api/route", Method::Post) => {
                 let name = form_field(query, "name");
-                let body = read_bytes(request, MAX_UPLOAD_BYTES);
+                let body = match read_bytes(request, MAX_UPLOAD_BYTES) {
+                    Ok(body) => body,
+                    Err(e) => return e.reply(),
+                };
                 let text = String::from_utf8_lossy(&body);
                 drive_json(match save_route(&self.routes_dir, name.as_deref(), None, &text) {
                     Ok(_) => DriveOutcome::RouteSaved,
@@ -757,17 +843,14 @@ impl App {
 
     fn drive_action_at(&self, now: Instant, action: &str, route_name: Option<&str>, speed: Option<&str>, target: Option<&str>) -> DriveOutcome {
         match action {
-            "estop" => {
-                self.estop_taps.engaged(now);
-                match self.drive.set_estop(true) {
-                    Ok(()) => DriveOutcome::EStopOn,
-                    Err(_) => DriveOutcome::Failed,
-                }
-            }
-            "release" if !self.estop_taps.may_release(now) => DriveOutcome::ReleaseTooSoon,
-            "release" => match self.drive.set_estop(false) {
-                Ok(()) => DriveOutcome::EStopOff,
+            "estop" => match self.estop_taps.engage_with(now, || self.drive.set_estop(true)) {
+                Ok(()) => DriveOutcome::EStopOn,
                 Err(_) => DriveOutcome::Failed,
+            },
+            "release" => match self.estop_taps.release_with(now, || self.drive.set_estop(false)) {
+                None => DriveOutcome::ReleaseTooSoon,
+                Some(Ok(())) => DriveOutcome::EStopOff,
+                Some(Err(_)) => DriveOutcome::Failed,
             },
             "start" | "load" => {
                 let name = route_name.unwrap_or_default();
@@ -828,11 +911,9 @@ impl App {
         }
     }
 
-    fn route_upload(&self, request: &mut Request) -> DriveOutcome {
-        let ctype = request_header(request, "Content-Type").unwrap_or_default().to_string();
-        let body = read_bytes(request, MAX_UPLOAD_BYTES);
+    fn route_upload(&self, ctype: &str, body: &[u8]) -> DriveOutcome {
         if let Some(boundary) = ctype.split(';').find_map(|p| p.trim().strip_prefix("boundary=")).map(|b| b.trim_matches('"').to_string()) {
-            let parts = parse_multipart(&body, &boundary);
+            let parts = parse_multipart(body, &boundary);
             let field = |n: &str| parts.iter().find(|p| p.name == n);
             let name = field("name").map(|p| String::from_utf8_lossy(&p.data).trim().to_string());
             if field("action").is_some_and(|p| p.data == b"delete") {
@@ -850,7 +931,7 @@ impl App {
                 Err(e) => e,
             };
         }
-        let body = String::from_utf8_lossy(&body).into_owned();
+        let body = String::from_utf8_lossy(body).into_owned();
         if form_field(&body, "action").as_deref() == Some("delete") {
             return delete_route(&self.routes_dir, &form_field(&body, "name").unwrap_or_default());
         }
@@ -1214,6 +1295,64 @@ mod tests {
         assert!(html.contains("EMERGENCY STOP ENGAGED") && html.contains("value=\"release\"") && html.contains("still engaged: wait 3 seconds"));
         assert_eq!(DriveOutcome::from_code("wait"), Some(DriveOutcome::ReleaseTooSoon));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A car whose release takes a while between being asked for and taking effect.
+    struct SlowRelease {
+        estop: std::sync::atomic::AtomicBool,
+        releasing: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    }
+
+    impl Drive for SlowRelease {
+        fn snapshot(&self) -> DriveSnapshot {
+            DriveSnapshot::default()
+        }
+        fn command(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn set_estop(&self, on: bool) -> Result<(), String> {
+            if !on {
+                if let Some(tx) = self.releasing.lock().unwrap().take() {
+                    tx.send(()).unwrap();
+                    thread::sleep(Duration::from_millis(300));
+                }
+            }
+            self.estop.store(on, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        fn recalibrate_camera(&self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// Someone releases (3 s after the last tap, allowed) and at that moment someone else,
+    /// on another phone, taps the emergency stop. The stop must hold: it used to be undone
+    /// by the release whose check had passed just before it.
+    #[test]
+    fn an_emergency_stop_tapped_during_a_release_is_not_undone_by_it() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let car = Arc::new(SlowRelease { estop: true.into(), releasing: Mutex::new(Some(tx)) });
+        let (plain, _, dir) = test_app("estop-race");
+        let app = Arc::new(App { audio: plain.audio.clone(), drive: car.clone(), routes_dir: dir.clone(), estop_taps: Default::default() });
+        let releasing = {
+            let app = app.clone();
+            thread::spawn(move || app.drive_action("release", None, None, None))
+        };
+        rx.recv().unwrap();
+        assert_eq!(app.drive_action("estop", None, None, None), DriveOutcome::EStopOn);
+        assert_eq!(releasing.join().unwrap(), DriveOutcome::EStopOff);
+        assert!(car.estop.load(std::sync::atomic::Ordering::SeqCst), "the emergency stop was undone by a release that started before it");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn host_names_a_rebinding_site_could_use_are_not_local() {
+        for local in ["192.168.1.23:8000", "192.168.1.23", "[::1]:8000", "localhost", "LOCALHOST:8000", "car", "car:8000", "phone.local:8000", "pixel.lan", "x.home.arpa", "car.:8000"] {
+            assert!(local_host(local), "{local}");
+        }
+        for public in ["evil.example", "evil.example:8000", "evil.example.:8000", "1.2.3.4.nip.io", "192.168.1.23.evil.com:8000", "local.evil.com", "evil.com:local"] {
+            assert!(!local_host(public), "{public}");
+        }
     }
 
     #[test]

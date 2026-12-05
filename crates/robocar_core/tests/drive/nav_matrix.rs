@@ -1,0 +1,479 @@
+//! Navigation in the situations a route meets, closed loop (TEST-NAV's matrix): where the
+//! car is at 'start', loops, GPS lost and found, receivers fast, slow and wrong, the
+//! compass wrong, obstacles that block both sides or move, nobody looking for people,
+//! commands at awkward moments, recording through multipath. Every case runs over a few
+//! seeds and asserts on what the car physically did; the bounds are stated with each.
+//!
+//! ```text
+//! cargo test -p robocar_core --test drive nav_matrix -- --nocapture --test-threads=1
+//! ```
+
+use crate::gnss::{block, score};
+use crate::sim::*;
+use crate::world::*;
+use robocar_autonomy::codes::nav as mode;
+use robocar_core::msgs::MagneticReference;
+
+const SEEDS: std::ops::RangeInclusive<u64> = 1..=3;
+
+fn straight() -> Vec<(f64, f64)> {
+    vec![(0.0, 0.0), (40.0, 0.0)]
+}
+
+/// The phone's GNSS (1 Hz, late, a wandering bias, multipath now and then), a car with a
+/// 2° trim and odometry 3 % out, starting at the route's start facing along it.
+fn phone(seed: u64, route: Vec<(f64, f64)>) -> Setup {
+    Setup {
+        seed,
+        gnss: GnssModel::phone(),
+        car: CarModel { steer_offset: 0.035, odom_scale: 1.03, ..Default::default() },
+        routes: vec![("r", route)],
+        events: vec![(1.0, Event::Command("start r"))],
+        ..Default::default()
+    }
+}
+
+/// A GNSS good to half a metre, 10 Hz: for cases about something else.
+fn good(seed: u64, route: Vec<(f64, f64)>) -> Setup {
+    Setup { gnss: GnssModel { white_sigma: 0.1, bias_sigma: 0.5, ..Default::default() }, ..phone(seed, route) }
+}
+
+/// Seconds the car moved (faster than 5 cm/s) between two times.
+fn moving(sim: &Sim, from: f64, until: f64) -> f64 {
+    sim.out.trace.iter().filter(|s| s.t >= from && s.t < until && s.v.abs() > 0.05).count() as f64 * 0.05
+}
+
+/// Distance driven between two times.
+fn driven(sim: &Sim, from: f64, until: f64) -> f64 {
+    let s: Vec<&Sample> = sim.out.trace.iter().filter(|s| s.t >= from && s.t <= until).collect();
+    s.windows(2).map(|w| (w[1].pose.x - w[0].pose.x).hypot(w[1].pose.y - w[0].pose.y)).sum()
+}
+
+// ------------------------------------------------------------------------------------
+// Where the car is at 'start'.
+
+/// 'start' from beside the route, from half way along it (facing along and facing back),
+/// and from its end. Bounds: it arrives within 4 m of the true end (the GPS's own error is
+/// 2.5 m); from half way it drives no more than the half left plus 15 m (it does not go
+/// back to the start); from the end it hardly moves.
+#[test]
+fn start_from_anywhere_on_or_near_the_route() {
+    for (name, start, most) in [
+        ("4 m beside the start", Pose { x: 0.0, y: 4.0, yaw: 0.0 }, 60.0),
+        ("half way, facing along", Pose { x: 20.0, y: 0.0, yaw: 0.0 }, 35.0),
+        ("half way, facing back", Pose { x: 20.0, y: 0.5, yaw: std::f64::consts::PI }, 40.0),
+        ("at the end", Pose { x: 40.0, y: 0.0, yaw: 0.0 }, 6.0),
+    ] {
+        for seed in SEEDS {
+            let mut sim = Sim::new(Setup { start, ..phone(seed, straight()) });
+            sim.run_to_arrival(150.0);
+            let goal = sim.dist_to((40.0, 0.0));
+            println!("start {name:24} seed {seed}: arrived {:?}, {goal:.2} m from the end, drove {:.1} m", sim.out.arrived_at.map(|t| t.round()), sim.out.distance);
+            assert!(sim.out.arrived_at.is_some(), "{name}, seed {seed}: {}", sim.message());
+            assert!(goal < 4.0, "{name}, seed {seed}: {goal}");
+            assert!(sim.out.distance < most, "{name}, seed {seed}: {}", sim.out.distance);
+        }
+    }
+}
+
+/// A loop around the block, closed (its end is its start): the car drives the whole lap
+/// (at least 90 % of its 120 m) and stops at the start, within 4 m.
+#[test]
+fn a_loop_is_driven_all_the_way_round() {
+    let mut lap = block();
+    lap.push((0.0, 0.0));
+    for seed in SEEDS {
+        let mut sim = Sim::new(Setup { start: Pose { x: 0.0, y: -1.0, yaw: 0.2 }, ..phone(seed, lap.clone()) });
+        sim.run_to_arrival(300.0);
+        let sc = score(&sim, &lap, &[]);
+        println!("loop, seed {seed}: arrived {}, drove {:.0} m, {:.2} m from the start, {:.2} m off the route at most", sc.arrived, sim.out.distance, sc.goal, sc.max);
+        assert!(sc.arrived && sc.goal < 4.0, "seed {seed}: {sc:?} {}", sim.message());
+        assert!(sim.out.distance > 108.0, "seed {seed}: {}", sim.out.distance);
+        assert!(sc.max < 6.0, "seed {seed}: {sc:?}");
+    }
+}
+
+// ------------------------------------------------------------------------------------
+// The GPS: none, lost, poor, wrong.
+
+/// No fix for the first 15 s (indoors, cold start): the route waits ("no GPS fix"),
+/// the car does not move, and it sets off by itself once fixes come.
+#[test]
+fn no_fix_at_the_start() {
+    for seed in SEEDS {
+        let mut sim = Sim::new(Setup { gnss_off: vec![(0.0, 15.0)], ..phone(seed, straight()) });
+        sim.run_until(12.0);
+        let msg = sim.message();
+        assert_eq!(sim.nav_mode(), mode::NO_FIX, "{msg}");
+        assert!(msg.starts_with("no GPS fix"), "{msg}");
+        sim.run_to_arrival(150.0);
+        println!("no fix for 15 s at the start, seed {seed}: \"{msg}\", moved {:.2} s before 15 s, arrived at {:?}", moving(&sim, 0.0, 15.0), sim.out.arrived_at);
+        assert_eq!(moving(&sim, 0.0, 15.0), 0.0);
+        assert!(sim.out.arrived_at.is_some() && sim.dist_to((40.0, 0.0)) < 4.0, "seed {seed}: {}", sim.message());
+    }
+}
+
+/// The fix lost for 12 s in the middle of the route (a bridge): the car stops within
+/// `fix_timeout` (3 s) of the last fix plus its braking (it rolls no more than 5 m after
+/// the GPS goes), stands, and drives on alone when the fix is back.
+#[test]
+fn the_fix_lost_mid_route() {
+    for seed in SEEDS {
+        let mut sim = Sim::new(Setup { gnss_off: vec![(14.0, 26.0)], ..phone(seed, block()) });
+        sim.run_until(24.0);
+        let msg = sim.message();
+        let after = driven(&sim, 14.0, 26.0);
+        sim.run_to_arrival(300.0);
+        let sc = score(&sim, &block(), &[(14.0, 30.0)]);
+        println!("fix lost 14-26 s, seed {seed}: \"{msg}\", drove {after:.1} m after it went; arrived {}, {:.2} m off at most", sc.arrived, sc.max);
+        assert_eq!(msg, "no GPS fix: waiting for one");
+        assert!(after < 5.0, "seed {seed}: {after}");
+        assert_eq!(moving(&sim, 19.0, 26.0), 0.0, "seed {seed}");
+        assert!(sc.arrived && sc.max < 6.0 && sc.false_stops == 0, "seed {seed}: {sc:?}");
+    }
+}
+
+/// The same route with a receiver at 10 Hz and one at 1 Hz (both with the phone's
+/// wandering error): both arrive; the bounds are the README's (RMS under 2.5 m, at most
+/// 6 m off the true route, no false stops).
+#[test]
+fn ten_hertz_and_one_hertz() {
+    for (name, rate) in [("10 Hz", 10.0), ("1 Hz", 1.0)] {
+        for seed in SEEDS {
+            let mut setup = Setup { start: Pose { x: 0.0, y: -1.0, yaw: 0.2 }, ..phone(seed, block()) };
+            setup.gnss.rate_hz = rate;
+            let mut sim = Sim::new(setup);
+            sim.run_to_arrival(300.0);
+            let sc = score(&sim, &block(), &[]);
+            println!("{name:5} seed {seed}: arrived {}, rms {:.2} m, max {:.2} m, goal {:.2} m", sc.arrived, sc.rms, sc.max, sc.goal);
+            assert!(sc.arrived && sc.rms < 2.5 && sc.max < 6.0 && sc.goal < 6.0 && sc.false_stops == 0, "{name}, seed {seed}: {sc:?}");
+        }
+    }
+}
+
+/// A receiver whose error jumps by 8 m sideways at 15 s and stays (it says ±2-4 m: the
+/// accuracy lies). The estimator first holds the car's position (multipath), then after
+/// `reacquire_time` takes the fixes as right: the car goes where the GPS says the route is.
+/// Bounds: it arrives, the estimate was moved once or more, and the car ends within 4 m of
+/// where the GPS puts the end (8 m from the true end).
+#[test]
+fn an_accuracy_that_lies() {
+    for seed in SEEDS {
+        let mut setup = good(seed, vec![(0.0, 0.0), (60.0, 0.0)]);
+        setup.events.push((15.0, Event::GnssJump(0.0, 8.0)));
+        let mut sim = Sim::new(setup);
+        sim.run_to_arrival(200.0);
+        let moved_to_gps = sim.control.navigator.estimator().reacquisitions();
+        let shifted_goal = sim.dist_to((60.0, -8.0));
+        println!("error jumps 8 m and stays, seed {seed}: reacquired {moved_to_gps}x, {shifted_goal:.2} m from where the GPS puts the end; {}", sim.message());
+        assert!(sim.out.arrived_at.is_some(), "seed {seed}: {}", sim.message());
+        assert!(moved_to_gps >= 1, "seed {seed}");
+        assert!(shifted_goal < 4.0, "seed {seed}: {shifted_goal}");
+    }
+}
+
+/// Fixes 2.5 s late (a phone in power saving): still within the estimator's 3 s of
+/// history, put where the car was. Bounds: arrives, RMS under 2.5 m, at most 6 m off.
+#[test]
+fn fixes_two_and_a_half_seconds_late() {
+    for seed in SEEDS {
+        let mut setup = Setup { start: Pose { x: 0.0, y: -1.0, yaw: 0.2 }, ..phone(seed, block()) };
+        setup.gnss.latency = 2.4;
+        setup.gnss.latency_jitter = 0.1;
+        let mut sim = Sim::new(setup);
+        sim.run_to_arrival(300.0);
+        let sc = score(&sim, &block(), &[]);
+        println!("fixes 2.5 s late, seed {seed}: arrived {}, rms {:.2} m, max {:.2} m", sc.arrived, sc.rms, sc.max);
+        assert!(sc.arrived && sc.rms < 2.5 && sc.max < 6.0, "seed {seed}: {sc:?}");
+    }
+}
+
+/// A receiver that reports no speed and no course (Android without hasBearing): the
+/// heading comes from the compass, and from the fixes' positions through the filter.
+/// Bounds: with a calibrated compass it arrives within 5 m; without one it stops after
+/// driving straight for 15 s and says why (no endless drive).
+#[test]
+fn a_receiver_without_course() {
+    for seed in SEEDS {
+        let mut setup = phone(seed, straight());
+        setup.gnss.velocity = false;
+        setup.imu = ImuModel { enabled: true, ..Default::default() };
+        setup.mag = MagModel { enabled: true, ..Default::default() };
+        let mut sim = Sim::new(setup);
+        sim.run_to_arrival(200.0);
+        println!("no GPS course, compass, seed {seed}: arrived {:?}, {:.2} m from the end", sim.out.arrived_at, sim.dist_to((40.0, 0.0)));
+        assert!(sim.out.arrived_at.is_some() && sim.dist_to((40.0, 0.0)) < 5.0, "seed {seed}: {}", sim.message());
+
+        let mut setup = phone(seed, straight());
+        setup.gnss.velocity = false;
+        let mut sim = Sim::new(setup);
+        sim.run_until(40.0);
+        println!("no GPS course, no compass, seed {seed}: \"{}\" after {:.1} m", sim.message(), sim.out.distance);
+        assert_eq!(sim.nav_mode(), mode::IDLE);
+        assert!(sim.message().starts_with("stopped: no heading"), "{}", sim.message());
+        assert!(sim.out.distance < 15.0, "{}", sim.out.distance);
+    }
+}
+
+// ------------------------------------------------------------------------------------
+// The phone's other sensors.
+
+/// The compass 25° off (the phone turned in its mount, or a wrong declination): the car
+/// sets off 25° wrong, the GPS course corrects it within a few metres. Bounds: arrives, at
+/// most 6 m off the route (the README's bound).
+#[test]
+fn a_compass_that_is_off() {
+    for seed in SEEDS {
+        let setup = Setup {
+            start: Pose { x: 0.0, y: -1.0, yaw: 0.2 },
+            imu: ImuModel { enabled: true, ..Default::default() },
+            mag: MagModel { enabled: true, ..Default::default() },
+            ..phone(seed, block())
+        };
+        let r = setup.mag.reference;
+        let mut sim = Sim::new(setup);
+        // The car believes the declination 25° larger than it is.
+        sim.control.set_magnetic_reference(MagneticReference { declination: r.declination + 25f64.to_radians(), inclination: r.inclination, strength: r.strength });
+        sim.run_to_arrival(300.0);
+        let sc = score(&sim, &block(), &[]);
+        let worst_late = sim.out.trace.iter().filter(|s| s.t > 30.0 && s.yaw_err.is_finite()).map(|s| s.yaw_err.abs()).fold(0.0, f64::max);
+        println!("compass 25° off, seed {seed}: arrived {}, {:.2} m off at most, heading off by {:.1}° at most after 30 s", sc.arrived, sc.max, worst_late.to_degrees());
+        assert!(sc.arrived && sc.max < 6.0, "seed {seed}: {sc:?}");
+        assert!(worst_late < 15f64.to_radians(), "seed {seed}: {}", worst_late.to_degrees());
+    }
+}
+
+/// No gyroscope and no accelerometer at all (a cheap phone): the heading from the
+/// steering angle and the GPS. With a gyroscope whose bias is large (1.1°/s, never
+/// measured standing, as there is no accelerometer). Bounds: arrives within 6 m of the end.
+#[test]
+fn cheap_and_biased_gyroscopes() {
+    for (name, gyro) in [("no gyroscope", GyroModel { enabled: false, ..Default::default() }), ("gyroscope biased 1.1°/s", GyroModel { bias: 0.02, ..Default::default() })] {
+        for seed in SEEDS {
+            let mut sim = Sim::new(Setup { gyro, start: Pose { x: 0.0, y: -1.0, yaw: 0.2 }, ..good(seed, block()) });
+            sim.run_to_arrival(300.0);
+            let sc = score(&sim, &block(), &[]);
+            println!("{name:24} seed {seed}: arrived {}, rms {:.2}, max {:.2}, goal {:.2}", sc.arrived, sc.rms, sc.max, sc.goal);
+            assert!(sc.arrived && sc.goal < 6.0 && sc.max < 6.0, "{name}, seed {seed}: {sc:?}");
+        }
+    }
+}
+
+/// A poor barometer (0.1 hPa of noise) in a storm (the pressure falling 3 hPa an hour)
+/// on level ground: no impact or stall taken from it, the slope shown within ±8 %, and the
+/// route arrives.
+#[test]
+fn a_noisy_barometer_in_a_storm() {
+    for seed in SEEDS {
+        let mut setup = good(seed, straight());
+        setup.imu = ImuModel { enabled: true, ..Default::default() };
+        setup.baro = BaroModel { enabled: true, noise: 0.1, drift: -3.0 / 3600.0, ..Default::default() };
+        let mut sim = Sim::new(setup);
+        let mut worst = 0f64;
+        while sim.t() < 120.0 && !(sim.nav_mode() == mode::ARRIVED && sim.v.abs() < 0.01) {
+            let t = sim.t();
+            sim.run_until(t + 0.5);
+            let line = sim.control.sensor_lines(sim.instant(sim.t())).into_iter().find(|l| l.starts_with("slope: ")).unwrap_or_default();
+            if let Some(pct) = line.strip_prefix("slope: ").and_then(|p| p.strip_suffix('%')).and_then(|p| p.parse::<f64>().ok()) {
+                worst = worst.max(pct.abs());
+            }
+        }
+        println!("noisy barometer in a storm, seed {seed}: slope shown at most {worst:.0} %, alerts {:?}", sim.out.alerts);
+        assert!(sim.out.arrived_at.is_some(), "seed {seed}: {}", sim.message());
+        assert!(sim.out.alerts.is_empty(), "{:?}", sim.out.alerts);
+        assert!(worst <= 8.0, "seed {seed}: {worst}");
+    }
+}
+
+// ------------------------------------------------------------------------------------
+// Obstacles.
+
+/// A row of cones across the route and 5 m either side of it (no way round within
+/// `avoid_max_offset`), taken away at 40 s. Bounds: the car never touches one, stands
+/// before them saying why, and arrives after they are gone.
+#[test]
+fn blocked_on_both_sides() {
+    for seed in SEEDS {
+        let mut setup = good(seed, straight());
+        setup.obstacles = (0..=20).map(|k| Obstacle { until: 40.0, ..Obstacle::cone((20.0, -5.0 + 0.5 * k as f64), 0.15) }).collect();
+        let mut sim = Sim::new(setup);
+        sim.run_until(38.0);
+        let msg = sim.message();
+        let standing = moving(&sim, 30.0, 38.0);
+        sim.run_to_arrival(150.0);
+        println!("blocked on both sides, seed {seed}: \"{msg}\", nearest {:.2} m, moved {standing:.1} s in 30-38 s, arrived at {:?}", sim.out.min_gap, sim.out.arrived_at);
+        assert!(sim.out.contact_speed.is_none() && sim.out.min_gap > 0.15, "seed {seed}: {}", sim.out.min_gap);
+        assert!(msg.starts_with("blocked") || msg.starts_with("finding the heading: blocked"), "seed {seed}: {msg}");
+        assert_eq!(standing, 0.0, "seed {seed}");
+        assert!(sim.out.arrived_at.is_some_and(|t| t > 40.0), "seed {seed}: {}", sim.message());
+    }
+}
+
+/// A cone carried across the route ahead of the car at walking pace (someone moving it),
+/// and a parked car that pulls out of a space beside the route into the car's way and on.
+/// Each position lasts 0.2 s. Bounds: never touched, the route arrives.
+#[test]
+fn obstacles_that_move() {
+    fn moving_obstacle(make: fn((f64, f64)) -> Obstacle, from: (f64, f64), vel: (f64, f64), t0: f64, secs: f64) -> Vec<Obstacle> {
+        (0..(secs / 0.2) as usize)
+            .map(|k| {
+                let dt = k as f64 * 0.2;
+                Obstacle { from: t0 + dt, until: t0 + dt + 0.2, ..make((from.0 + vel.0 * dt, from.1 + vel.1 * dt)) }
+            })
+            .collect()
+    }
+    let cone = |c| Obstacle::cone(c, 0.15);
+    for (name, obstacles) in [
+        ("a cone carried across", moving_obstacle(cone, (22.0, -4.0), (0.0, 1.0), 8.0, 8.0)),
+        ("a car pulling out", moving_obstacle(Obstacle::vehicle, (25.0, 3.0), (0.4, -0.5), 6.0, 20.0)),
+    ] {
+        for seed in SEEDS {
+            let mut setup = good(seed, straight());
+            setup.obstacles = obstacles.clone();
+            let mut sim = Sim::new(setup);
+            sim.run_to_arrival(150.0);
+            println!("{name:22} seed {seed}: nearest {:.2} m, touched {:?}, arrived at {:?}", sim.out.min_gap, sim.out.contact_speed, sim.out.arrived_at);
+            assert!(sim.out.contact_speed.is_none(), "{name}, seed {seed}: {:?}", sim.out.contact_speed);
+            assert!(sim.out.arrived_at.is_some(), "{name}, seed {seed}: {}", sim.message());
+        }
+    }
+}
+
+/// The camera's model never loads: with `require_people_check` (the default) the route
+/// waits and the car does not move; without it the car drives the route, going around a
+/// cone (found by its colour) on the way.
+#[test]
+fn the_model_never_loads() {
+    for check in [true, false] {
+        for seed in SEEDS {
+            let mut setup = good(seed, straight());
+            setup.model_off = vec![(0.0, 1000.0)];
+            setup.obstacles = vec![Obstacle::cone((20.0, 0.0), 0.15)];
+            setup.cfg.navigator.require_people_check = check;
+            let mut sim = Sim::new(setup);
+            sim.run_to_arrival(120.0);
+            println!("model never loads, people check {check}, seed {seed}: moved {:.1} m, \"{}\", nearest the cone {:.2} m", sim.out.distance, sim.message(), sim.out.min_gap);
+            if check {
+                assert_eq!(sim.out.distance, 0.0);
+                assert!(robocar_autonomy::watch::nobody_looking(&sim.message()), "{}", sim.message());
+            } else {
+                assert!(sim.out.arrived_at.is_some(), "seed {seed}: {}", sim.message());
+                assert!(sim.out.contact_speed.is_none() && sim.out.min_gap > 0.15, "seed {seed}: {}", sim.out.min_gap);
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------
+// Commands at awkward moments.
+
+/// Along the route, then: 'reverse' half way (back to the start), 'speed 0.6', 'pause'
+/// while the GPS is lost, 'resume' while it is still lost (waits for it), 'speed 1.5'.
+/// Bounds: back at the start within 4 m; no faster than 0.7 m/s while asked for 0.6;
+/// standing while paused.
+#[test]
+fn commands_at_awkward_moments() {
+    for seed in SEEDS {
+        let mut setup = good(seed, straight());
+        setup.events.extend([
+            (18.0, Event::Command("reverse")),
+            (24.0, Event::Command("speed 0.6")),
+            (30.0, Event::Command("pause")),
+            (34.0, Event::Command("resume")),
+            (45.0, Event::Command("speed 1.5")),
+        ]);
+        setup.gnss_off = vec![(28.0, 38.0)];
+        let mut sim = Sim::new(setup);
+        sim.run_until(29.0);
+        let slow = sim.out.trace.iter().filter(|s| s.t > 26.0 && s.t < 29.0).map(|s| s.v.abs()).fold(0.0, f64::max);
+        sim.run_until(33.9);
+        let paused = (sim.nav_mode(), moving(&sim, 31.0, 34.0));
+        sim.run_until(36.0);
+        let after_resume = sim.nav_mode();
+        sim.run_to_arrival(200.0);
+        let home = sim.dist_to((0.0, 0.0));
+        println!("awkward commands, seed {seed}: at 0.6 m/s at most {slow:.2}, paused {paused:?}, after resume without a fix mode {after_resume}, home {home:.2} m from the start");
+        assert!(slow < 0.7, "seed {seed}: {slow}");
+        assert_eq!(paused, (mode::PAUSED, 0.0), "seed {seed}");
+        assert_eq!(after_resume, mode::NO_FIX, "seed {seed}");
+        assert!(sim.out.arrived_at.is_some() && home < 4.0, "seed {seed}: {home} {}", sim.message());
+    }
+}
+
+/// 'stop' while going around a cone, then 'start' again: the detour is not left half
+/// done into the cone. Bounds: never touched, arrives.
+#[test]
+fn stop_and_start_in_a_detour() {
+    for seed in SEEDS {
+        let mut setup = good(seed, straight());
+        setup.obstacles = vec![Obstacle::cone((20.0, 0.0), 0.15)];
+        setup.events.extend([(17.5, Event::Command("stop")), (20.0, Event::Command("start"))]);
+        let mut sim = Sim::new(setup);
+        sim.run_until(17.5);
+        let was = sim.nav_mode();
+        sim.run_to_arrival(150.0);
+        println!("stop/start in a detour, seed {seed}: mode at the stop {was}, nearest {:.2} m, arrived at {:?}", sim.out.min_gap, sim.out.arrived_at);
+        assert!(sim.out.contact_speed.is_none() && sim.out.min_gap > 0.15, "seed {seed}: {}", sim.out.min_gap);
+        assert!(sim.out.arrived_at.is_some(), "seed {seed}: {}", sim.message());
+    }
+}
+
+// ------------------------------------------------------------------------------------
+// Recording.
+
+/// Recording by controller through a lot of multipath (a jump of 10-40 m every ~10 s),
+/// then driving the recording. Bounds: no recorded point more than 6 m from the path
+/// driven (multipath fixes are left out), and the recording is driven to its end.
+#[test]
+fn recording_through_multipath() {
+    fn stick(t: f64) -> Option<(f64, f64)> {
+        match t {
+            t if (2.0..22.0).contains(&t) => Some((1.0, 0.0)),
+            t if (22.0..30.0).contains(&t) => Some((1.0, 0.12)),
+            _ => None,
+        }
+    }
+    for seed in SEEDS {
+        let setup = Setup {
+            seed,
+            gnss: GnssModel { multipath: 0.1, ..GnssModel::default() },
+            teleop: Some(stick),
+            events: vec![(1.0, Event::Command("record lap")), (32.0, Event::Command("record stop"))],
+            ..Default::default()
+        };
+        let mut sim = Sim::new(setup);
+        let mut path = Vec::new();
+        while sim.t() < 33.0 {
+            sim.step();
+            path.push((sim.pose.x, sim.pose.y));
+        }
+        assert!(sim.message().starts_with("saved 'lap'"), "{}", sim.message());
+        let end = (sim.pose.x, sim.pose.y);
+        let lap = robocar_core::navigator::load_route(&sim.routes_dir(), "lap").unwrap();
+        let world = robocar_autonomy::geo::LocalFrame::new(ORIGIN);
+        let worst = lap
+            .waypoints
+            .iter()
+            .map(|p| {
+                let q = world.to_local(*p);
+                path.iter().map(|c| (c.0 - q.0).hypot(c.1 - q.1)).fold(f64::INFINITY, f64::min)
+            })
+            .fold(0.0, f64::max);
+        sim.pose = Pose::default();
+        let _ = sim.command("start lap");
+        sim.run_to_arrival(150.0);
+        println!("recording through multipath, seed {seed}: {} points, the worst {worst:.1} m from the path; driven to {:.2} m from its end", lap.waypoints.len(), sim.dist_to(end));
+        assert!(worst < 6.0, "seed {seed}: {worst}");
+        assert!(sim.out.arrived_at.is_some() && sim.dist_to(end) < 4.0, "seed {seed}: {}", sim.message());
+    }
+}
+
+#[test]
+fn zz_debug_blocked() {
+    let mut setup = good(1, straight());
+    setup.obstacles = (0..=20).map(|k| Obstacle { until: 40.0, ..Obstacle::cone((20.0, -5.0 + 0.5 * k as f64), 0.15) }).collect();
+    let mut sim = Sim::new(setup);
+    let mut last = String::new();
+    while sim.t() < 50.0 { sim.step(); let m = sim.message(); if m != last { println!("{:.2}: {m}", sim.t()); last = m; } }
+    sim.dump(1.0);
+}

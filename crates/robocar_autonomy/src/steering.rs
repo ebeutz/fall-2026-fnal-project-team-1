@@ -863,4 +863,116 @@ mod tests {
         assert!((s.slope(t - 0.1).unwrap().to_degrees() - 5.0).abs() < 1.0);
         assert!(SideSlope::default().slope(0.0).is_none());
     }
+
+    // ---------------------------------------------------------------------------------
+    // Edges (TEST-NAV's matrix).
+
+    /// Not-a-number and infinite inputs: the servo command stays a number within reach,
+    /// and the loop works on afterwards.
+    #[test]
+    fn numbers_that_are_not_numbers() {
+        let mut l = SteeringLoop::new(SteeringParams::default());
+        let (lo, hi) = l.params.reach;
+        let mut p = Plant::new(3f64.to_radians(), 1.0, 0.0);
+        drive(&mut l, &mut p, 0.0, 5.0, 1.2, |_| 0.0);
+        let (n, i) = (f64::NAN, f64::INFINITY);
+        for inp in [
+            input(5.0, n, 1.2, 0.0),
+            input(5.05, i, 1.2, 0.0),
+            input(5.1, -i, 1.2, 0.0),
+            input(5.15, 0.0, n, 0.0),
+            input(5.2, 0.0, i, 0.0),
+            input(5.25, 0.0, -i, 0.0),
+            input(5.3, 0.0, 1.2, n),
+            input(5.35, 0.0, 1.2, i),
+            input(5.4, 0.0, 1.2, -i),
+            SteerInput { side_slope: Some(n), ..input(5.45, 0.0, 1.2, 0.0) },
+            SteerInput { side_slope: Some(i), ..input(5.5, 0.0, 1.2, 0.0) },
+            input(n, 0.0, 1.2, 0.0),
+            input(i, 0.0, 1.2, 0.0),
+        ] {
+            let u = l.update(&inp);
+            assert!(u.is_finite() && u >= lo && u <= hi, "{inp:?}: {u}");
+            assert!(l.correction().is_finite() && l.trim().is_finite() && l.gain().is_finite(), "{inp:?}");
+        }
+        // A time that was not a number (or infinite) does not stop the clock for good: the
+        // loop learns on.
+        let mut l = SteeringLoop::new(SteeringParams::default());
+        let mut p = Plant::new(3f64.to_radians(), 1.0, 0.0);
+        l.update(&input(f64::NAN, 0.3, 1.2, 0.0));
+        let run = drive(&mut l, &mut p, 0.0, 30.0, 1.2, |_| 0.0);
+        let late = run.iter().filter(|s| s.0 > 5.0).map(|s| s.2.abs()).fold(0.0, f64::max);
+        assert!(late < 0.3f64.to_radians(), "{}", late.to_degrees());
+        assert!(l.trim() > 2f64.to_radians(), "{}", l.trim().to_degrees());
+        // A clock that goes back: no time passes, nothing breaks.
+        let u = l.update(&input(10.0, 0.0, 1.2, 0.0));
+        assert!(u.is_finite());
+        let run = drive(&mut l, &mut p, 10.05, 5.0, 1.2, |_| 0.0);
+        assert!(run.iter().all(|s| s.2.abs() < 0.5f64.to_radians()));
+    }
+
+    /// The trim kept in a file that is corrupt or from another car.
+    #[test]
+    fn a_bad_saved_trim() {
+        let p = SteeringParams::default();
+        let mut l = SteeringLoop::new(p.clone());
+        l.set_learned(f64::NAN, 1.0);
+        l.set_learned(0.01, f64::INFINITY);
+        assert_eq!((l.trim(), l.gain(), l.trim_learnt()), (0.0, 1.0, false));
+        l.set_learned(5.0, 0.0);
+        assert_eq!((l.trim(), l.gain()), (p.max_trim, p.gain_range.0));
+        l.set_learned(-5.0, 100.0);
+        assert_eq!((l.trim(), l.gain()), (-p.max_trim, p.gain_range.1));
+        let (r, left) = l.reach();
+        assert!(r < 0.0 && left > 0.0, "{r} {left}");
+        // learn_trim off: no trim learnt, whatever the car does.
+        let mut l = SteeringLoop::new(p);
+        let mut plant = Plant::new(3f64.to_radians(), 1.0, 0.0);
+        let mut r = 0.0;
+        for k in 0..400 {
+            let t = k as f64 * 0.05;
+            let u = l.update(&SteerInput { learn_trim: false, learn_gain: false, ..input(t, 0.0, 1.2, r) });
+            r = plant.step(u, 1.2);
+        }
+        assert_eq!(l.trim(), 0.0);
+        // The correction does the work (the wheels sit 3° left: the servo 3° right).
+        assert!((l.correction() + 3f64.to_radians()).abs() < 0.3f64.to_radians(), "{}", l.correction().to_degrees());
+        assert!(l.take_learned(100.0).is_none());
+    }
+
+    /// Low speed and reversing: the correction is held, the learnt trim still applies (it
+    /// is the wheels' offset whichever way the car goes), and nothing is learnt.
+    #[test]
+    fn slow_and_reversing_hold_and_learn_nothing() {
+        let mut l = SteeringLoop::new(SteeringParams::default());
+        l.set_learned(0.03, 1.0);
+        for (k, v) in [0.0, 0.1, 0.49, -0.04, -0.5, -2.0].into_iter().enumerate() {
+            let u = l.update(&input(k as f64 * 0.05, 0.1, v, 1.0));
+            assert!((u - 0.07).abs() < 1e-9, "{v}: {u}");
+            assert_eq!(l.trim(), 0.03);
+        }
+        // Between min_speed and twice it the gains ramp up: at 0.5 m/s nothing yet.
+        let mut l = SteeringLoop::new(SteeringParams::default());
+        for k in 0..100 {
+            l.update(&input(k as f64 * 0.05, 0.0, 0.5, 0.2));
+        }
+        assert_eq!(l.correction(), 0.0);
+        // The trim is not learnt below LEARN_SPEED either.
+        let mut l = SteeringLoop::new(SteeringParams::default());
+        let mut p = Plant::new(3f64.to_radians(), 1.0, 0.0);
+        drive(&mut l, &mut p, 0.0, 30.0, 0.7, |_| 0.0);
+        assert!(!l.trim_learnt() && l.trim() == 0.0, "{}", l.trim());
+    }
+
+    /// The gyroscope's sign: a car turning the way it is asked is never given up on, at
+    /// any speed or turn (also with a large trim to correct first).
+    #[test]
+    fn a_good_gyroscope_is_never_distrusted() {
+        for (v, a, trim) in [(0.6, 0.25, 0.0), (1.2, -0.25, 0.05), (3.0, 0.1, -0.05), (1.5, 0.0, 0.08)] {
+            let mut l = SteeringLoop::new(SteeringParams::default());
+            let mut p = Plant::new(trim, 1.0, 0.0);
+            drive(&mut l, &mut p, 0.0, 20.0, v, move |t| if t < 10.0 { a } else { -a });
+            assert!(!l.distrusted(), "{v} {a} {trim}");
+        }
+    }
 }
