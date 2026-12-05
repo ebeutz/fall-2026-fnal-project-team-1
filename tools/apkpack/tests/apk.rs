@@ -32,7 +32,11 @@ struct Tmp(PathBuf);
 impl Tmp {
     fn new(tag: &str) -> Tmp {
         static N: AtomicU64 = AtomicU64::new(0);
-        let d = std::env::temp_dir().join(format!("apkpack-it-{tag}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+        let d = std::env::temp_dir().join(format!(
+            "apkpack-it-{tag}-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         Tmp(d)
@@ -55,7 +59,10 @@ impl Drop for Tmp {
 }
 
 fn apkpack(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_apkpack")).args(args).output().unwrap()
+    Command::new(env!("CARGO_BIN_EXE_apkpack"))
+        .args(args)
+        .output()
+        .unwrap()
 }
 
 fn stderr(o: &Output) -> String {
@@ -65,9 +72,18 @@ fn stderr(o: &Output) -> String {
 /// A failure with a message, not a panic (exit code 101) or a crash.
 fn assert_fails(o: &Output, what: &str, contains: &str) {
     assert!(!o.status.success(), "{what}: succeeded");
-    assert_eq!(o.status.code(), Some(1), "{what}: exit {:?} (101 is a panic): {}", o.status.code(), stderr(o));
+    assert_eq!(
+        o.status.code(),
+        Some(1),
+        "{what}: exit {:?} (101 is a panic): {}",
+        o.status.code(),
+        stderr(o)
+    );
     let e = stderr(o);
-    assert!(e.starts_with("apkpack: ") && !e.contains("panicked"), "{what}: {e}");
+    assert!(
+        e.starts_with("apkpack: ") && !e.contains("panicked"),
+        "{what}: {e}"
+    );
     assert!(e.contains(contains), "{what}: expected {contains:?} in {e}");
 }
 
@@ -82,7 +98,11 @@ fn android_jar() -> Option<PathBuf> {
         }
     }
     if let Ok(d) = std::fs::read_dir("/opt/android") {
-        found.extend(d.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("android-")).map(|e| e.path().join("android.jar")));
+        found.extend(
+            d.flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with("android-"))
+                .map(|e| e.path().join("android.jar")),
+        );
     }
     found.retain(|p| p.is_file());
     found.sort();
@@ -98,11 +118,16 @@ fn jar_or_skip(test: &str) -> Option<PathBuf> {
 }
 
 fn build_tools() -> Option<PathBuf> {
-    std::env::var_os("ANDROID_BUILD_TOOLS").map(PathBuf::from).filter(|p| p.join("apksigner").exists())
+    std::env::var_os("ANDROID_BUILD_TOOLS")
+        .map(PathBuf::from)
+        .filter(|p| p.join("apksigner").exists())
 }
 
 fn has_openssl() -> bool {
-    Command::new("openssl").arg("version").output().is_ok_and(|o| o.status.success())
+    Command::new("openssl")
+        .arg("version")
+        .output()
+        .is_ok_and(|o| o.status.success())
 }
 
 /// `apkpack build` with the test manifest and these extra arguments.
@@ -144,15 +169,26 @@ fn u32_at(b: &[u8], at: usize) -> usize {
 }
 
 fn read_zip(apk: &[u8]) -> Vec<ZipEntry> {
-    let eocd = (0..=apk.len() - 22).rev().find(|&i| u32_at(apk, i) == 0x0605_4b50).expect("end record");
+    let eocd = (0..=apk.len() - 22)
+        .rev()
+        .find(|&i| u32_at(apk, i) == 0x0605_4b50)
+        .expect("end record");
     let (count, cd) = (u16_at(apk, eocd + 10), u32_at(apk, eocd + 16));
     let mut at = cd;
     let mut out = Vec::new();
     for _ in 0..count {
         assert_eq!(u32_at(apk, at), 0x0201_4b50);
         let method = u16_at(apk, at + 10) as u16;
-        let (csize, size, crc) = (u32_at(apk, at + 20), u32_at(apk, at + 24), u32_at(apk, at + 16) as u32);
-        let (nlen, xlen, clen) = (u16_at(apk, at + 28), u16_at(apk, at + 30), u16_at(apk, at + 32));
+        let (csize, size, crc) = (
+            u32_at(apk, at + 20),
+            u32_at(apk, at + 24),
+            u32_at(apk, at + 16) as u32,
+        );
+        let (nlen, xlen, clen) = (
+            u16_at(apk, at + 28),
+            u16_at(apk, at + 30),
+            u16_at(apk, at + 32),
+        );
         let local = u32_at(apk, at + 42);
         let name = String::from_utf8(apk[at + 46..at + 46 + nlen].to_vec()).unwrap();
         assert_eq!(u32_at(apk, local), 0x0403_4b50, "{name}");
@@ -162,14 +198,21 @@ fn read_zip(apk: &[u8]) -> Vec<ZipEntry> {
             0 => raw.to_vec(),
             8 => {
                 let mut v = Vec::new();
-                flate2::read::DeflateDecoder::new(raw).read_to_end(&mut v).unwrap();
+                flate2::read::DeflateDecoder::new(raw)
+                    .read_to_end(&mut v)
+                    .unwrap();
                 v
             }
             m => panic!("{name}: method {m}"),
         };
         assert_eq!(data.len(), size, "{name}");
         assert_eq!(crc32fast::hash(&data), crc, "{name}");
-        out.push(ZipEntry { name, method, data_offset, data });
+        out.push(ZipEntry {
+            name,
+            method,
+            data_offset,
+            data,
+        });
         at += 46 + nlen + xlen + clen;
     }
     out
@@ -182,22 +225,63 @@ fn sdk_checks(apk: &Path, package: &str) {
         return;
     };
     let p = apk.to_str().unwrap();
-    let o = Command::new(bt.join("aapt2")).args(["dump", "badging", p]).output().unwrap();
+    let o = Command::new(bt.join("aapt2"))
+        .args(["dump", "badging", p])
+        .output()
+        .unwrap();
     let badging = String::from_utf8_lossy(&o.stdout);
-    assert!(o.status.success(), "aapt2: {}", String::from_utf8_lossy(&o.stderr));
-    assert!(badging.contains(&format!("package: name='{package}' versionCode='7' versionName='1.2.3'")), "{badging}");
-    assert!(badging.contains("dkVersion:'28'") && badging.contains("launchable-activity: name='android.app.NativeActivity'"), "{badging}");
+    assert!(
+        o.status.success(),
+        "aapt2: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(
+        badging.contains(&format!(
+            "package: name='{package}' versionCode='7' versionName='1.2.3'"
+        )),
+        "{badging}"
+    );
+    assert!(
+        badging.contains("dkVersion:'28'")
+            && badging.contains("launchable-activity: name='android.app.NativeActivity'"),
+        "{badging}"
+    );
     // As the phone checks it (minSdk 28: v3)...
-    let o = Command::new(bt.join("apksigner")).args(["verify", "--verbose", p]).output().unwrap();
+    let o = Command::new(bt.join("apksigner"))
+        .args(["verify", "--verbose", p])
+        .output()
+        .unwrap();
     let v = String::from_utf8_lossy(&o.stdout);
-    assert!(o.status.success() && v.contains("(APK Signature Scheme v3): true"), "apksigner: {v}{}", String::from_utf8_lossy(&o.stderr));
+    assert!(
+        o.status.success() && v.contains("(APK Signature Scheme v3): true"),
+        "apksigner: {v}{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
     // ...and the v2 signature too, as Android 7-8.1 would check it.
-    let o = Command::new(bt.join("apksigner")).args(["verify", "--verbose", "--min-sdk-version", "24", p]).output().unwrap();
+    let o = Command::new(bt.join("apksigner"))
+        .args(["verify", "--verbose", "--min-sdk-version", "24", p])
+        .output()
+        .unwrap();
     let v = String::from_utf8_lossy(&o.stdout);
-    assert!(o.status.success(), "apksigner: {v}{}", String::from_utf8_lossy(&o.stderr));
-    assert!(v.contains("(APK Signature Scheme v2): true") && v.contains("(APK Signature Scheme v3): true"), "{v}");
-    let o = Command::new(bt.join("zipalign")).args(["-c", "-P", "16", "-v", "4", p]).output().unwrap();
-    assert!(o.status.success(), "zipalign: {}", String::from_utf8_lossy(&o.stdout));
+    assert!(
+        o.status.success(),
+        "apksigner: {v}{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(
+        v.contains("(APK Signature Scheme v2): true")
+            && v.contains("(APK Signature Scheme v3): true"),
+        "{v}"
+    );
+    let o = Command::new(bt.join("zipalign"))
+        .args(["-c", "-P", "16", "-v", "4", p])
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "zipalign: {}",
+        String::from_utf8_lossy(&o.stdout)
+    );
 }
 
 fn verify(apk: &Path) -> Output {
@@ -206,25 +290,47 @@ fn verify(apk: &Path) -> Output {
 
 #[test]
 fn a_minimal_apk_without_libraries_or_assets() {
-    let Some(jar) = jar_or_skip("minimal") else { return };
+    let Some(jar) = jar_or_skip("minimal") else {
+        return;
+    };
     let t = Tmp::new("minimal");
     let out = t.join("app.apk");
-    let o = build(&t, &jar, &out, &["--debug-key-dir", t.join("keys").to_str().unwrap()]);
+    let o = build(
+        &t,
+        &jar,
+        &out,
+        &["--debug-key-dir", t.join("keys").to_str().unwrap()],
+    );
     assert!(o.status.success(), "{}", stderr(&o));
-    assert!(!t.join("app.apk.tmp").exists(), "the temporary file was left behind");
+    assert!(
+        !t.join("app.apk.tmp").exists(),
+        "the temporary file was left behind"
+    );
     let v = verify(&out);
     assert!(v.status.success(), "{}", stderr(&v));
     let text = String::from_utf8_lossy(&v.stdout);
-    assert!(text.contains("signatures: v2, v3 verified") && text.contains("alignment: ok"), "{text}");
+    assert!(
+        text.contains("signatures: v2, v3 verified") && text.contains("alignment: ok"),
+        "{text}"
+    );
     let apk = std::fs::read(&out).unwrap();
     let names: Vec<String> = read_zip(&apk).into_iter().map(|e| e.name).collect();
-    assert_eq!(names, ["AndroidManifest.xml", "resources.arsc", "res/mipmap-xxxhdpi-v4/ic_launcher.png"]);
+    assert_eq!(
+        names,
+        [
+            "AndroidManifest.xml",
+            "resources.arsc",
+            "res/mipmap-xxxhdpi-v4/ic_launcher.png"
+        ]
+    );
     sdk_checks(&out, "edu.ucsd.robocar.test");
 }
 
 #[test]
 fn libraries_and_assets_of_every_kind() {
-    let Some(jar) = jar_or_skip("contents") else { return };
+    let Some(jar) = jar_or_skip("contents") else {
+        return;
+    };
     let t = Tmp::new("contents");
     let mut seed = 0x1234_5678_u64;
     let mut noise = |n: usize| -> Vec<u8> {
@@ -237,8 +343,16 @@ fn libraries_and_assets_of_every_kind() {
             })
             .collect()
     };
-    let libs = [("librobocar_android.so", noise(16385)), ("libempty.so", Vec::new()), ("libpage.so", vec![7u8; 16384]), ("libtensorflowlite_c.so", noise(3 << 20))];
-    let lib_paths: Vec<PathBuf> = libs.iter().map(|(n, d)| t.write(&format!("libs/{n}"), d)).collect();
+    let libs = [
+        ("librobocar_android.so", noise(16385)),
+        ("libempty.so", Vec::new()),
+        ("libpage.so", vec![7u8; 16384]),
+        ("libtensorflowlite_c.so", noise(3 << 20)),
+    ];
+    let lib_paths: Vec<PathBuf> = libs
+        .iter()
+        .map(|(n, d)| t.write(&format!("libs/{n}"), d))
+        .collect();
     let big = noise(20 << 20); // 20 MiB: many 1 MiB digest chunks
     let assets: Vec<(&str, Vec<u8>, u16)> = vec![
         ("robocar.toml", b"[audio]\nvolume = 0.6\n".repeat(50), 8),
@@ -252,7 +366,10 @@ fn libraries_and_assets_of_every_kind() {
         ("UPPER.TFLITE", noise(10), 8), // the stored list is lower case only
         ("日本語/ファイル.json", "{\"a\":1}".as_bytes().to_vec(), 8),
     ];
-    let mut args: Vec<String> = vec!["--debug-key-dir".into(), t.join("keys").to_string_lossy().into()];
+    let mut args: Vec<String> = vec![
+        "--debug-key-dir".into(),
+        t.join("keys").to_string_lossy().into(),
+    ];
     for p in &lib_paths {
         args.push("--lib".into());
         args.push(p.to_string_lossy().into());
@@ -269,13 +386,22 @@ fn libraries_and_assets_of_every_kind() {
     let apk = std::fs::read(&out).unwrap();
     let entries = read_zip(&apk);
     for (name, data) in &libs {
-        let e = entries.iter().find(|e| e.name == format!("lib/arm64-v8a/{name}")).unwrap_or_else(|| panic!("{name}"));
-        assert_eq!(e.method, 0, "{name} must be stored (extractNativeLibs=false)");
+        let e = entries
+            .iter()
+            .find(|e| e.name == format!("lib/arm64-v8a/{name}"))
+            .unwrap_or_else(|| panic!("{name}"));
+        assert_eq!(
+            e.method, 0,
+            "{name} must be stored (extractNativeLibs=false)"
+        );
         assert_eq!(e.data_offset % 16384, 0, "{name} is not on a 16 KiB page");
         assert_eq!(&e.data, data, "{name}");
     }
     for (name, data, method) in &assets {
-        let e = entries.iter().find(|e| e.name == format!("assets/{name}")).unwrap_or_else(|| panic!("{name}"));
+        let e = entries
+            .iter()
+            .find(|e| e.name == format!("assets/{name}"))
+            .unwrap_or_else(|| panic!("{name}"));
         assert_eq!(e.method, *method, "{name}");
         if e.method == 0 {
             assert_eq!(e.data_offset % 4, 0, "{name}");
@@ -291,23 +417,33 @@ fn libraries_and_assets_of_every_kind() {
     assert!(build(&t, &jar, &again, &argv).status.success());
     // Everything before the signing block: the entries, byte for byte.
     let unsigned = |apk: &[u8]| {
-        let eocd = (0..=apk.len() - 22).rev().find(|&i| u32_at(apk, i) == 0x0605_4b50).unwrap();
+        let eocd = (0..=apk.len() - 22)
+            .rev()
+            .find(|&i| u32_at(apk, i) == 0x0605_4b50)
+            .unwrap();
         let cd = u32_at(apk, eocd + 16);
         let block = u64::from_le_bytes(apk[cd - 24..cd - 16].try_into().unwrap()) as usize + 8;
         apk[..cd - block].to_vec()
     };
-    assert!(unsigned(&apk) == unsigned(&std::fs::read(&again).unwrap()), "two builds of the same inputs differ");
+    assert!(
+        unsigned(&apk) == unsigned(&std::fs::read(&again).unwrap()),
+        "two builds of the same inputs differ"
+    );
     // Another ABI.
     let x86 = t.join("x86.apk");
     let mut a = argv.clone();
     a.extend(["--abi", "x86_64"]);
     assert!(build(&t, &jar, &x86, &a).status.success());
-    assert!(read_zip(&std::fs::read(&x86).unwrap()).iter().any(|e| e.name == "lib/x86_64/librobocar_android.so"));
+    assert!(read_zip(&std::fs::read(&x86).unwrap())
+        .iter()
+        .any(|e| e.name == "lib/x86_64/librobocar_android.so"));
 }
 
 #[test]
 fn bad_arguments_and_inputs_are_errors_not_panics() {
-    let Some(jar) = jar_or_skip("args") else { return };
+    let Some(jar) = jar_or_skip("args") else {
+        return;
+    };
     let t = Tmp::new("args");
     let keys = t.join("keys");
     let k = keys.to_str().unwrap();
@@ -318,26 +454,161 @@ fn bad_arguments_and_inputs_are_errors_not_panics() {
     let asset = t.write("asset.txt", b"a");
     let a = asset.to_str().unwrap();
     let cases: Vec<(Vec<String>, &str)> = vec![
-        (vec!["--debug-key-dir".into(), k.into(), "--asset".into(), format!("x.txt={a}"), "--asset".into(), format!("x.txt={a}")], "twice"),
-        (vec!["--debug-key-dir".into(), k.into(), "--lib".into(), lib.to_string_lossy().into(), "--lib".into(), lib2.to_string_lossy().into()], "twice"),
-        (vec!["--debug-key-dir".into(), k.into(), "--asset".into(), "noequals".into()], "NAME=VALUE"),
-        (vec!["--debug-key-dir".into(), k.into(), "--asset".into(), "x=/does/not/exist".into()], "/does/not/exist"),
-        (vec!["--debug-key-dir".into(), k.into(), "--lib".into(), "/does/not/libexist.so".into()], "libexist.so"),
-        (vec!["--debug-key-dir".into(), k.into(), "--frobnicate".into(), "1".into()], "unknown option"),
-        (vec!["--debug-key-dir".into(), k.into(), "--abi".into()], "needs a value"),
+        (
+            vec![
+                "--debug-key-dir".into(),
+                k.into(),
+                "--asset".into(),
+                format!("x.txt={a}"),
+                "--asset".into(),
+                format!("x.txt={a}"),
+            ],
+            "twice",
+        ),
+        (
+            vec![
+                "--debug-key-dir".into(),
+                k.into(),
+                "--lib".into(),
+                lib.to_string_lossy().into(),
+                "--lib".into(),
+                lib2.to_string_lossy().into(),
+            ],
+            "twice",
+        ),
+        (
+            vec![
+                "--debug-key-dir".into(),
+                k.into(),
+                "--asset".into(),
+                "noequals".into(),
+            ],
+            "NAME=VALUE",
+        ),
+        (
+            vec![
+                "--debug-key-dir".into(),
+                k.into(),
+                "--asset".into(),
+                "x=/does/not/exist".into(),
+            ],
+            "/does/not/exist",
+        ),
+        (
+            vec![
+                "--debug-key-dir".into(),
+                k.into(),
+                "--lib".into(),
+                "/does/not/libexist.so".into(),
+            ],
+            "libexist.so",
+        ),
+        (
+            vec![
+                "--debug-key-dir".into(),
+                k.into(),
+                "--frobnicate".into(),
+                "1".into(),
+            ],
+            "unknown option",
+        ),
+        (
+            vec!["--debug-key-dir".into(), k.into(), "--abi".into()],
+            "needs a value",
+        ),
         (vec![], "--debug-key-dir"),
         (vec!["--key".into(), "/k.pem".into()], "--debug-key-dir"),
         // Names that would put an entry outside assets/ (or make an odd one).
-        (vec!["--debug-key-dir".into(), k.into(), "--asset".into(), format!("../evil={a}")], "asset name"),
-        (vec!["--debug-key-dir".into(), k.into(), "--asset".into(), format!("/abs={a}")], "asset name"),
-        (vec!["--debug-key-dir".into(), k.into(), "--asset".into(), format!("x/../../evil={a}")], "asset name"),
-        (vec!["--debug-key-dir".into(), k.into(), "--asset".into(), format!("={a}")], "asset name"),
-        (vec!["--debug-key-dir".into(), k.into(), "--asset".into(), format!("dir/={a}")], "asset name"),
-        (vec!["--debug-key-dir".into(), k.into(), "--asset".into(), format!("a\\b={a}")], "asset name"),
-        (vec!["--debug-key-dir".into(), k.into(), "--asset".into(), format!("a\nb={a}")], "asset name"),
-        (vec!["--debug-key-dir".into(), k.into(), "--asset".into(), format!("{}={a}", "n".repeat(70_000))], "too long"),
-        (vec!["--debug-key-dir".into(), k.into(), "--abi".into(), "../x".into()], "abi"),
-        (vec!["--debug-key-dir".into(), k.into(), "--abi".into(), "arm64".into()], "abi"),
+        (
+            vec![
+                "--debug-key-dir".into(),
+                k.into(),
+                "--asset".into(),
+                format!("../evil={a}"),
+            ],
+            "asset name",
+        ),
+        (
+            vec![
+                "--debug-key-dir".into(),
+                k.into(),
+                "--asset".into(),
+                format!("/abs={a}"),
+            ],
+            "asset name",
+        ),
+        (
+            vec![
+                "--debug-key-dir".into(),
+                k.into(),
+                "--asset".into(),
+                format!("x/../../evil={a}"),
+            ],
+            "asset name",
+        ),
+        (
+            vec![
+                "--debug-key-dir".into(),
+                k.into(),
+                "--asset".into(),
+                format!("={a}"),
+            ],
+            "asset name",
+        ),
+        (
+            vec![
+                "--debug-key-dir".into(),
+                k.into(),
+                "--asset".into(),
+                format!("dir/={a}"),
+            ],
+            "asset name",
+        ),
+        (
+            vec![
+                "--debug-key-dir".into(),
+                k.into(),
+                "--asset".into(),
+                format!("a\\b={a}"),
+            ],
+            "asset name",
+        ),
+        (
+            vec![
+                "--debug-key-dir".into(),
+                k.into(),
+                "--asset".into(),
+                format!("a\nb={a}"),
+            ],
+            "asset name",
+        ),
+        (
+            vec![
+                "--debug-key-dir".into(),
+                k.into(),
+                "--asset".into(),
+                format!("{}={a}", "n".repeat(70_000)),
+            ],
+            "too long",
+        ),
+        (
+            vec![
+                "--debug-key-dir".into(),
+                k.into(),
+                "--abi".into(),
+                "../x".into(),
+            ],
+            "abi",
+        ),
+        (
+            vec![
+                "--debug-key-dir".into(),
+                k.into(),
+                "--abi".into(),
+                "arm64".into(),
+            ],
+            "abi",
+        ),
     ];
     for (extra, msg) in &cases {
         let e: Vec<&str> = extra.iter().map(String::as_str).collect();
@@ -345,41 +616,116 @@ fn bad_arguments_and_inputs_are_errors_not_panics() {
         assert!(!out.exists(), "{extra:?} left an APK");
     }
     // Missing required options.
-    assert_fails(&apkpack(&["build", "--out", o, "--debug-key-dir", k]), "no manifest", "--manifest");
+    assert_fails(
+        &apkpack(&["build", "--out", o, "--debug-key-dir", k]),
+        "no manifest",
+        "--manifest",
+    );
     let m = t.write("m.xml", MANIFEST);
     let m = m.to_str().unwrap();
-    assert_fails(&apkpack(&["build", "--manifest", m, "--out", o, "--debug-key-dir", k]), "no jar", "--android-jar");
-    assert_fails(&apkpack(&["build", "--manifest", m, "--android-jar", jar.to_str().unwrap(), "--debug-key-dir", k]), "no out", "--out");
+    assert_fails(
+        &apkpack(&["build", "--manifest", m, "--out", o, "--debug-key-dir", k]),
+        "no jar",
+        "--android-jar",
+    );
+    assert_fails(
+        &apkpack(&[
+            "build",
+            "--manifest",
+            m,
+            "--android-jar",
+            jar.to_str().unwrap(),
+            "--debug-key-dir",
+            k,
+        ]),
+        "no out",
+        "--out",
+    );
     // Manifests: a placeholder without a value, not UTF-8, not XML, no package.
     let j = jar.to_str().unwrap();
     for (text, msg) in [
-        (MANIFEST.replace("${minSdk}", "${nope}").into_bytes(), "--var nope"),
-        (MANIFEST.replace("${minSdk}", "${minSdk").into_bytes(), "unterminated"),
+        (
+            MANIFEST.replace("${minSdk}", "${nope}").into_bytes(),
+            "--var nope",
+        ),
+        (
+            MANIFEST.replace("${minSdk}", "${minSdk").into_bytes(),
+            "unterminated",
+        ),
         (b"\xff\xfe<manifest/>".to_vec(), "not UTF-8"),
         (b"<manifest".to_vec(), "m2.xml"),
-        (b"<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\"/>".to_vec(), "package"),
-        (MANIFEST.replace("android:hasCode", "android:noSuchAttribute").into_bytes(), "noSuchAttribute"),
+        (
+            b"<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\"/>".to_vec(),
+            "package",
+        ),
+        (
+            MANIFEST
+                .replace("android:hasCode", "android:noSuchAttribute")
+                .into_bytes(),
+            "noSuchAttribute",
+        ),
     ] {
         let m2 = t.write("m2.xml", &text);
-        let r = apkpack(&["build", "--manifest", m2.to_str().unwrap(), "--android-jar", j, "--out", o, "--debug-key-dir", k, "--var", "versionCode=1", "--var", "versionName=1", "--var", "minSdk=28"]);
+        let r = apkpack(&[
+            "build",
+            "--manifest",
+            m2.to_str().unwrap(),
+            "--android-jar",
+            j,
+            "--out",
+            o,
+            "--debug-key-dir",
+            k,
+            "--var",
+            "versionCode=1",
+            "--var",
+            "versionName=1",
+            "--var",
+            "minSdk=28",
+        ]);
         assert_fails(&r, &String::from_utf8_lossy(&text), msg);
     }
     // Not an android.jar.
     let not_zip = t.write("not.jar", b"hello");
-    let r = apkpack(&["build", "--manifest", m, "--android-jar", not_zip.to_str().unwrap(), "--out", o, "--debug-key-dir", k]);
+    let r = apkpack(&[
+        "build",
+        "--manifest",
+        m,
+        "--android-jar",
+        not_zip.to_str().unwrap(),
+        "--out",
+        o,
+        "--debug-key-dir",
+        k,
+    ]);
     assert_fails(&r, "not a zip", "not a zip");
     // The output folder does not exist: an error, and nothing half-written.
-    let r = build(&t, &jar, &t.join("no/such/dir/x.apk"), &["--debug-key-dir", k]);
+    let r = build(
+        &t,
+        &jar,
+        &t.join("no/such/dir/x.apk"),
+        &["--debug-key-dir", k],
+    );
     assert_fails(&r, "no output dir", "no/such/dir");
     // CLI shape.
-    for args in [&[][..], &["verify"], &["verify", "a", "b"], &["keygen"], &["frob"]] {
+    for args in [
+        &[][..],
+        &["verify"],
+        &["verify", "a", "b"],
+        &["keygen"],
+        &["frob"],
+    ] {
         assert_fails(&apkpack(args), &format!("{args:?}"), "usage");
     }
 }
 
 fn openssl(args: &[&str]) {
     let o = Command::new("openssl").args(args).output().unwrap();
-    assert!(o.status.success(), "openssl {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+    assert!(
+        o.status.success(),
+        "openssl {args:?}: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
 }
 
 /// A key (PKCS#8 PEM unless `pkcs1`) and a self-signed certificate for it, by openssl.
@@ -390,36 +736,124 @@ fn make_key(t: &Tmp, name: &str, genkey: &[&str]) -> (PathBuf, PathBuf) {
     let mut a = genkey.to_vec();
     a.extend(["-out", raw.to_str().unwrap()]);
     openssl(&a);
-    openssl(&["pkcs8", "-topk8", "-nocrypt", "-in", raw.to_str().unwrap(), "-out", key.to_str().unwrap()]);
-    openssl(&["req", "-new", "-x509", "-key", key.to_str().unwrap(), "-out", cert.to_str().unwrap(), "-days", "3650", "-subj", "/CN=robocar test"]);
+    openssl(&[
+        "pkcs8",
+        "-topk8",
+        "-nocrypt",
+        "-in",
+        raw.to_str().unwrap(),
+        "-out",
+        key.to_str().unwrap(),
+    ]);
+    openssl(&[
+        "req",
+        "-new",
+        "-x509",
+        "-key",
+        key.to_str().unwrap(),
+        "-out",
+        cert.to_str().unwrap(),
+        "-days",
+        "3650",
+        "-subj",
+        "/CN=robocar test",
+    ]);
     (key, cert)
 }
 
 #[test]
 fn rsa_and_ec_keys_and_every_way_a_key_can_be_wrong() {
-    let Some(jar) = jar_or_skip("keys") else { return };
+    let Some(jar) = jar_or_skip("keys") else {
+        return;
+    };
     if !has_openssl() {
         eprintln!("keys: skipped, no openssl");
         return;
     }
     let t = Tmp::new("keys");
-    let (rsa, rsa_cert) = make_key(&t, "rsa", &["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"]);
-    let (rsa4k, rsa4k_cert) = make_key(&t, "rsa4k", &["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:4096"]);
-    let (ec, ec_cert) = make_key(&t, "ec", &["genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256"]);
-    let (p384, p384_cert) = make_key(&t, "p384", &["genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-384"]);
+    let (rsa, rsa_cert) = make_key(
+        &t,
+        "rsa",
+        &[
+            "genpkey",
+            "-algorithm",
+            "RSA",
+            "-pkeyopt",
+            "rsa_keygen_bits:2048",
+        ],
+    );
+    let (rsa4k, rsa4k_cert) = make_key(
+        &t,
+        "rsa4k",
+        &[
+            "genpkey",
+            "-algorithm",
+            "RSA",
+            "-pkeyopt",
+            "rsa_keygen_bits:4096",
+        ],
+    );
+    let (ec, ec_cert) = make_key(
+        &t,
+        "ec",
+        &[
+            "genpkey",
+            "-algorithm",
+            "EC",
+            "-pkeyopt",
+            "ec_paramgen_curve:P-256",
+        ],
+    );
+    let (p384, p384_cert) = make_key(
+        &t,
+        "p384",
+        &[
+            "genpkey",
+            "-algorithm",
+            "EC",
+            "-pkeyopt",
+            "ec_paramgen_curve:P-384",
+        ],
+    );
     let (ed, ed_cert) = make_key(&t, "ed", &["genpkey", "-algorithm", "ED25519"]);
-    let (rsa1k, rsa1k_cert) = make_key(&t, "rsa1k", &["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:1024"]);
+    let (rsa1k, rsa1k_cert) = make_key(
+        &t,
+        "rsa1k",
+        &[
+            "genpkey",
+            "-algorithm",
+            "RSA",
+            "-pkeyopt",
+            "rsa_keygen_bits:1024",
+        ],
+    );
     let s = |p: &Path| p.to_str().unwrap().to_string();
 
     // Keys that sign, with the certificate as PEM, as DER, and the RSA key also as PKCS#1.
     let der = t.join("ec-cert.der");
-    openssl(&["x509", "-in", &s(&ec_cert), "-outform", "DER", "-out", &s(&der)]);
+    openssl(&[
+        "x509",
+        "-in",
+        &s(&ec_cert),
+        "-outform",
+        "DER",
+        "-out",
+        &s(&der),
+    ]);
     let pkcs1 = t.join("rsa-pkcs1.pem");
     openssl(&["rsa", "-in", &s(&rsa), "-traditional", "-out", &s(&pkcs1)]);
     // What `openssl pkcs12 -nokeys` writes (attributes before the block), and a PEM pasted
     // into a CI secret with a blank line and Windows line ends.
     let bagged = t.write("bagged.pem", format!("Bag Attributes\n    localKeyID: 01 02\nsubject=CN = robocar test\nissuer=CN = robocar test\n{}", std::fs::read_to_string(&ec_cert).unwrap()));
-    let crlf = t.write("crlf.pem", format!("\r\n  {}", std::fs::read_to_string(&ec_cert).unwrap().replace('\n', "\r\n")));
+    let crlf = t.write(
+        "crlf.pem",
+        format!(
+            "\r\n  {}",
+            std::fs::read_to_string(&ec_cert)
+                .unwrap()
+                .replace('\n', "\r\n")
+        ),
+    );
     for (what, key, cert) in [
         ("RSA 2048", s(&rsa), s(&rsa_cert)),
         ("RSA 4096", s(&rsa4k), s(&rsa4k_cert)),
@@ -427,7 +861,11 @@ fn rsa_and_ec_keys_and_every_way_a_key_can_be_wrong() {
         ("EC P-256", s(&ec), s(&ec_cert)),
         ("EC, DER certificate", s(&ec), s(&der)),
         ("EC, certificate after attributes", s(&ec), s(&bagged)),
-        ("EC, certificate with CRLF and leading blank line", s(&ec), s(&crlf)),
+        (
+            "EC, certificate with CRLF and leading blank line",
+            s(&ec),
+            s(&crlf),
+        ),
     ] {
         let out = t.join(&format!("{}.apk", what.replace([' ', ',', '#'], "_")));
         let o = build(&t, &jar, &out, &["--key", &key, "--cert", &cert]);
@@ -435,9 +873,25 @@ fn rsa_and_ec_keys_and_every_way_a_key_can_be_wrong() {
         let v = verify(&out);
         assert!(v.status.success(), "{what}: {}", stderr(&v));
         // The certificate verify prints is the one given.
-        let fp = Command::new("openssl").args(["x509", "-in", &s(&ec_cert), "-noout", "-fingerprint", "-sha256"]).output().unwrap();
+        let fp = Command::new("openssl")
+            .args([
+                "x509",
+                "-in",
+                &s(&ec_cert),
+                "-noout",
+                "-fingerprint",
+                "-sha256",
+            ])
+            .output()
+            .unwrap();
         if what.starts_with("EC") {
-            let fp = String::from_utf8_lossy(&fp.stdout).split('=').nth(1).unwrap().trim().replace(':', "").to_lowercase();
+            let fp = String::from_utf8_lossy(&fp.stdout)
+                .split('=')
+                .nth(1)
+                .unwrap()
+                .trim()
+                .replace(':', "")
+                .to_lowercase();
             assert!(String::from_utf8_lossy(&v.stdout).contains(&fp), "{what}");
         }
         sdk_checks(&out, "edu.ucsd.robocar.test");
@@ -445,8 +899,20 @@ fn rsa_and_ec_keys_and_every_way_a_key_can_be_wrong() {
 
     // Keys that cannot sign an APK, or do not belong to the certificate.
     let encrypted = t.join("enc.pem");
-    openssl(&["pkcs8", "-topk8", "-in", &s(&ec), "-out", &s(&encrypted), "-passout", "pass:secret"]);
-    let garbage = t.write("garbage.pem", b"-----BEGIN PRIVATE KEY-----\nnot base64 !!\n-----END PRIVATE KEY-----\n");
+    openssl(&[
+        "pkcs8",
+        "-topk8",
+        "-in",
+        &s(&ec),
+        "-out",
+        &s(&encrypted),
+        "-passout",
+        "pass:secret",
+    ]);
+    let garbage = t.write(
+        "garbage.pem",
+        b"-----BEGIN PRIVATE KEY-----\nnot base64 !!\n-----END PRIVATE KEY-----\n",
+    );
     let truncated = t.write("trunc.pem", &std::fs::read(&ec).unwrap()[..60]);
     let empty = t.write("empty.pem", b"");
     let cert_garbage = t.write("cert-garbage.der", b"\x30\x82\xff\xff");
@@ -460,13 +926,43 @@ fn rsa_and_ec_keys_and_every_way_a_key_can_be_wrong() {
         ("bad base64", s(&garbage), s(&ec_cert), "garbage.pem"),
         ("truncated key", s(&truncated), s(&ec_cert), "trunc.pem"),
         ("empty key", s(&empty), s(&ec_cert), "empty.pem"),
-        ("key of another certificate", s(&ec), s(&rsa_cert), "is not the key of the certificate"),
-        ("RSA key, EC certificate", s(&rsa), s(&ec_cert), "is not the key of the certificate"),
-        ("certificate garbage", s(&ec), s(&cert_garbage), "cert-garbage.der"),
+        (
+            "key of another certificate",
+            s(&ec),
+            s(&rsa_cert),
+            "is not the key of the certificate",
+        ),
+        (
+            "RSA key, EC certificate",
+            s(&rsa),
+            s(&ec_cert),
+            "is not the key of the certificate",
+        ),
+        (
+            "certificate garbage",
+            s(&ec),
+            s(&cert_garbage),
+            "cert-garbage.der",
+        ),
         ("certificate text", s(&ec), s(&cert_text), "cert-text.pem"),
-        ("certificate missing", s(&ec), "/no/cert.pem".into(), "/no/cert.pem"),
-        ("key missing", "/no/key.pem".into(), s(&ec_cert), "/no/key.pem"),
-        ("key given twice the wrong way", s(&ec_cert), s(&ec), "PRIVATE KEY"),
+        (
+            "certificate missing",
+            s(&ec),
+            "/no/cert.pem".into(),
+            "/no/cert.pem",
+        ),
+        (
+            "key missing",
+            "/no/key.pem".into(),
+            s(&ec_cert),
+            "/no/key.pem",
+        ),
+        (
+            "key given twice the wrong way",
+            s(&ec_cert),
+            s(&ec),
+            "PRIVATE KEY",
+        ),
     ] {
         let o = build(&t, &jar, &out, &["--key", &key, "--cert", &cert]);
         assert_fails(&o, what, msg);
@@ -482,11 +978,18 @@ fn keygen_makes_one_key_and_keeps_it() {
     let first = apkpack(&["keygen", d]);
     assert!(first.status.success(), "{}", stderr(&first));
     let fp = String::from_utf8_lossy(&first.stdout).into_owned();
-    assert!(fp.starts_with("certificate SHA-256: ") && fp.trim().len() == 21 + 64, "{fp}");
+    assert!(
+        fp.starts_with("certificate SHA-256: ") && fp.trim().len() == 21 + 64,
+        "{fp}"
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(dir.join("debug-key.pem")).unwrap().permissions().mode() & 0o777;
+        let mode = std::fs::metadata(dir.join("debug-key.pem"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(mode, 0o600, "the private key is readable by others");
     }
     // Again: the same key.
@@ -494,10 +997,34 @@ fn keygen_makes_one_key_and_keeps_it() {
     assert_eq!(String::from_utf8_lossy(&again.stdout), fp);
     // With openssl: the files are what they say.
     if has_openssl() {
-        let o = Command::new("openssl").args(["x509", "-in", dir.join("debug-cert.pem").to_str().unwrap(), "-noout", "-fingerprint", "-sha256"]).output().unwrap();
-        let ofp = String::from_utf8_lossy(&o.stdout).split('=').nth(1).unwrap().trim().replace(':', "").to_lowercase();
+        let o = Command::new("openssl")
+            .args([
+                "x509",
+                "-in",
+                dir.join("debug-cert.pem").to_str().unwrap(),
+                "-noout",
+                "-fingerprint",
+                "-sha256",
+            ])
+            .output()
+            .unwrap();
+        let ofp = String::from_utf8_lossy(&o.stdout)
+            .split('=')
+            .nth(1)
+            .unwrap()
+            .trim()
+            .replace(':', "")
+            .to_lowercase();
         assert!(fp.contains(&ofp), "{fp} vs {ofp}");
-        let o = Command::new("openssl").args(["pkey", "-in", dir.join("debug-key.pem").to_str().unwrap(), "-noout"]).output().unwrap();
+        let o = Command::new("openssl")
+            .args([
+                "pkey",
+                "-in",
+                dir.join("debug-key.pem").to_str().unwrap(),
+                "-noout",
+            ])
+            .output()
+            .unwrap();
         assert!(o.status.success());
     }
     // A key without its certificate: an error, not a new certificate.
@@ -505,26 +1032,52 @@ fn keygen_makes_one_key_and_keeps_it() {
     assert_fails(&apkpack(&["keygen", d]), "no cert", "debug-cert.pem");
     // A file where the folder should be.
     let file = t.write("afile", b"x");
-    assert_fails(&apkpack(&["keygen", file.to_str().unwrap()]), "a file", "afile");
+    assert_fails(
+        &apkpack(&["keygen", file.to_str().unwrap()]),
+        "a file",
+        "afile",
+    );
 }
 
 #[test]
 fn verify_finds_every_kind_of_damage_without_panicking() {
-    let Some(jar) = jar_or_skip("tamper") else { return };
+    let Some(jar) = jar_or_skip("tamper") else {
+        return;
+    };
     let t = Tmp::new("tamper");
     let asset = t.write("model.bin", vec![9u8; 300_000]);
     let lib = t.write("libx.so", vec![1u8; 5000]);
     let out = t.join("good.apk");
     let a = format!("model.bin={}", asset.display());
-    let o = build(&t, &jar, &out, &["--debug-key-dir", t.join("keys").to_str().unwrap(), "--asset", &a, "--lib", lib.to_str().unwrap()]);
+    let o = build(
+        &t,
+        &jar,
+        &out,
+        &[
+            "--debug-key-dir",
+            t.join("keys").to_str().unwrap(),
+            "--asset",
+            &a,
+            "--lib",
+            lib.to_str().unwrap(),
+        ],
+    );
     assert!(o.status.success(), "{}", stderr(&o));
     let good = std::fs::read(&out).unwrap();
     assert!(verify(&out).status.success());
     let entries = read_zip(&good);
-    let eocd = (0..=good.len() - 22).rev().find(|&i| u32_at(&good, i) == 0x0605_4b50).unwrap();
+    let eocd = (0..=good.len() - 22)
+        .rev()
+        .find(|&i| u32_at(&good, i) == 0x0605_4b50)
+        .unwrap();
     let cd = u32_at(&good, eocd + 16);
-    let block_start = cd - (u64::from_le_bytes(good[cd - 24..cd - 16].try_into().unwrap()) as usize + 8);
-    let model = entries.iter().find(|e| e.name == "assets/model.bin").unwrap().data_offset;
+    let block_start =
+        cd - (u64::from_le_bytes(good[cd - 24..cd - 16].try_into().unwrap()) as usize + 8);
+    let model = entries
+        .iter()
+        .find(|e| e.name == "assets/model.bin")
+        .unwrap()
+        .data_offset;
 
     let flip = |at: usize| {
         let mut b = good.clone();
@@ -533,21 +1086,36 @@ fn verify_finds_every_kind_of_damage_without_panicking() {
     };
     let mut cases: Vec<(String, Vec<u8>)> = vec![
         ("a byte of an asset".into(), flip(model + 1234)),
-        ("a byte of the manifest".into(), flip(entries[0].data_offset + 3)),
+        (
+            "a byte of the manifest".into(),
+            flip(entries[0].data_offset + 3),
+        ),
         ("a local header".into(), flip(entries[1].data_offset - 5)),
         ("a central directory name".into(), flip(cd + 46 + 2)),
         ("the end record's comment length".into(), flip(eocd + 20)),
         ("the end record's entry count".into(), flip(eocd + 10)),
         ("the signing block's magic".into(), flip(cd - 3)),
         ("the signing block's size".into(), flip(cd - 20)),
-        ("the first size field of the block".into(), flip(block_start + 2)),
+        (
+            "the first size field of the block".into(),
+            flip(block_start + 2),
+        ),
         ("the v2 signature".into(), flip(block_start + 300)),
         ("a pair id".into(), flip(block_start + 8 + 8 + 1)),
         ("empty file".into(), Vec::new()),
         ("21 bytes".into(), vec![0u8; 21]),
-        ("garbage".into(), (0..5000u32).map(|i| (i * 7919 % 251) as u8).collect()),
-        ("truncated in the middle".into(), good[..good.len() / 2].to_vec()),
-        ("truncated by one byte".into(), good[..good.len() - 1].to_vec()),
+        (
+            "garbage".into(),
+            (0..5000u32).map(|i| (i * 7919 % 251) as u8).collect(),
+        ),
+        (
+            "truncated in the middle".into(),
+            good[..good.len() / 2].to_vec(),
+        ),
+        (
+            "truncated by one byte".into(),
+            good[..good.len() - 1].to_vec(),
+        ),
         ("the signing block cut out".into(), {
             let mut b = good[..block_start].to_vec();
             b.extend_from_slice(&good[cd..]);
@@ -566,9 +1134,24 @@ fn verify_finds_every_kind_of_damage_without_panicking() {
     commented[at..at + 2].copy_from_slice(&5u16.to_le_bytes());
     commented.extend_from_slice(b"hello");
     cases.push(("a zip comment added".into(), commented));
+    // A central directory offset that points past the end record, or past the file.
+    for off in [eocd as u32 + 4, good.len() as u32 + 1000, u32::MAX, 0, 10] {
+        let mut b = good.clone();
+        b[eocd + 16..eocd + 20].copy_from_slice(&off.to_le_bytes());
+        cases.push((format!("directory offset {off}"), b));
+    }
     // Signing block size fields that point anywhere.
     // (16: the block "starts" at its own second size field, which then agrees with itself.)
-    for size in [0u64, 8, 16, 23, 24, u32::MAX as u64, u64::MAX, (cd as u64) + 100] {
+    for size in [
+        0u64,
+        8,
+        16,
+        23,
+        24,
+        u32::MAX as u64,
+        u64::MAX,
+        (cd as u64) + 100,
+    ] {
         let mut b = good.clone();
         b[cd - 24..cd - 16].copy_from_slice(&size.to_le_bytes());
         cases.push((format!("block size {size}"), b));
@@ -593,13 +1176,22 @@ fn verify_finds_every_kind_of_damage_without_panicking() {
         let p = t.write("bad.apk", bytes);
         let o = verify(&p);
         assert!(!o.status.success(), "{what}: verified");
-        assert_eq!(o.status.code(), Some(1), "{what}: exit {:?}: {}", o.status.code(), stderr(&o));
+        assert_eq!(
+            o.status.code(),
+            Some(1),
+            "{what}: exit {:?}: {}",
+            o.status.code(),
+            stderr(&o)
+        );
         assert!(!stderr(&o).contains("panicked"), "{what}: {}", stderr(&o));
     }
     // The SDK agrees about the data changes.
     if let Some(bt) = build_tools() {
         let p = t.write("bad.apk", flip(model + 1234));
-        let o = Command::new(bt.join("apksigner")).args(["verify", p.to_str().unwrap()]).output().unwrap();
+        let o = Command::new(bt.join("apksigner"))
+            .args(["verify", p.to_str().unwrap()])
+            .output()
+            .unwrap();
         assert!(!o.status.success());
     }
     assert_fails(&verify(&t.join("missing.apk")), "missing", "missing.apk");
@@ -617,7 +1209,10 @@ fn verify_reports_unaligned_data() {
     // A zip with a stored library 1 byte off any page: written by hand.
     let mut zip = Vec::new();
     let mut central = Vec::new();
-    for (name, data) in [("AndroidManifest.xml", b"x".to_vec()), ("lib/arm64-v8a/libx.so", vec![5u8; 100])] {
+    for (name, data) in [
+        ("AndroidManifest.xml", b"x".to_vec()),
+        ("lib/arm64-v8a/libx.so", vec![5u8; 100]),
+    ] {
         let offset = zip.len() as u32;
         let crc = crc32fast::hash(&data);
         let mut h = Vec::new();
@@ -662,14 +1257,42 @@ fn verify_reports_unaligned_data() {
     assert_fails(&verify(&unsigned), "unsigned", "Signing Block");
     // Sign it with the SDK (key as PKCS#8 DER).
     let keys = t.join("keys");
-    assert!(apkpack(&["keygen", keys.to_str().unwrap()]).status.success());
+    assert!(apkpack(&["keygen", keys.to_str().unwrap()])
+        .status
+        .success());
     let der = t.join("key.pk8");
-    openssl(&["pkcs8", "-topk8", "-nocrypt", "-in", keys.join("debug-key.pem").to_str().unwrap(), "-outform", "DER", "-out", der.to_str().unwrap()]);
+    openssl(&[
+        "pkcs8",
+        "-topk8",
+        "-nocrypt",
+        "-in",
+        keys.join("debug-key.pem").to_str().unwrap(),
+        "-outform",
+        "DER",
+        "-out",
+        der.to_str().unwrap(),
+    ]);
     let signed = t.join("signed.apk");
     let o = Command::new(bt.join("apksigner"))
-        .args(["sign", "--key", der.to_str().unwrap(), "--cert", keys.join("debug-cert.pem").to_str().unwrap(), "--min-sdk-version", "28", "--alignment-preserved", "--out", signed.to_str().unwrap(), unsigned.to_str().unwrap()])
+        .args([
+            "sign",
+            "--key",
+            der.to_str().unwrap(),
+            "--cert",
+            keys.join("debug-cert.pem").to_str().unwrap(),
+            "--min-sdk-version",
+            "28",
+            "--alignment-preserved",
+            "--out",
+            signed.to_str().unwrap(),
+            unsigned.to_str().unwrap(),
+        ])
         .output()
         .unwrap();
-    assert!(o.status.success(), "apksigner sign: {}", String::from_utf8_lossy(&o.stderr));
+    assert!(
+        o.status.success(),
+        "apksigner sign: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
     assert_fails(&verify(&signed), "unaligned library", "not aligned");
 }

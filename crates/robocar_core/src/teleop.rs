@@ -144,6 +144,22 @@ mod tests {
         assert!(t.on_gamepad(b, 0.2));
     }
 
+    /// A tap of B that lasts one controller sample, pressed and let go before the control
+    /// loop ticks, still engages the stop: the press is reported by the sample itself, not
+    /// found later by `tick`. (The app used to lose a press and release that arrived in one
+    /// input batch before it ever reached here.)
+    #[test]
+    fn a_one_sample_tap_of_b_engages_the_stop() {
+        let c = TeleopConfig::default();
+        let mut t = Teleop::default();
+        let b = Gamepad { connected: true, lb: true, b: true, ..Default::default() };
+        assert!(t.on_gamepad(b, 0.0), "the tap is the stop");
+        assert!(!t.on_gamepad(Gamepad { b: false, ..b }, 0.001));
+        let _ = t.tick(&c, 0.05);
+        // The next tap is a press again.
+        assert!(t.on_gamepad(b, 0.06));
+    }
+
     fn pad(left_y: f32, right_x: f32) -> Gamepad {
         Gamepad { connected: true, lb: true, left_y, right_x, ..Default::default() }
     }

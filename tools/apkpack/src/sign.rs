@@ -134,7 +134,10 @@ fn bad_block() -> String {
 
 fn take_lp<'a>(data: &mut &'a [u8]) -> Result<&'a [u8], String> {
     let len = u32_le(data).ok_or_else(bad_block)? as usize;
-    let out = data.get(4..).and_then(|d| d.get(..len)).ok_or("truncated signature block")?;
+    let out = data
+        .get(4..)
+        .and_then(|d| d.get(..len))
+        .ok_or("truncated signature block")?;
     *data = &data[4 + len..];
     Ok(out)
 }
@@ -159,7 +162,8 @@ pub fn verify(apk: &[u8]) -> Result<Verified, String> {
     }
     // The block: its size (u64), the pairs, its size again, the magic. The size counts
     // everything but the first size field.
-    let size = usize::try_from(u64_le(&apk[cd - 24..]).ok_or_else(bad_block)?).map_err(|_| bad_block())?;
+    let size =
+        usize::try_from(u64_le(&apk[cd - 24..]).ok_or_else(bad_block)?).map_err(|_| bad_block())?;
     if size < 24 || size > cd - 8 {
         return Err("bad signing block size".into());
     }
@@ -178,7 +182,10 @@ pub fn verify(apk: &[u8]) -> Result<Verified, String> {
     };
     while !pairs.is_empty() {
         let len = usize::try_from(u64_le(pairs).ok_or("bad pair")?).map_err(|_| "bad pair")?;
-        let pair = pairs.get(8..).and_then(|p| p.get(..len)).ok_or("bad pair")?;
+        let pair = pairs
+            .get(8..)
+            .and_then(|p| p.get(..len))
+            .ok_or("bad pair")?;
         pairs = &pairs[8 + len..];
         let id = u32_le(pair).ok_or("bad pair")?;
         let v3 = match id {

@@ -275,6 +275,11 @@ pub fn nnapi_devices() -> Vec<NnapiDevice> {
 fn capture_stderr<T>(f: impl FnOnce() -> T) -> (T, String) {
     use std::io::Read;
     use std::os::fd::FromRawFd;
+    // One capture at a time in the process: two at once (models loading on two threads)
+    // would each save the other's pipe as "the old stderr" and put it back, so that one
+    // pipe never closed and its reader (and the load) waited forever.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: plain fd juggling; every fd made here is closed or owned by a File.
     unsafe {
         let mut fds = [0 as c_int; 2];
@@ -772,6 +777,37 @@ mod tests {
         });
         assert_eq!(v, 7);
         assert!(log.contains("hello from stderr"), "{log:?}");
+    }
+
+    /// Captures on several threads at once each get their own lines and all end (they
+    /// used to swap each other's saved stderr, and one waited forever for its pipe to
+    /// close: two models loading at once hung).
+    #[test]
+    fn stderr_captures_on_several_threads_all_end() {
+        let threads: Vec<_> = (0..8)
+            .map(|i| {
+                std::thread::spawn(move || {
+                    for _ in 0..20 {
+                        let (_, log) = capture_stderr(|| {
+                            let msg = format!("thread {i}\n");
+                            unsafe { libc::write(2, msg.as_ptr().cast(), msg.len()) };
+                            std::thread::yield_now();
+                        });
+                        // (Other tests' TensorFlow Lite may log in between.)
+                        let ours: Vec<&str> = log.lines().filter(|l| l.starts_with("thread ")).collect();
+                        assert_eq!(ours, [format!("thread {i}")]);
+                    }
+                })
+            })
+            .collect();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        for t in threads {
+            while !t.is_finished() {
+                assert!(std::time::Instant::now() < end, "a capture never ended");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            t.join().unwrap();
+        }
     }
 
     #[test]

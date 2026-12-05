@@ -245,10 +245,11 @@ impl Detector {
     /// colour detector only. The model loads in the background: the first frames have
     /// cones only.
     pub fn new(cfg: DetectorConfig, model: Option<PathBuf>) -> Detector {
+        let cfg = usable(cfg);
         let names = load_names(&cfg.class_names);
         let classes = Some(cfg.classes.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect::<HashSet<_>>()).filter(|s| !s.is_empty());
-        let (accel, threads) = (cfg.accelerator, cfg.threads);
-        let model = model.map(|path| Model::start(move || load_model(&path, accel, threads), |e, img, conf| yolo::detect(&**e, img, conf)));
+        let (accel, threads, count) = (cfg.accelerator, cfg.threads, names.len());
+        let model = model.map(|path| Model::start(move || load_model(&path, accel, threads, count), |e, img, conf| yolo::detect(&**e, img, conf)));
         if model.is_none() {
             log::info!("no model: cone colour detector only");
         }
@@ -271,9 +272,10 @@ impl Detector {
         self.geometry = self.geometry_for(stamp, pose);
         let (w, h) = rgb.dimensions();
         let mut found = Vec::new();
-        // Stays 0 on a frame the model did not see (no model, still loading, failed).
+        // Stays 0 on a frame the model did not see (no model, still loading, failed, or a
+        // frame with no pixels, which is no reason to fail the model).
         let mut inference_ms = 0.0;
-        if let Some(model) = &mut self.model {
+        if let Some(model) = self.model.as_mut().filter(|_| w > 0 && h > 0) {
             let t = Instant::now();
             match model.detect(rgb, self.cfg.conf.clamp(0.01, 1.0)) {
                 Answer::Done(dets) => {
@@ -460,15 +462,66 @@ fn place(found: &[Found], g: &Geometry, w: u32, h: u32, cfg: &DetectorConfig) ->
 }
 
 /// Load the model and run it once on an empty frame, so that an engine that cannot run it
-/// fails here and not on the first camera frame. Returns it and what it runs on.
-fn load_model(path: &std::path::Path, accel: Accelerator, threads: usize) -> Result<(Box<dyn engine::Engine>, String), String> {
+/// fails here and not on the first camera frame, and check it has a class for each of the
+/// `names` class names. Returns it and what it runs on.
+fn load_model(path: &std::path::Path, accel: Accelerator, threads: usize, names: usize) -> Result<(Box<dyn engine::Engine>, String), String> {
     log::info!("loading {} ({accel:?})", path.display());
     let t = Instant::now();
     let e = engine::load(path, accel, threads).map_err(|e| format!("load {}: {e}", path.display()))?;
-    yolo::detect(e.as_ref(), &RgbImage::new(64, 64), 0.5).map_err(|err| format!("{} cannot run {}: {err:#}", e.name(), path.display()))?;
+    check_model(e.as_ref(), names).map_err(|err| format!("{}: {err}", path.display()))?;
     let on = e.name();
     log::info!("model ready: {on}, input {:?}, {:.1} s", e.input_shape(), t.elapsed().as_secs_f64());
     Ok((e, on))
+}
+
+/// The engine runs, and its model has as many classes as there are names. With fewer or
+/// more names every class would be named wrong (a person called a bicycle is not stopped
+/// for), so the model is refused, with the reason on the screen, rather than run.
+fn check_model(e: &dyn engine::Engine, names: usize) -> Result<(), String> {
+    let classes = yolo::classes(e).map_err(|err| format!("{} cannot run it: {err:#}", e.name()))?;
+    if classes != names {
+        return Err(format!("the model has {classes} classes but there are {names} class names (class_names)"));
+    }
+    Ok(())
+}
+
+/// The config with the values the geometry and the thresholds cannot use replaced by their
+/// defaults, each with an error in the log: not a number (TOML has `nan`), an infinite
+/// distance or angle, a camera not above the ground. (A NaN `conf` would find objects
+/// everywhere, a NaN height or field of view would put no one in the path, a negative
+/// height would put everyone behind the car.)
+fn usable(mut cfg: DetectorConfig) -> DetectorConfig {
+    let d = DetectorConfig::default();
+    let mut fix64 = |name: &str, v: &mut f64, ok: fn(f64) -> bool, default: f64| {
+        if !ok(*v) {
+            log::error!("[detector] {name} = {v} cannot be used: {default} instead");
+            *v = default;
+        }
+    };
+    let finite: fn(f64) -> bool = f64::is_finite;
+    fix64("max_rate", &mut cfg.max_rate, |v| !v.is_nan(), d.max_rate);
+    fix64("hfov_deg", &mut cfg.hfov_deg, finite, d.hfov_deg);
+    fix64("camera_x", &mut cfg.camera_x, finite, d.camera_x);
+    fix64("camera_height", &mut cfg.camera_height, |v| v.is_finite() && v > 0.0, d.camera_height);
+    fix64("camera_yaw_deg", &mut cfg.camera_yaw_deg, finite, d.camera_yaw_deg);
+    fix64("camera_pitch_deg", &mut cfg.camera_pitch_deg, finite, d.camera_pitch_deg);
+    fix64("half_width", &mut cfg.half_width, finite, d.half_width);
+    fix64("path_margin", &mut cfg.path_margin, finite, d.path_margin);
+    fix64("person_margin", &mut cfg.person_margin, finite, d.person_margin);
+    fix64("in_path_range", &mut cfg.in_path_range, |v| !v.is_nan(), d.in_path_range);
+    fix64("cone_height", &mut cfg.cone_height, finite, d.cone_height);
+    let mut fix32 = |name: &str, v: &mut f32, default: f32| {
+        if v.is_nan() {
+            log::error!("[detector] {name} = NaN cannot be used: {default} instead");
+            *v = default;
+        }
+    };
+    fix32("conf", &mut cfg.conf, d.conf);
+    fix32("cone_hue_min", &mut cfg.cone_hue_min, d.cone_hue_min);
+    fix32("cone_hue_max", &mut cfg.cone_hue_max, d.cone_hue_max);
+    fix32("cone_sat_min", &mut cfg.cone_sat_min, d.cone_sat_min);
+    fix32("cone_val_min", &mut cfg.cone_val_min, d.cone_val_min);
+    cfg
 }
 
 fn load_names(path: &str) -> Vec<String> {
@@ -479,6 +532,12 @@ fn load_names(path: &str) -> Vec<String> {
     match std::fs::read_to_string(path) {
         Ok(t) => {
             let names: Vec<String> = t.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+            if names.is_empty() {
+                // No names would leave every object "class<N>", which no `classes` entry
+                // matches: no person would ever be reported.
+                log::error!("class_names {path}: no names in it; using the COCO names");
+                return coco();
+            }
             log::info!("{} class names from {path}", names.len());
             names
         }

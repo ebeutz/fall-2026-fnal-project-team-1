@@ -71,6 +71,10 @@ pub struct Letterbox {
 /// grey (114), RGB / 255. A camera frame of the input's size goes in as it is.
 pub fn letterbox(img: &RgbImage, w: usize, h: usize) -> Letterbox {
     let (w0, h0) = (img.width() as usize, img.height() as usize);
+    if w0 == 0 || h0 == 0 {
+        // No picture: all padding (the bilinear taps below need a pixel to read).
+        return Letterbox { input: vec![114.0 / 255.0; 3 * w * h], scale: 1.0, pad_x: (w / 2) as u32, pad_y: (h / 2) as u32 };
+    }
     let r = (w as f64 / w0.max(1) as f64).min(h as f64 / h0.max(1) as f64);
     let (nw, nh) = (((w0 as f64 * r) as usize).clamp(1, w), ((h0 as f64 * r) as usize).clamp(1, h));
     let (px, py) = ((w - nw) / 2, (h - nh) / 2);
@@ -199,6 +203,11 @@ pub fn decode(outputs: &[Output], conf: f32, lb: &Letterbox, [h, w]: [usize; 2],
     let Some(o) = outputs.first() else { bail!("the model has no output") };
     let anchors = anchors(h, w);
     let head = Head::new(o, anchors.len())?;
+    // A threshold that is not a number would let every logit pass (`l < NaN` is false,
+    // so nothing is skipped): hundreds of thousands of objects, all "found".
+    if conf.is_nan() {
+        bail!("the minimum score is not a number");
+    }
     // sigmoid(x) >= conf  <=>  x >= ln(conf / (1 - conf)).
     let conf = conf.clamp(1e-6, 1.0);
     let min_logit = if conf >= 1.0 { f32::INFINITY } else { (conf / (1.0 - conf)).ln() };
@@ -245,6 +254,16 @@ pub fn nms(mut dets: Vec<Det>) -> Vec<Det> {
         }
     }
     keep
+}
+
+/// The number of classes the model at `engine` finds: its head, from a blank frame (which
+/// also checks the engine runs and its output is a head for its input size).
+pub fn classes(engine: &dyn crate::engine::Engine) -> Result<usize> {
+    let [_, _, h, w] = engine.input_shape();
+    let lb = letterbox(&RgbImage::new(64, 64), w, h);
+    let out = engine.run(&lb.input)?;
+    decode(&out, 0.5, &lb, [h, w], 64, 64)?;
+    Ok(Head::new(&out[0], anchors(h, w).len())?.classes())
 }
 
 /// Letterbox, run, decode: the detections of at least `conf` in `img`, in its pixels.

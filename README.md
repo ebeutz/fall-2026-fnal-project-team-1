@@ -307,7 +307,10 @@ The page has:
 It asks for no password: anyone on the same network can use it, the E-STOP and the routes
 included. Use a network only the team is on. Only the page itself (or a client that sends
 the header `X-Car-Request: 1`) can post commands, so a web page from another site open in
-the same browser cannot. It also has a JSON API (`/api/status`, `/api/drive`, `/api/route`,
+the same browser cannot. Requests that name the phone by a public DNS name are refused (403): a
+web page whose own name was pointed at the phone's address could otherwise read the car's
+position and send commands as if it were the car's page. Open the page by the phone's IP
+address (or a local name such as `phone.local` or `phone.lan`). It also has a JSON API (`/api/status`, `/api/drive`, `/api/route`,
 `/api/speak`, `/api/music`), as the Pi version did.
 
 ## Autonomy

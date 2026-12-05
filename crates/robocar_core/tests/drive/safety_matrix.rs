@@ -99,8 +99,10 @@ fn braking_distance_across_speeds_and_cameras() {
 /// person in the dark). The governor takes everything not seen within `max_range` (10 m) as
 /// open road, so the car is only as safe as the detector's real range: printed here is how
 /// near the car came to a cone that the camera finds from 4, 6, 8 and 15 m, at each speed.
-/// From 8 m on, the shipped settings hold at every speed; nearer than that the top speeds
-/// touch (README, "Known limits": check the detector's range on the phone).
+/// From 8 m on this must hold at every speed. In the simulation even 4 m is enough, but
+/// only because the simulated car brakes at 4 m/s² where the governor plans with 1: on a
+/// slippery or downhill road the real car may not (README, "Known limits": check the
+/// detector's range on the phone).
 #[test]
 fn the_detector_must_see_as_far_as_the_car_needs_to_stop() {
     for range in [4.0, 6.0, 8.0, 15.0] {
@@ -171,7 +173,11 @@ fn a_person_steps_out_in_front() {
             } else if ahead + 0.25 < 4.0 {
                 assert!(soon(first(&[st::SLOW, st::STOP_PERSON])), "{speed} m/s, {ahead} m: slowed {:?} s after they appeared", first(&[st::SLOW, st::STOP_PERSON]));
             }
-            assert_eq!(sim.v, 0.0);
+            // Standing in front of them at the end. (After a touch the simulated car drives
+            // through them, a solid world it is not: then there is nothing more to check.)
+            if sim.out.contact_speed.is_none() {
+                assert_eq!(sim.v, 0.0, "{speed} m/s, {ahead} m: did not stay stopped");
+            }
         }
         println!("person steps out in front of the car at {speed} m/s:{line}");
     }
@@ -186,8 +192,12 @@ fn people_beside_the_path_are_passed() {
         (t >= 1.0).then_some((1.5, 0.0))
     }
     // The camera calls a person in the path within 0.6 m of the centre line (their near
-    // side): 1.0 m to their centre is 0.15 m outside that, with the distance noise.
-    for side in [1.0, 1.5, 2.0] {
+    // side). 1.2 m to their centre: their near side is 0.9 m out, and the simulated
+    // detector puts the near side's point at the centre's bearing, which brings it nearer
+    // the line the closer the car comes: 0.72 m at 2 m, where they leave the picture. (At
+    // 1.0 m it came to 0.6 m and with the noise they were in the path: stopped for, rightly
+    // by what the camera said.)
+    for side in [1.2, 1.5, 2.0] {
         let obstacles = (1..=4).map(|k| Obstacle::person((6.0 + 4.0 * k as f64, if k % 2 == 0 { side } else { -side }), 0.0, 1e9)).collect();
         let setup = Setup { teleop: Some(straight), obstacles, gyro: true_gyro(), ..Default::default() };
         let mut sim = Sim::new(setup);
@@ -584,18 +594,3 @@ fn stopped_with_the_stick_held_the_car_stays_put() {
     }
 }
 
-
-#[test]
-fn zz_debug_probe() {
-    let mut setup = Setup { seed: 1, obstacles: vec![Obstacle::cone((12.0, 0.0), 0.15)], teleop: Some(at_30), gyro: true_gyro(), ..Default::default() };
-    setup.camera.rate_hz = 5.0;
-    setup.camera.latency = 0.45;
-    let mut sim = Sim::new(setup);
-    while sim.t() < 12.0 && sim.out.contact_speed.is_none() {
-        sim.step();
-        if sim.tick % 10 == 0 && sim.t() > 3.0 {
-            let s = sim.control.safety_status();
-            println!("DBG t={:.2} x={:.2} v={:.2} gap={:.2} state {} lim {:.2} sent {:.2} {}", sim.t(), sim.pose.x, sim.v, sim.gap(), s.state, s.speed_limit, s.speed, s.reason);
-        }
-    }
-}

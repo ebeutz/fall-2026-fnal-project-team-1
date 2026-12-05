@@ -106,7 +106,9 @@ fn check_asset_name(name: &str) -> Result<(), String> {
     let plain = !name.is_empty()
         && !name.contains('\\')
         && !name.chars().any(char::is_control)
-        && name.split('/').all(|p| !p.is_empty() && p != "." && p != "..");
+        && name
+            .split('/')
+            .all(|p| !p.is_empty() && p != "." && p != "..");
     if plain {
         Ok(())
     } else {
@@ -189,7 +191,10 @@ fn build(args: BuildArgs) -> Result<(), String> {
     apk.add(icon_file, &icon::png(), Store::Aligned(4))?;
     let abi = args.abi.as_deref().unwrap_or("arm64-v8a");
     if !ABIS.contains(&abi) {
-        return Err(format!("unknown --abi `{abi}` (one of {})", ABIS.join(", ")));
+        return Err(format!(
+            "unknown --abi `{abi}` (one of {})",
+            ABIS.join(", ")
+        ));
     }
     for (name, _) in &args.assets {
         check_asset_name(name)?;

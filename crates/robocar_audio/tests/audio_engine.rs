@@ -28,6 +28,15 @@ fn wait_quiet(a: &Audio) {
     }
 }
 
+/// Wait until the engine has been asked for `n` messages (the speech thread is busy).
+fn wait_asked(synth: &FakeSynth, n: usize) {
+    let limit = Instant::now() + Duration::from_secs(10);
+    while synth.said.lock().unwrap().len() < n {
+        assert!(Instant::now() < limit, "the speech thread never started");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
 fn write(path: &Path, data: &[u8]) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, data).unwrap();
@@ -228,7 +237,7 @@ fn the_speech_queue_keeps_order_and_drops_the_oldest_when_full() {
     let a = audio_in(dir.path(), true, &synth);
     assert_eq!(a.speak("first"), Outcome::Accepted);
     // While "first" is being said, seven more: the queue holds four.
-    thread::sleep(Duration::from_millis(30));
+    wait_asked(&synth, 1);
     for i in 2..=8 {
         assert_eq!(a.speak(&format!("message {i}")), Outcome::Accepted);
     }
@@ -247,7 +256,7 @@ fn announcements_off_drop_the_cars_own_but_keep_what_people_typed() {
     let a = audio_in(dir.path(), true, &synth);
     let car: &dyn AudioSink = &AudioHandle(a.clone());
     assert_eq!(a.speak("typed first"), Outcome::Accepted);
-    thread::sleep(Duration::from_millis(30));
+    wait_asked(&synth, 1);
     car.announce("Obstacle ahead. Going around it.");
     assert_eq!(a.speak("typed second"), Outcome::Accepted);
     // Switched off while those wait: the car's announcement goes, the person's stays.

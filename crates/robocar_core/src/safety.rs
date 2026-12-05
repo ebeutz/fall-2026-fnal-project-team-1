@@ -49,9 +49,13 @@ pub const MAX_CMD_AGE: f64 = 1.0;
 /// lifted the limit above `min_speed` for single frames: a car stopped with the stick held
 /// crept towards what it had stopped for, 25 cm in three minutes towards a parked car, and
 /// up to a cone until the cone was below the lens, out of the picture, and the car drove
-/// over it.
+/// over it. And for this many camera frames: with a slow camera (5 Hz) two or three frames
+/// in which the detector missed the cone grew the room (`free_growth_rate`) for long
+/// enough, and each such miss moved the stopped car a few centimetres on before the next
+/// frame found the cone again, until the cone was below the lens.
 pub const RESTART_AFTER: f64 = 0.3;
 pub const RESTART_ROOM: f64 = 0.05;
+pub const RESTART_FRAMES: u64 = 5;
 
 /// The car's outline and wheelbase beyond this are a typo, not this car, m.
 const MAX_OUTLINE: f64 = 5.0;
@@ -178,8 +182,11 @@ pub struct Governor {
     /// The free distances ahead and behind used in the last cycle, and when.
     free_used: Option<(f64, f64, f64)>,
     /// Stopped for something in the way: the direction (+1 forward, -1 back), the state
-    /// it was stopped in, and since when the room would let it go, if it would.
-    stopped: Option<(f64, u8, Option<f64>)>,
+    /// it was stopped in, and since when (time, frame count) the room would let it go, if
+    /// it would.
+    stopped: Option<(f64, u8, Option<(f64, u64)>)>,
+    /// Camera frames received.
+    frames: u64,
     /// The road's slope (rise over run, + uphill ahead), if known.
     grade: Option<f64>,
     /// The light's speed limit (m/s), added reaction time (s) and why.
@@ -210,6 +217,7 @@ impl Governor {
             last_bad_cmd: None,
             free_used: None,
             stopped: None,
+            frames: 0,
             grade: None,
             reach: None,
             driven: None,
@@ -285,6 +293,7 @@ impl Governor {
         let captured = captured.min(now);
         self.frame = Some(Frame { points, arrived: now, captured });
         self.detections_at = Some(now);
+        self.frames += 1;
         // The detector sends every frame, also while its model is loading or has failed:
         // only the cone colours were looked at then. Such a frame does not show the path
         // clear of people. For the person latch it is no frame at all, so a person seen
@@ -433,7 +442,7 @@ impl Governor {
         let requested = cmd.map(|c| c.speed).unwrap_or(0.0);
         let direction = if requested < 0.0 { -1.0 } else { 1.0 };
         // Stopped for something in the way, and asked to go on the same way: the room must
-        // be RESTART_ROOM more than the stop needed, for RESTART_AFTER.
+        // be RESTART_ROOM more than the stop needed, for RESTART_AFTER and RESTART_FRAMES.
         let held = self.stopped.filter(|s| s.0 == direction);
         let situation = match held {
             Some(_) => Situation {
@@ -447,8 +456,8 @@ impl Governor {
         let mut d = govern(requested, &situation, &p, c.person_stop_distance);
         if let Some((_, state, since)) = held {
             if d.limit > 0.0 && matches!(d.state, st::CLEAR | st::SLOW | st::IDLE) {
-                let since = since.unwrap_or(now);
-                if now - since < RESTART_AFTER {
+                let since = since.unwrap_or((now, self.frames));
+                if now - since.0 < RESTART_AFTER || self.frames - since.1 < RESTART_FRAMES {
                     self.stopped = Some((direction, state, Some(since)));
                     d = Decision { speed: 0.0, state, limit: 0.0 };
                 } else {
@@ -1269,5 +1278,29 @@ mod tests {
             g.on_frame(person(d), Some(d), true, t, t);
             assert_eq!(sent(&mut g, 1.0, 0.0, t), 0.0, "{t}");
         }
+    }
+    /// A slow camera (5 Hz), stopped at a cone with the stick held: three frames in a row in
+    /// which the detector missed the cone (the room grows 0.4 m a frame) do not move the car;
+    /// RESTART_FRAMES empty frames do, at 5 Hz after a second.
+    #[test]
+    fn missed_frames_of_a_slow_camera_do_not_restart_a_stopped_car() {
+        let mut g = gov();
+        seen(&mut g, &cone(0.3, 0.0), None, 1.0);
+        assert_eq!(sent(&mut g, 1.0, 0.0, 1.0), 0.0);
+        let mut first = None;
+        for k in 1..=20u32 {
+            let frame = 1.0 + 0.2 * k as f64;
+            // Misses in frames 3 to 5; from frame 10 on the cone is gone.
+            let found = !(3..=5).contains(&k) && k < 10;
+            g.on_frame(if found { cone(0.3, 0.0) } else { Vec::new() }, None, true, frame, frame);
+            for i in 0..4 {
+                let t = frame + 0.05 * i as f64;
+                if sent(&mut g, 1.0, 0.0, t) > 0.0 && first.is_none() {
+                    first = Some(k);
+                }
+            }
+        }
+        let first = first.expect("never set off once the cone was gone");
+        assert!(first >= 10 + RESTART_FRAMES as u32 - 1, "set off at frame {first}");
     }
 }

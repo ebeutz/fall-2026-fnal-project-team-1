@@ -503,4 +503,28 @@ mod tests {
         assert_eq!(c.tick(at(0.1)), Some(Cmd::default()));
         assert!(c.governor.estop());
     }
+
+    /// B pressed and let go between two control cycles (one sample of the controller): the
+    /// emergency stop is latched all the same, and the stick held forward drives nothing.
+    #[test]
+    fn a_tap_of_b_between_two_cycles_latches_the_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = Instant::now();
+        let at = |s: f64| t0 + Duration::from_secs_f64(s);
+        let mut c = Control::new(Config::default(), dir.path().to_path_buf(), t0);
+        let pad = Gamepad { connected: true, lb: true, left_y: 1.0, ..Default::default() };
+        let frame = |t: f64| Detections { stamp: at(t), width: 640, height: 480, inference_ms: 80.0, objects: Vec::new() };
+        c.on_detections(&frame(0.0), at(0.0));
+        c.on_gamepad(pad, at(0.0));
+        assert_eq!(c.tick(at(0.0)), Some(Cmd { speed: 1.0, steer: 0.0 }));
+        c.on_gamepad(Gamepad { b: true, ..pad }, at(0.02));
+        c.on_gamepad(pad, at(0.03));
+        for k in 1..40 {
+            let t = 0.05 * k as f64;
+            c.on_detections(&frame(t), at(t));
+            c.on_gamepad(pad, at(t));
+            assert_eq!(c.tick(at(t)), Some(Cmd::default()), "at {t} s");
+        }
+        assert_eq!(c.safety_status().state, st::ESTOP);
+    }
 }
