@@ -36,6 +36,7 @@ each one is met.
 | `crates/robocar_sim` | `robocar-sim`: a simulated car for testing. It emulates the VESC, the lidar, the GNSS receiver, the camera and the controller, the real nodes drive it through the scenarios in `crates/robocar_sim/scenarios`, and it judges what the car did. Not in the images |
 | `config/robocar.toml` | Device rules and node parameters |
 | `config/fastdds.xml` | Fast DDS profile (UDP only, so other containers on the Pi can see the topics) |
+| `container/` | The image's entrypoint, and `sound/`: PipeWire and WirePlumber settings (sound through PipeWire, the Bluetooth speaker) |
 | `udev/99-robocar.rules` | Host udev rules: `/dev/robocar/<role>` symlinks and permissions |
 | `deploy/robocar.container` | Quadlet unit: start at boot with systemd |
 | `scripts/` | `build-image.sh`, `run.sh`, `install-host.sh`, `regen-ros-repos.sh`; `ci-*.sh` for the CI build; `sim-matrix.sh` runs every simulator scenario |
@@ -154,6 +155,10 @@ then restart:
 ```bash
 sudo systemctl restart robocar
 ```
+
+A Bluetooth speaker can play instead, with the wired one taking over while it is away:
+pair it once on the Pi and put its address in `bluetooth_speaker` (see
+[Bluetooth speaker](#bluetooth-speaker)).
 
 **7. Music.** Copy mp3, ogg, wav or flac files into `/var/lib/robocar/music/<situation>/`
 for `idle`, `manual`, `cruise`, `caution`, `stopped` and `arrived` (the folders belong to
@@ -677,7 +682,79 @@ you. The path is clear. Resuming.", "Obstacle ahead. Going around it.", "Stop si
 speaks. Other nodes can speak by publishing a String on `announce` or `tts_request`.
 
 The Pi 5 has no headphone jack: use a USB speaker or DAC, or HDMI audio, and set `alsa_card`
-(`scripts/run.sh shell`, then `aplay -l`).
+(`scripts/run.sh shell`, then `aplay -l`). The page says which speaker plays (under Music).
+
+The sound goes through PipeWire, which runs in the container under `robocar-bringup`
+(`[nodes.pipewire]` and `[nodes.wireplumber]`): `robocar-audio` plays to ALSA's default
+device, which is PipeWire's, and PipeWire sends it to the chosen speaker. It is chosen
+every 2 seconds: the Bluetooth speaker when it is connected, else the card in `alsa_card`
+(empty: the card PipeWire prefers). Whatever is playing moves to it. `pipewire = false`
+plays straight to `alsa_card` as before, without Bluetooth (set `enabled = false` in the
+two PipeWire sections too, which would otherwise hold the card).
+
+### Bluetooth speaker
+
+The speaker is paired once, on the Pi, with `bluetoothctl`; there is no pairing on the
+website. The container has no Bluetooth daemon of its own: its PipeWire plays through the
+Pi's `bluetoothd`, over the host's D-Bus (the unit and `scripts/run.sh` mount `/run/dbus`
+read-only). `scripts/install-host.sh` enables `bluetooth.service`. WirePlumber connects to
+the Pi's D-Bus when it starts: if the container started without it, or the Pi's D-Bus was
+restarted (a system upgrade), `sudo systemctl restart robocar`.
+
+1. Switch the speaker on and make it discoverable (usually: hold its Bluetooth button until
+   it blinks), then on the Pi:
+
+   ```bash
+   sudo bluetoothctl
+   power on
+   scan on            # wait for the speaker's name: note its address, AA:BB:CC:DD:EE:FF
+   scan off
+   pair AA:BB:CC:DD:EE:FF
+   trust AA:BB:CC:DD:EE:FF
+   connect AA:BB:CC:DD:EE:FF
+   quit
+   ```
+
+   `trust` lets the speaker connect by itself later; the car also asks for it.
+2. Put the address in `bluetooth_speaker` under `[nodes.audio.params]` in
+   `/etc/robocar/robocar.toml` (`sudoedit`), keep `alsa_card` set to the wired speaker, and
+   `sudo systemctl restart robocar`. The journal says `Bluetooth speaker ... connected`
+   and `default speaker: <its name>`, and the website says `Speaker: <name> (Bluetooth)`.
+
+**When the speaker goes away** (switched off, flat, out of range), the sound moves to the
+wired speaker about 2 seconds after BlueZ notices the link is gone (a speaker walked out of
+range can take BlueZ several seconds to notice), and the website says why
+(`the Bluetooth speaker is away; connecting when it is back`). `robocar-audio` asks BlueZ
+to connect it again every 5 seconds at first, then less often, up to once a minute; many
+speakers also reconnect by themselves. When it is back, the sound moves to it at once, and
+music that was playing goes on there. Speech in progress during a switch may be cut short.
+
+What the website's note means:
+
+| Note | What to do |
+|---|---|
+| `not paired with the Pi` | Pair and trust it (step 1). The address in `bluetooth_speaker` must be the speaker's |
+| `the Pi's Bluetooth is off or missing` | `bluetoothctl list` shows no adapter: `sudo rfkill unblock bluetooth`, `power on` in `bluetoothctl` |
+| `bluetoothd does not answer` | `sudo systemctl enable --now bluetooth` |
+| `no D-Bus in the container` | The container runs without the host's `/run/dbus`: reinstall the unit (`scripts/install-host.sh`) |
+| `connected but PipeWire has no sink for it` | Another sound server on the Pi took it (below). A few seconds after connecting this is normal |
+
+**A Pi with its own sound server.** The desktop Raspberry Pi OS runs PipeWire and
+WirePlumber in the logged-in user's session. That WirePlumber registers with the same
+`bluetoothd`, takes the speaker, and the car's sound never reaches it.
+`scripts/install-host.sh` warns about this. On the car, switch it off for every user:
+
+```bash
+sudo systemctl --global mask pipewire.socket pipewire.service wireplumber.service pipewire-pulse.socket pipewire-pulse.service
+sudo reboot
+```
+
+(`unmask` undoes it.) The Lite image runs no sound server.
+
+**The controller** is on the same Bluetooth adapter. A speaker that streams music, or that
+the Pi keeps trying to reach while it is away, shares the radio with it; check that the
+controller still answers at once with the speaker playing and with it switched off
+([First drive](#first-drive-what-only-the-car-can-settle), step 14).
 
 ### Data on the Pi
 
@@ -797,7 +874,7 @@ then skips `[nodes.oakd]` with a warning.
 | `ros-tools`, `ros-core-build`, `ros-build` | Build stages only: compilers, Python venv, colcon, ROS sources; `ros-build` adds the custom interfaces | ~2 GB |
 | `ros-core`, `ros-artifacts` | Build stages only: the installed ROS 2 tree alone, without and with the interfaces; published as `cache-roscore-<key>` and `cache-ros-<key>` | ~115 MB |
 | `dev` (`:dev`) | Rocky 10 minimal, ROS 2 Jazzy core (with headers and Rust message crates), rustc/cargo/clippy/rustfmt 1.97 from Rocky AppStream | 839 MB |
-| `runtime` (`:latest`) | Rocky 10 minimal, ROS 2 runtime libraries, robocar binaries, `robocar-oakd` with its FFmpeg/libusb libraries, the YOLO model, espeak-ng, ALSA, the Vulkan loader and Mesa drivers | 1.05 GB |
+| `runtime` (`:latest`) | Rocky 10 minimal, ROS 2 runtime libraries, robocar binaries, `robocar-oakd` with its FFmpeg/libusb libraries, the YOLO model, espeak-ng, ALSA, PipeWire and WirePlumber (with Bluetooth audio) and bluetoothctl, the Vulkan loader and Mesa drivers | 1.05 GB |
 | `runtime` (`:no-oakd`) | The same without the OAK-D node (no camera, so the detector waits for images) | 703 MB |
 | `models` | Build stage only: downloads the YOLO26n model from yolo_vk and checks its SHA-256 | 10 MB |
 | `oakd-toolchain`, `oakd-deps`, `oakd-build` | Build stages only: clang, vcpkg, DepthAI-Core, OpenCV; produce `robocar-oakd` | several GB |
@@ -805,8 +882,9 @@ then skips `[nodes.oakd]` with a warning.
 Besides Rocky's minimal base, the runtime needs only glibc, libstdc++, libgcc, libatomic,
 openssl-libs, zlib-ng-compat, libyaml, tinyxml2, spdlog and fmt. The build computes this list from
 the libraries' `ldd` output and checks that every ROS library and robocar binary loads. The
-autonomy nodes add alsa-lib, alsa-utils, espeak-ng, vulkan-loader and mesa-vulkan-drivers
-(none of them needs Python).
+autonomy nodes add alsa-lib, alsa-utils, espeak-ng, vulkan-loader and mesa-vulkan-drivers,
+and the sound server pipewire, wireplumber, pipewire-alsa, pipewire-utils and bluez (none of
+them needs Python). The sound server and BlueZ add 28 MB to the image.
 
 ROS 2 is built with `BUILD_TESTING=OFF`, tracing disabled (no lttng) and Fast DDS without
 security. Adding a ROS package: `scripts/regen-ros-repos.sh <package>`, then rebuild.
@@ -851,9 +929,10 @@ The arm64 images are built and smoke-tested by CI on GitHub's arm64 runners (see
   synthetic depth images, cone detection on synthetic images, the camera self-calibration (floor fits on synthetic depth images, recovering a
   7° field-of-view, 3° yaw and 7 cm position error from noisy camera/lidar matches with
   outliers), music and announcement choices, the website's forms and route storage, and the
-  node command handling. The `runtime` image smoke test starts every node, checks the
-  YOLO model, espeak-ng and the Pi's Vulkan driver are installed, and checks the website
-  answers and refuses a command posted from another site's page. YOLO on the GPU, the speaker, GPS
+  node command handling. The `runtime` image smoke test starts every node and PipeWire,
+  checks the YOLO model, espeak-ng and the Pi's Vulkan driver are installed, that speech
+  reaches a PipeWire sink, and that the website answers and refuses a command posted from
+  another site's page. YOLO on the GPU, the speaker, GPS
   route driving and the stop-for-people behaviour have not run on the car.
 
 * Deployment: the published arm64 `:latest` and `:no-oakd` images were run under QEMU with
@@ -865,6 +944,19 @@ The arm64 images are built and smoke-tested by CI on GitHub's arm64 runners (see
   with stand-ins for systemctl, udevadm and podman. Image delivery over DDS, a network
   interface that comes up late, and who can open a serial port a driver holds were tried
   with small rclrs programs and the real nodes on ptys. None of it on the Pi.
+
+* Sound through PipeWire (x86_64, no sound card, no Bluetooth: the test machine's kernel
+  has none). In the `runtime` image, PipeWire and WirePlumber run under `robocar-bringup`
+  with no D-Bus at all and with a private `dbus-daemon`, where WirePlumber's BlueZ monitor
+  waits for `org.bluez`; `robocar-audio`'s speech plays through ALSA default to a PipeWire
+  null sink in real time (the smoke test checks this on every image). The speaker choice
+  was tried with null sinks carrying the properties PipeWire gives a USB card and a BlueZ
+  speaker, music playing: the Bluetooth sink appearing took the music in about 30 ms; its
+  removal moved it to the card in `alsa_card` after 2.1 s (WirePlumber waits 2 s for a
+  Bluetooth speaker to come back); its return took it back at once; a PipeWire restart
+  had the node playing again within 3 s. Pairing, `bluetoothd`, A2DP, reconnecting, the
+  Pi's D-Bus policy seen from the container and the radio shared with the controller have
+  not been tried (First drive, step 14).
 
 * Drivers against emulated devices: `crates/robocar_nodes/tests` start the real
   `robocar-vesc`, `robocar-ld06`, `robocar-gps`, `robocar-joy` and `robocar-teleop` binaries
@@ -1017,7 +1109,28 @@ it passed. Keep the wheels off the ground until stage 3.
     after boot the model is ready. `oakd` reports 15 fps for both streams after a minute.
     Stand 2 m ahead: `detections` has a person, `in_path`, at the right distance. Unplug
     and replug the camera: it comes back.
-14. **Speaker.** `aplay -l` in the container, set `alsa_card`, press a quick phrase.
+14. **Speaker.** `aplay -l` in the container, set `alsa_card`, press a quick phrase: the
+    website says `Speaker: <card> (wired)` and the phrase is heard. Then the Bluetooth
+    speaker ([Bluetooth speaker](#bluetooth-speaker)), with music playing:
+    1. `scripts/install-host.sh` printed no warning about a sound server of the Pi's own,
+       and `sudo podman exec robocar_rust wpctl status` lists the speaker's sink under
+       Sinks, marked `*` (the default), after `sudo systemctl restart robocar`.
+    2. The music and a quick phrase come from the Bluetooth speaker, and the website says
+       `(Bluetooth)`. Note how late the speech is against the button press (Bluetooth
+       adds a delay; the announcements should still come before the car reaches what
+       they are about).
+    3. Switch the speaker off: the music goes on from the wired speaker within a few
+       seconds, and the website says the speaker is away. Switch it on: the music is back
+       on it without anyone touching the Pi (at once if the speaker reconnects by itself,
+       else at the car's next try: 5 s at first, up to a minute). Write down both times.
+    4. Walk the speaker out of range and back: the same, and note the time BlueZ needs to
+       notice the link is gone.
+    5. Reboot the Pi with the speaker on: it plays without anyone running `bluetoothctl`.
+    6. The controller with the speaker playing, and with the speaker switched off for a
+       minute (the Pi keeps paging it): steps 8 and 9 still pass, and the wheels answer
+       the stick without lag.
+    7. `journalctl -u robocar -b | grep -c ' exited: '` still prints 0, and the journal
+       shows no PipeWire or WirePlumber restarts.
 
 ### 3. On the floor, by controller
 
