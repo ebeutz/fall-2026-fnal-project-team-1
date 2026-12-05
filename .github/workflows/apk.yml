@@ -105,8 +105,6 @@ jobs:
           if ! ls "$ANDROID_HOME"/platforms/android-3[5-9]*/android.jar >/dev/null 2>&1; then
             yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" >/dev/null
           fi
-          # For scripts/build-tflite.sh (TensorFlow Lite's CMake build).
-          sudo apt-get update -q && sudo apt-get install -y -q cmake ninja-build
 
       - name: Rust
         run: |
@@ -131,9 +129,9 @@ jobs:
           path: target/apk-cache/*.onnx
           key: model-81534bf2316938957e8d0835c7fa515106d12703a90dc5c6fa19003fef110d19
 
-      # TensorFlow Lite takes long to build from source: keep its output, keyed on what
-      # scripts/build-tflite.sh builds from. (Its own up-to-date check also covers the NDK
-      # version: a new NDK on the runner rebuilds it, and the next run saves that.)
+      # TensorFlow Lite for the phone: Google's published LiteRT libraries, which
+      # scripts/build-tflite.sh downloads and checks against pinned SHA-256s. Keep them,
+      # keyed on what the script fetches.
       - uses: actions/cache@v4
         with:
           path: target/apk-cache/tflite-android-arm64
