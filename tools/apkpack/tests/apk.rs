@@ -334,7 +334,10 @@ fn bad_arguments_and_inputs_are_errors_not_panics() {
         (vec!["--debug-key-dir".into(), k.into(), "--asset".into(), format!("={a}")], "asset name"),
         (vec!["--debug-key-dir".into(), k.into(), "--asset".into(), format!("dir/={a}")], "asset name"),
         (vec!["--debug-key-dir".into(), k.into(), "--asset".into(), format!("a\\b={a}")], "asset name"),
+        (vec!["--debug-key-dir".into(), k.into(), "--asset".into(), format!("a\nb={a}")], "asset name"),
+        (vec!["--debug-key-dir".into(), k.into(), "--asset".into(), format!("{}={a}", "n".repeat(70_000))], "too long"),
         (vec!["--debug-key-dir".into(), k.into(), "--abi".into(), "../x".into()], "abi"),
+        (vec!["--debug-key-dir".into(), k.into(), "--abi".into(), "arm64".into()], "abi"),
     ];
     for (extra, msg) in &cases {
         let e: Vec<&str> = extra.iter().map(String::as_str).collect();

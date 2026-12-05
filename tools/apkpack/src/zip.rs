@@ -51,7 +51,7 @@ impl ZipWriter {
         // The name's length is a u16 in the headers: a longer one used to be cut there,
         // which broke the zip.
         if name.len() > u16::MAX as usize {
-            return Err(format!("{}...: entry name too long", &name[..name.floor_char_boundary(40)]));
+            return Err(format!("{}...: entry name too long", name.chars().take(40).collect::<String>()));
         }
         let size = u32::try_from(data.len()).map_err(|_| format!("{name} is over 4 GiB"))?;
         let crc = crc32fast::hash(data);
