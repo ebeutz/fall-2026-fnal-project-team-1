@@ -1,9 +1,5 @@
-//! Commands for robocar-navigator on the `nav/command` topic (std_msgs/String), as sent by
-//! the phone page or by hand:
-//!
-//! ```text
-//! ros2 topic pub --once /nav/command std_msgs/msg/String "{data: 'start campus_loop'}"
-//! ```
+//! Commands for the navigator, as the phone website sends them (one line of text, for
+//! example `start campus_loop`).
 
 use crate::geo::LatLon;
 

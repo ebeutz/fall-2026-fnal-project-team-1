@@ -180,7 +180,7 @@ impl Api {
                     libs.push(l);
                 }
             }
-            let api = Api {
+            let mut api = Api {
                 model_create_from_file: sym(&lib, "TfLiteModelCreateFromFile")?,
                 model_delete: sym(&lib, "TfLiteModelDelete")?,
                 options_create: sym(&lib, "TfLiteInterpreterOptionsCreate")?,
@@ -217,7 +217,8 @@ impl Api {
                 _libs: Vec::new(),
             };
             libs.insert(0, lib);
-            Ok(Api { _libs: libs, ..api })
+            api._libs = libs;
+            Ok(api)
         }
     }
 }
@@ -263,8 +264,8 @@ pub fn nnapi_devices() -> Vec<NnapiDevice> {
 }
 
 /// Runs `f` with this process's stderr (fd 2) going into a pipe; returns what was written.
-/// TFLite writes its log lines (delegate created, ops replaced, unsupported ops) there as
-/// well as to logcat. Other threads' stderr is caught too for that moment; an app's
+/// TFLite writes its log lines (delegate created, OpenCL or OpenGL, ops a delegate does
+/// not support, errors) there as well as to logcat. Other threads' stderr is caught too for that moment; an app's
 /// stderr goes nowhere anyway.
 fn capture_stderr<T>(f: impl FnOnce() -> T) -> (T, String) {
     use std::io::Read;

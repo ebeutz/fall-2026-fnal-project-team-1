@@ -398,7 +398,7 @@ mod tests {
         }
     }
 
-    /// Parameters can be set live with `ros2 param set`: a NaN or a negative value must
+    /// Parameters come from a file people edit by hand: a NaN or a negative value must
     /// make the governor stricter, never switch a limit off.
     #[test]
     fn nonsense_parameters_never_remove_a_limit() {
