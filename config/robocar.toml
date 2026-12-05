@@ -23,8 +23,6 @@ restart_delay_s = 2.0
 # Built-in rules (see `robocar-ports list`):
 #   vesc      usb 0483:5740                (VESC, STM32 ChibiOS virtual COM port)
 #   lidar     usb 10c4:ea60                (LD06 behind a CP2102)
-#   gps       usb 10c4:ea70, interface 1   (CP2105 port 1: NMEA only)
-#   gps_rtcm  usb 10c4:ea70, interface 0   (CP2105 port 0: NMEA + RTCM3)
 #   joystick  js device named *Xbox*
 #   oakd      usb 03e7:2485|f63b|f63c
 
@@ -68,16 +66,6 @@ angle_offset_deg = 0.0
 range_min = 0.02
 range_max = 12.0
 min_intensity = 0
-
-[nodes.gps]
-executable = "robocar-gps"
-[nodes.gps.params]
-port = "auto"
-role = "gps"          # CP2105 port 1 (NMEA only); "gps_rtcm" for port 0
-baud = 460800
-frame_id = "gps"
-# Receiver position error (m) at HDOP 1, used for the NavSatFix covariance.
-position_uere = 2.5
 
 [nodes.joy]
 executable = "robocar-joy"

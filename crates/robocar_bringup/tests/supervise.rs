@@ -216,7 +216,7 @@ fn a_missing_executable_is_skipped_not_retried() {
     assert!(bringup.log().contains("none of the enabled nodes is installed"), "{}", bringup.log());
 
     let d = dir("disabled");
-    let mut bringup = Bringup::start(&d, "[nodes.gps]\nexecutable = 'sh'\nenabled = false\n", &[]);
+    let mut bringup = Bringup::start(&d, "[nodes.camera]\nexecutable = 'sh'\nenabled = false\n", &[]);
     assert!(!bringup.wait(Duration::from_secs(5)).expect("bringup should exit").success());
     assert!(bringup.log().contains("no nodes enabled"), "{}", bringup.log());
 }

@@ -5,7 +5,7 @@
 
 use anyhow::Result;
 use robocar_hw::config::{DeviceKind, DeviceRule};
-use robocar_hw::{joystick, ld06, nmea, serial, vesc};
+use robocar_hw::{joystick, ld06, serial, vesc};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -15,7 +15,6 @@ pub fn probe(role: &str, rule: &DeviceRule, path: &Path) -> Result<String, Strin
         (DeviceKind::Usb, _) => Ok("present (USB device; not opened)".into()),
         (DeviceKind::Tty, "vesc") => probe_vesc(path),
         (DeviceKind::Tty, "lidar") => probe_ld06(path, rule.baud.unwrap_or(ld06::BAUD)),
-        (DeviceKind::Tty, r) if r.starts_with("gps") => probe_nmea(path, rule.baud.unwrap_or(460_800)),
         (DeviceKind::Tty, _) => Ok("present (no probe for this role)".into()),
     }
 }
@@ -98,43 +97,6 @@ fn probe_ld06(path: &Path, baud: u32) -> Result<String, String> {
     Ok(format!(
         "LD06: {packets} packets in 0.8 s, {:.1} rev/s",
         speed as f64 / 360.0
-    ))
-}
-
-fn probe_nmea(path: &Path, baud: u32) -> Result<String, String> {
-    let mut port = open(path, baud)?;
-    let mut framer = nmea::Framer::default();
-    let mut kinds = std::collections::BTreeSet::new();
-    let mut fix = None;
-    read_for(port.as_mut(), Duration::from_millis(2500), |b| {
-        for s in framer.push(b) {
-            match nmea::parse(&s) {
-                Some(nmea::Sentence::Gga(g)) => {
-                    kinds.insert("GGA".to_string());
-                    fix = Some((g.quality, g.satellites));
-                }
-                Some(nmea::Sentence::Rmc(_)) => {
-                    kinds.insert("RMC".to_string());
-                }
-                Some(nmea::Sentence::Other(k)) => {
-                    kinds.insert(k.get(2..).unwrap_or(&k).to_string());
-                }
-                None => {}
-            }
-        }
-        None::<()>
-    })?;
-    if kinds.is_empty() {
-        return Err(format!("no NMEA at {baud} baud in 2.5 s"));
-    }
-    let fix = match fix {
-        Some((0, sats)) => format!("no fix, {sats} satellites (needs a view of the sky)"),
-        Some((q, sats)) => format!("fix quality {q}, {sats} satellites"),
-        None => "no GGA yet".into(),
-    };
-    Ok(format!(
-        "NMEA {}; {fix}",
-        kinds.into_iter().collect::<Vec<_>>().join(",")
     ))
 }
 

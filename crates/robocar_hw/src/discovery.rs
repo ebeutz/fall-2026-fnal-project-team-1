@@ -480,6 +480,7 @@ pub(crate) mod fake {
         tty(root, &vesc, 0, "ttyACM0", false, Some("usb-STMicroelectronics_ChibiOS_RT_Virtual_COM_Port_304-if00"));
         let lidar = usb_device(root, &UsbDev { path: "usb1/1-1/1-1.2", vid: "10c4", pid: "ea60", serial: Some("0001"), product: "CP2102 USB to UART Bridge Controller", busnum: 1, devnum: 3 });
         tty(root, &lidar, 0, "ttyUSB0", true, Some("usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if00-port0"));
+        // The GNSS receiver (HARDWARE.md): still plugged in, but not used.
         let gps = usb_device(root, &UsbDev { path: "usb1/1-1/1-1.3", vid: "10c4", pid: "ea70", serial: Some("0129F02A"), product: "CP2105 Dual USB to UART Bridge Controller", busnum: 1, devnum: 4 });
         tty(root, &gps, 0, "ttyUSB1", true, Some("usb-Silicon_Labs_CP2105_Dual_USB_to_UART_Bridge_Controller_0129F02A-if00-port0"));
         tty(root, &gps, 1, "ttyUSB2", true, Some("usb-Silicon_Labs_CP2105_Dual_USB_to_UART_Bridge_Controller_0129F02A-if01-port0"));
@@ -501,6 +502,7 @@ mod tests {
         let ttys = scan_ttys(&roots);
         let names: Vec<_> = ttys.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names, ["ttyACM0", "ttyUSB0", "ttyUSB1", "ttyUSB2"]);
+        // The second port of a two-port bridge (the unused GNSS receiver).
         let gps1 = &ttys[3];
         assert_eq!(gps1.interface, Some(1));
         let usb = gps1.usb.as_ref().unwrap();
@@ -520,8 +522,6 @@ mod tests {
         let dev = |p: &str| Resolution::Found(roots.dev.join(p));
         assert_eq!(resolve(&rules["vesc"], &roots), dev("ttyACM0"));
         assert_eq!(resolve(&rules["lidar"], &roots), dev("ttyUSB0"));
-        assert_eq!(resolve(&rules["gps"], &roots), dev("ttyUSB2"));
-        assert_eq!(resolve(&rules["gps_rtcm"], &roots), dev("ttyUSB1"));
         assert_eq!(resolve(&rules["joystick"], &roots), dev("input/js0"));
         assert_eq!(resolve(&rules["oakd"], &roots), dev("bus/usb/002/002"));
     }

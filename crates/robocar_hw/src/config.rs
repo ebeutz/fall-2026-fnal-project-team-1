@@ -17,8 +17,6 @@ pub const CONFIG_ENV: &str = "ROBOCAR_CONFIG";
 pub mod roles {
     pub const VESC: &str = "vesc";
     pub const LIDAR: &str = "lidar";
-    pub const GPS: &str = "gps";
-    pub const GPS_RTCM: &str = "gps_rtcm";
     pub const JOYSTICK: &str = "joystick";
     pub const OAKD: &str = "oakd";
 }
@@ -112,14 +110,7 @@ pub fn builtin_rules() -> BTreeMap<String, DeviceRule> {
         roles::LIDAR.into(),
         tty("10c4", "ea60", None, 230_400, "LD06 lidar behind a CP2102 USB-UART"),
     );
-    m.insert(
-        roles::GPS.into(),
-        tty("10c4", "ea70", Some(1), 460_800, "GNSS, CP2105 port 1 (NMEA only)"),
-    );
-    m.insert(
-        roles::GPS_RTCM.into(),
-        tty("10c4", "ea70", Some(0), 460_800, "GNSS, CP2105 port 0 (NMEA + RTCM3)"),
-    );
+    // The GNSS receiver (HARDWARE.md) is not used: the car follows a painted line.
     m.insert(
         roles::JOYSTICK.into(),
         DeviceRule {
@@ -207,10 +198,9 @@ mod tests {
     #[test]
     fn builtin_rules_cover_hardware() {
         let r = builtin_rules();
-        for role in ["vesc", "lidar", "gps", "gps_rtcm", "joystick", "oakd"] {
+        for role in ["vesc", "lidar", "joystick", "oakd"] {
             assert!(r.contains_key(role), "{role}");
         }
-        assert_eq!(r["gps"].interface, Some(1));
         assert_eq!(r["vesc"].vid_u16(), Some(0x0483));
         assert_eq!(r["oakd"].pids_u16(), vec![0x2485, 0xf63b, 0xf63c]);
     }
@@ -222,11 +212,10 @@ mod tests {
             [devices.lidar]
             path = "/dev/robocar/lidar"
 
-            [devices.gps]
-            vid = "10c4"
-            pid = ["ea70"]
-            serial = "0129F02A"
-            interface = 1
+            [devices.vesc]
+            vid = "0483"
+            pid = ["5740"]
+            serial = "304"
 
             [nodes.lidar]
             executable = "robocar-ld06"
@@ -235,8 +224,9 @@ mod tests {
         .unwrap();
         let rules = cfg.device_rules();
         assert_eq!(rules["lidar"].path.as_deref(), Some(Path::new("/dev/robocar/lidar")));
-        assert_eq!(rules["gps"].serial.as_deref(), Some("0129F02A"));
-        assert_eq!(rules["vesc"], builtin_rules()["vesc"]);
+        assert_eq!(rules["vesc"].serial.as_deref(), Some("304"));
+        assert!(!rules.contains_key("gps"), "no GNSS receiver is used");
+        assert_eq!(rules["joystick"], builtin_rules()["joystick"]);
         assert!(cfg.nodes.contains_key("lidar"));
     }
 

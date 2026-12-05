@@ -107,8 +107,8 @@ mod tests {
     fn builtin_rules_render() {
         let r = rules(&builtin_rules());
         assert!(r.contains(
-            "SUBSYSTEM==\"tty\", ATTRS{idVendor}==\"10c4\", ATTRS{idProduct}==\"ea70\", \
-             ENV{ID_USB_INTERFACE_NUM}==\"01\", MODE=\"0660\", GROUP=\"dialout\", SYMLINK+=\"robocar/gps\""
+            "SUBSYSTEM==\"tty\", ATTRS{idVendor}==\"10c4\", ATTRS{idProduct}==\"ea60\", \
+             MODE=\"0660\", GROUP=\"dialout\", SYMLINK+=\"robocar/lidar\""
         ));
         assert!(r.contains("ATTRS{idProduct}==\"5740\", MODE=\"0660\", GROUP=\"dialout\", SYMLINK+=\"robocar/vesc\""));
         assert!(r.contains("ATTRS{name}==\"*[Xx][Bb][Oo][Xx]*\""));
@@ -116,7 +116,8 @@ mod tests {
         // Every serial port, and nothing else, is kept from ModemManager.
         let ignored = r.lines().filter(|l| l.ends_with("ENV{ID_MM_DEVICE_IGNORE}=\"1\", ENV{ID_MM_PORT_IGNORE}=\"1\"")).count();
         assert_eq!(ignored, r.lines().filter(|l| l.starts_with("SUBSYSTEM==\"tty\"")).count());
-        assert_eq!(ignored, 4);
+        assert_eq!(ignored, 2);
+        assert!(!r.contains("gps"), "no GNSS receiver is used");
     }
 
     #[test]
