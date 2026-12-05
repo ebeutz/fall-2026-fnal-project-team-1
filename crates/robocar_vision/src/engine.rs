@@ -1,11 +1,12 @@
-//! What runs the ONNX model: NNAPI on the phone, tract on any other machine.
+//! What runs the model: TensorFlow Lite on the phone, tract on any other machine.
 //!
 //! On the Raspberry Pi the model ran on the GPU through yolo_vk (WGSL kernels on Mesa's
 //! v3dv driver), which only the Pi's GPU could run well. On the phone it runs through
-//! Android's NeuralNetworks API (`robocar_nnapi`), which hands it to the phone's own
-//! accelerator (NPU, DSP or GPU) or its CPU. tract, a pure-Rust ONNX runtime, runs the
-//! same model file on the CPU of any other machine: the reference for the tests and for
-//! trying the detector on a desktop. It is never built into the APK.
+//! TensorFlow Lite (`robocar_tflite`: the ONNX model translated into a .tflite file when
+//! the APK is built, run by the phone's GPU delegate or XNNPACK on its CPU). tract, a
+//! pure-Rust ONNX runtime, runs the ONNX file on the CPU of any other machine: the
+//! reference for the tests and for trying the detector on a desktop. It is never built
+//! into the APK.
 //!
 //! Both only run the model: the letterbox before it and the decoding after it are the
 //! same code for both (`yolo`).
@@ -13,24 +14,26 @@
 use crate::yolo::Output;
 use anyhow::Result;
 
-/// An ONNX model, loaded and ready to run.
+/// A model, loaded and ready to run. (Not `Send`: it is made and used on the model's
+/// own thread, see `model`.)
 pub trait Engine {
     /// Run the model on one input (NCHW, 1 x 3 x H x W, 0..1) and return its outputs as
     /// the ONNX model defines them.
     fn run(&self, input: &[f32]) -> Result<Vec<Output>>;
     /// [1, 3, H, W].
     fn input_shape(&self) -> [usize; 4];
-    /// What it runs on, for the screen and the logs: "NNAPI qti-dsp", "tract CPU, 4 threads".
+    /// What it runs on, for the screen and the logs: "TFLite GPU", "tract CPU, 4 threads".
     fn name(&self) -> String;
 }
 
-/// Load the model at `path` with the engine of this platform. `threads` is the number of
-/// CPU threads tract may use (NNAPI decides that itself).
+/// Load the model at `path` (on Android the .tflite file, elsewhere the .onnx file) with
+/// the engine of this platform. `threads` is the number of CPU threads tract may use
+/// (TensorFlow Lite decides that itself).
 pub fn load(path: &std::path::Path, threads: usize) -> Result<Box<dyn Engine>, String> {
     #[cfg(target_os = "android")]
     {
         let _ = threads;
-        Ok(Box::new(nnapi::Nnapi(robocar_nnapi::Model::load(path)?)))
+        Ok(Box::new(tflite::Tflite(robocar_tflite::Model::load(path)?)))
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -39,12 +42,12 @@ pub fn load(path: &std::path::Path, threads: usize) -> Result<Box<dyn Engine>, S
 }
 
 #[cfg(target_os = "android")]
-mod nnapi {
+mod tflite {
     use super::*;
 
-    pub struct Nnapi(pub robocar_nnapi::Model);
+    pub struct Tflite(pub robocar_tflite::Model);
 
-    impl Engine for Nnapi {
+    impl Engine for Tflite {
         fn run(&self, input: &[f32]) -> Result<Vec<Output>> {
             let out = self.0.run(input).map_err(anyhow::Error::msg)?;
             Ok(out.into_iter().map(|o| Output { name: o.name, shape: o.shape, data: o.data }).collect())
@@ -53,7 +56,7 @@ mod nnapi {
             self.0.input_shape()
         }
         fn name(&self) -> String {
-            format!("NNAPI {}", self.0.device())
+            format!("TFLite {}", self.0.device())
         }
     }
 }

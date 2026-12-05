@@ -1,6 +1,6 @@
 [package]
 name = "robocar_vision"
-description = "What the phone's camera sees, and where it is: YOLO26n (ONNX, run on the phone's CPU with tract) and a traffic-cone colour detector, placed on the ground with the camera's height and the phone's gravity."
+description = "What the phone's camera sees, and where it is: YOLO26n (TensorFlow Lite on the phone, tract elsewhere) and a traffic-cone colour detector, placed on the ground with the camera's height and the phone's gravity."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -13,6 +13,13 @@ anyhow.workspace = true
 image = { version = "0.25", default-features = false }
 log.workspace = true
 serde.workspace = true
+
+# The phone runs the model with TensorFlow Lite; tract is the reference on every other
+# machine (tests, desktop) and is never built into the APK.
+[target.'cfg(target_os = "android")'.dependencies]
+robocar_tflite = { path = "../robocar_tflite" }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
 tract-onnx = "0.23"
 
 [dev-dependencies]

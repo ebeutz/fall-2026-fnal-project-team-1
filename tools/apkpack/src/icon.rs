@@ -27,11 +27,11 @@ fn shade(x: f32, y: f32) -> Option<[u8; 3]> {
     if circle(x, y, 0.5, 0.5, 0.47) > 0.0 {
         return None;
     }
-    for (cx, wheel) in [(0.30, true), (0.70, true)].map(|(c, w)| (c, w)) {
-        if wheel && circle(x, y, cx, 0.64, 0.045) < 0.0 {
+    for cx in [0.30, 0.70] {
+        if circle(x, y, cx, 0.64, 0.045) < 0.0 {
             return Some(HUB);
         }
-        if wheel && circle(x, y, cx, 0.64, 0.095) < 0.0 {
+        if circle(x, y, cx, 0.64, 0.095) < 0.0 {
             return Some(TYRE);
         }
     }
