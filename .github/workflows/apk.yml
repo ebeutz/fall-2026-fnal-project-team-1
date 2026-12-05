@@ -123,11 +123,11 @@ jobs:
           key: apk-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: apk-${{ runner.os }}-
 
-      # The RTMDet-tiny checkpoint, downloaded once (build-apk.sh checks its SHA-256 either way).
+      # The LibreYOLO9t model, downloaded once (build-apk.sh checks its SHA-256 either way).
       - uses: actions/cache@v4
         with:
-          path: target/apk-cache/*.pth
-          key: model-78e30dcce0c6f594eaff0d6977b84b4103688b4aff0ad1aa16008a8cc854a7fb
+          path: target/apk-cache/*.onnx
+          key: model-6956ca35e4429f92609b68e2599df2ebb2dd0ccecb526341b1268f84d96eb527
 
       # TensorFlow Lite for the phone: Google's published LiteRT libraries, which
       # scripts/build-tflite.sh downloads and checks against pinned SHA-256s. Keep them,

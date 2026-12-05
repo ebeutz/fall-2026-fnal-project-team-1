@@ -442,3 +442,15 @@ fn yolo26n_with_tflite() {
         same_detections(&want, &got, if fp16 { 2.0 } else { 0.1 });
     }
 }
+
+#[test]
+fn zz_dump() {
+    let Some(p) = std::env::var_os("DUMP_ONNX") else { return };
+    let g = onnx::parse(&std::fs::read(p).unwrap()).unwrap();
+    eprintln!("opset {} inputs {:?} outputs {:?}", g.opset, g.inputs, g.outputs);
+    for n in &g.nodes {
+        let attrs: Vec<String> = n.attribute.iter().map(|a| format!("{}={:?}{}{}", a.name, a.ints, if a.i != 0 { format!(" i{}", a.i) } else { String::new() }, if a.f != 0.0 { format!(" f{}", a.f) } else { String::new() })).collect();
+        let ins: Vec<String> = n.input.iter().map(|i| match g.consts.get(i) { Some(c) => format!("{i}{:?}", c.shape), None => i.clone() }).collect();
+        eprintln!("{} {} {:?} -> {:?} {}", n.op_type, n.name, ins, n.output, attrs.join(" "));
+    }
+}

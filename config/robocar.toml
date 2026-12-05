@@ -144,7 +144,7 @@ front_x = 0.45
 rear_x = 0.10
 
 [detector]
-# RTMDet-tiny (OpenMMLab, COCO classes) run with TensorFlow Lite. The model is packed into the APK.
+# LibreYOLO9t (YOLOv9-T, COCO classes) run with TensorFlow Lite. The model is packed into the APK.
 conf = 0.35
 # Classes to report; [] = all 80. "traffic cone"/"cone" come from the orange-colour detector.
 classes = ["person", "bicycle", "car", "motorcycle", "bus", "truck", "traffic light",

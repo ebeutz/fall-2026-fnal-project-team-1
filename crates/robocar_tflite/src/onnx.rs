@@ -249,7 +249,8 @@ pub fn parse(bytes: &[u8]) -> Result<Graph, String> {
     let mut inputs = Vec::new();
     for v in g.input.iter().filter(|v| !consts.contains_key(&v.name)) {
         let dims = v.r#type.as_ref().and_then(|t| t.tensor_type.as_ref()).and_then(|t| t.shape.as_ref()).ok_or_else(|| format!("input {} has no shape", v.name))?;
-        let shape = dims.dim.iter().map(|d| d.dim_value.filter(|&v| v > 0).map(|v| v as usize).ok_or_else(|| format!("input {} has a dynamic shape", v.name))).collect::<Result<_, _>>()?;
+        // A dynamic dimension (a name, or no value) is 0 here, for the caller to fix.
+        let shape = dims.dim.iter().map(|d| d.dim_value.filter(|&v| v > 0).unwrap_or(0) as usize).collect();
         inputs.push((v.name.clone(), shape));
     }
     let outputs = g.output.iter().map(|v| v.name.clone()).collect();
