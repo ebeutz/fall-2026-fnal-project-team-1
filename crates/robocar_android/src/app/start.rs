@@ -58,8 +58,6 @@ pub struct Shared {
     pub car: Arc<Car>,
     pub sensors: Sensors,
     /// The ambient light sensor, for `Camera::lighting` (night driving).
-    // Read once the detector loop hands `Camera::lighting` to `Car::on_lighting`.
-    #[allow(dead_code)]
     pub light: LightSensor,
     pub status: Mutex<Status>,
     pub view: Mutex<View>,

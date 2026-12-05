@@ -6,7 +6,7 @@ use super::start::{prepare_model, Shared};
 use crate::jni::gnss::{self, Gnss};
 use crate::jni::permissions;
 use crate::jni::usb::{Found, UsbHost};
-use crate::media::camera::Camera;
+use crate::media::camera::{lighting_without_camera, Camera};
 use android_activity::AndroidApp;
 use robocar_audio::{web, Audio};
 use robocar_core::drive::Drive;
@@ -87,9 +87,15 @@ fn detector_loop(s: Arc<Shared>, app: AndroidApp, cfg: DetectorConfig, model: Pa
                 }
             }
             s.status().model = detector.model_status();
+            // No camera: the light sensor alone, so the car knows it cannot judge the light
+            // from the picture (and routes wait in the dark).
+            s.car.on_lighting(&lighting_without_camera(s.light.ambient_lux(), Instant::now()));
             thread::sleep(Duration::from_millis(200));
             continue;
         };
+        // How light it is, with every frame (the car's night rules want 2 a second or more,
+        // and the torch decides from the light sensor's reading passed here).
+        s.car.on_lighting(&cam.lighting(s.light.ambient_lux(), Instant::now()));
         let rotation = s.sensors.image_rotation(cam.sensor_orientation());
         cam.set_rotation(rotation);
         if let Some(frame) = cam.wait_newer(last_stamp, Duration::from_millis(200)) {
