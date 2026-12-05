@@ -492,7 +492,7 @@ impl Model {
                     device = format!("XNNPACK CPU, {threads} threads");
                 }
                 // Ops XNNPACK does not take run on TFLite's slower built-in kernels.
-                if let Some((n, total)) = delegated_ops(&log).filter(|(n, total)| n <= total) {
+                if let Some((n, total)) = delegated_ops(&log).filter(|(n, total)| n < total) {
                     device += &format!(", {n}/{total} ops on XNNPACK");
                 }
             }
