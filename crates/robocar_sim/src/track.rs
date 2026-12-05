@@ -492,6 +492,27 @@ impl Progress {
         }
         // Lost the pass (pushed off, carried): look along all of it again.
         let (d, s) = if d > 1.0 { track.nearest(p) } else { (d, s) };
+        // Before the start or past the end of an open line: how far to the side of the
+        // line carried straight on, not the distance to its end point (a car that stops
+        // just past the end has not left the line).
+        let n = track.points.len();
+        let end = if track.closed || n < 2 {
+            None
+        } else if s <= 1e-9 {
+            Some(track.segment(0))
+        } else if s >= track.length() - 1e-9 {
+            Some(track.segment(n - 2))
+        } else {
+            None
+        };
+        let d = match end {
+            Some((a, b)) if a.dist(b) > 0.0 => {
+                let dir = (b - a) * (1.0 / a.dist(b));
+                let r = p - a;
+                (r.x * dir.y - r.y * dir.x).abs()
+            }
+            _ => d,
+        };
         self.s = s;
         self.max_s = self.max_s.max(s);
         if track.closed && s - self.lap_start >= track.length() * (self.laps.len() + 1) as f64 {
@@ -588,6 +609,21 @@ mod tests {
             let times = p.lap_times(0.0);
             assert!(times.iter().all(|&x| (x - n as f64 * 0.05).abs() < 0.2), "{shape}: {times:?}");
         }
+    }
+
+    #[test]
+    fn past_the_end_of_an_open_line_counts_only_the_sideways_error() {
+        let t = Track::build(&TrackSpec { length: 20.0, ..spec("straight") }).unwrap();
+        let end = *t.points.last().unwrap();
+        let mut p = Progress::default();
+        assert!(p.update(&t, v2(0.0, 0.05), 0.0) < 0.051);
+        // Stopped 0.3 m past the end, 0.05 m to the side: 0.05 m off the line, not 0.3.
+        let d = p.update(&t, end + v2(0.3, 0.05), 1.0);
+        assert!((d - 0.05).abs() < 0.01, "{d}");
+        // Before the start, likewise.
+        let mut q = Progress::default();
+        let d = q.update(&t, t.points[0] - v2(0.4, 0.1), 0.0);
+        assert!((d - 0.1).abs() < 0.01, "{d}");
     }
 
     #[test]
