@@ -33,3 +33,7 @@ pub mod vesc;
 
 pub use car::{Car, Dirs};
 pub use config::Config;
+/// The car's level frame from the phone's gravity, for whoever turns the phone's sensors into
+/// `msgs::Imu` and `msgs::Magnetic` (re-exported so the app needs no dependency of its own on
+/// robocar_autonomy for the host build).
+pub use robocar_autonomy::inertial::LevelFrame;

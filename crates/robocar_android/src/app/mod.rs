@@ -9,9 +9,11 @@
 //! - `startup`: reads the configuration, opens the sound and text-to-speech, starts the
 //!   car and the threads below, then ends;
 //! - `detector`: camera frame → `Detector::process` → `Car::on_detections`;
-//! - `yaw`: the gyroscope's yaw rate → `Car::on_yaw_rate` at 50 Hz;
+//! - `yaw`: the motion sensors every 20 ms → `Car::on_imu` (accelerometer and gyroscope,
+//!   100 Hz), `Car::on_magnetic` (50 Hz), `Car::on_pressure` (10 Hz);
 //! - `vesc`: finds the VESC on USB, runs `Car::run_vesc`, reconnects;
-//! - `gnss`: LocationManager → `Car::on_fix` at 10 Hz;
+//! - `gnss`: LocationManager → `Car::on_fix`, polled at 20 Hz (the receiver gives 1-10
+//!   fixes a second); the first fix also sets the earth's field (`set_magnetic_reference`);
 //! - `web`: the website (robocar_audio::web) on port 8000;
 //! - `status`: permissions and addresses for the screen, once a second;
 //! - plus those of the car, the sensors, the camera and the sound.

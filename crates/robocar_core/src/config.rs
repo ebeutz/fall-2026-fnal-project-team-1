@@ -182,6 +182,12 @@ pub struct SafetyConfig {
     /// Added to `reaction_time` at night and when too dark, s: the detector finds people
     /// later in a dark, noisy picture.
     pub night_reaction_time: f64,
+    /// The hardest the car can brake on level ground, m/s² (`decel` is the part of it
+    /// the governor plans with). Downhill gravity takes g·sin(slope) of it, and the
+    /// governor plans with the same share of what is left: on a 10 % slope with 3 m/s²
+    /// it plans with two thirds of `decel`, and drives at most `max_speed` times the
+    /// square root of that share (the same stopping distance as on the level).
+    pub brake_capacity: f64,
 }
 
 impl Default for SafetyConfig {
@@ -217,6 +223,7 @@ impl Default for SafetyConfig {
             blur_distance: 4.0,
             focal_px: 500.0,
             night_reaction_time: 0.3,
+            brake_capacity: 3.0,
         }
     }
 }
@@ -256,9 +263,9 @@ pub struct NavConfig {
     pub max_position_error: f64,
     /// 'start' and 'goto' wait for this many good fixes in a row.
     pub settle_fixes: u32,
-    /// Fixes in a row that agree with each other and not with the estimate before the
-    /// estimate is moved to them (fewer are multipath and not used).
-    pub reacquire_fixes: u32,
+    /// Seconds of fixes that agree with each other and not with the estimate before the
+    /// estimate is moved to them (shorter runs are multipath and not used).
+    pub reacquire_time: f64,
     /// Use the compass for the heading.
     pub compass: bool,
     /// A heading this good (1 sigma, degrees) at 'start' needs no straight drive to find
@@ -309,7 +316,7 @@ impl Default for NavConfig {
             gps_bias_time: 45.0,
             max_position_error: 6.0,
             settle_fixes: 3,
-            reacquire_fixes: 4,
+            reacquire_time: 8.0,
             compass: true,
             start_heading_error: 15.0,
             max_route_distance: 500.0,

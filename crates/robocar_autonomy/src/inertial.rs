@@ -147,14 +147,16 @@ impl MotionWatch {
 
     /// One accelerometer/gyroscope sample in the level frame.
     pub fn on_imu(&mut self, t: f64, accel: [f64; 3], yaw_rate: f64) -> Option<Motion> {
-        if !(accel.iter().all(|a| a.is_finite()) && yaw_rate.is_finite()) {
+        // A phone without a gyroscope (yaw_rate NaN) still has an accelerometer: impacts,
+        // slip and standing still are seen; the gyroscope's bias is not measured then.
+        if !accel.iter().all(|a| a.is_finite()) {
             return None;
         }
         self.imu.push_back((t, accel[0], accel[1], yaw_rate));
         while self.imu.front().is_some_and(|s| s.0 < t - 1.0) {
             self.imu.pop_front();
         }
-        if self.still_since.is_some() {
+        if self.still_since.is_some() && yaw_rate.is_finite() {
             let g = &mut self.still_gyro;
             g.0 += yaw_rate;
             g.1 += yaw_rate * yaw_rate;
@@ -279,7 +281,7 @@ impl MotionWatch {
         let n = s.len() as f64;
         let (mf, ml) = (s.iter().map(|x| x.1).sum::<f64>() / n, s.iter().map(|x| x.2).sum::<f64>() / n);
         let var = s.iter().map(|x| (x.1 - mf).powi(2) + (x.2 - ml).powi(2)).sum::<f64>() / n;
-        var.sqrt() < 0.3 && mf.hypot(ml) < 0.3 && s.iter().all(|x| x.3.abs() < 0.05)
+        var.sqrt() < 0.3 && mf.hypot(ml) < 0.3 && s.iter().all(|x| !x.3.is_finite() || x.3.abs() < 0.05)
     }
 
     /// A jolt is an impact when the wheels lost half their speed (or 0.5 m/s) within

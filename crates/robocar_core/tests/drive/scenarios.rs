@@ -484,18 +484,32 @@ fn the_control_loop_stops() {
     assert!(fastest(&sim, 11.5, 20.0) < 0.02);
 }
 
-/// Without odometry (or without a GPS course) the heading never comes. The car must not
+/// Without a GPS course (and without a compass) the heading never comes. The car must not
 /// drive straight on for ever.
 #[test]
 fn no_heading_no_endless_drive() {
     let mut setup = on_straight(1);
-    setup.car = CarModel { odom_scale: 0.0, ..Default::default() };
+    setup.gnss.velocity = false;
     let mut sim = Sim::new(setup);
     sim.run_until(60.0);
-    println!("no odometry: drove {:.1} m looking for the heading, then: {}", sim.out.distance, sim.message());
+    println!("no GPS course: drove {:.1} m looking for the heading, then: {}", sim.out.distance, sim.message());
     assert_eq!(sim.nav_mode(), mode::IDLE);
     assert!(sim.out.distance < 12.5 && sim.v == 0.0, "{}", sim.out.distance);
     assert!(sim.message().contains("no heading"));
+}
+
+/// Odometry that reads nothing while the motor is driven is a stalled car (the VESC's
+/// odometry is the motor turning): it stops, and says so, rather than drive on blind.
+#[test]
+fn no_odometry_is_a_stall() {
+    let mut setup = on_straight(1);
+    setup.car = CarModel { odom_scale: 0.0, ..Default::default() };
+    let mut sim = Sim::new(setup);
+    sim.run_until(60.0);
+    println!("no odometry: drove {:.1} m, then: {}", sim.out.distance, sim.message());
+    assert_eq!(sim.nav_mode(), mode::PAUSED);
+    assert!(sim.out.distance < 5.0 && sim.v == 0.0, "{}", sim.out.distance);
+    assert!(sim.message().contains("does not move"), "{}", sim.message());
 }
 
 // ------------------------------------------------------------------------------------

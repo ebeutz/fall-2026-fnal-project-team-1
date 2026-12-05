@@ -38,5 +38,6 @@
 mod rng;
 mod gnss;
 mod scenarios;
+mod sensors;
 mod sim;
 mod world;

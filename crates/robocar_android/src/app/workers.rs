@@ -1,5 +1,5 @@
-//! The threads that feed the car: camera → detector, gyroscope, VESC, GNSS, the website,
-//! and the status lines.
+//! The threads that feed the car: camera → detector, the motion sensors (accelerometer,
+//! gyroscope, magnetometer, barometer), VESC, GNSS, the website, and the status lines.
 
 use super::net;
 use super::start::{prepare_model, Shared};
@@ -24,6 +24,8 @@ fn spawn(name: &str, f: impl FnOnce() + Send + 'static) {
 }
 
 pub fn spawn_all(shared: &Arc<Shared>, app: AndroidApp, detector_cfg: DetectorConfig, model: PathBuf) {
+    // The camera's yaw in its mount is also the phone's: the sensors' "forward" is the car's.
+    shared.sensors.set_mount_yaw(detector_cfg.camera_yaw_deg.to_radians());
     let s = shared.clone();
     spawn("detector", move || detector_loop(s, app, detector_cfg, model));
     let s = shared.clone();
@@ -117,15 +119,29 @@ fn detector_loop(s: Arc<Shared>, app: AndroidApp, cfg: DetectorConfig, model: Pa
     }
 }
 
-/// The phone's gyroscope about the vertical, in place of the steering-angle estimate.
+/// The motion sensors into the car every 20 ms: the accelerometer with the gyroscope's yaw
+/// rate (`Car::on_imu`, about 100 samples a second; impacts, stalls, standing still, the
+/// tilt), the magnetometer (`on_magnetic`, 50 a second) and the barometer (`on_pressure`,
+/// 10 a second). A phone whose accelerometer gives nothing (no gravity yet) still passes the
+/// gyroscope's yaw rate alone, in place of the steering-angle estimate.
 fn yaw_loop(s: Arc<Shared>) {
     let mut last: Option<Instant> = None;
     loop {
-        if let Some((rate, stamp)) = s.sensors.yaw_rate() {
+        let imu = s.sensors.take_imu();
+        if !imu.is_empty() {
+            s.car.on_imu(&imu);
+        } else if let Some((rate, stamp)) = s.sensors.yaw_rate() {
             if last != Some(stamp) {
                 last = Some(stamp);
                 s.car.on_yaw_rate(rate, stamp);
             }
+        }
+        let magnetic = s.sensors.take_magnetic();
+        if !magnetic.is_empty() {
+            s.car.on_magnetic(&magnetic);
+        }
+        for (hpa, stamp) in s.sensors.take_pressure() {
+            s.car.on_pressure(hpa, stamp);
         }
         s.status().sensors = s.sensors.status();
         thread::sleep(Duration::from_millis(20));
@@ -188,17 +204,21 @@ fn boottime_ns() -> i64 {
 }
 
 fn gnss_loop(s: Arc<Shared>) {
+    // Polled every 50 ms: a receiver giving 10 fixes a second loses none, and a fix reaches
+    // the car at most 50 ms after Android has it.
+    const TICKS_PER_S: u32 = 20;
     let mut gnss: Option<Gnss> = None;
     let mut last_ns: Option<i64> = None;
     let mut last_fix: Option<(Fix, Instant)> = None;
     let mut enabled: Option<bool> = None;
+    let mut magnetic_reference = false;
     let mut tick: u32 = 0;
     loop {
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(50));
         tick = tick.wrapping_add(1);
         let now = Instant::now();
         let Some(g) = gnss.as_mut() else {
-            if tick % 20 == 0 || tick == 1 {
+            if tick % (2 * TICKS_PER_S) == 0 || tick == 1 {
                 match Gnss::new() {
                     Ok(g) => gnss = Some(g),
                     Err(e) => s.status().gps = format!("!GPS: {e}"),
@@ -212,13 +232,13 @@ fn gnss_loop(s: Arc<Shared>) {
         }
         if let Err(e) = g.ensure_requested() {
             // Retried every 2 s (e.g. the permission was only just granted).
-            if tick % 20 == 0 {
+            if tick % (2 * TICKS_PER_S) == 0 {
                 log::warn!("GNSS: {e}");
             }
             s.status().gps = format!("!GPS: {e}");
             continue;
         }
-        if tick % 10 == 0 {
+        if tick % TICKS_PER_S == 0 {
             enabled = g.enabled();
         }
         match g.last() {
@@ -227,11 +247,14 @@ fn gnss_loop(s: Arc<Shared>) {
                 if let Some(fix) = gnss::to_fix(&loc, boottime_ns(), now) {
                     s.car.on_fix(fix);
                     last_fix = Some((fix, now));
+                    if !magnetic_reference {
+                        magnetic_reference = set_magnetic_reference(&s, &fix);
+                    }
                 }
             }
             Ok(_) => {}
             Err(e) => {
-                if tick % 50 == 0 {
+                if tick % (5 * TICKS_PER_S) == 0 {
                     log::warn!("GNSS: {e}");
                 }
             }
@@ -239,6 +262,33 @@ fn gnss_loop(s: Arc<Shared>) {
         let line = gnss::status_line(last_fix.as_ref().map(|(f, t)| (f, *t)), enabled, now);
         let fresh = last_fix.is_some_and(|(_, t)| now.saturating_duration_since(t) < Duration::from_secs(3));
         s.status().gps = if fresh { line } else { format!("!{line}") };
+    }
+}
+
+/// The earth's field where the car is, once, at the first fix: the compass gives no heading
+/// before it (it would not know the declination, nor what an undisturbed field looks like).
+/// The car does not drive far enough in a run for the field to change.
+fn set_magnetic_reference(s: &Shared, fix: &Fix) -> bool {
+    let unix_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+    match gnss::geomagnetic_field(fix.lat, fix.lon, unix_ms) {
+        Ok(Some(r)) => {
+            log::info!(
+                "magnetic field here: declination {:.1}°, dip {:.1}°, {:.1} µT",
+                r.declination.to_degrees(),
+                r.inclination.to_degrees(),
+                r.strength
+            );
+            s.car.set_magnetic_reference(r);
+            true
+        }
+        Ok(None) => {
+            log::warn!("GeomagneticField gave no field: the compass stays off");
+            true
+        }
+        Err(e) => {
+            log::warn!("GeomagneticField: {e}");
+            false
+        }
     }
 }
 

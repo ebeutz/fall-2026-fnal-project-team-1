@@ -10,7 +10,8 @@
 //!   the car turns a full circle (or several partial ones, any time): the readings, sorted
 //!   by the gyroscope's heading, lie on a circle whose centre is that field. It is kept
 //!   across restarts (`offset`/`set_offset`, saved by the app) and learned again by
-//!   `restart_calibration` (the website's "calibrate compass"). Soft iron (the field bent
+//!   `restart_calibration` (the website's "calibrate compass"). Until it is known the
+//!   compass gives no heading. Soft iron (the field bent
 //!   into an ellipse) is not modelled: on a small car with the phone away from steel it is
 //!   a few degrees, and the gate below catches worse.
 //! * **Magnetic north is not true north**: the declination where the car is comes from the
@@ -42,6 +43,9 @@ pub struct Reference {
 pub struct CompassParams {
     /// A reading whose strength is off the model's by more than this fraction is disturbed.
     pub max_strength_error: f64,
+    /// ... or whose horizontal part (the part that gives the heading) is off by more than
+    /// this fraction ...
+    pub max_horizontal_error: f64,
     /// ... or whose dip is off by more than this, rad.
     pub max_dip_error: f64,
     /// Heading error (1 sigma, rad) when calibrated and undisturbed.
@@ -54,7 +58,7 @@ pub struct CompassParams {
 
 impl Default for CompassParams {
     fn default() -> Self {
-        CompassParams { max_strength_error: 0.15, max_dip_error: 8f64.to_radians(), sigma: 4f64.to_radians(), sigma_per_amp: 1f64.to_radians(), sigma_per_speed: 3f64.to_radians() }
+        CompassParams { max_strength_error: 0.15, max_horizontal_error: 0.10, max_dip_error: 5f64.to_radians(), sigma: 4f64.to_radians(), sigma_per_amp: 1f64.to_radians(), sigma_per_speed: 3f64.to_radians() }
     }
 }
 
@@ -241,6 +245,11 @@ impl Compass {
             };
             return None;
         }
+        let h_ref = r.strength * r.inclination.cos();
+        if (h - h_ref).abs() > p.max_horizontal_error * h_ref {
+            self.quality = Quality::Disturbed(format!("horizontal field {h:.0} µT, expected {h_ref:.0}"));
+            return None;
+        }
         if (dip - r.inclination).abs() > p.max_dip_error {
             self.quality = Quality::Disturbed(format!("dip {:.0}°, expected {:.0}°", dip.to_degrees(), r.inclination.to_degrees()));
             return None;
@@ -252,11 +261,15 @@ impl Compass {
                 return None;
             }
         }
-        // Uncalibrated but within the strength gate: the offset is small, and so is the
-        // error it makes; trusted less.
-        let base = if calibrated { p.sigma } else { 3.0 * p.sigma };
-        let sigma = base + p.sigma_per_amp * current.abs().min(50.0) + p.sigma_per_speed * speed.abs();
-        self.quality = if calibrated { Quality::Good(sigma) } else { Quality::Uncalibrated(self.progress()) };
+        // Not calibrated: not used, even within the gates. A phone's own hard iron is as
+        // strong as the earth's horizontal field, and in some headings it leaves the
+        // strength and the dip about right while turning the heading by tens of degrees.
+        if !calibrated {
+            self.quality = Quality::Uncalibrated(self.progress());
+            return None;
+        }
+        let sigma = p.sigma + p.sigma_per_amp * current.abs().min(50.0) + p.sigma_per_speed * speed.abs();
+        self.quality = Quality::Good(sigma);
         Some((yaw, sigma * sigma))
     }
 
@@ -419,7 +432,7 @@ mod tests {
             let t = k as f64 * 0.02;
             c.on_gyro(t, 0.0);
             let yaw = 0.5 + 0.6 * (t / 4.0).min(1.0);
-            if let Some(_) = c.on_field(t, field_for(&san_diego(), yaw), 0.0, 0.0) {
+            if c.on_field(t, field_for(&san_diego(), yaw), 0.0, 0.0).is_some() {
                 used_late |= t > 2.5 && t < 4.0;
             }
         }

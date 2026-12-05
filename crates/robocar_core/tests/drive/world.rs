@@ -1,8 +1,10 @@
 //! The simulated world: cones, people and parked cars on a flat plane (metres, x east, y
 //! north), and the true distance between the car's outline and each of them.
 //!
-//! Everything is a circle: the camera reports objects, not surfaces, so walls and kerbs
-//! (which it does not see) are not part of these drives; see `main.rs`.
+//! Everything is a circle: the camera reports objects, not surfaces. A post (or a piece of
+//! wall) is one the camera does not see: the car hits it, and the accelerometer finds out.
+//! Posts are solid: the car stops at them. The others are not (a scenario measures how
+//! close the car came, or how fast it touched).
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
@@ -10,6 +12,8 @@ pub enum Kind {
     Person,
     /// A parked car.
     Vehicle,
+    /// A post, a wall: not seen by the camera, solid.
+    Post,
 }
 
 impl Kind {
@@ -19,6 +23,7 @@ impl Kind {
             Kind::Cone => "traffic cone",
             Kind::Person => "person",
             Kind::Vehicle => "car",
+            Kind::Post => "post",
         }
     }
 }
@@ -45,6 +50,11 @@ impl Obstacle {
     /// A parked car seen end-on: a circle as wide as the car.
     pub fn vehicle(c: (f64, f64)) -> Self {
         Obstacle { c, r: 0.9, kind: Kind::Vehicle, from: f64::NEG_INFINITY, until: f64::INFINITY }
+    }
+
+    /// A post (or a short piece of wall) the camera does not see.
+    pub fn post(c: (f64, f64), r: f64) -> Self {
+        Obstacle { c, r, kind: Kind::Post, from: f64::NEG_INFINITY, until: f64::INFINITY }
     }
 
     pub fn active(&self, t: f64) -> bool {

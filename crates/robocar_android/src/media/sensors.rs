@@ -1,15 +1,32 @@
-//! The phone's accelerometer (or its fused gravity sensor) and gyroscope, read through
-//! ASensorManager on a thread of their own.
+//! The phone's accelerometer (and its fused gravity sensor), gyroscope, magnetometer and
+//! barometer, read through ASensorManager on a thread of their own.
 //!
 //! They replace three things the Pi had to be told: the camera's tilt (`camera_pitch_deg`
 //! came from the config), which way up the camera was mounted (fixed), and the yaw rate,
 //! which came from the steering angle only. The yaw rate is the gyro projected on the
 //! vertical, so it is right however the phone sits in its mount.
+//!
+//! For the car they are turned into its level frame (forward, left, up; `LevelFrame` from
+//! gravity and the mount's yaw, `camera_yaw_deg`) and queued for the app to pass on:
+//! - `Imu`: the acceleration without gravity (the raw accelerometer less the gravity
+//!   sensor, or less its own 1 s low-pass on a phone without one, which then loses a
+//!   steady acceleration after about a second: impacts and jolts are still seen), the yaw
+//!   rate and the camera's pitch, one per accelerometer sample (100 Hz);
+//! - `Magnetic`: the magnetometer, 50 Hz. The uncalibrated sensor where there is one:
+//!   Android's own calibration assumes a phone that turns freely in a constant field, and
+//!   re-estimates itself while driving (the motor's magnets, a steel kerb), shifting the
+//!   heading without saying so. The car learns the offset of phone and car together and
+//!   keeps it (robocar_autonomy::compass). On a phone with only the calibrated sensor the
+//!   car learns what Android leaves, which is usually close to nothing;
+//! - pressure, hPa, 10 Hz, for the road's grade (robocar_autonomy::grade).
 
 // Off Android nothing feeds the fusion but the tests.
 #![cfg_attr(not(target_os = "android"), allow(dead_code))]
 
 use super::orientation;
+use robocar_core::LevelFrame;
+use robocar_core::msgs::{Imu, Magnetic};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -27,6 +44,11 @@ const ACCEL_TAU_S: f64 = 1.0;
 const GRAVITY_TAU_S: f64 = 0.1;
 /// A light smoothing of the gyro so a single noisy sample does not reach the odometry.
 const GYRO_TAU_S: f64 = 0.04;
+/// How many samples wait for the app at most (a few seconds' worth); older ones are dropped
+/// if nobody takes them.
+const MAX_QUEUED: usize = 400;
+/// Pressures outside this (hPa) are not air pressure on the earth's surface.
+const PRESSURE_RANGE: std::ops::RangeInclusive<f64> = 300.0..=1100.0;
 
 /// Low-pass filtered gravity and gyro, fed event by event. Kept apart from the NDK so it can
 /// be tested on any machine.
@@ -40,6 +62,22 @@ pub(crate) struct Fusion {
     yaw_at: Option<Instant>,
     /// Device orientation, clockwise degrees, with hysteresis (see orientation.rs).
     device_orientation: u32,
+    /// Where the camera looks relative to the car's axis, rad, + = left.
+    mount_yaw: f64,
+    imu: VecDeque<Imu>,
+    magnetic: VecDeque<Magnetic>,
+    pressure: VecDeque<(f64, Instant)>,
+}
+
+fn push<T>(q: &mut VecDeque<T>, v: T) {
+    if q.len() >= MAX_QUEUED {
+        q.pop_front();
+    }
+    q.push_back(v);
+}
+
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
 /// Exponential smoothing step for a sample `dt_s` after the previous one.
@@ -86,6 +124,38 @@ impl Fusion {
         self.yaw_at = Some(at);
     }
 
+    /// A raw accelerometer sample (m/s², device frame): queues an `Imu` once gravity is known.
+    pub(crate) fn on_raw_accel(&mut self, a: [f64; 3], at: Instant) {
+        if !a.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        let Some(g) = self.fresh_gravity(at) else { return };
+        let Some(frame) = LevelFrame::new(g, self.mount_yaw) else { return };
+        let yaw_rate = self.yaw_rate(at).map_or(f64::NAN, |(r, _)| r);
+        push(&mut self.imu, Imu { stamp: at, accel: frame.to_level(sub(a, g)), yaw_rate, pitch: frame.camera_pitch() });
+    }
+
+    /// A magnetometer sample (µT, device frame), queued in the level frame.
+    pub(crate) fn on_magnetic(&mut self, m: [f64; 3], at: Instant) {
+        if !m.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        let Some(frame) = self.fresh_gravity(at).and_then(|g| LevelFrame::new(g, self.mount_yaw)) else { return };
+        push(&mut self.magnetic, Magnetic { stamp: at, field: frame.to_level(m) });
+    }
+
+    /// A barometer sample, hPa.
+    pub(crate) fn on_pressure(&mut self, hpa: f64, at: Instant) {
+        if PRESSURE_RANGE.contains(&hpa) {
+            push(&mut self.pressure, (hpa, at));
+        }
+    }
+
+    #[cfg(test)]
+    fn set_mount_yaw_for_test(&mut self, rad: f64) {
+        self.mount_yaw = rad;
+    }
+
     fn fresh_gravity(&self, now: Instant) -> Option<[f64; 3]> {
         let at = self.gravity_at?;
         (now.saturating_duration_since(at) <= GRAVITY_MAX_AGE).then_some(self.gravity?)
@@ -107,6 +177,40 @@ impl Fusion {
     pub(crate) fn image_rotation(&self, sensor_orientation: i32) -> u32 {
         orientation::image_rotation(sensor_orientation, self.device_orientation)
     }
+}
+
+/// Which sensors the phone has, for the screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Found {
+    pub accelerometer: bool,
+    /// Android's gravity sensor (accelerometer and gyroscope fused).
+    pub gravity: bool,
+    pub gyroscope: bool,
+    /// None: no magnetometer; Some(true): the uncalibrated one.
+    pub magnetometer: Option<bool>,
+    pub barometer: bool,
+}
+
+/// "sensors: gravity, gyroscope, compass (raw), barometer", with what is missing after a
+/// semicolon: no barometer means no slope from height (the tilt alone), no magnetometer no
+/// heading before the car drives.
+pub(crate) fn status_text(f: Found) -> String {
+    let mut have = Vec::new();
+    let mut missing = Vec::new();
+    match (f.gravity, f.accelerometer) {
+        (true, _) => have.push("gravity"),
+        (false, true) => have.push("accelerometer"),
+        (false, false) => missing.push("no accelerometer"),
+    }
+    if f.gyroscope { have.push("gyroscope") } else { missing.push("no gyroscope") }
+    match f.magnetometer {
+        Some(true) => have.push("compass (raw)"),
+        Some(false) => have.push("compass"),
+        None => missing.push("no compass"),
+    }
+    if f.barometer { have.push("barometer") } else { missing.push("no barometer") }
+    let parts: Vec<String> = [have, missing].iter().filter(|p| !p.is_empty()).map(|p| p.join(", ")).collect();
+    format!("sensors: {}", parts.join("; "))
 }
 
 struct Shared {
@@ -175,7 +279,30 @@ impl Sensors {
         self.fusion().image_rotation(sensor_orientation)
     }
 
-    /// One short line for the screen, e.g. "sensors: gravity + gyroscope".
+    /// Where the camera looks relative to the car's axis (`camera_yaw_deg`), rad, + = left:
+    /// the car's forward for the accelerometer and the compass.
+    pub fn set_mount_yaw(&self, rad: f64) {
+        if rad.is_finite() {
+            self.fusion().mount_yaw = rad;
+        }
+    }
+
+    /// The accelerometer and gyroscope samples since the last call, in the car's level frame.
+    pub fn take_imu(&self) -> Vec<Imu> {
+        self.fusion().imu.drain(..).collect()
+    }
+
+    /// The magnetometer samples since the last call, in the car's level frame.
+    pub fn take_magnetic(&self) -> Vec<Magnetic> {
+        self.fusion().magnetic.drain(..).collect()
+    }
+
+    /// The barometer samples since the last call: (hPa, when).
+    pub fn take_pressure(&self) -> Vec<(f64, Instant)> {
+        self.fusion().pressure.drain(..).collect()
+    }
+
+    /// One short line for the screen, e.g. "sensors: gravity, gyroscope; no barometer".
     pub fn status(&self) -> String {
         self.shared.status.lock().map(|s| s.clone()).unwrap_or_default()
     }
@@ -192,7 +319,7 @@ impl Drop for Sensors {
 
 #[cfg(target_os = "android")]
 mod ndk {
-    use super::{Fusion, Shared};
+    use super::{status_text, Found, Fusion, Shared};
     use crate::media::{clock_ns, stamp_from_ns};
     use ndk_sys::*;
     use std::ffi::CString;
@@ -200,9 +327,13 @@ mod ndk {
     use std::sync::atomic::Ordering;
     use std::time::Instant;
 
-    /// 100 Hz: plenty for 20 Hz odometry, and under Android 12's 200 Hz cap for apps without
-    /// HIGH_SAMPLING_RATE_SENSORS.
+    /// 100 Hz: plenty for 20 Hz odometry and for a 30 ms impact, and under Android 12's
+    /// 200 Hz cap for apps without HIGH_SAMPLING_RATE_SENSORS.
     const PERIOD_US: i32 = 10_000;
+    /// The compass: 50 Hz (also under Android 12's cap for magnetometers).
+    const MAG_PERIOD_US: i32 = 20_000;
+    /// The barometer: 10 Hz; the grade filters it over a second.
+    const PRESSURE_PERIOD_US: i32 = 100_000;
     const LOOPER_ID: i32 = 7;
 
     /// The sensor manager for this app. getInstanceForPackage wants the package name, which
@@ -222,15 +353,15 @@ mod ndk {
         ASensorManager_getInstance()
     }
 
-    unsafe fn enable(queue: *mut ASensorEventQueue, sensor: *const ASensor) -> bool {
+    unsafe fn enable(queue: *mut ASensorEventQueue, sensor: *const ASensor, period_us: i32) -> bool {
         if sensor.is_null() {
             return false;
         }
-        if ASensorEventQueue_registerSensor(queue, sensor, PERIOD_US, 0) >= 0 {
+        if ASensorEventQueue_registerSensor(queue, sensor, period_us, 0) >= 0 {
             return true;
         }
         ASensorEventQueue_enableSensor(queue, sensor) >= 0
-            && ASensorEventQueue_setEventRate(queue, sensor, PERIOD_US) >= 0
+            && ASensorEventQueue_setEventRate(queue, sensor, period_us) >= 0
     }
 
     fn set_status(shared: &Shared, s: String) {
@@ -252,32 +383,28 @@ mod ndk {
                 set_status(shared, "sensors: no sensor manager".into());
                 return;
             }
-            let gravity = ASensorManager_getDefaultSensor(mgr, ASENSOR_TYPE_GRAVITY);
-            let (accel, fused) = if gravity.is_null() {
-                (ASensorManager_getDefaultSensor(mgr, ASENSOR_TYPE_ACCELEROMETER), false)
-            } else {
-                (gravity, true)
-            };
-            let gyro = ASensorManager_getDefaultSensor(mgr, ASENSOR_TYPE_GYROSCOPE);
+            let sensor = |t| ASensorManager_getDefaultSensor(mgr, t);
+            let gravity = sensor(ASENSOR_TYPE_GRAVITY);
+            let accel = sensor(ASENSOR_TYPE_ACCELEROMETER);
+            let gyro = sensor(ASENSOR_TYPE_GYROSCOPE);
+            let raw_mag = sensor(ASENSOR_TYPE_MAGNETIC_FIELD_UNCALIBRATED);
+            let mag = if raw_mag.is_null() { sensor(ASENSOR_TYPE_MAGNETIC_FIELD) } else { raw_mag };
+            let baro = sensor(ASENSOR_TYPE_PRESSURE);
             let queue = ASensorManager_createEventQueue(mgr, looper, LOOPER_ID, None, null_mut());
             if queue.is_null() {
                 set_status(shared, "sensors: cannot create an event queue".into());
                 return;
             }
-            let have_accel = enable(queue, accel);
-            let have_gyro = enable(queue, gyro);
-            set_status(
-                shared,
-                format!(
-                    "sensors: {} + {}",
-                    match (have_accel, fused) {
-                        (false, _) => "no accelerometer",
-                        (true, true) => "gravity",
-                        (true, false) => "accelerometer",
-                    },
-                    if have_gyro { "gyroscope" } else { "no gyroscope" }
-                ),
-            );
+            let found = Found {
+                gravity: enable(queue, gravity, PERIOD_US),
+                accelerometer: enable(queue, accel, PERIOD_US),
+                gyroscope: enable(queue, gyro, PERIOD_US),
+                magnetometer: enable(queue, mag, MAG_PERIOD_US).then_some(!raw_mag.is_null()),
+                barometer: enable(queue, baro, PRESSURE_PERIOD_US),
+            };
+            // Without Android's gravity sensor, gravity is the accelerometer's low-pass.
+            let fused = found.gravity;
+            set_status(shared, status_text(found));
             let mut events: [ASensorEvent; 32] = std::mem::zeroed();
             while !shared.stop.load(Ordering::Relaxed) {
                 ALooper_pollOnce(100, null_mut(), null_mut(), null_mut());
@@ -293,11 +420,10 @@ mod ndk {
                     }
                 }
             }
-            if have_accel {
-                ASensorEventQueue_disableSensor(queue, accel);
-            }
-            if have_gyro {
-                ASensorEventQueue_disableSensor(queue, gyro);
+            for s in [gravity, accel, gyro, mag, baro] {
+                if !s.is_null() {
+                    ASensorEventQueue_disableSensor(queue, s);
+                }
             }
             ASensorManager_destroyEventQueue(mgr, queue);
         }
@@ -311,8 +437,18 @@ mod ndk {
         let v = [d[0] as f64, d[1] as f64, d[2] as f64];
         let at = stamp_from_ns(ev.timestamp, now_ns, now);
         match ev.type_ {
-            ASENSOR_TYPE_GRAVITY | ASENSOR_TYPE_ACCELEROMETER => fusion.on_accel(v, ev.timestamp, at, fused),
+            ASENSOR_TYPE_GRAVITY => fusion.on_accel(v, ev.timestamp, at, true),
+            ASENSOR_TYPE_ACCELEROMETER => {
+                if !fused {
+                    fusion.on_accel(v, ev.timestamp, at, false);
+                }
+                fusion.on_raw_accel(v, at);
+            }
             ASENSOR_TYPE_GYROSCOPE => fusion.on_gyro(v, ev.timestamp, at),
+            // The uncalibrated sensor's first three values are the raw field (the next
+            // three Android's bias estimate, not used).
+            ASENSOR_TYPE_MAGNETIC_FIELD | ASENSOR_TYPE_MAGNETIC_FIELD_UNCALIBRATED => fusion.on_magnetic(v, at),
+            ASENSOR_TYPE_PRESSURE => fusion.on_pressure(v[0], at),
             _ => {}
         }
     }
@@ -385,5 +521,59 @@ mod tests {
         // Upside down.
         hold(&mut f, [0.0, -9.81, 0.0]);
         assert_eq!(f.image_rotation(90), 270);
+    }
+
+    #[test]
+    fn samples_in_the_cars_level_frame() {
+        let mut f = Fusion::default();
+        let t = Instant::now();
+        // Landscape, camera 10° down, as above; the car brakes at 2 m/s² and turns left.
+        let p = 10f64.to_radians();
+        let up = [p.cos(), 0.0, p.sin()];
+        // The car's forward in the device frame: the camera's (-z) made level.
+        let fwd = [p.sin(), 0.0, -p.cos()];
+        let g = [9.81 * up[0], 9.81 * up[1], 9.81 * up[2]];
+        // Nothing before gravity.
+        f.on_raw_accel(g, t);
+        f.on_magnetic([0.0, 0.0, 40.0], t);
+        assert!(f.imu.is_empty() && f.magnetic.is_empty());
+        f.on_accel(g, 0, t, true);
+        f.on_gyro([0.2 * up[0], 0.2 * up[1], 0.2 * up[2]], 0, t);
+        f.on_raw_accel([g[0] - 2.0 * fwd[0], g[1] - 2.0 * fwd[1], g[2] - 2.0 * fwd[2]], t);
+        let s = f.imu.pop_front().unwrap();
+        assert!((s.accel[0] + 2.0).abs() < 1e-9 && s.accel[1].abs() < 1e-9 && s.accel[2].abs() < 1e-9, "{:?}", s.accel);
+        assert!((s.yaw_rate - 0.2).abs() < 1e-9 && (s.pitch - p).abs() < 1e-9);
+        // A field pointing north and down, the car facing north: forward and down in the level frame.
+        let field = [20.0 * fwd[0] - 40.0 * up[0], 20.0 * fwd[1] - 40.0 * up[1], 20.0 * fwd[2] - 40.0 * up[2]];
+        f.on_magnetic(field, t);
+        let m = f.magnetic.pop_front().unwrap().field;
+        assert!((m[0] - 20.0).abs() < 1e-9 && m[1].abs() < 1e-9 && (m[2] + 40.0).abs() < 1e-9, "{m:?}");
+        // The camera turned 30° left of the car's axis: the car's forward is 30° right of it.
+        f.set_mount_yaw_for_test(30f64.to_radians());
+        f.on_magnetic(field, t);
+        let m = f.magnetic.pop_front().unwrap().field;
+        assert!((m[0] - 20.0 * 30f64.to_radians().cos()).abs() < 1e-9 && (m[1] - 10.0).abs() < 1e-9, "{m:?}");
+        // No gyroscope: the yaw rate is NaN, the rest is there.
+        let mut f = Fusion::default();
+        f.on_accel(g, 0, t, true);
+        f.on_raw_accel(g, t);
+        assert!(f.imu[0].yaw_rate.is_nan());
+        // The barometer: air pressure only; the queue keeps the newest few seconds.
+        f.on_pressure(1013.2, t);
+        f.on_pressure(0.0, t);
+        assert_eq!(f.pressure.len(), 1);
+        for _ in 0..1000 {
+            f.on_raw_accel(g, t);
+        }
+        assert_eq!(f.imu.len(), MAX_QUEUED);
+    }
+
+    #[test]
+    fn what_the_phone_has() {
+        let all = Found { accelerometer: true, gravity: true, gyroscope: true, magnetometer: Some(true), barometer: true };
+        assert_eq!(status_text(all), "sensors: gravity, gyroscope, compass (raw), barometer");
+        let cheap = Found { accelerometer: true, magnetometer: Some(false), ..Found::default() };
+        assert_eq!(status_text(cheap), "sensors: accelerometer, compass; no gyroscope, no barometer");
+        assert_eq!(status_text(Found::default()), "sensors: no accelerometer, no gyroscope, no compass, no barometer");
     }
 }

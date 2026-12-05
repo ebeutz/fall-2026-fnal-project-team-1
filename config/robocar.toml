@@ -85,6 +85,29 @@ other_radius = 0.3
 # How fast the free room ahead may grow from one frame to the next (m/s), so one missed
 # detection does not let the car lunge forward.
 free_growth_rate = 2.0
+# The phone's accelerometer: a deceleration this hard (m/s^2, over 30 ms) that the wheels
+# confirm (they lose half their speed within 0.3 s) is a collision with something the
+# camera did not see: emergency stop, said on the screen, the website and by voice.
+# Braking (at most 4 m/s^2) and bumps stay below it. 0: off.
+impact_accel = 8.0
+# Told to drive at min_speed or more while the wheels do not turn for this long (s; twice
+# as long uphill): stalled (a kerb, a wall, too steep). The route pauses; by hand the
+# throttle is cut until the stick is let go. 0: off.
+stall_time = 2.0
+# The hardest the car brakes on level ground (m/s^2); decel is the part of it planned with.
+# Downhill (slope from the barometer) gravity takes g*sin(slope) of it: the governor plans
+# with that share of decel and drives at most max_speed times its square root.
+brake_capacity = 3.0
+# Night: the camera exposes longer and a moving picture smears. The speed is limited so that
+# something blur_distance (m) away smears by at most blur_px pixels in one exposure, with a
+# camera of focal_px pixels per radian (500: 640 pixels over 65 degrees): about 1 m/s at
+# 33 ms. In daylight (a few ms) the limit is far above max_speed. At night (and when too
+# dark) night_reaction_time (s) is added to reaction_time: people are found later in a
+# dark, noisy picture.
+blur_px = 4.0
+blur_distance = 4.0
+focal_px = 500.0
+night_reaction_time = 0.3
 
 [navigator]
 # Route files (GPX/KML/GeoJSON/links/lat,lon lists) live in
@@ -105,16 +128,29 @@ max_lateral_accel = 1.5
 # A fix older than this counts as lost (s): the car stands until GPS is back. Phones report
 # about once a second; 3.0 rides out one late fix.
 fix_timeout = 3.0
-# Heading: after 'start' the car drives straight at acquire_speed until the GPS course
-# shows which way it points. The course is used above heading_min_speed (keep it below
-# min_speed), each one with weight heading_gain. Between fixes the phone's gyroscope turns
-# the heading.
+# Position and heading come from a Kalman filter over the odometry, the gyroscope, the GPS
+# and the compass (see README, "Following a GPS route").
+# Heading: a calibrated compass gives it before the car moves. Without one, after 'start'
+# the car drives straight at acquire_speed until the GPS course shows which way it points.
+# The course is used above heading_min_speed (Android gives none below about 0.5 m/s).
+# A heading this good (1 sigma, degrees) needs no straight drive: start_heading_error.
 acquire_speed = 0.7
-heading_min_speed = 0.3
-heading_gain = 0.3
-# Time constant with which a GPS fix corrects the position carried by the odometry (s);
-# 0 jumps to each fix.
-position_filter = 1.5
+heading_min_speed = 0.5
+compass = true
+start_heading_error = 15.0
+# The GPS error that wanders slowly: at least gps_bias (m, 1 sigma per axis; more when the
+# phone reports a poorer accuracy), changing over gps_bias_time (s). Phones: 2-3 m, 30-60 s.
+gps_bias = 2.0
+gps_bias_time = 45.0
+# A route waits ("waiting for GPS: +-n m") while the position is worse than this (m, 68 %,
+# like the phone's accuracy), and goes on by itself when it is better. 'start' and 'goto'
+# also wait for settle_fixes good fixes in a row. Driving with the controller is never held.
+max_position_error = 6.0
+settle_fixes = 3
+# Fixes that do not fit the estimate (multipath: 10-40 m off) are not used. Only when they
+# have agreed with each other and not with the estimate for this long (s) is the estimate
+# moved to them (the car was carried, or slipped for long).
+reacquire_time = 8.0
 # 'start' and 'goto' are refused when the route or the point is further from the car than
 # this (m): the wrong file, or latitude and longitude the wrong way round.
 max_route_distance = 500.0
@@ -129,9 +165,9 @@ require_people_check = true
 # avoid_distance (m).
 avoid_distance = 2.0
 avoid_speed = 0.6
-# A detour goes no further from the route than this (m); beyond it the car waits for the
-# way back to clear.
-avoid_max_offset = 2.0
+# A detour goes no further from the route than this (m, by GPS: keep it above the GPS's
+# wandering error); beyond it the car waits for the way back to clear.
+avoid_max_offset = 2.5
 avoid_horizon = 4.0
 avoid_min_free = 1.0
 record_spacing = 2.0

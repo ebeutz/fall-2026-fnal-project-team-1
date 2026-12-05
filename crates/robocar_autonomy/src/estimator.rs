@@ -26,10 +26,13 @@
 //!
 //! A fix that does not fit the estimate within its uncertainty (the Mahalanobis distance of
 //! its innovation, 99.9 % for two degrees of freedom) is not used: a multipath fix 20 m off
-//! does not move the car's position, and the car does not steer towards it. Only when
-//! `reacquire_fixes` fixes in a row disagree with the estimate and agree with each other is
-//! the estimate the one that is wrong (the car was carried, the wheels slipped for a long
-//! time): it is moved to them.
+//! does not move the car's position, and the car does not steer towards it. Only when the
+//! fixes have disagreed with the estimate for `reacquire_time` seconds in a row, and agree
+//! with each other, is the estimate the one that is wrong (the car was carried, the wheels
+//! slipped for a long time): it is moved to them. Seconds, not fixes: multipath lasts
+//! seconds whatever the fix rate, and four fixes in the same wrong place happen at 1 Hz.
+//! Multipath that stays in one place for longer (parked beside a glass wall) does move the
+//! estimate; the good fixes after it move it back after the same time.
 
 use crate::wrap_pi;
 
@@ -58,12 +61,15 @@ pub const ACCURACY_PER_SIGMA: f64 = 1.51;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EstimatorParams {
     /// Standard deviation (per axis) and correlation time of the GPS error that wanders
-    /// slowly, m and s.
+    /// slowly, m and s. The standard deviation is the least assumed: when the receiver
+    /// reports a worse accuracy (under trees, beside buildings), half of its variance is
+    /// taken as this wandering error instead, at once, so that a stretch of bad fixes
+    /// moves the estimate little and the odometry carries the car through it.
     pub gps_bias: f64,
     pub gps_bias_time: f64,
-    /// Fixes in a row that agree with each other and not with the estimate before the
-    /// estimate is moved to them.
-    pub reacquire_fixes: u32,
+    /// How long fixes must agree with each other and not with the estimate before the
+    /// estimate is moved to them, s (at least three fixes).
+    pub reacquire_time: f64,
     /// The GPS course is used above this speed (m/s), and above 2.5 times its own error.
     pub course_min_speed: f64,
     /// Relative error of the odometry's speed (wheel size, slip), 1 sigma.
@@ -74,7 +80,7 @@ pub struct EstimatorParams {
 
 impl Default for EstimatorParams {
     fn default() -> Self {
-        EstimatorParams { gps_bias: 2.0, gps_bias_time: 45.0, reacquire_fixes: 4, course_min_speed: 0.5, odometry_noise: 0.05, gyro_noise: 0.003 }
+        EstimatorParams { gps_bias: 2.0, gps_bias_time: 45.0, reacquire_time: 8.0, course_min_speed: 0.5, odometry_noise: 0.05, gyro_noise: 0.003 }
     }
 }
 
@@ -87,6 +93,9 @@ enum Ev {
     Course { z: f64, var: f64 },
     Speed { z: f64, var: f64 },
     Heading { z: f64, var: f64 },
+    /// The heading is this, whatever it was (courses in a row disagreed with it): set in
+    /// the replay too, where the states before still knew the old one.
+    ResetHeading { z: f64, var: f64 },
     ZeroRate { z: f64, var: f64 },
 }
 
@@ -102,6 +111,10 @@ struct State {
     w: f64,
     gyro: bool,
     slip: bool,
+    /// The variance the wandering GPS error has in the long run, m² per axis: at least
+    /// `gps_bias`², more after the receiver reported a poor accuracy (the worst since the
+    /// accuracy last got four times better).
+    bias_var: f64,
 }
 
 /// What the last GPS fix did.
@@ -167,11 +180,11 @@ impl State {
         p[X][X] = 1e6;
         p[Y][Y] = 1e6;
         p[YAW][YAW] = 10.0;
-        p[BG][BG] = 0.02f64.powi(2);
+        p[BG][BG] = 0.006f64.powi(2);
         p[SCALE][SCALE] = 0.05f64.powi(2);
         let mut x = [0.0; N];
         x[SCALE] = 1.0;
-        State { t: f64::NAN, x, p, pos_known: false, yaw_known: false, v: 0.0, w: 0.0, gyro: false, slip: false }
+        State { t: f64::NAN, x, p, pos_known: false, yaw_known: false, v: 0.0, w: 0.0, gyro: false, slip: false, bias_var: 0.0 }
     }
 }
 
@@ -247,9 +260,14 @@ impl Estimator {
         }
         self.used_in_a_row = 0;
         self.rejected.push((t, nu.0, nu.1, var));
-        let n = self.params.reacquire_fixes.max(2) as usize;
-        if self.rejected.len() >= n {
-            let last = &self.rejected[self.rejected.len() - n..];
+        let window = self.params.reacquire_time.max(0.5);
+        // The rejected run is long enough: those of the last `window` seconds decide.
+        self.rejected.retain(|r| r.0 >= t - 2.0 * window);
+        let long = t - self.rejected[0].0 >= window;
+        let from = self.rejected.iter().position(|r| r.0 >= t - window).unwrap_or(0);
+        let n = self.rejected.len() - from;
+        if long && n >= 3 {
+            let last = &self.rejected[from..];
             let (mx, my) = (last.iter().map(|r| r.1).sum::<f64>() / n as f64, last.iter().map(|r| r.2).sum::<f64>() / n as f64);
             let var_mean = last.iter().map(|r| r.3).sum::<f64>() / n as f64;
             // They agree with each other: each within 3 sigma (and 3 m) of their mean.
@@ -258,8 +276,9 @@ impl Estimator {
                 self.history.clear();
                 self.s = self.state_at_now();
                 let s = &mut self.s;
-                s.x[X] += mx;
-                s.x[Y] += my;
+                // The fixes are at position plus wandering error plus the innovation.
+                s.x[X] += mx + s.x[BX];
+                s.x[Y] += my + s.x[BY];
                 s.x[BX] = 0.0;
                 s.x[BY] = 0.0;
                 for i in [X, Y, BX, BY] {
@@ -317,8 +336,7 @@ impl Estimator {
                     self.course_rejected += 1;
                     if self.course_rejected >= 3 {
                         self.course_rejected = 0;
-                        self.forget_heading();
-                        self.push(t, Ev::Heading { z: course, var });
+                        self.push(t, Ev::ResetHeading { z: course, var });
                     }
                 }
             }
@@ -335,6 +353,13 @@ impl Estimator {
     /// A heading from the compass at `t` (rad, counter-clockwise from east, true north)
     /// with its variance. Starts the heading when there is none yet and it is good to 15°.
     /// Returns whether it was used.
+    ///
+    /// Only while the heading is less certain than the reading: the compass's errors (hard
+    /// iron left over, the car's own iron, the phone's yaw in its mount, the declination)
+    /// are the same from one reading to the next, so five readings a second must not be
+    /// averaged to a heading better than one of them. Standing or slow the heading stays
+    /// about as good as the compass; driving, the GPS course and the gyroscope make it
+    /// better and the compass is no longer used, until the course goes (slow again).
     pub fn compass(&mut self, t: f64, yaw: f64, var: f64) -> bool {
         if !(yaw.is_finite() && var.is_finite() && var > 0.0) || self.too_old(t) {
             return false;
@@ -345,6 +370,9 @@ impl Estimator {
                 self.push(t, Ev::Heading { z: yaw, var });
                 return true;
             }
+            return false;
+        }
+        if st.p[YAW][YAW] < var {
             return false;
         }
         let nu = wrap_pi(yaw - st.x[YAW]);
@@ -532,7 +560,7 @@ fn propagate(st: &mut State, t: f64, prm: &EstimatorParams) {
     p[YAW][YAW] += if st.gyro { prm.gyro_noise.powi(2) * dt } else { (0.03 + 0.1 * v.abs()).powi(2) * dt };
     p[BG][BG] += 1e-5f64.powi(2) * dt;
     p[SCALE][SCALE] += 1e-3f64.powi(2) * dt;
-    let qb = prm.gps_bias.powi(2) * (1.0 - a * a);
+    let qb = st.bias_var.max(prm.gps_bias.powi(2)) * (1.0 - a * a);
     p[BX][BX] += qb;
     p[BY][BY] += qb;
     st.p = p;
@@ -578,6 +606,27 @@ fn apply(st: &mut State, t: f64, ev: Ev, prm: &EstimatorParams) {
                 st.pos_known = true;
                 return;
             }
+            // The receiver's accuracy says how large its wandering error is now. Worse than
+            // before (under trees): larger from now on. Four times better (in the open
+            // again): the error measured under the trees is gone, it is not carried over
+            // (it would put every good fix tens of metres from position plus error).
+            let b = var.max(prm.gps_bias.powi(2));
+            let before = st.bias_var.max(prm.gps_bias.powi(2));
+            if b > before {
+                st.p[BX][BX] += b - before;
+                st.p[BY][BY] += b - before;
+                st.bias_var = b;
+            } else if b < before / 4.0 {
+                for i in [BX, BY] {
+                    st.x[i] = 0.0;
+                    for j in 0..N {
+                        st.p[i][j] = 0.0;
+                        st.p[j][i] = 0.0;
+                    }
+                    st.p[i][i] = b;
+                }
+                st.bias_var = b;
+            }
             let mut h0 = [0.0; N];
             h0[X] = 1.0;
             h0[BX] = 1.0;
@@ -586,6 +635,15 @@ fn apply(st: &mut State, t: f64, ev: Ev, prm: &EstimatorParams) {
             h1[Y] = 1.0;
             h1[BY] = 1.0;
             update(st, &h1, z.1 - st.x[Y] - st.x[BY], var);
+        }
+        Ev::ResetHeading { z, var } => {
+            st.x[YAW] = wrap_pi(z);
+            for j in 0..N {
+                st.p[YAW][j] = 0.0;
+                st.p[j][YAW] = 0.0;
+            }
+            st.p[YAW][YAW] = var;
+            st.yaw_known = true;
         }
         Ev::Heading { z, var } if !st.yaw_known => {
             st.x[YAW] = wrap_pi(z);
@@ -626,8 +684,8 @@ fn update(st: &mut State, h: &V, nu: f64, r: f64) {
         return;
     }
     let k: V = std::array::from_fn(|i| ph[i] / s);
-    for i in 0..N {
-        st.x[i] += k[i] * nu;
+    for (x, k) in st.x.iter_mut().zip(&k) {
+        *x += k * nu;
     }
     // P = (I - K H) P (I - K H)ᵀ + K r Kᵀ
     let mut a = eye();
@@ -637,20 +695,13 @@ fn update(st: &mut State, h: &V, nu: f64, r: f64) {
         }
     }
     let mut np = fpft(&a, &st.p);
-    for i in 0..N {
-        for j in 0..N {
-            np[i][j] += k[i] * r * k[j];
+    for (row, ki) in np.iter_mut().zip(&k) {
+        for (v, kj) in row.iter_mut().zip(&k) {
+            *v += ki * r * kj;
         }
     }
     // Symmetric to the last bit.
-    for i in 0..N {
-        for j in 0..i {
-            let m = 0.5 * (np[i][j] + np[j][i]);
-            np[i][j] = m;
-            np[j][i] = m;
-        }
-    }
-    st.p = np;
+    st.p = std::array::from_fn(|i| std::array::from_fn(|j| 0.5 * (np[i][j] + np[j][i])));
 }
 
 #[cfg(test)]
@@ -716,8 +767,14 @@ mod tests {
         e.odometry(20.05, 1.0, 0.0, true, false);
         let after = e.position().unwrap();
         assert!((after.1 - before.1).abs() < 0.01, "{before:?} {after:?}");
-        // Three such fixes in a row (up to reacquire_fixes - 1) still change nothing.
-        drive(&mut e, 2.0, 0.0, |_| None);
+        // More such fixes, for less than reacquire_time, still change nothing.
+        for k in 1..=6 {
+            let t = 20.0 + k as f64;
+            for j in 1..=20 {
+                e.odometry(t - 1.0 + j as f64 * 0.05, 1.0, 0.0, true, false);
+            }
+            assert_eq!(e.gps_position(t, (t + 15.0, 25.0), 3.0), FixVerdict::Rejected);
+        }
         assert_eq!(e.reacquisitions(), 0);
     }
 
@@ -727,15 +784,17 @@ mod tests {
         drive(&mut e, 20.0, 0.0, |t| Some((t, 0.0)));
         // The car was carried 15 m north: every fix from now on says so.
         let mut verdicts = Vec::new();
-        for k in 1..=5 {
+        for k in 1..=10 {
             let t = 20.0 + k as f64;
             for j in 1..=20 {
                 e.odometry(t - 1.0 + j as f64 * 0.05, 1.0, 0.0, true, false);
             }
             verdicts.push(e.gps_position(t, (t, 15.0), 3.0));
         }
-        assert_eq!(verdicts[..3], [FixVerdict::Rejected; 3]);
-        assert_eq!(verdicts[3], FixVerdict::Reacquired);
+        // 8 s (reacquire_time) from the first: the ninth.
+        assert_eq!(verdicts[..8], [FixVerdict::Rejected; 8]);
+        assert_eq!(verdicts[8], FixVerdict::Reacquired);
+        assert_eq!(verdicts[9], FixVerdict::Used);
         let (_, y) = e.position().unwrap();
         assert!((y - 15.0).abs() < 1.5, "{y}");
     }

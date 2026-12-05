@@ -98,6 +98,9 @@ pub struct Navigator {
     est: Estimator,
     /// 'start' or 'goto' waits for good fixes in a row.
     settling: bool,
+    /// Fixes the estimator took, in a row, since the last 'start' or 'goto': fixes from
+    /// before it do not count, the car may have been carried since.
+    settled: u32,
     /// The heading was good enough to follow by (it is kept from then on, even when its
     /// uncertainty grows).
     have_heading: bool,
@@ -160,7 +163,7 @@ struct Frame {
 
 /// The estimator's settings from the navigator's.
 fn estimator_params(c: &NavConfig) -> EstimatorParams {
-    EstimatorParams { gps_bias: c.gps_bias, gps_bias_time: c.gps_bias_time, reacquire_fixes: c.reacquire_fixes, course_min_speed: c.heading_min_speed, ..EstimatorParams::default() }
+    EstimatorParams { gps_bias: c.gps_bias, gps_bias_time: c.gps_bias_time, reacquire_time: c.reacquire_time, course_min_speed: c.heading_min_speed, ..EstimatorParams::default() }
 }
 
 /// A distance for a message: "730 m", "2800 km".
@@ -212,6 +215,7 @@ impl Navigator {
             tracker: None,
             est: Estimator::new(estimator_params(&cfg_copy)),
             settling: false,
+            settled: 0,
             have_heading: false,
             gyro: false,
             dark: None,
@@ -317,6 +321,7 @@ impl Navigator {
             self.est.forget_heading();
         }
         self.settling = true;
+        self.settled = 0;
         self.have_heading = false;
         self.idle_travel = 0.0;
         self.acquire_since = None;
@@ -341,9 +346,16 @@ impl Navigator {
         let frame = *self.frame.get_or_insert_with(|| LocalFrame::new(p));
         let local = frame.to_local(p);
         match self.est.gps_position(measured, local, f.accuracy) {
-            FixVerdict::Reacquired => log::warn!("GPS: the position estimate was off; moved to the last {} fixes", self.cfg.reacquire_fixes),
-            FixVerdict::Rejected => log::info!("GPS: a fix {:.0} m (±{:.0} m) from the estimate was not used", self.est.position().map_or(f64::NAN, |q| (q.0 - local.0).hypot(q.1 - local.1)), f.accuracy),
-            _ => {}
+            FixVerdict::Used => self.settled += 1,
+            FixVerdict::Reacquired => {
+                self.settled = 1;
+                log::warn!("GPS: the position estimate was off; moved to the fixes of the last {:.0} s", self.cfg.reacquire_time)
+            }
+            FixVerdict::Rejected => {
+                self.settled = 0;
+                log::info!("GPS: a fix {:.0} m (±{:.0} m) from the estimate was not used", self.est.position().map_or(f64::NAN, |q| (q.0 - local.0).hypot(q.1 - local.1)), f.accuracy)
+            }
+            FixVerdict::TooOld => {}
         }
         if let Some((east, north)) = f.velocity {
             self.est.gps_velocity(measured, east, north, f.speed_accuracy, f.course_accuracy);
@@ -535,12 +547,14 @@ impl Navigator {
         let c = &self.cfg;
         let err = self.est.position_error();
         if self.settling {
-            let n = self.est.fixes_in_a_row();
+            let n = self.settled;
             if n >= c.settle_fixes && err <= c.max_position_error {
                 self.settling = false;
                 return None;
             }
-            return Some(format!("waiting for GPS to settle: {} of {} good fixes, ±{:.0} m", n.min(c.settle_fixes), c.settle_fixes, err.min(999.0)));
+            if n < c.settle_fixes {
+                return Some(format!("waiting for GPS to settle: {} of {} good fixes, ±{:.0} m", n, c.settle_fixes, err.min(999.0)));
+            }
         }
         (err > c.max_position_error).then(|| format!("waiting for GPS: ±{:.0} m (needs {:.0} m)", err.min(999.0), c.max_position_error))
     }
@@ -581,7 +595,9 @@ impl Navigator {
         // A route the car is nowhere near is the wrong file, or one with latitude and
         // longitude the wrong way round (still valid coordinates, on another continent).
         // "From the nearest point" would be a straight line towards it, for ever.
-        if self.active() && self.check_distance && fix_ok {
+        // Asked first: the distance is measured from a settled position.
+        let gps_wait = if self.active() && fix_ok { self.gps_wait() } else { None };
+        if self.active() && self.check_distance && fix_ok && gps_wait.is_none() {
             let far = match (self.est.position(), self.tracker.as_ref()) {
                 (Some(pos), Some(t)) => Some(t.path.project(pos, 0.0, f64::INFINITY).offset.abs()),
                 _ => None,
@@ -603,7 +619,7 @@ impl Navigator {
             self.mode = mode::NO_FIX;
             self.hold_up("no GPS fix: waiting for one");
             Some((0.0, 0.0))
-        } else if let Some(why) = self.gps_wait() {
+        } else if let Some(why) = gps_wait {
             // A position worse than the route can be followed by: stand until the GPS is
             // good again (the car drives on by itself then). The wheels stay where they
             // are: the car may still be rolling.
@@ -705,7 +721,15 @@ impl Navigator {
                             let nearest = blocking.iter().map(|(_, f)| *f).fold(f64::INFINITY, f64::min);
                             let near: Vec<(f64, f64)> = blocking.iter().filter(|(_, f)| nearest < c.avoid_distance + 0.5 && *f <= nearest + OBJECT_DEPTH).map(|(p, _)| *p).collect();
                             if let Some(far_x) = near.iter().map(|p| p.0).reduce(f64::max) {
-                                let side = near.iter().map(|p| p.1).sum::<f64>().signum();
+                                // The side is chosen once per object (until it is passed):
+                                // an object straight ahead has points on both sides, and a
+                                // side that followed their sum from frame to frame flipped
+                                // with the noise and left only "straight on" between the
+                                // two halves.
+                                let side = match self.avoid_pass {
+                                    Some((at, side)) if self.travelled < at => side,
+                                    _ => near.iter().map(|p| p.1).sum::<f64>().signum(),
+                                };
                                 let at = travelled_at_frame + far_x.max(0.0) + c.rear_x + c.avoid_margin;
                                 self.avoid_pass = Some((at, if side == 0.0 { 1.0 } else { side }));
                             }
@@ -908,20 +932,29 @@ mod tests {
         let mut n = Navigator::new(NavConfig::default(), dir.path().to_path_buf());
         n.on_fix(&fix(32.8800, -117.2340), 0.0, 0.0);
         n.command("start r").unwrap();
-        // Frames without the model.
-        n.on_frame(Vec::new(), 0.0, 0.1);
+        // The GPS settles first: three good fixes after the 'start'.
+        n.on_frame(Vec::new(), 80.0, 0.1);
+        n.on_safety(sst::CLEAR, false, 0.1);
         assert_eq!(n.tick(0.1), Some(Cmd::default()));
+        assert_eq!(n.mode, mode::NO_FIX);
+        assert!(n.message().starts_with("waiting for GPS to settle: 0 of 3"), "{}", n.message());
+        for t in [1.0, 2.0, 3.0] {
+            n.on_fix(&fix(32.8800, -117.2340), t, t);
+        }
+        // Frames without the model.
+        n.on_frame(Vec::new(), 0.0, 3.1);
+        assert_eq!(n.tick(3.1), Some(Cmd::default()));
         assert_eq!(n.mode, mode::WAITING);
         assert!(robocar_autonomy::watch::nobody_looking(n.message()), "{}", n.message());
         // The model sees a frame: off it goes, straight ahead to find the heading.
-        n.on_frame(Vec::new(), 80.0, 0.2);
-        n.on_safety(sst::CLEAR, false, 0.2);
-        let c = n.tick(0.2).unwrap();
+        n.on_frame(Vec::new(), 80.0, 3.2);
+        n.on_safety(sst::CLEAR, false, 3.2);
+        let c = n.tick(3.2).unwrap();
         assert_eq!((c.speed, n.mode), (0.7, mode::FOLLOWING));
-        assert_eq!(n.status(0.2).message, "finding the heading: driving straight ahead");
+        assert_eq!(n.status(3.2).message, "finding the heading: driving straight ahead");
         // The emergency stop pauses it.
-        n.on_safety(sst::ESTOP, true, 0.25);
-        n.tick(0.25);
+        n.on_safety(sst::ESTOP, true, 3.25);
+        n.tick(3.25);
         assert_eq!(n.mode, mode::PAUSED);
     }
 }

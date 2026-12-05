@@ -14,8 +14,10 @@
 //!   measured gravity).
 //!
 //! Together: the mount's tilt is learned as the tilt minus the barometer's slope,
-//! averaged over the distance driven; after that the slope is the tilt less the mount's
-//! tilt, at once. Without a barometer the slope is not known (the screen says so): the
+//! averaged over the distance driven, where the tilt stayed the same over the barometer's
+//! whole window (on a slope that changes, the barometer's slope is the window's average and
+//! the tilt the slope here); after that the slope is the tilt less the mount's tilt, at
+//! once. Without a barometer the slope is not known (the screen says so): the
 //! tilt alone cannot be trusted, it would take a phone mounted 5° down for a hill.
 //!
 //! The safety governor brakes earlier downhill (gravity takes from the brakes), the stall
@@ -41,14 +43,17 @@ pub struct Grade {
     p0: Option<f64>,
     /// Low-passed height and when.
     h: Option<(f64, f64)>,
-    /// Distance driven (odometry) and the height there, every half metre.
-    profile: VecDeque<(f64, f64, f64)>,
+    /// Distance driven (odometry), the height there, when, and the tilt then (NaN: not
+    /// known), every half metre.
+    profile: VecDeque<(f64, f64, f64, f64)>,
     travelled: f64,
     baro: Option<(f64, f64)>,
     /// Low-passed tilt (rad, camera down positive) and when; whether it is steady.
     tilt: Option<(f64, f64)>,
     steady: bool,
-    mount: Option<f64>,
+    /// The mount's tilt: the sums of tilt-plus-slope times distance and of the distance,
+    /// both fading over `MOUNT_AVERAGE` m (a weighted mean of the last 40 m or so).
+    mount_sum: (f64, f64),
     mount_distance: f64,
     have_barometer: bool,
 }
@@ -99,25 +104,27 @@ impl Grade {
         let Some((h, _)) = self.h else { return };
         if self.profile.back().is_none_or(|p| self.travelled - p.0 >= 0.5) {
             // Height per forward metre: reversing, the height comes the other way.
-            self.profile.push_back((self.travelled, h * ds.signum(), t));
+            let tilt = self.tilt.map_or(f64::NAN, |x| x.0);
+            self.profile.push_back((self.travelled, h * ds.signum(), t, tilt));
         }
         while self.profile.len() > 2 && self.travelled - self.profile[1].0 >= WINDOW {
             self.profile.pop_front();
         }
-        let (d0, h0, t0) = self.profile[0];
+        let (d0, h0, t0, _) = self.profile[0];
         let run = self.travelled - d0;
         if run >= WINDOW && t - t0 < 30.0 {
             let slope = (h * ds.signum() - h0) / run;
             self.baro = Some((slope.clamp(-0.4, 0.4), t));
             // Learn the mount's tilt: the camera looks down by the mount's tilt less the
             // slope (uphill raises the nose).
-            if let (Some((tilt, _)), true) = (self.tilt, self.steady) {
+            // Only where the slope stayed the same over the window (within a degree).
+            let tilts = self.profile.iter().map(|p| p.3);
+            let (lo, hi) = tilts.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| (lo.min(x), hi.max(x)));
+            let same = hi - lo < 1f64.to_radians();
+            if let (Some((tilt, _)), true, true) = (self.tilt, self.steady, same) {
                 let m = tilt + slope;
-                let w = (ds.abs() / MOUNT_AVERAGE).min(1.0);
-                self.mount = Some(match self.mount {
-                    Some(old) => old + w * (m - old),
-                    None => m,
-                });
+                let fade = (-ds.abs() / MOUNT_AVERAGE).exp();
+                self.mount_sum = (self.mount_sum.0 * fade + m * ds.abs(), self.mount_sum.1 * fade + ds.abs());
                 self.mount_distance += ds.abs();
             }
         } else if t - t0 >= 30.0 {
@@ -131,7 +138,8 @@ impl Grade {
 
     /// The slope ahead (rise over run, + uphill), if known at `t`.
     pub fn grade(&self, t: f64) -> Option<f64> {
-        if let (Some(m), Some((tilt, at))) = (self.mount, self.tilt) {
+        if let (true, Some((tilt, at))) = (self.mount_sum.1 > 0.0, self.tilt) {
+            let m = self.mount_sum.0 / self.mount_sum.1;
             if self.mount_distance >= MOUNT_DISTANCE && t - at < 1.0 {
                 return Some((m - tilt).clamp(-0.4, 0.4));
             }

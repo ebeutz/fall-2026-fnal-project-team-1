@@ -17,8 +17,9 @@
 //! camera sees ahead (the nose swinging out), not against anything behind the car.
 //!
 //! New on the phone: downhill (the slope from the barometer and the tilt, see
-//! `robocar_autonomy::grade`) the braking assumed is `decel` less what gravity takes from
-//! it, so the car keeps its stopping distance on a hill; uphill it is not counted on. In
+//! `robocar_autonomy::grade`) the braking assumed is the share of `decel` that gravity
+//! leaves of `brake_capacity`, and the top speed is lowered by the square root of that
+//! share, so the car keeps its stopping distance on a hill; uphill it is not counted on. In
 //! the dark ([`Governor::set_light`]) the speed is limited for the camera's motion blur
 //! and the reaction time is longer. An emergency stop can carry its reason (an impact).
 
@@ -126,15 +127,21 @@ impl Governor {
 
     /// The braking the car can count on for a command of `speed` on the slope, m/s².
     pub fn braking(&self, speed: f64) -> f64 {
+        self.cfg.decel * self.downhill_share(speed)
+    }
+
+    /// The share of the level ground's braking left for a command of `speed` on the slope:
+    /// 1 on the level and uphill. Going downhill (forwards with the slope down ahead, or
+    /// backwards with it up ahead) gravity pulls with g sin(slope) against the brakes;
+    /// never less than a fifth (a slope that steep is not driven anyway).
+    fn downhill_share(&self, speed: f64) -> f64 {
         let c = &self.cfg;
         match self.grade {
-            // Going downhill (forwards with the slope down ahead, or backwards with it up
-            // ahead), gravity pulls with g sin(slope) against the brakes.
-            Some(g) if g * speed.signum() < 0.0 => {
+            Some(g) if g * speed.signum() < 0.0 && c.brake_capacity > 0.0 => {
                 let sin = (g / (1.0 + g * g).sqrt()).abs();
-                (c.decel - robocar_autonomy::inertial::G * sin).max(0.2 * c.decel).max(0.1)
+                (1.0 - robocar_autonomy::inertial::G * sin / c.brake_capacity).max(0.2)
             }
-            _ => c.decel,
+            _ => 1.0,
         }
     }
 
@@ -275,12 +282,14 @@ impl Governor {
             person_age: self.person.age(now),
         };
         let requested_now = cmd.map(|c| c.speed).unwrap_or(0.0);
+        // Downhill: less braking, and a top speed that stops in the level ground's distance.
+        let share = self.downhill_share(requested_now);
         let p = SafetyParams {
             stop_distance: c.stop_distance,
-            decel: self.braking(requested_now),
+            decel: c.decel * share,
             reaction_time: c.reaction_time + self.light.1,
-            max_speed: c.max_speed.min(self.light.0),
-            max_reverse: c.max_reverse.min(self.light.0),
+            max_speed: (c.max_speed * share.sqrt()).min(self.light.0),
+            max_reverse: (c.max_reverse * share.sqrt()).min(self.light.0),
             blind_speed: c.blind_speed,
             min_speed: c.min_speed,
         };
@@ -312,6 +321,8 @@ impl Governor {
             st::STOP_OBSTACLE if requested < 0.0 => format!("obstacle {:.2} m behind", behind.unwrap_or(0.0)),
             st::SLOW if requested < 0.0 => format!("obstacle {:.1} m behind: limited to {:.2} m/s", behind.unwrap_or(0.0), d.limit),
             st::STOP_OBSTACLE => format!("obstacle {:.2} m ahead", arc.unwrap_or(0.0)),
+            // The light's limit is what holds the car back, not the obstacle.
+            st::SLOW if requested.abs() > self.light.0 + 1e-9 && (d.limit - self.light.0).abs() < 1e-6 => format!("{}: limited to {:.1} m/s", self.light.2, self.light.0),
             st::SLOW if person.is_some() => {
                 format!("person {:.1} m and obstacle {:.1} m ahead: limited to {:.2} m/s", person.unwrap_or(f64::NAN), arc.unwrap_or(0.0), d.limit)
             }
@@ -345,6 +356,56 @@ mod tests {
 
     fn gov() -> Governor {
         Governor::new(SafetyConfig::default())
+    }
+
+    #[test]
+    fn downhill_brakes_earlier_and_drives_slower() {
+        let mut g = gov();
+        assert_eq!(g.braking(1.0), 1.0);
+        // 10 % down ahead: gravity takes 0.98 of the 3 m/s², a third.
+        g.set_grade(Some(-0.10));
+        assert!((g.braking(1.0) - 0.674).abs() < 0.01, "{}", g.braking(1.0));
+        // Reversing on it is uphill.
+        assert_eq!(g.braking(-1.0), 1.0);
+        // Uphill: not counted on.
+        g.set_grade(Some(0.10));
+        assert_eq!(g.braking(1.0), 1.0);
+        // The top speed: 3 m/s times the root of the share, with a clear path.
+        g.set_grade(Some(-0.10));
+        for i in 0..=10 {
+            let t = i as f64 * 0.1;
+            g.on_frame(Vec::new(), None, true, t, t);
+        }
+        g.on_teleop(Cmd { speed: 3.0, steer: 0.0 }, 1.0);
+        let o = g.tick(1.0);
+        assert!((o.cmd.unwrap().speed - 3.0 * 0.674f64.sqrt()).abs() < 0.05, "{:?}", o.cmd);
+    }
+
+    #[test]
+    fn the_light_limits_speed_and_adds_reaction_time() {
+        let mut g = gov();
+        for i in 0..=10 {
+            let t = i as f64 * 0.1;
+            g.on_frame(Vec::new(), None, true, t, t);
+        }
+        g.set_light(1.0, 0.3, "dark");
+        g.on_teleop(Cmd { speed: 2.0, steer: 0.0 }, 1.0);
+        let o = g.tick(1.0);
+        assert_eq!(o.cmd.unwrap().speed, 1.0);
+        assert_eq!(o.status.reason, "dark: limited to 1.0 m/s");
+        // No limit again (an infinite or a zero limit is none).
+        g.set_light(0.0, 0.0, "");
+        g.on_teleop(Cmd { speed: 2.0, steer: 0.0 }, 1.05);
+        assert_eq!(g.tick(1.05).cmd.unwrap().speed, 2.0);
+        // An impact's emergency stop says why.
+        g.estop_because("impact at 1.2 m/s", 1.1);
+        g.on_teleop(Cmd { speed: 2.0, steer: 0.0 }, 1.1);
+        let o = g.tick(1.1);
+        assert_eq!((o.status.state, o.cmd.unwrap().speed), (st::ESTOP, 0.0));
+        assert_eq!(o.status.reason, "emergency stop: impact at 1.2 m/s");
+        g.set_estop(false, 1.2);
+        g.on_teleop(Cmd { speed: 2.0, steer: 0.0 }, 1.2);
+        assert_eq!(g.tick(1.2).status.reason, "");
     }
 
     #[test]

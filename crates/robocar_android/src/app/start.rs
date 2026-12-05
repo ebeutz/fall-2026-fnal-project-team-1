@@ -375,7 +375,10 @@ fn start(app: &AndroidApp, process: &'static Process) -> Arc<Shared> {
     ));
 
     step("the car");
-    let car = Car::start(core_cfg, Dirs { routes: routes.clone() }, Arc::new(AudioHandle(audio.clone())));
+    // What the car learns (the compass's calibration) goes to the app's private files: it
+    // survives updates, and nobody deletes it by tidying the shared folder.
+    let car_dirs = Dirs { routes: routes.clone(), data: dirs.files.clone() };
+    let car = Car::start(core_cfg, car_dirs, Arc::new(AudioHandle(audio.clone())));
     car.set_announce_detections(audio_cfg.announce_detections);
 
     let shared = Arc::new(Shared {
