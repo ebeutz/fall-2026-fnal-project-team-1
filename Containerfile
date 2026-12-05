@@ -23,7 +23,8 @@
 #                  from source through vcpkg. Slow (hours on a Pi 5) and needs network
 #                  access to GitHub. Build-time only; skip it with --build-arg WITH_OAKD=0.
 #   runtime        Python-free, no compiler: ROS libraries + the robocar binaries, the model,
-#                  ALSA + espeak-ng (sound) and Vulkan + Mesa (GPU). Default target.
+#                  ALSA + PipeWire + espeak-ng (sound, Bluetooth speaker) and Vulkan + Mesa
+#                  (GPU). Default target.
 #
 # Cached stages: ros-core, ros-artifacts and oakd-deps take hours to build and rarely change.
 # CI publishes each as ghcr.io/<repo>:cache-<name>-<key> (scripts/cache-key.sh computes the
@@ -343,10 +344,21 @@ ARG ROS_DISTRO=jazzy
 # Sound for robocar-audio (ALSA, espeak-ng for speech; alsa-utils for `aplay -l`) and the
 # GPU for robocar-detector (the Vulkan loader and Mesa's drivers, among them v3dv for the
 # Pi 5's VideoCore VII). None of them needs Python.
+# PipeWire and WirePlumber carry the sound to a Bluetooth speaker (pipewire-libs has the
+# bluez5 plugin and its codecs), or to the wired card while it is away; pipewire-alsa makes
+# ALSA's default device PipeWire's; pipewire-utils has pw-dump and pw-metadata, with which
+# robocar-audio picks the speaker; bluez has bluetoothctl. The Bluetooth daemon is the Pi's
+# own, reached over the host's D-Bus (/run/dbus, mounted by the unit and scripts/run.sh).
 RUN microdnf -y --setopt=install_weak_deps=0 install \
       alsa-lib alsa-utils espeak-ng vulkan-loader mesa-vulkan-drivers \
+      pipewire wireplumber pipewire-alsa pipewire-utils bluez \
  && microdnf clean all \
  && ! rpm -q python3 python3-libs
+COPY container/sound/pipewire.conf /etc/pipewire/pipewire.conf.d/90-robocar.conf
+COPY container/sound/wireplumber.conf /etc/wireplumber/wireplumber.conf.d/90-robocar.conf
+# PipeWire's socket, for the server and its clients (robocar-audio, wpctl, pw-dump).
+ENV PIPEWIRE_RUNTIME_DIR=/run/pipewire
+RUN mkdir -p /run/pipewire
 # Mesa caches the compiled GPU kernels here (about 20 s to compile on a cold start);
 # /var/lib/robocar is a host directory in scripts/run.sh and the Quadlet unit, so the
 # cache, the routes and the music survive container restarts.

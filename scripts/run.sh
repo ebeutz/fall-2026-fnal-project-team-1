@@ -12,7 +12,8 @@
 # controller reconnecting, the OAK-D re-enumerating when depthai boots it) appear in the
 # container without mknod or a restart. --privileged lets the container open them.
 # --network host is needed for DDS discovery on ROS_DOMAIN_ID=1, and serves the phone
-# website on port 8000.
+# website on port 8000. The host's /run/dbus (read-only) lets PipeWire in the container
+# play to a Bluetooth speaker paired on the Pi, through the Pi's bluetoothd.
 #
 # Data: $DATA_DIR (default /var/lib/robocar) holds routes/, music/<situation>/, the camera
 # calibration and the GPU kernel cache, and survives the container.
@@ -42,6 +43,8 @@ COMMON=(
     -e ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-1}"
     -e RUST_LOG="${RUST_LOG:-info}"
 )
+# The host's system bus, for the Bluetooth speaker (the Pi's bluetoothd); see the unit.
+[ -d /run/dbus ] && COMMON+=(-v /run/dbus:/run/dbus:ro)
 
 cmd=${1:-up}; shift || true
 case "$cmd" in

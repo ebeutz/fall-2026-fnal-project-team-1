@@ -30,7 +30,9 @@ restart_delay_s = 2.0
 
 # ---------------------------------------------------------------------------------------
 # Nodes. Each runs as its own process: `executable --ros-args -r __node:=<name> -p ...`.
-# Keys: executable, enabled (default true), restart (default true), args, remap, params.
+# Keys: executable, enabled (default true), restart (default true), args, remap, params;
+# ros = false for a program that is not a ROS node (only its args are passed), and
+# wait_for = "<path>" to start it only once that file exists.
 
 [nodes.vesc]
 executable = "robocar-vesc"
@@ -333,6 +335,31 @@ announcements = true
 announce_detections = true
 voice = "en-us"
 speech_rate = 165
-# Speaker: ALSA card name or number (`scripts/run.sh shell` then `aplay -l`). The Pi 5 has
-# no headphone jack: use a USB speaker/DAC ("Device", "UACDemoV10", ...) or HDMI ("vc4hdmi0").
+# Sound goes through PipeWire ([nodes.pipewire] below): to the Bluetooth speaker while it
+# is connected, else to the wired one, switching both ways while music or speech plays.
+# Bluetooth speaker: its address (bluetoothctl devices), e.g. "AA:BB:CC:DD:EE:FF"; empty:
+# none. Pair and trust it once on the Pi (README, "Bluetooth speaker"). While it is away
+# the node asks BlueZ to connect it, every 5 s at first and every minute after a while.
+bluetooth_speaker = ""
+# Wired speaker: ALSA card name or number (`scripts/run.sh shell` then `aplay -l`). The
+# Pi 5 has no headphone jack: use a USB speaker/DAC ("Device", "UACDemoV10", ...) or HDMI
+# ("vc4hdmi0"). Empty: the card PipeWire prefers.
 alsa_card = ""
+# false: play straight to alsa_card, without PipeWire and without Bluetooth (also set
+# enabled = false in [nodes.pipewire] and [nodes.wireplumber], which would hold the card).
+pipewire = true
+
+[nodes.pipewire]
+# The PipeWire sound server, not a ROS node. robocar-audio plays to it through ALSA. Its
+# Bluetooth part uses the Pi's own bluetoothd over the host's D-Bus (/run/dbus, mounted by
+# the unit and scripts/run.sh). Without D-Bus, adapter or sound card it runs all the same.
+executable = "pipewire"
+ros = false
+
+[nodes.wireplumber]
+# PipeWire's session manager: finds the sound cards and Bluetooth speakers and routes the
+# sound. Profile "robocar": /etc/wireplumber/wireplumber.conf.d/90-robocar.conf in the image.
+executable = "wireplumber"
+args = ["--profile", "robocar"]
+ros = false
+wait_for = "/run/pipewire/pipewire-0"

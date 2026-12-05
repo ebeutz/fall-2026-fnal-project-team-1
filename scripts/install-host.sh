@@ -4,6 +4,8 @@
 #     (generated from the same device table the container uses: `robocar-ports udev-rules`)
 #   * /etc/robocar/{robocar.toml,fastdds.xml} (an existing robocar.toml is kept)
 #   * /etc/sysctl.d/90-robocar.conf: socket buffers large enough for camera images over DDS
+#   * bluetooth.service enabled and running (controller, Bluetooth speaker); a warning if
+#     the Pi runs a sound server of its own, which would take the speaker
 #   * /var/lib/robocar/{routes,music/<situation>,calibration,cache}: data that outlives the container
 #   * Quadlet unit /etc/containers/systemd/robocar.container -> `systemctl start robocar`
 #
@@ -42,6 +44,38 @@ if [ -n "$rmem" ] && [ "$(sysctl -n net.core.rmem_max)" -lt "$rmem" ]; then
         "net.core.rmem_max = $rmem" > /etc/sysctl.d/90-robocar.conf
     sysctl -q -p /etc/sysctl.d/90-robocar.conf
     echo "net.core.rmem_max raised to $rmem (/etc/sysctl.d/90-robocar.conf)"
+fi
+
+# Bluetooth: the controller, and a Bluetooth speaker. The container has no Bluetooth daemon
+# of its own: its PipeWire uses the Pi's bluetoothd over D-Bus (/run/dbus in the unit).
+if systemctl cat bluetooth.service >/dev/null 2>&1; then
+    if ! systemctl is-active --quiet bluetooth.service; then
+        systemctl enable --now bluetooth.service && echo "bluetooth.service enabled and started" \
+            || echo "WARNING: could not start bluetooth.service (systemctl status bluetooth)" >&2
+    fi
+    echo "Bluetooth: bluetooth.service is $(systemctl is-active bluetooth.service 2>/dev/null || true)"
+    if command -v rfkill >/dev/null && rfkill list bluetooth 2>/dev/null | grep -q 'Soft blocked: yes'; then
+        echo "WARNING: Bluetooth is switched off (rfkill): sudo rfkill unblock bluetooth" >&2
+    fi
+else
+    echo "WARNING: no bluetooth.service: install BlueZ (sudo apt install bluez) for the controller and a Bluetooth speaker" >&2
+fi
+# A desktop image runs its own sound server (PipeWire and WirePlumber) in the user's
+# session. Its WirePlumber registers with the same bluetoothd and takes the Bluetooth
+# speaker, and its PipeWire opens the sound cards the container's needs. (Root's are the
+# container's own: rootful podman's processes show on the host.)
+host_sound=$(ps -eo uid=,comm= | awk '$1 != 0 && $2 ~ /^(pipewire|wireplumber|pulseaudio)$/ {print $2}' | sort -u | tr '\n' ' ' | sed 's/ *$//' || true)
+host_units=$(systemctl --global is-enabled pipewire.socket wireplumber.service pulseaudio.socket 2>/dev/null | grep -c '^enabled' || true)
+if [ -n "$host_sound" ] || [ "${host_units:-0}" -gt 0 ]; then
+    cat >&2 <<MSG
+WARNING: this Pi runs a sound server of its own (${host_sound:-enabled for user sessions}).
+  It competes with the container's PipeWire for the sound cards and the Bluetooth speaker:
+  the speaker may connect to it and stay silent for the car. On the car, switch it off for
+  every user and reboot:
+    sudo systemctl --global mask pipewire.socket pipewire.service wireplumber.service pipewire-pulse.socket pipewire-pulse.service
+    sudo reboot
+  To undo it: the same command with unmask in place of mask.
+MSG
 fi
 
 install -d /var/lib/robocar/routes /var/lib/robocar/cache /var/lib/robocar/calibration

@@ -16,6 +16,10 @@ Volume=/dev:/dev
 Volume=/etc/robocar:/etc/robocar:ro
 # Routes, music and the GPU kernel cache (scripts/install-host.sh creates it).
 Volume=/var/lib/robocar:/var/lib/robocar
+# The host's system bus: PipeWire in the container plays to a Bluetooth speaker through
+# the Pi's own bluetoothd. The directory, not the socket, so a restarted dbus-daemon's new
+# socket is seen; read-only is enough to connect.
+Volume=/run/dbus:/run/dbus:ro
 Environment=ROS_DOMAIN_ID=1
 PodmanArgs=--privileged --stop-timeout=10
 Exec=robocar-bringup --config /etc/robocar/robocar.toml

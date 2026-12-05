@@ -351,7 +351,7 @@ mod tests {
         let cfg = RobocarConfig::parse(BUILTIN_CONFIG).unwrap();
         let specs = node_specs(&cfg, &[]).unwrap();
         let names: Vec<_> = specs.iter().map(|s| s.name.as_str()).collect();
-        for n in ["vesc", "lidar", "gps", "joy", "teleop", "oakd", "safety", "navigator", "detector", "audio"] {
+        for n in ["vesc", "lidar", "gps", "joy", "teleop", "oakd", "safety", "navigator", "detector", "audio", "pipewire", "wireplumber"] {
             assert!(names.contains(&n), "{n} missing from {names:?}");
         }
     }
