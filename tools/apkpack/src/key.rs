@@ -52,18 +52,25 @@ impl SigningKey {
 
     /// Loads a key and certificate given by the user.
     pub fn load(key_path: &Path, cert_path: &Path) -> Result<SigningKey, String> {
-        let key_text = std::fs::read(key_path).map_err(|e| format!("{}: {e}", key_path.display()))?;
+        let key_text =
+            std::fs::read(key_path).map_err(|e| format!("{}: {e}", key_path.display()))?;
         let cert_bytes =
             std::fs::read(cert_path).map_err(|e| format!("{}: {e}", cert_path.display()))?;
-        let private = parse_private(&key_text).map_err(|e| format!("{}: {e}", key_path.display()))?;
+        let private =
+            parse_private(&key_text).map_err(|e| format!("{}: {e}", key_path.display()))?;
         let cert = if cert_bytes.starts_with(b"-----") || cert_bytes.starts_with(b"\n") {
             pem_decode(&cert_bytes, "CERTIFICATE")
                 .map_err(|e| format!("{}: {e}", cert_path.display()))?
         } else {
             cert_bytes
         };
-        let public_key = cert_public_key(&cert).map_err(|e| format!("{}: {e}", cert_path.display()))?;
-        let key = SigningKey { private, cert, public_key };
+        let public_key =
+            cert_public_key(&cert).map_err(|e| format!("{}: {e}", cert_path.display()))?;
+        let key = SigningKey {
+            private,
+            cert,
+            public_key,
+        };
         if !key.matches_certificate() {
             return Err(format!(
                 "{} is not the key of the certificate {}",
@@ -84,13 +91,18 @@ impl SigningKey {
             write_private(&key_path, pem_encode(&pkcs8, "PRIVATE KEY").as_bytes())?;
             std::fs::write(&cert_path, pem_encode(&cert, "CERTIFICATE"))
                 .map_err(|e| format!("{}: {e}", cert_path.display()))?;
-            eprintln!("apkpack: generated a debug signing key in {}", dir.display());
+            eprintln!(
+                "apkpack: generated a debug signing key in {}",
+                dir.display()
+            );
         }
         SigningKey::load(&key_path, &cert_path)
     }
 
     fn matches_certificate(&self) -> bool {
-        let Some(bits) = spki_key_bits(&self.public_key) else { return false };
+        let Some(bits) = spki_key_bits(&self.public_key) else {
+            return false;
+        };
         match &self.private {
             Private::Ec(k) => bits == k.public_key().as_ref(),
             Private::Rsa(k) => bits == k.public_key().as_ref(),
@@ -111,11 +123,15 @@ fn parse_private(text: &[u8]) -> Result<Private, String> {
         });
     }
     if let Ok(der) = pem_decode(text, "RSA PRIVATE KEY") {
-        return RsaKeyPair::from_der(&der).map(Private::Rsa).map_err(|e| format!("bad RSA key: {e}"));
+        return RsaKeyPair::from_der(&der)
+            .map(Private::Rsa)
+            .map_err(|e| format!("bad RSA key: {e}"));
     }
-    Err("expected a PEM `PRIVATE KEY` (PKCS#8) or `RSA PRIVATE KEY`; convert other keys with \
+    Err(
+        "expected a PEM `PRIVATE KEY` (PKCS#8) or `RSA PRIVATE KEY`; convert other keys with \
          `openssl pkcs8 -topk8 -nocrypt -in key.pem -out key-pkcs8.pem`"
-        .into())
+            .into(),
+    )
 }
 
 fn write_private(path: &Path, data: &[u8]) -> Result<(), String> {
@@ -124,8 +140,11 @@ fn write_private(path: &Path, data: &[u8]) -> Result<(), String> {
     options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut f = options.open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    f.write_all(data).map_err(|e| format!("{}: {e}", path.display()))
+    let mut f = options
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    f.write_all(data)
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// A new ECDSA P-256 key (PKCS#8) and a self-signed certificate for it. The certificate's
@@ -148,18 +167,44 @@ fn generate() -> Result<(Vec<u8>, Vec<u8>), String> {
     let sig_alg = der(0x30, &der(0x06, ECDSA_WITH_SHA256));
     let name = der(
         0x30,
-        &der(0x31, &der(0x30, &[der(0x06, COMMON_NAME), der(0x0c, b"Robocar debug")].concat())),
+        &der(
+            0x31,
+            &der(
+                0x30,
+                &[der(0x06, COMMON_NAME), der(0x0c, b"Robocar debug")].concat(),
+            ),
+        ),
     );
-    let validity = der(0x30, &[der(0x17, b"260101000000Z"), der(0x18, b"20751231235959Z")].concat());
+    let validity = der(
+        0x30,
+        &[der(0x17, b"260101000000Z"), der(0x18, b"20751231235959Z")].concat(),
+    );
     let mut bits = vec![0u8];
     bits.extend_from_slice(pair.public_key().as_ref());
     let spki = der(
         0x30,
-        &[der(0x30, &[der(0x06, EC_PUBLIC_KEY), der(0x06, PRIME256V1)].concat()), der(0x03, &bits)]
-            .concat(),
+        &[
+            der(
+                0x30,
+                &[der(0x06, EC_PUBLIC_KEY), der(0x06, PRIME256V1)].concat(),
+            ),
+            der(0x03, &bits),
+        ]
+        .concat(),
     );
     // Version 1 (no version field, no extensions) is enough for an APK signing certificate.
-    let tbs = der(0x30, &[der(0x02, &serial), sig_alg.clone(), name.clone(), validity, name, spki].concat());
+    let tbs = der(
+        0x30,
+        &[
+            der(0x02, &serial),
+            sig_alg.clone(),
+            name.clone(),
+            validity,
+            name,
+            spki,
+        ]
+        .concat(),
+    );
     let sig = pair.sign(&rng, &tbs).map_err(|_| "signing failed")?;
     let mut sig_bits = vec![0u8];
     sig_bits.extend_from_slice(sig.as_ref());
@@ -183,8 +228,10 @@ fn der(tag: u8, content: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Splits one DER TLV off the front of `data`: (tag, content, whole TLV, rest).
-fn der_next(data: &[u8]) -> Option<(u8, &[u8], &[u8], &[u8])> {
+/// One DER TLV split off the front of some data: (tag, content, the whole TLV, the rest).
+type Tlv<'a> = (u8, &'a [u8], &'a [u8], &'a [u8]);
+
+fn der_next(data: &[u8]) -> Option<Tlv<'_>> {
     let tag = *data.first()?;
     let first = *data.get(1)? as usize;
     let (len, head) = if first < 0x80 {
@@ -194,7 +241,10 @@ fn der_next(data: &[u8]) -> Option<(u8, &[u8], &[u8], &[u8])> {
         if n == 0 || n > 4 {
             return None;
         }
-        let len = data.get(2..2 + n)?.iter().fold(0usize, |a, &b| a << 8 | b as usize);
+        let len = data
+            .get(2..2 + n)?
+            .iter()
+            .fold(0usize, |a, &b| a << 8 | b as usize);
         (len, 2 + n)
     };
     let end = head.checked_add(len)?;
@@ -244,7 +294,10 @@ const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012
 pub fn pem_encode(der: &[u8], label: &str) -> String {
     let mut b64 = String::new();
     for chunk in der.chunks(3) {
-        let n = chunk.iter().enumerate().fold(0u32, |a, (i, &b)| a | (b as u32) << (16 - 8 * i));
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |a, (i, &b)| a | (b as u32) << (16 - 8 * i));
         for i in 0..4 {
             if i <= chunk.len() {
                 b64.push(B64[(n >> (18 - 6 * i) & 63) as usize] as char);
@@ -266,8 +319,14 @@ pub fn pem_decode(text: &[u8], label: &str) -> Result<Vec<u8>, String> {
     let text = String::from_utf8_lossy(text);
     let begin = format!("-----BEGIN {label}-----");
     let end = format!("-----END {label}-----");
-    let start = text.find(&begin).ok_or_else(|| format!("no `{begin}` block"))? + begin.len();
-    let stop = start + text[start..].find(&end).ok_or_else(|| format!("no `{end}`"))?;
+    let start = text
+        .find(&begin)
+        .ok_or_else(|| format!("no `{begin}` block"))?
+        + begin.len();
+    let stop = start
+        + text[start..]
+            .find(&end)
+            .ok_or_else(|| format!("no `{end}`"))?;
     let mut out = Vec::new();
     let (mut acc, mut bits) = (0u32, 0);
     for c in text[start..stop].bytes() {
@@ -294,7 +353,10 @@ mod tests {
     fn pem_round_trip() {
         for n in 0..10 {
             let data: Vec<u8> = (0..n * 37).map(|i| (i * 7) as u8).collect();
-            assert_eq!(pem_decode(pem_encode(&data, "X").as_bytes(), "X").unwrap(), data);
+            assert_eq!(
+                pem_decode(pem_encode(&data, "X").as_bytes(), "X").unwrap(),
+                data
+            );
         }
     }
 

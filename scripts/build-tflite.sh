@@ -85,7 +85,7 @@ else
 fi
 
 # Everything that decides what gets built; the stamp in <outdir> records it.
-STAMP_KEY=$(cat "$0" "$PIN_DIR/version.env" "$PIN_DIR/deps.lock" | sha256sum | cut -c1-16)
+STAMP_KEY=$(cat "$0" "$PIN_DIR/version.env" "$PIN_DIR/deps.lock" "$PIN_DIR/CMakeLists.txt" | sha256sum | cut -c1-16)
 STAMP_KEY="$STAMP_KEY $BUILD_NAME"
 if [[ -f $OUTDIR/.build-tflite.stamp && -f $OUTDIR/lib/libtensorflowlite_c.so ]] &&
     [[ $(cat "$OUTDIR/.build-tflite.stamp") == "$STAMP_KEY" ]]; then
@@ -107,17 +107,56 @@ fi
 # A cached checkout someone edited by hand would silently change the library.
 git -C "$SRC" diff --quiet HEAD || die "$SRC has local changes; delete it to refetch"
 
+# --- dependencies fetched here rather than by CMake ------------------------------------
+# git_at <dir> <repo> <commit>: a shallow checkout of exactly that commit, cached.
+git_at() {
+    local dir=$1 repo=$2 commit=$3
+    if [[ -d $dir/.git && $(git -C "$dir" rev-parse HEAD 2>/dev/null) == "$commit" ]] &&
+        git -C "$dir" diff --quiet HEAD; then
+        return
+    fi
+    log "fetching $repo at $commit"
+    rm -rf "$dir" "$dir.tmp"
+    git init --quiet "$dir.tmp"
+    git -C "$dir.tmp" fetch --quiet --depth 1 "$repo" "$commit"
+    git -C "$dir.tmp" -c advice.detachedHead=false checkout --quiet FETCH_HEAD
+    [[ $(git -C "$dir.tmp" rev-parse HEAD) == "$commit" ]] || die "$repo: not commit $commit"
+    mv "$dir.tmp" "$dir"
+}
+PREFETCH_ARGS=()
+for entry in "${PREFETCH[@]}"; do
+    read -r var repo commit <<<"$entry"
+    dir="$CACHE/src/$(basename "$repo" .git)-$commit"
+    git_at "$dir" "$repo" "$commit"
+    PREFETCH_ARGS+=("-D$var=$dir")
+done
+
+# A cross build needs flatc for the build machine (TensorFlow's CMake only builds one for
+# native builds).
+if [[ $TARGET == android-arm64 ]]; then
+    FB_SRC="$CACHE/src/flatbuffers-$FLATBUFFERS_COMMIT"
+    FB_BUILD="$CACHE/build/host-flatc-$FLATBUFFERS_COMMIT"
+    git_at "$FB_SRC" "$FLATBUFFERS_REPO" "$FLATBUFFERS_COMMIT"
+    if [[ ! -x $FB_BUILD/flatc ]]; then
+        log "building the host flatc"
+        mkdir -p "$FB_BUILD"
+        (env -u CC -u CXX -u CFLAGS -u CXXFLAGS -u LDFLAGS cmake -G "$GENERATOR" -S "$FB_SRC" -B "$FB_BUILD" \
+            -DCMAKE_BUILD_TYPE=Release -DFLATBUFFERS_BUILD_TESTS=OFF -DFLATBUFFERS_BUILD_FLATLIB=OFF \
+            -DFLATBUFFERS_BUILD_FLATHASH=OFF &&
+            cmake --build "$FB_BUILD" --target flatc -j "$JOBS") >"$FB_BUILD.log" 2>&1 ||
+            { tail -n 30 "$FB_BUILD.log" >&2; die "building flatc failed, see $FB_BUILD.log"; }
+    fi
+fi
+
 # --- configure ---------------------------------------------------------------------------
 BUILD="$CACHE/build/$BUILD_NAME"
 mkdir -p "$BUILD"
 
-# The C library only pulls the objects c_api.cc needs out of the static tensorflow-lite
-# library, so the delegate entry points are named here to be linked in (and the version
-# script exports everything called TfLite*).
-KEEP=(TfLiteXNNPackDelegateCreate TfLiteXNNPackDelegateDelete TfLiteXNNPackDelegateOptionsDefault)
+# third_party/tflite/CMakeLists.txt wraps tensorflow/lite; it decides what the library
+# exports and adds the GPU delegate's OpenGL ES backend.
 CMAKE_ARGS=(
     -G "$GENERATOR"
-    -S "$SRC/tensorflow/lite/c"
+    -S "$PIN_DIR"
     -B "$BUILD"
     -DCMAKE_BUILD_TYPE=Release
     -DTENSORFLOW_SOURCE_DIR="$SRC"
@@ -127,10 +166,10 @@ CMAKE_ARGS=(
     -DFETCHCONTENT_UPDATES_DISCONNECTED=ON
     -DCMAKE_C_FLAGS="-ffunction-sections -fdata-sections"
     -DCMAKE_CXX_FLAGS="-ffunction-sections -fdata-sections"
+    "${PREFETCH_ARGS[@]}"
 )
 LDFLAGS="-Wl,--gc-sections"
 if [[ $TARGET == android-arm64 ]]; then
-    KEEP+=(TfLiteGpuDelegateV2Create TfLiteGpuDelegateV2Delete TfLiteGpuDelegateOptionsV2Default)
     # c++_static: the APK then needs no libc++_shared.so. 16 KiB pages: Android 15+ devices
     # may use them, and a library aligned to 4 KiB does not load there.
     LDFLAGS+=" -Wl,-z,max-page-size=16384"
@@ -140,9 +179,10 @@ if [[ $TARGET == android-arm64 ]]; then
         -DANDROID_PLATFORM="android-$API"
         -DANDROID_STL=c++_static
         -DTFLITE_ENABLE_GPU=ON
+        -DTFLITE_ENABLE_NNAPI=ON
+        -DTFLITE_HOST_TOOLS_DIR="$FB_BUILD"
     )
 fi
-for sym in "${KEEP[@]}"; do LDFLAGS+=" -Wl,--undefined=$sym"; done
 CMAKE_ARGS+=(-DCMAKE_SHARED_LINKER_FLAGS="$LDFLAGS")
 
 log "configuring $BUILD_NAME (first run downloads the dependencies)"
@@ -196,6 +236,7 @@ HEADERS=(
 [[ $TARGET == android-arm64 ]] && HEADERS+=(
     tensorflow/lite/delegates/gpu/delegate.h
     tensorflow/lite/delegates/gpu/delegate_options.h
+    tensorflow/lite/delegates/nnapi/nnapi_delegate_c_api.h
 )
 deps=$(printf '#include "%s"\n' "${HEADERS[@]}" |
     "${HDR_CXX[@]}" -std=c++17 -x c++ -I"$SRC" -M -MT x - | tr ' \\' '\n\n' | sed -n "s|^$SRC/||p" | sort -u)
@@ -221,7 +262,11 @@ REQUIRED=(
     TfLiteTensorCopyFromBuffer TfLiteTensorCopyToBuffer
     TfLiteInterpreterOptionsSetEnableDelegateFallback TfLiteInterpreterOptionsAddBuiltinOp
     TfLiteInterpreterResetVariableTensors TfLiteInterpreterGetSignatureCount
-    "${KEEP[@]}"
+    TfLiteXNNPackDelegateCreate TfLiteXNNPackDelegateDelete TfLiteXNNPackDelegateOptionsDefault
+)
+[[ $TARGET == android-arm64 ]] && REQUIRED+=(
+    TfLiteGpuDelegateV2Create TfLiteGpuDelegateV2Delete TfLiteGpuDelegateOptionsV2Default
+    TfLiteNnapiDelegateCreate TfLiteNnapiDelegateDelete TfLiteNnapiDelegateOptionsDefault
 )
 exported=$("$NM" -D --defined-only "$LIB" | awk '{sub(/@.*/, "", $3); print $3}' | sort -u)
 missing=()

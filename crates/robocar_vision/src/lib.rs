@@ -48,8 +48,10 @@ pub struct DetectorConfig {
     pub classes: Vec<String>,
     /// File with one class name per line, for a custom model; empty = the 80 COCO classes.
     pub class_names: String,
-    /// CPU threads for the model where tract runs it (not on the phone, where TensorFlow
-    /// Lite decides).
+    /// What runs the model on the phone (see `Accelerator`).
+    pub accelerator: Accelerator,
+    /// CPU threads for the model when it runs on the CPU (TensorFlow Lite's XNNPACK on the
+    /// phone, tract elsewhere).
     pub threads: usize,
     /// Process at most this many frames per second.
     pub max_rate: f64,
@@ -98,6 +100,7 @@ impl Default for DetectorConfig {
                 .map(String::from)
                 .to_vec(),
             class_names: String::new(),
+            accelerator: Accelerator::Auto,
             threads: 4,
             max_rate: 15.0,
             hfov_deg: 66.0,
@@ -119,6 +122,19 @@ impl Default for DetectorConfig {
             cone_floor_check: true,
         }
     }
+}
+
+/// What runs the model on the phone: `"auto"` tries the NPU/TPU (TensorFlow Lite's NNAPI
+/// delegate), then the GPU delegate, then the CPU. Elsewhere tract always runs it on the
+/// CPU.
+#[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Accelerator {
+    #[default]
+    Auto,
+    Npu,
+    Gpu,
+    Cpu,
 }
 
 /// What the phone knows about its camera for this frame.
@@ -214,8 +230,8 @@ impl Detector {
     pub fn new(cfg: DetectorConfig, model: Option<PathBuf>) -> Detector {
         let names = load_names(&cfg.class_names);
         let classes = Some(cfg.classes.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect::<HashSet<_>>()).filter(|s| !s.is_empty());
-        let threads = cfg.threads;
-        let model = model.map(|path| Model::start(move || load_model(&path, threads), |e: &Box<dyn engine::Engine>, img: &RgbImage, conf| yolo::detect(e.as_ref(), img, conf)));
+        let (accel, threads) = (cfg.accelerator, cfg.threads);
+        let model = model.map(|path| Model::start(move || load_model(&path, accel, threads), |e: &Box<dyn engine::Engine>, img: &RgbImage, conf| yolo::detect(e.as_ref(), img, conf)));
         if model.is_none() {
             log::info!("no model: cone colour detector only");
         }
@@ -296,8 +312,10 @@ impl Detector {
         )
     }
 
-    /// "off (no model)", "loading", "ready: TFLite GPU, 85 ms", "failed: ...; trying
-    /// again in 20 s", "off: ...".
+    /// "off (no model)", "loading", "ready: <what the engine reports>, 85 ms", "failed:
+    /// ...; trying again in 20 s", "off: ...". The engine's report says which delegate runs
+    /// the model (TensorFlow Lite) or how many threads (tract); the time is the model's per
+    /// frame here, smoothed.
     pub fn model_status(&self) -> String {
         let Some(model) = &self.model else { return "off (no model)".into() };
         match model.status() {
@@ -426,10 +444,10 @@ fn place(found: &[Found], g: &Geometry, w: u32, h: u32, cfg: &DetectorConfig) ->
 
 /// Load the model and run it once on an empty frame, so that an engine that cannot run it
 /// fails here and not on the first camera frame. Returns it and what it runs on.
-fn load_model(path: &std::path::Path, threads: usize) -> Result<(Box<dyn engine::Engine>, String), String> {
-    log::info!("loading {}", path.display());
+fn load_model(path: &std::path::Path, accel: Accelerator, threads: usize) -> Result<(Box<dyn engine::Engine>, String), String> {
+    log::info!("loading {} ({accel:?})", path.display());
     let t = Instant::now();
-    let e = engine::load(path, threads).map_err(|e| format!("load {}: {e}", path.display()))?;
+    let e = engine::load(path, accel, threads).map_err(|e| format!("load {}: {e}", path.display()))?;
     yolo::detect(e.as_ref(), &RgbImage::new(64, 64), 0.5).map_err(|err| format!("{} cannot run {}: {err:#}", e.name(), path.display()))?;
     let on = e.name();
     log::info!("model ready: {on}, input {:?}, {:.1} s", e.input_shape(), t.elapsed().as_secs_f64());

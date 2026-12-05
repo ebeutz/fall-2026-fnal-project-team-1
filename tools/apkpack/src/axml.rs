@@ -72,7 +72,11 @@ pub fn compile(xml: &str, fw: &Framework, own: &HashMap<String, u32>) -> Result<
         for attr in node.attributes() {
             if attr.namespace() == Some(ANDROID_NS) {
                 let a = fw.attrs.get(attr.name()).ok_or_else(|| {
-                    format!("line {}: unknown attribute android:{}", line(node), attr.name())
+                    format!(
+                        "line {}: unknown attribute android:{}",
+                        line(node),
+                        attr.name()
+                    )
                 })?;
                 ids.push((a.id, attr.name().to_string()));
             }
@@ -104,7 +108,12 @@ pub fn compile(xml: &str, fw: &Framework, own: &HashMap<String, u32>) -> Result<
     for &(prefix, uri) in &namespaces {
         node(&mut body, START_NAMESPACE, line(root), &[prefix, uri]);
     }
-    let ctx = Ctx { pool: &pool, fw, own, line: &line };
+    let ctx = Ctx {
+        pool: &pool,
+        fw,
+        own,
+        line: &line,
+    };
     element(&ctx, root, &mut body)?;
     for &(prefix, uri) in namespaces.iter().rev() {
         node(&mut body, END_NAMESPACE, line(root), &[prefix, uri]);
@@ -136,7 +145,10 @@ struct Ctx<'a> {
 fn element(ctx: &Ctx, n: roxmltree::Node, out: &mut Vec<u8>) -> Result<(), String> {
     let (pool, line) = (ctx.pool, ctx.line);
     if n.tag_name().namespace().is_some() {
-        return Err(format!("line {}: namespaced elements are not supported", line(n)));
+        return Err(format!(
+            "line {}: namespaced elements are not supported",
+            line(n)
+        ));
     }
     let mut attrs = Vec::new();
     for attr in n.attributes() {
@@ -144,16 +156,28 @@ fn element(ctx: &Ctx, n: roxmltree::Node, out: &mut Vec<u8>) -> Result<(), Strin
             let info = &ctx.fw.attrs[attr.name()];
             let value = encode(info, attr.value(), pool, ctx.fw, ctx.own)
                 .map_err(|e| format!("line {}: android:{}: {e}", line(n), attr.name()))?;
-            Attribute { ns: pool.get(ANDROID_NS), name: pool.attr(info.id), id: info.id, value }
+            Attribute {
+                ns: pool.get(ANDROID_NS),
+                name: pool.attr(info.id),
+                id: info.id,
+                value,
+            }
         } else if attr.namespace().is_some() {
-            return Err(format!("line {}: only android: attributes may have a namespace", line(n)));
+            return Err(format!(
+                "line {}: only android: attributes may have a namespace",
+                line(n)
+            ));
         } else {
             let s = pool.get(attr.value());
             Attribute {
                 ns: NO_INDEX,
                 name: pool.get(attr.name()),
                 id: u32::MAX,
-                value: Value { raw: s, data_type: res::TYPE_STRING, data: s },
+                value: Value {
+                    raw: s,
+                    data_type: res::TYPE_STRING,
+                    data: s,
+                },
             }
         };
         attrs.push(a);
@@ -205,7 +229,13 @@ fn encode(
     fw: &Framework,
     own: &HashMap<String, u32>,
 ) -> Result<Value, String> {
-    let typed = |data_type, data| Ok(Value { raw: NO_INDEX, data_type, data });
+    let typed = |data_type, data| {
+        Ok(Value {
+            raw: NO_INDEX,
+            data_type,
+            data,
+        })
+    };
     let format = attr.format;
     if let Some(reference) = text.strip_prefix('@') {
         if format & res::FORMAT_REFERENCE == 0 {
@@ -220,7 +250,12 @@ fn encode(
             None => Err(format!("unknown resource `{text}`")),
         };
     }
-    let symbol = |name: &str| attr.symbols.iter().find(|(s, _)| s == name.trim()).map(|s| s.1);
+    let symbol = |name: &str| {
+        attr.symbols
+            .iter()
+            .find(|(s, _)| s == name.trim())
+            .map(|s| s.1)
+    };
     if format & res::FORMAT_ENUM != 0 {
         if let Some(v) = symbol(text) {
             return typed(res::TYPE_INT_DEC, v);
@@ -250,10 +285,17 @@ fn encode(
     }
     if format & res::FORMAT_STRING != 0 {
         let s = pool.get(text);
-        return Ok(Value { raw: s, data_type: res::TYPE_STRING, data: s });
+        return Ok(Value {
+            raw: s,
+            data_type: res::TYPE_STRING,
+            data: s,
+        });
     }
     let names: Vec<&str> = attr.symbols.iter().map(|s| s.0.as_str()).collect();
-    Err(format!("cannot encode `{text}` (format 0x{format:x}; names: {})", names.join(", ")))
+    Err(format!(
+        "cannot encode `{text}` (format 0x{format:x}; names: {})",
+        names.join(", ")
+    ))
 }
 
 #[cfg(test)]
@@ -265,12 +307,24 @@ mod tests {
         let mut fw = Framework::default();
         let mut add = |name: &str, id, format, symbols: &[(&str, u32)]| {
             let symbols = symbols.iter().map(|(s, v)| (s.to_string(), *v)).collect();
-            fw.attrs.insert(name.into(), Attr { id, format, symbols });
+            fw.attrs.insert(
+                name.into(),
+                Attr {
+                    id,
+                    format,
+                    symbols,
+                },
+            );
         };
         add("name", 0x01010003, res::FORMAT_STRING, &[]);
         add("hasCode", 0x0101000c, res::FORMAT_BOOLEAN, &[]);
         add("versionCode", 0x0101021b, res::FORMAT_INTEGER, &[]);
-        add("screenOrientation", 0x0101001e, res::FORMAT_ENUM, &[("sensorLandscape", 6)]);
+        add(
+            "screenOrientation",
+            0x0101001e,
+            res::FORMAT_ENUM,
+            &[("sensorLandscape", 6)],
+        );
         add(
             "configChanges",
             0x0101001f,
@@ -295,13 +349,22 @@ mod tests {
         let own = HashMap::from([("mipmap/icon".to_string(), 0x7f010000)]);
         let out = compile(xml, &framework(), &own).unwrap();
         assert_eq!(u16::from_le_bytes([out[0], out[1]]), XML);
-        assert_eq!(u32::from_le_bytes(out[4..8].try_into().unwrap()) as usize, out.len());
+        assert_eq!(
+            u32::from_le_bytes(out[4..8].try_into().unwrap()) as usize,
+            out.len()
+        );
         let strings = res::read_string_pool(&out, 8).unwrap();
         // Attribute names first, by resource ID; "name" also appears again as a value.
         assert_eq!(
             &strings[..5],
-            &["icon", "name", "hasCode", "screenOrientation", "configChanges"]
-                .map(String::from)[..]
+            &[
+                "icon",
+                "name",
+                "hasCode",
+                "screenOrientation",
+                "configChanges"
+            ]
+            .map(String::from)[..]
         );
         assert!(strings[5..].contains(&"name".to_string()));
         // Chunk sequence: pool, map, ns start, 3 starts, 3 ends, ns end.
@@ -313,8 +376,18 @@ mod tests {
         }
         assert_eq!(
             types,
-            [1, RESOURCE_MAP, START_NAMESPACE, START_ELEMENT, START_ELEMENT, START_ELEMENT,
-             END_ELEMENT, END_ELEMENT, END_ELEMENT, END_NAMESPACE]
+            [
+                1,
+                RESOURCE_MAP,
+                START_NAMESPACE,
+                START_ELEMENT,
+                START_ELEMENT,
+                START_ELEMENT,
+                END_ELEMENT,
+                END_ELEMENT,
+                END_ELEMENT,
+                END_NAMESPACE
+            ]
         );
         assert_eq!(at, out.len());
     }
@@ -324,8 +397,12 @@ mod tests {
         let fw = framework();
         let own = HashMap::new();
         let bad = r#"<manifest xmlns:android="http://schemas.android.com/apk/res/android"><a android:screenOrientation="sideways"/></manifest>"#;
-        assert!(compile(bad, &fw, &own).unwrap_err().contains("sensorLandscape"));
+        assert!(compile(bad, &fw, &own)
+            .unwrap_err()
+            .contains("sensorLandscape"));
         let unknown = r#"<manifest xmlns:android="http://schemas.android.com/apk/res/android"><a android:nope="1"/></manifest>"#;
-        assert!(compile(unknown, &fw, &own).unwrap_err().contains("android:nope"));
+        assert!(compile(unknown, &fw, &own)
+            .unwrap_err()
+            .contains("android:nope"));
     }
 }

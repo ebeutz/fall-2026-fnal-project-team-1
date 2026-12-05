@@ -9,7 +9,9 @@ pub const SIZE: u32 = 192; // xxxhdpi launcher icon
 fn rounded_box(x: f32, y: f32, cx: f32, cy: f32, hw: f32, hh: f32, r: f32) -> f32 {
     let dx = ((x - cx).abs() - hw + r).max(0.0);
     let dy = ((y - cy).abs() - hh + r).max(0.0);
-    let inside = ((x - cx).abs() - hw + r).max((y - cy).abs() - hh + r).min(0.0);
+    let inside = ((x - cx).abs() - hw + r)
+        .max((y - cy).abs() - hh + r)
+        .min(0.0);
     (dx * dx + dy * dy).sqrt() + inside - r
 }
 

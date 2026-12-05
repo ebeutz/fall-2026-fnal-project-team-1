@@ -47,8 +47,15 @@ mod android {
     pub fn describe(e: Error) -> String {
         match e {
             Error::CaughtJavaException { name, msg, .. } => format!("{name}: {msg}"),
+            // The app's own errors (see `fail`).
+            Error::ParseFailed(msg) => msg,
             other => other.to_string(),
         }
+    }
+
+    /// An error of the app's own inside a JNI closure ("the device has no serial port").
+    pub fn fail(msg: &str) -> Error {
+        Error::ParseFailed(msg.to_string())
     }
 
     /// Run `f` with this thread attached to the VM. A Java exception left by `f` is caught

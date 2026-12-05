@@ -1444,6 +1444,7 @@ dependencies = [
  "robocar_tflite",
  "serde",
  "toml",
+ "tract-linalg",
  "tract-onnx",
 ]
 
@@ -2012,6 +2013,7 @@ dependencies = [
  "minijinja",
  "num-traits",
  "pastey",
+ "rayon",
  "tract-data",
  "walkdir",
 ]

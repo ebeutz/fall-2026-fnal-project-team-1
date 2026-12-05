@@ -12,6 +12,7 @@
 //! same code for both (`yolo`).
 
 use crate::yolo::Output;
+use crate::Accelerator;
 use anyhow::Result;
 
 /// A model, loaded and ready to run. (Not `Send`: it is made and used on the model's
@@ -22,21 +23,29 @@ pub trait Engine {
     fn run(&self, input: &[f32]) -> Result<Vec<Output>>;
     /// [1, 3, H, W].
     fn input_shape(&self) -> [usize; 4];
-    /// What it runs on, for the screen and the logs: "TFLite GPU", "tract CPU, 4 threads".
+    /// What it runs on, for the screen and the logs: the device robocar_tflite reports,
+    /// "tract CPU, 4 threads".
     fn name(&self) -> String;
 }
 
 /// Load the model at `path` (on Android the .tflite file, elsewhere the .onnx file) with
-/// the engine of this platform. `threads` is the number of CPU threads tract may use
-/// (TensorFlow Lite decides that itself).
-pub fn load(path: &std::path::Path, threads: usize) -> Result<Box<dyn Engine>, String> {
+/// the engine of this platform. `accel` picks TensorFlow Lite's delegate (tract has only
+/// the CPU); `threads` is the number of CPU threads for a model on the CPU.
+pub fn load(path: &std::path::Path, accel: Accelerator, threads: usize) -> Result<Box<dyn Engine>, String> {
     #[cfg(target_os = "android")]
     {
-        let _ = threads;
-        Ok(Box::new(tflite::Tflite(robocar_tflite::Model::load(path)?)))
+        use robocar_tflite::Accelerator as A;
+        let accel = match accel {
+            Accelerator::Auto => A::Auto,
+            Accelerator::Npu => A::Npu,
+            Accelerator::Gpu => A::Gpu,
+            Accelerator::Cpu => A::Cpu,
+        };
+        Ok(Box::new(tflite::Tflite(robocar_tflite::Model::load(path, accel, threads.max(1))?)))
     }
     #[cfg(not(target_os = "android"))]
     {
+        let _ = accel;
         Ok(Box::new(tract::Tract::load(path, threads).map_err(|e| format!("{e:#}"))?))
     }
 }
@@ -56,7 +65,7 @@ mod tflite {
             self.0.input_shape()
         }
         fn name(&self) -> String {
-            format!("TFLite {}", self.0.device())
+            self.0.device()
         }
     }
 }
@@ -66,9 +75,9 @@ pub mod tract {
     use super::*;
     use anyhow::Context as _;
     use tract_onnx::prelude::*;
-    use tract_onnx::tract_core::multithread::{multithread_tract_scope, Executor};
+    use tract_onnx::prelude::tract_linalg::multithread::{multithread_tract_scope, Executor};
 
-    type Plan = TypedRunnableModel;
+    type Plan = Arc<TypedRunnableModel>;
 
     pub struct Tract {
         plan: Plan,
@@ -87,13 +96,9 @@ pub mod tract {
             let mut model = tract_onnx::onnx().model_for_path(path).with_context(|| format!("read {}", path.display()))?;
             let fact = model.input_fact(0)?.clone();
             let mut input = DEFAULT_INPUT;
-            if let Some(shape) = fact.shape.concretize() {
+            if let Some(shape) = fact.shape.as_concrete_finite()? {
                 if shape.len() == 4 {
-                    for (i, d) in shape.iter().enumerate() {
-                        if let Ok(d) = d.to_usize() {
-                            input[i] = d;
-                        }
-                    }
+                    input.copy_from_slice(&shape);
                 }
             }
             model.set_input_fact(0, f32::fact(input).into())?;
@@ -114,7 +119,7 @@ pub mod tract {
                 .zip(&self.outputs)
                 .map(|(t, name)| {
                     let t = t.cast_to::<f32>()?;
-                    Ok(Output { name: name.clone(), shape: t.shape().to_vec(), data: t.as_slice::<f32>()?.to_vec() })
+                    Ok(Output { name: name.clone(), shape: t.shape().to_vec(), data: t.try_as_plain_ram()?.as_slice::<f32>()?.to_vec() })
                 })
                 .collect()
         }

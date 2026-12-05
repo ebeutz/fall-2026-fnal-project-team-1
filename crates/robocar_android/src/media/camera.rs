@@ -309,6 +309,10 @@ mod ndk {
                     shared.set_status(format!("camera {}: {why}, reopening", info.id));
                     session = None; // closes
                     retry_at = now + retry;
+                    if arrived.is_none() {
+                        // Opens but never streams (e.g. in the background): back off too.
+                        retry = (retry * 2).min(MAX_RETRY);
+                    }
                 } else if now.duration_since(last_count.0) >= Duration::from_secs(2) {
                     let fps = (frames - last_count.1) as f64 / now.duration_since(last_count.0).as_secs_f64();
                     shared.set_status(format!(

@@ -33,7 +33,8 @@
 #   ROBOCAR_MIN_SDK  overrides MIN_SDK below
 #   ROBOCAR_VERSION_CODE  overrides the versionCode derived from the workspace version
 #   ROBOCAR_TFLITE_DIR    a TensorFlow Lite build (with lib/libtensorflowlite_c.so) to use
-#                    instead of running scripts/build-tflite.sh
+#                    instead of running scripts/build-tflite.sh (which keeps its output in
+#                    target/apk-cache/tflite-android-arm64, its sources in TFLITE_CACHE_DIR)
 #   ROBOCAR_CARGO_FLAGS   extra cargo flags (CI passes --locked)
 #   CARGO_TARGET_DIR as for cargo
 set -euo pipefail
@@ -93,6 +94,9 @@ esac
 newest() { { ls -d "$@" 2>/dev/null || true; } | sort -V | tail -n 1; }
 
 ndk_ok() { [ -n "$1" ] && [ -x "$1/toolchains/llvm/prebuilt/$host_tag/bin/clang" ]; }
+if [ -n "${ANDROID_NDK_HOME:-}" ] && ! ndk_ok "$ANDROID_NDK_HOME"; then
+  say "warning: ANDROID_NDK_HOME=$ANDROID_NDK_HOME is not an NDK for $host_tag; looking elsewhere"
+fi
 ndk=
 for candidate in "${ANDROID_NDK_HOME:-}" "${ANDROID_NDK_ROOT:-}" "${ANDROID_NDK_LATEST_HOME:-}" \
     "${ANDROID_NDK:-}" \
@@ -107,6 +111,7 @@ clang=$llvm/$TARGET$MIN_SDK-clang
 [ -x "$clang" ] || die "$ndk has no $TARGET$MIN_SDK-clang: MIN_SDK=$MIN_SDK is not supported by this NDK"
 
 jar=${ANDROID_PLATFORM_JAR:-}
+[ -z "$jar" ] || [ -f "$jar" ] || die "ANDROID_PLATFORM_JAR=$jar does not exist"
 if [ -z "$jar" ]; then
   jar=$(newest "${ANDROID_HOME:-/nonexistent}"/platforms/android-*/android.jar \
     "${ANDROID_SDK_ROOT:-/nonexistent}"/platforms/android-*/android.jar \
@@ -158,12 +163,10 @@ if [ "$with_tflite" = 1 ]; then
   tflite=${ROBOCAR_TFLITE_DIR:-}
   if [ -z "$tflite" ]; then
     [ -f scripts/build-tflite.sh ] || die "scripts/build-tflite.sh is missing (or pass --no-tflite)"
-    # Keyed on the build script, so a change to it (e.g. a new TensorFlow version) rebuilds.
-    tflite=$cache/tflite-android-arm64-$(sha256 scripts/build-tflite.sh | cut -c1-16)
-    if [ ! -f "$tflite/lib/libtensorflowlite_c.so" ]; then
-      say "building TensorFlow Lite into $tflite (slow, once)"
-      bash scripts/build-tflite.sh android-arm64 "$tflite"
-    fi
+    # It does nothing when the directory already holds a build of the same inputs; the
+    # first build takes long (TensorFlow's CMake project, from source).
+    tflite=$cache/tflite-android-arm64
+    ANDROID_PLATFORM=$MIN_SDK bash scripts/build-tflite.sh android-arm64 "$tflite"
   fi
   [ -f "$tflite/lib/libtensorflowlite_c.so" ] || die "$tflite/lib/libtensorflowlite_c.so not found"
   for lib in "$tflite"/lib/*.so; do
@@ -219,6 +222,7 @@ if [ "$model" != none ]; then
     say "converting the model to TensorFlow Lite"
     onnx2tflite "$onnx" "$stage/assets/$MODEL_NAME.tflite" \
       || die "converting $onnx failed (or pass --model onnx / --model none)"
+    [ -s "$stage/assets/$MODEL_NAME.tflite" ] || die "onnx2tflite wrote no $MODEL_NAME.tflite"
     assets+=(--asset "$MODEL_NAME.tflite=$stage/assets/$MODEL_NAME.tflite")
   fi
 fi

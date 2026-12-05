@@ -38,7 +38,10 @@ pub enum Store {
 
 impl ZipWriter {
     pub fn new() -> ZipWriter {
-        ZipWriter { out: Vec::new(), entries: Vec::new() }
+        ZipWriter {
+            out: Vec::new(),
+            entries: Vec::new(),
+        }
     }
 
     pub fn add(&mut self, name: &str, data: &[u8], store: Store) -> Result<(), String> {
@@ -215,7 +218,12 @@ pub fn read(zip: &[u8], entry: &Entry) -> Result<Vec<u8>, String> {
                 .map_err(|e| format!("{}: {e}", entry.name))?;
             out
         }
-        m => return Err(format!("{}: unsupported compression method {m}", entry.name)),
+        m => {
+            return Err(format!(
+                "{}: unsupported compression method {m}",
+                entry.name
+            ))
+        }
     };
     if crc32fast::hash(&out) != entry.crc {
         return Err(format!("{}: CRC mismatch", entry.name));
@@ -230,8 +238,14 @@ mod tests {
     #[test]
     fn round_trip_with_alignment() {
         let mut w = ZipWriter::new();
-        w.add("AndroidManifest.xml", b"manifest manifest manifest", Store::Compressed).unwrap();
-        w.add("lib/arm64-v8a/libx.so", &[7u8; 1000], Store::Aligned(16384)).unwrap();
+        w.add(
+            "AndroidManifest.xml",
+            b"manifest manifest manifest",
+            Store::Compressed,
+        )
+        .unwrap();
+        w.add("lib/arm64-v8a/libx.so", &[7u8; 1000], Store::Aligned(16384))
+            .unwrap();
         w.add("assets/a", b"abc", Store::Aligned(4)).unwrap();
         assert!(w.add("assets/a", b"abc", Store::Aligned(4)).is_err());
         let zip = w.finish().unwrap();
@@ -239,7 +253,10 @@ mod tests {
         assert_eq!(entries.len(), 3);
         assert_eq!(entries[1].data_offset % 16384, 0);
         assert_eq!(entries[2].data_offset % 4, 0);
-        assert_eq!(read(&zip, &entries[0]).unwrap(), b"manifest manifest manifest");
+        assert_eq!(
+            read(&zip, &entries[0]).unwrap(),
+            b"manifest manifest manifest"
+        );
         assert_eq!(read(&zip, &entries[1]).unwrap(), vec![7u8; 1000]);
     }
 }

@@ -79,7 +79,10 @@ pub fn sign(zip_bytes: &[u8], key: &SigningKey) -> Result<Vec<u8>, String> {
     let digest = content_digest([&zip_bytes[..cd], &zip_bytes[cd..eocd], &zip_bytes[eocd..]]);
 
     let mut pairs = Vec::new();
-    for (id, value) in [(V2_ID, signer(key, &digest, false)?), (V3_ID, signer(key, &digest, true)?)] {
+    for (id, value) in [
+        (V2_ID, signer(key, &digest, false)?),
+        (V3_ID, signer(key, &digest, true)?),
+    ] {
         pairs.extend_from_slice(&((value.len() + 4) as u64).to_le_bytes());
         pairs.extend_from_slice(&id.to_le_bytes());
         pairs.extend_from_slice(&value);
@@ -119,7 +122,10 @@ pub struct Verified {
 
 fn take_lp<'a>(data: &mut &'a [u8]) -> Result<&'a [u8], String> {
     let len = u32::from_le_bytes(
-        data.get(..4).ok_or("truncated signature block")?.try_into().unwrap(),
+        data.get(..4)
+            .ok_or("truncated signature block")?
+            .try_into()
+            .unwrap(),
     ) as usize;
     let out = data.get(4..4 + len).ok_or("truncated signature block")?;
     *data = &data[4 + len..];
@@ -143,9 +149,13 @@ pub fn verify(apk: &[u8]) -> Result<Verified, String> {
     let digest = content_digest([&apk[..start], &apk[cd..eocd], &eocd_copy]);
 
     let mut pairs = &apk[start + 8..cd - 24];
-    let mut result = Verified { schemes: Vec::new(), cert_sha256: String::new() };
+    let mut result = Verified {
+        schemes: Vec::new(),
+        cert_sha256: String::new(),
+    };
     while !pairs.is_empty() {
-        let len = u64::from_le_bytes(pairs.get(..8).ok_or("bad pair")?.try_into().unwrap()) as usize;
+        let len =
+            u64::from_le_bytes(pairs.get(..8).ok_or("bad pair")?.try_into().unwrap()) as usize;
         let pair = pairs.get(8..8 + len).ok_or("bad pair")?;
         pairs = &pairs[8 + len..];
         let id = u32::from_le_bytes(pair[..4].try_into().unwrap());
@@ -210,7 +220,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("apkpack-sign-{}", std::process::id()));
         let key = SigningKey::debug(&dir).unwrap();
         let mut w = zip::ZipWriter::new();
-        w.add("a", &vec![1u8; 3 << 20], zip::Store::Aligned(4)).unwrap();
+        w.add("a", &vec![1u8; 3 << 20], zip::Store::Aligned(4))
+            .unwrap();
         w.add("b", b"bbb", zip::Store::Compressed).unwrap();
         let signed = sign(&w.finish().unwrap(), &key).unwrap();
         let v = verify(&signed).unwrap();
@@ -219,7 +230,8 @@ mod tests {
         let entries = zip::entries(&signed).unwrap();
         assert_eq!(zip::read(&signed, &entries[1]).unwrap(), b"bbb");
         let (_, cd, _, _) = zip::find_eocd(&signed).unwrap();
-        let block_start = entries.last().unwrap().data_offset as usize + entries[1].compressed_size as usize;
+        let block_start =
+            entries.last().unwrap().data_offset as usize + entries[1].compressed_size as usize;
         assert_eq!((cd - block_start) % 4096, 0);
         // Any change breaks it.
         let mut tampered = signed.clone();

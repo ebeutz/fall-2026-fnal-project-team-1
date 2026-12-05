@@ -20,7 +20,9 @@ serde.workspace = true
 robocar_tflite = { path = "../robocar_tflite" }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
-tract-onnx = "0.23"
+tract-onnx = { version = "0.23", default-features = false }
+# tract's own thread pool (rayon) for the matrix products.
+tract-linalg = { version = "0.23", features = ["multithread-mm"] }
 
 [dev-dependencies]
 # The example reads photos.

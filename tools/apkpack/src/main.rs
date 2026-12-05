@@ -32,7 +32,9 @@ use zip::Store;
 
 const PAGE: u32 = 16384;
 /// Asset extensions stored uncompressed: already compressed, or memory-mapped by the app.
-const STORED_ASSETS: &[&str] = &["tflite", "onnx", "bin", "png", "jpg", "jpeg", "ogg", "mp3", "wav"];
+const STORED_ASSETS: &[&str] = &[
+    "tflite", "onnx", "bin", "png", "jpg", "jpeg", "ogg", "mp3", "wav",
+];
 
 #[derive(Default)]
 struct BuildArgs {
@@ -52,7 +54,11 @@ fn usage() -> String {
     let doc = include_str!("main.rs");
     let start = doc.find("```text\n").unwrap() + 8;
     let end = doc[start..].find("//! ```").unwrap() + start;
-    doc[start..end].lines().map(|l| l.trim_start_matches("//! ")).collect::<Vec<_>>().join("\n")
+    doc[start..end]
+        .lines()
+        .map(|l| l.trim_start_matches("//! "))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn parse_build(args: &[String]) -> Result<BuildArgs, String> {
@@ -61,7 +67,9 @@ fn parse_build(args: &[String]) -> Result<BuildArgs, String> {
     while let Some(flag) = it.next() {
         let value = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
         let pair = || {
-            value.split_once('=').ok_or_else(|| format!("{flag} takes NAME=VALUE, not `{value}`"))
+            value
+                .split_once('=')
+                .ok_or_else(|| format!("{flag} takes NAME=VALUE, not `{value}`"))
         };
         match flag.as_str() {
             "--manifest" => b.manifest = Some(value.into()),
@@ -96,9 +104,14 @@ fn substitute(text: &str, vars: &HashMap<String, String>) -> Result<String, Stri
     let mut rest = text;
     while let Some(start) = rest.find("${") {
         out.push_str(&rest[..start]);
-        let end = rest[start..].find('}').ok_or("unterminated ${ in the manifest")? + start;
+        let end = rest[start..]
+            .find('}')
+            .ok_or("unterminated ${ in the manifest")?
+            + start;
         let name = &rest[start + 2..end];
-        let value = vars.get(name).ok_or_else(|| format!("no --var {name}=... for the manifest"))?;
+        let value = vars
+            .get(name)
+            .ok_or_else(|| format!("no --var {name}=... for the manifest"))?;
         out.push_str(value);
         rest = &rest[end + 1..];
     }
@@ -108,7 +121,10 @@ fn substitute(text: &str, vars: &HashMap<String, String>) -> Result<String, Stri
 
 fn build(args: BuildArgs) -> Result<(), String> {
     let manifest_path = args.manifest.as_deref().ok_or("--manifest is required")?;
-    let jar_path = args.android_jar.as_deref().ok_or("--android-jar is required")?;
+    let jar_path = args
+        .android_jar
+        .as_deref()
+        .ok_or("--android-jar is required")?;
     let out = args.out.as_deref().ok_or("--out is required")?;
     let key = match (&args.key, &args.cert, &args.debug_key_dir) {
         (Some(k), Some(c), _) => key::SigningKey::load(k, c)?,
@@ -121,7 +137,12 @@ fn build(args: BuildArgs) -> Result<(), String> {
     let arsc = entries
         .iter()
         .find(|e| e.name == "resources.arsc")
-        .ok_or_else(|| format!("{}: no resources.arsc (not a platform android.jar?)", jar_path.display()))?;
+        .ok_or_else(|| {
+            format!(
+                "{}: no resources.arsc (not a platform android.jar?)",
+                jar_path.display()
+            )
+        })?;
     let framework = res::Framework::parse(&zip::read(&jar, arsc)?)
         .map_err(|e| format!("{}: {e}", jar_path.display()))?;
 
@@ -146,13 +167,26 @@ fn build(args: BuildArgs) -> Result<(), String> {
     apk.add(icon_file, &icon::png(), Store::Aligned(4))?;
     let abi = args.abi.as_deref().unwrap_or("arm64-v8a");
     for lib in &args.libs {
-        let name = lib.file_name().and_then(|n| n.to_str()).ok_or("bad library path")?;
-        apk.add(&format!("lib/{abi}/{name}"), &read(lib)?, Store::Aligned(PAGE))?;
+        let name = lib
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or("bad library path")?;
+        apk.add(
+            &format!("lib/{abi}/{name}"),
+            &read(lib)?,
+            Store::Aligned(PAGE),
+        )?;
     }
     for (name, path) in &args.assets {
-        let ext = Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or("");
-        let store =
-            if STORED_ASSETS.contains(&ext) { Store::Aligned(4) } else { Store::Compressed };
+        let ext = Path::new(name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("");
+        let store = if STORED_ASSETS.contains(&ext) {
+            Store::Aligned(4)
+        } else {
+            Store::Compressed
+        };
         apk.add(&format!("assets/{name}"), &read(path)?, store)?;
     }
     let signed = sign::sign(&apk.finish()?, &key)?;
@@ -191,7 +225,11 @@ fn verify(path: &Path) -> Result<(), String> {
     let v = sign::verify(&apk)?;
     let entries = check_alignment(&apk)?;
     for e in &entries {
-        let how = if e.method == 0 { "stored  " } else { "deflated" };
+        let how = if e.method == 0 {
+            "stored  "
+        } else {
+            "deflated"
+        };
         println!("{:>10} {how} @{:<10} {}", e.size, e.data_offset, e.name);
     }
     println!("signatures: {} verified", v.schemes.join(", "));

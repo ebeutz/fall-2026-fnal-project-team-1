@@ -60,7 +60,11 @@ impl Reader<'_> {
     }
     /// A chunk header: (type, header size, size), checked to lie inside the data.
     fn chunk(&self, at: usize) -> Result<(u16, usize, usize), String> {
-        let (ty, header, size) = (self.u16(at)?, self.u16(at + 2)? as usize, self.u32(at + 4)? as usize);
+        let (ty, header, size) = (
+            self.u16(at)?,
+            self.u16(at + 2)? as usize,
+            self.u32(at + 4)? as usize,
+        );
         if size < 8 || header > size || at + size > self.0.len() {
             return Err(format!("bad chunk at {at}"));
         }
@@ -109,8 +113,9 @@ pub fn read_string_pool(data: &[u8], at: usize) -> Result<Vec<String>, String> {
                 len = ((len & 0x7fff) << 16) | r.u16(p)? as usize;
                 p += 2;
             }
-            let units: Vec<u16> =
-                (0..len).map(|k| r.u16(p + 2 * k)).collect::<Result<_, _>>()?;
+            let units: Vec<u16> = (0..len)
+                .map(|k| r.u16(p + 2 * k))
+                .collect::<Result<_, _>>()?;
             out.push(String::from_utf16_lossy(&units));
         }
     }
@@ -148,7 +153,9 @@ impl Framework {
         // Attribute bags refer to their enum/flag names by `id` resource ID, so collect every
         // entry first and resolve the names afterwards.
         let mut names: HashMap<u32, String> = HashMap::new();
-        let mut bags: Vec<(String, u32, Vec<(u32, u32)>)> = Vec::new();
+        // (attribute name, its ID, its bag as (key, value) pairs)
+        type Bag = (String, u32, Vec<(u32, u32)>);
+        let mut bags: Vec<Bag> = Vec::new();
         let mut at = pkg + header;
         while at < pkg + size {
             let (ty, chunk_header, len) = r.chunk(at)?;
@@ -162,7 +169,10 @@ impl Framework {
                 for i in 0..count {
                     // Sparse tables list (index, offset/4) pairs; others one offset per index.
                     let (index, offset) = if flags & 0x01 != 0 {
-                        (r.u16(offsets + 4 * i)? as usize, r.u16(offsets + 4 * i + 2)? as usize * 4)
+                        (
+                            r.u16(offsets + 4 * i)? as usize,
+                            r.u16(offsets + 4 * i + 2)? as usize * 4,
+                        )
                     } else if flags & 0x02 != 0 {
                         match r.u16(offsets + 2 * i)? {
                             0xffff => continue,
@@ -182,7 +192,9 @@ impl Framework {
                     } else {
                         r.u32(e + 4)?
                     };
-                    let Some(key) = keys.get(key as usize) else { continue };
+                    let Some(key) = keys.get(key as usize) else {
+                        continue;
+                    };
                     let full = format!("{type_name}/{key}");
                     names.entry(id).or_insert_with(|| key.clone());
                     self.ids.entry(full).or_insert(id);
@@ -205,7 +217,10 @@ impl Framework {
             if self.attrs.contains_key(&name) {
                 continue;
             }
-            let mut attr = Attr { id, ..Attr::default() };
+            let mut attr = Attr {
+                id,
+                ..Attr::default()
+            };
             for (key, value) in maps {
                 if key == ATTR_TYPE {
                     attr.format = value;
@@ -242,7 +257,11 @@ pub fn write_string_pool(strings: &[String]) -> Vec<u8> {
     }
     let header = 28;
     let strings_start = header + 4 * strings.len();
-    let mut out = chunk_header(STRING_POOL, header as u16, (strings_start + data.len()) as u32);
+    let mut out = chunk_header(
+        STRING_POOL,
+        header as u16,
+        (strings_start + data.len()) as u32,
+    );
     out.extend_from_slice(&(strings.len() as u32).to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes()); // styles
     out.extend_from_slice(&0u32.to_le_bytes()); // flags: UTF-16, unsorted
@@ -335,7 +354,10 @@ mod tests {
             .iter()
             .map(|s| s.to_string())
             .collect();
-        assert_eq!(read_string_pool(&write_string_pool(&strings), 0).unwrap(), strings);
+        assert_eq!(
+            read_string_pool(&write_string_pool(&strings), 0).unwrap(),
+            strings
+        );
     }
 
     #[test]
@@ -356,6 +378,9 @@ mod tests {
             pool.extend_from_slice(&v.to_le_bytes());
         }
         pool.extend_from_slice(&data);
-        assert_eq!(read_string_pool(&pool, 0).unwrap(), vec!["ab".to_string(), long]);
+        assert_eq!(
+            read_string_pool(&pool, 0).unwrap(),
+            vec!["ab".to_string(), long]
+        );
     }
 }

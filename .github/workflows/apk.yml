@@ -1,0 +1,200 @@
+# Tests the workspace on the host and builds the Android app (target/robocar.apk, arm64-v8a)
+# with scripts/build-apk.sh. The APK is uploaded as the run's `robocar-apk` artifact and, for
+# version tags (v*), attached to the GitHub release of that tag.
+#
+# Signing: with the repository secrets ROBOCAR_SIGNING_KEY (PKCS#8 PEM, ECDSA P-256 or RSA)
+# and ROBOCAR_SIGNING_CERT (its certificate, PEM) every build is signed with that key.
+# Without them each run signs with a new debug key: a phone then refuses to update an
+# installed copy with the next build ("signatures do not match") and the old app must be
+# uninstalled first, which deletes its routes and settings. To make a key once:
+#   cargo run -p apkpack -- build ...  (or any build-apk.sh run) writes ~/.config/robocar/
+#   debug-key.pem and debug-cert.pem; paste their contents into the two secrets.
+name: apk
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths-ignore: ["**.md"]
+  pull_request:
+    paths-ignore: ["**.md"]
+  workflow_dispatch:
+
+concurrency:
+  group: apk-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      # This repository uses SHA-256 object IDs, so check out with plain git, which detects
+      # the object format from the server (actions/checkout's SHA-1 `git init` + fetch would
+      # be refused).
+      - name: Check out
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          git -c http.extraheader="$auth" clone -q --depth 1 --no-checkout \
+              "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$RUNNER_TEMP/src"
+          cd "$RUNNER_TEMP/src"
+          git -c http.extraheader="$auth" fetch -q --depth 1 origin "$GITHUB_SHA" \
+            || git -c http.extraheader="$auth" fetch -q --depth 1 origin "$GITHUB_REF"
+          git checkout -q FETCH_HEAD
+          git log -1 --format='%H %s'
+          shopt -s dotglob && mv "$RUNNER_TEMP/src"/* "$GITHUB_WORKSPACE"/
+
+      - name: Install packages
+        # rodio (robocar_audio) links ALSA.
+        run: sudo apt-get update -q && sudo apt-get install -y -q libasound2-dev pkg-config
+
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: test-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: test-${{ runner.os }}-
+
+      # The default members: everything except the app crate, which only builds for Android.
+      - name: Test
+        run: cargo test --locked
+
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    permissions:
+      contents: write # attach the APK to the release of a v* tag
+    steps:
+      - name: Check out
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          git -c http.extraheader="$auth" clone -q --depth 1 --no-checkout \
+              "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$RUNNER_TEMP/src"
+          cd "$RUNNER_TEMP/src"
+          git -c http.extraheader="$auth" fetch -q --depth 1 origin "$GITHUB_SHA" \
+            || git -c http.extraheader="$auth" fetch -q --depth 1 origin "$GITHUB_REF"
+          git checkout -q FETCH_HEAD
+          git log -1 --format='%H %s'
+          shopt -s dotglob && mv "$RUNNER_TEMP/src"/* "$GITHUB_WORKSPACE"/
+
+      # The runner image has the Android SDK ($ANDROID_HOME) and several NDKs; use the newest
+      # NDK, and install a platform android.jar if the image has none new enough.
+      - name: Android SDK and NDK
+        run: |
+          echo "ANDROID_NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
+          echo "NDK: $ANDROID_NDK_LATEST_HOME"
+          ls "$ANDROID_HOME/platforms" || true
+          if ! ls "$ANDROID_HOME"/platforms/android-3[5-9]*/android.jar >/dev/null 2>&1; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" >/dev/null
+          fi
+          # For scripts/build-tflite.sh (TensorFlow Lite's CMake build).
+          sudo apt-get update -q && sudo apt-get install -y -q cmake ninja-build
+
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal && rustup default stable
+          rustup target add aarch64-linux-android
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+            !target/apk-cache
+            !target/apk-stage
+          key: apk-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: apk-${{ runner.os }}-
+
+      # The YOLO model, downloaded once (build-apk.sh checks its SHA-256 either way).
+      - uses: actions/cache@v4
+        with:
+          path: target/apk-cache/*.onnx
+          key: model-81534bf2316938957e8d0835c7fa515106d12703a90dc5c6fa19003fef110d19
+
+      # TensorFlow Lite takes long to build from source: keep its output, keyed on what
+      # scripts/build-tflite.sh builds from. (Its own up-to-date check also covers the NDK
+      # version: a new NDK on the runner rebuilds it, and the next run saves that.)
+      - uses: actions/cache@v4
+        with:
+          path: target/apk-cache/tflite-android-arm64
+          key: tflite-android-arm64-${{ hashFiles('scripts/build-tflite.sh', 'third_party/tflite/**') }}-${{ github.run_id }}
+          restore-keys: tflite-android-arm64-${{ hashFiles('scripts/build-tflite.sh', 'third_party/tflite/**') }}-
+
+      - name: Signing key
+        env:
+          KEY: ${{ secrets.ROBOCAR_SIGNING_KEY }}
+          CERT: ${{ secrets.ROBOCAR_SIGNING_CERT }}
+        run: |
+          if [ -n "$KEY" ] && [ -n "$CERT" ]; then
+            install -m 600 /dev/null "$RUNNER_TEMP/key.pem"
+            printf '%s\n' "$KEY" > "$RUNNER_TEMP/key.pem"
+            printf '%s\n' "$CERT" > "$RUNNER_TEMP/cert.pem"
+            echo "ROBOCAR_KEY=$RUNNER_TEMP/key.pem" >> "$GITHUB_ENV"
+            echo "ROBOCAR_CERT=$RUNNER_TEMP/cert.pem" >> "$GITHUB_ENV"
+            echo "Signing with the repository's key."
+          else
+            echo "ROBOCAR_DEBUG_KEY_DIR=$RUNNER_TEMP/debug-key" >> "$GITHUB_ENV"
+            echo "::warning::No ROBOCAR_SIGNING_KEY/ROBOCAR_SIGNING_CERT secrets: signed with a debug key made for this run only. Phones must uninstall a previous build before installing this one."
+          fi
+
+      - name: Build the APK
+        env:
+          ROBOCAR_CARGO_FLAGS: --locked
+        run: scripts/build-apk.sh
+
+      # Independent checks with the SDK's own tools (Java is fine here; the build has none).
+      - name: Verify the APK
+        run: |
+          bt=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          echo "build-tools: $bt"
+          target/release/apkpack verify target/robocar.apk
+          "$bt/aapt2" dump badging target/robocar.apk
+          "$bt/apksigner" verify --verbose --print-certs target/robocar.apk
+          if "$bt/zipalign" 2>&1 | grep -q -- ' -P '; then
+            "$bt/zipalign" -c -P 16 -v 4 target/robocar.apk
+          else
+            "$bt/zipalign" -c -p -v 4 target/robocar.apk
+          fi
+          {
+            echo "### robocar.apk"
+            echo '```'
+            "$bt/aapt2" dump badging target/robocar.apk | head -n 3
+            ls -l target/robocar.apk
+            "$bt/apksigner" verify --print-certs target/robocar.apk | grep -i 'SHA-256'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: robocar-apk
+          path: target/robocar.apk
+          if-no-files-found: error
+
+      - name: Attach to the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$GITHUB_REF_NAME
+          cp target/robocar.apk "robocar-$tag.apk"
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+            || gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+          gh release upload "$tag" "robocar-$tag.apk" --repo "$GITHUB_REPOSITORY" --clobber
