@@ -36,7 +36,12 @@ pub fn app_dirs(fallback_files: Option<PathBuf>) -> AppDirs {
         with_env(|env| {
             let ctx = ctx.as_obj();
             // getExternalFilesDir also creates the folder; it returns null without storage.
-            let ext = env.call_method(ctx, jni_str!("getExternalFilesDir"), jni_sig!("(Ljava/lang/String;)Ljava/io/File;"), &[JValue::Object(&JObject::null())]);
+            let ext = env.call_method(
+                ctx,
+                jni_str!("getExternalFilesDir"),
+                jni_sig!("(Ljava/lang/String;)Ljava/io/File;"),
+                &[JValue::Object(&JObject::null())],
+            );
             let ext = match super::caught(env, ext) {
                 Ok(v) => file_path(env, v.l()?)?,
                 Err(e) => {

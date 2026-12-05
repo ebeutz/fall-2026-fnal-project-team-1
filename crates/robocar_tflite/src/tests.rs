@@ -234,11 +234,15 @@ fn folds_shape_chains() {
     let nodes = vec![
         node("Conv", &["x", "w"], &["y"], vec![ints_attr("kernel_shape", &[1, 1])]),
         node("Shape", &["y"], &["shape"], vec![]),
-        node("Gather", &["shape", "i01"], &["nc"], vec![int_attr("axis", 0)]),
-        node("Concat", &["nc", "m1"], &["target"], vec![int_attr("axis", 0)]),
+        node("Gather", &["shape", "i0"], &["n"], vec![int_attr("axis", 0)]),
+        node("Unsqueeze", &["n", "ax0"], &["n1"], vec![]),
+        node("Gather", &["shape", "i1"], &["c"], vec![int_attr("axis", 0)]),
+        node("Unsqueeze", &["c", "ax0"], &["c1"], vec![]),
+        node("Concat", &["n1", "c1", "m1"], &["target"], vec![int_attr("axis", 0)]),
         node("Reshape", &["y", "target"], &["z"], vec![]),
     ];
-    let inits = vec![floats("w", &[4, 3, 1, 1], noise(12, 12)), int64s("i01", &[0, 1]), int64s("m1", &[-1])];
+    let scalar = |name: &str, v: i64| TensorProto { name: name.into(), data_type: 7, int64_data: vec![v], ..Default::default() };
+    let inits = vec![floats("w", &[4, 3, 1, 1], noise(12, 12)), scalar("i0", 0), scalar("i1", 1), int64s("ax0", &[0]), int64s("m1", &[-1])];
     let bytes = model(nodes, inits, ("x", &[1, 3, 4, 5]), &["z"]);
     let g = convert::convert(&onnx::parse(&bytes).unwrap()).unwrap();
     assert_eq!(g.nodes.len(), 3, "{:?}", g.nodes.iter().map(|n| &n.op).collect::<Vec<_>>());
@@ -268,4 +272,81 @@ fn yolo26n() {
     let boxes = a[0].1[..4 * 5040].iter().fold(0f32, |m, v| m.max(v.abs()));
     eprintln!("yolo26n: interpreter vs tract max abs error {e} (boxes up to {boxes})");
     assert!(e < 1e-2, "max abs error {e}");
+}
+
+/// A photo letterboxed into the model's input (gray 114 around it), NCHW 0..1.
+fn letterbox(path: &std::path::Path, w: u32, h: u32) -> Vec<f32> {
+    let img = image::open(path).unwrap().to_rgb8();
+    let r = (w as f32 / img.width() as f32).min(h as f32 / img.height() as f32);
+    let (nw, nh) = ((img.width() as f32 * r).round() as u32, (img.height() as f32 * r).round() as u32);
+    let small = image::imageops::resize(&img, nw, nh, image::imageops::FilterType::Triangle);
+    let (px, py) = ((w - nw) / 2, (h - nh) / 2);
+    let mut x = vec![114.0 / 255.0; (3 * w * h) as usize];
+    for (sx, sy, p) in small.enumerate_pixels() {
+        for c in 0..3 {
+            x[((c * h + sy + py) * w + sx + px) as usize] = p[c as usize] as f32 / 255.0;
+        }
+    }
+    x
+}
+
+/// Boxes (cx, cy, w, h) and class of the anchors whose best score is at least 0.25,
+/// greedy per-class NMS at IoU 0.45, highest score first: what robocar_vision does.
+fn detections(o: &[f32], n: usize) -> Vec<([f32; 4], usize, f32)> {
+    let mut d: Vec<([f32; 4], usize, f32)> = (0..n)
+        .filter_map(|i| {
+            let (cls, score) = (0..80).map(|c| (c, o[(4 + c) * n + i])).fold((0, 0f32), |a, b| if b.1 > a.1 { b } else { a });
+            (score >= 0.25).then(|| ([o[i], o[n + i], o[2 * n + i], o[3 * n + i]], cls, score))
+        })
+        .collect();
+    d.sort_by(|a, b| b.2.total_cmp(&a.2));
+    let iou = |a: &[f32; 4], b: &[f32; 4]| {
+        let ix = ((a[0] + a[2] / 2.).min(b[0] + b[2] / 2.) - (a[0] - a[2] / 2.).max(b[0] - b[2] / 2.)).max(0.);
+        let iy = ((a[1] + a[3] / 2.).min(b[1] + b[3] / 2.) - (a[1] - a[3] / 2.).max(b[1] - b[3] / 2.)).max(0.);
+        ix * iy / (a[2] * a[3] + b[2] * b[3] - ix * iy)
+    };
+    let mut keep: Vec<([f32; 4], usize, f32)> = Vec::new();
+    for x in d {
+        if keep.iter().all(|k| k.1 != x.1 || iou(&k.0, &x.0) < 0.45) {
+            keep.push(x);
+        }
+    }
+    keep
+}
+
+/// The converted model run by the real TensorFlow Lite library (XNNPACK on the CPU)
+/// against tract, on a photo: ROBOCAR_TFLITE_LIB=<libtensorflowlite_c.so>
+/// ROBOCAR_TEST_ONNX=<model.onnx> ROBOCAR_TEST_PHOTO=<photo.jpg> cargo test --release.
+#[test]
+fn yolo26n_with_tflite() {
+    let (true, Some(onnx_path), Some(photo)) = (std::env::var_os("ROBOCAR_TFLITE_LIB").is_some(), std::env::var_os("ROBOCAR_TEST_ONNX"), std::env::var_os("ROBOCAR_TEST_PHOTO")) else {
+        eprintln!("ROBOCAR_TFLITE_LIB, ROBOCAR_TEST_ONNX or ROBOCAR_TEST_PHOTO not set: skipping");
+        return;
+    };
+    let bytes = std::fs::read(&onnx_path).unwrap();
+    let tfl = std::env::temp_dir().join(format!("robocar_tflite_test_{}.tflite", std::process::id()));
+    crate::convert_file(onnx_path.as_ref(), &tfl).unwrap();
+    let m = crate::Model::load(&tfl, crate::Accelerator::Cpu, 4).unwrap();
+    std::fs::remove_file(&tfl).unwrap();
+    eprintln!("TensorFlow Lite: {}", m.device());
+    assert_eq!(m.input_shape(), [1, 3, 384, 640]);
+    let x = letterbox(photo.as_ref(), 640, 384);
+    let t = std::time::Instant::now();
+    let ours = m.run(&x).unwrap();
+    eprintln!("TensorFlow Lite run: {} ms", t.elapsed().as_millis());
+    let reference = tract_run(&bytes, &[1, 3, 384, 640], &x);
+    assert_eq!(ours.len(), 1);
+    assert_eq!(ours[0].name, "output0");
+    let e = max_err(&reference, &vec![(ours[0].shape.clone(), ours[0].data.clone())]);
+    let (a, b) = (detections(&reference[0].1, 5040), detections(&ours[0].data, 5040));
+    eprintln!("max abs error {e}; tract {} detections, TensorFlow Lite {}", a.len(), b.len());
+    for (p, q) in a.iter().zip(&b) {
+        eprintln!("  class {:2} {:.3} {:?} | class {:2} {:.3} {:?}", p.1, p.2, p.0.map(|v| v.round()), q.1, q.2, q.0.map(|v| v.round()));
+    }
+    assert!(e < 1e-2, "max abs error {e}");
+    assert_eq!(a.len(), b.len());
+    for (p, q) in a.iter().zip(&b) {
+        assert_eq!(p.1, q.1);
+        assert!(p.0.iter().zip(&q.0).all(|(u, v)| (u - v).abs() < 1.0));
+    }
 }

@@ -92,6 +92,9 @@ fn reads_the_detector_table() {
     assert_eq!(cfg.max_rate, 15.0, "the rest keeps its defaults");
     assert_eq!(toml::from_str::<DetectorConfig>("").unwrap(), DetectorConfig::default());
     assert!(toml::from_str::<DetectorConfig>("f16 = true").is_err(), "a key that does not exist is an error, not ignored");
+    assert_eq!(toml::from_str::<DetectorConfig>("accelerator = \"gpu\"").unwrap().accelerator, Accelerator::Gpu);
+    assert_eq!(DetectorConfig::default().accelerator, Accelerator::Auto);
+    assert!(toml::from_str::<DetectorConfig>("accelerator = \"tpu\"").is_err());
 }
 
 #[test]

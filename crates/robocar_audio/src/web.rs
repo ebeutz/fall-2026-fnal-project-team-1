@@ -135,11 +135,11 @@ pub const ESTOP_RELEASE_HOLD: Duration = Duration::from_secs(3);
 pub struct EstopTaps(Mutex<Option<Instant>>);
 
 impl EstopTaps {
-    fn engaged(&self, now: Instant) {
+    pub fn engaged(&self, now: Instant) {
         *self.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(now);
     }
 
-    fn may_release(&self, now: Instant) -> bool {
+    pub fn may_release(&self, now: Instant) -> bool {
         let mut last = self.0.lock().unwrap_or_else(|p| p.into_inner());
         if last.is_some_and(|t| now.saturating_duration_since(t) < ESTOP_RELEASE_HOLD) {
             *last = Some(now);
@@ -153,7 +153,8 @@ pub struct App {
     pub audio: Arc<Audio>,
     pub drive: Arc<dyn Drive>,
     pub routes_dir: PathBuf,
-    pub estop_taps: EstopTaps,
+    /// Shared with the phone's own screen, so a tap on either holds back a release on both.
+    pub estop_taps: Arc<EstopTaps>,
 }
 
 /// Serve requests on `addr`, taking them off the listener with `workers` threads. Blocks

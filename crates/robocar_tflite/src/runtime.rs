@@ -282,15 +282,17 @@ fn capture_stderr<T>(f: impl FnOnce() -> T) -> (T, String) {
     }
 }
 
-/// From TFLite's log: (ops given to a delegate, ops in the graph).
+/// From TFLite's log: (ops given to a delegate, ops in the graph). The first such line is
+/// our delegate's: it is applied when the interpreter is made, before XNNPACK may take
+/// what is left on the CPU (logged after it).
 fn delegated_ops(log: &str) -> Option<(usize, usize)> {
-    log.lines().filter_map(|l| {
+    log.lines().find_map(|l| {
         let rest = &l[l.find("Replacing ")? + 10..];
         let mut w = rest.split_whitespace();
         let n = w.next()?.parse().ok()?;
         let (_, _) = (w.next()?, w.next()?);
         Some((n, w.next()?.parse().ok()?))
-    }).last()
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -474,6 +476,11 @@ impl Model {
                 }
             }
             if choice != Choice::Cpu {
+                // A delegate that fails while being applied may be undone by TFLite, which
+                // then runs everything on its CPU kernels.
+                if log.contains("Restored original execution plan") {
+                    return fail(format!("{device}: failed while being applied"));
+                }
                 match delegated_ops(&log) {
                     Some((0, _)) => return fail(format!("{device}: took none of the ops")),
                     Some((n, total)) => device += &format!(", {n}/{total} ops"),

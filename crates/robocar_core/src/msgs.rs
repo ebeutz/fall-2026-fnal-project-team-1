@@ -33,14 +33,14 @@ pub struct Detections {
     /// Size of the upright image the boxes refer to.
     pub width: u32,
     pub height: u32,
-    /// Time the GPU model took on this frame, ms. 0 on a frame the model did not see
+    /// Time the camera's model took on this frame, ms. 0 on a frame the model did not see
     /// (loading, failed): nobody looked for people in it, only the cone colours.
     pub inference_ms: f32,
     pub objects: Vec<Detection>,
 }
 
 impl Detections {
-    /// Whether the GPU model saw this frame, that is, whether it looked for people.
+    /// Whether the camera's model saw this frame, that is, whether it looked for people.
     pub fn people_checked(&self) -> bool {
         self.inference_ms > 0.0
     }

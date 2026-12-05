@@ -74,7 +74,7 @@ fn teleop_25(_t: f64) -> Option<(f64, f64)> {
 fn teleop_3(_t: f64) -> Option<(f64, f64)> {
     Some((3.0, 0.0))
 }
-const TELEOP_SPEEDS: [(&str, fn(f64) -> Option<(f64, f64)>); 4] = [("1.0", teleop_1), ("2.0", teleop_2), ("2.5", teleop_25), ("3.0", teleop_3)];
+const TELEOP_SPEEDS: [(&str, Stick); 4] = [("1.0", teleop_1), ("2.0", teleop_2), ("2.5", teleop_25), ("3.0", teleop_3)];
 
 /// Distance the car moved between two times, from the trace.
 fn moved(sim: &Sim, from: f64, until: f64) -> f64 {
@@ -103,7 +103,8 @@ fn routes_under_gps_noise() {
         ("1 Hz, 2.5 m noise, 1.5 m bias, 0.3 s late", GnssModel { rate_hz: 1.0, white_sigma: 2.5, bias_sigma: 1.5, latency: 0.3, ..Default::default() }, 6.5, 6.0),
         ("phone: 1 Hz, 1.5 m noise, 1.5 m bias, 0.3 s late", phone_gps(), 5.0, 4.5),
     ];
-    let routes: [(&'static str, Vec<(f64, f64)>, &'static str); 4] =
+    type Shape = (&'static str, Vec<(f64, f64)>, &'static str);
+    let routes: [Shape; 4] =
         [("straight", straight(), "start straight"), ("l", l_shape(), "start l"), ("curved", curved(), "start curved"), ("loop", closed_loop(), "start loop")];
     for (rname, pts, start) in &routes {
         for (gname, gnss, goal_limit, track_limit) in &cases {
@@ -715,14 +716,4 @@ fn stopping_margins_depend_on_the_parameters() {
             }
         }
     }
-}
-
-#[test]
-fn debug_slow() {
-    let mut setup = on_straight(2);
-    setup.obstacles = vec![Obstacle::vehicle((20.0, 1.4))];
-    let mut sim = Sim::new(setup);
-    sim.run_until(30.0);
-    sim.dump(0.25);
-    println!("min gap at {} msg {}", sim.out.min_gap_t, sim.message());
 }

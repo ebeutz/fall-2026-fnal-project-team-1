@@ -92,9 +92,7 @@ mod android {
             // long as the AndroidApp lives (it does during this call); JObject does not
             // delete it when dropped.
             let activity = unsafe { JObject::from_raw(env, activity as ::jni::sys::jobject) };
-            let ctx = env
-                .call_method(&activity, jni_str!("getApplicationContext"), jni_sig!("()Landroid/content/Context;"), &[])?
-                .l()?;
+            let ctx = env.call_method(&activity, jni_str!("getApplicationContext"), jni_sig!("()Landroid/content/Context;"), &[])?.l()?;
             let global = env.new_global_ref(&ctx)?;
             let _ = APP_CONTEXT.set(global);
             Ok(())
@@ -123,8 +121,7 @@ mod android {
     /// `context.getSystemService(name)` (null if there is no such service).
     pub fn system_service<'local>(env: &mut Env<'local>, ctx: &JObject, name: &str) -> JResult<JObject<'local>> {
         let name = env.new_string(name)?;
-        env.call_method(ctx, jni_str!("getSystemService"), jni_sig!("(Ljava/lang/String;)Ljava/lang/Object;"), &[JValue::Object(&name)])?
-            .l()
+        env.call_method(ctx, jni_str!("getSystemService"), jni_sig!("(Ljava/lang/String;)Ljava/lang/Object;"), &[JValue::Object(&name)])?.l()
     }
 
     /// `PendingIntent.FLAG_MUTABLE` (API 31).
@@ -142,7 +139,13 @@ mod android {
     /// and Android 14 refuses a mutable one whose intent is implicit, hence setPackage.
     /// FLAG_MUTABLE only exists from API 31 (before that every PendingIntent was mutable),
     /// so it is only passed there.
-    pub fn broadcast_intent<'local>(env: &mut Env<'local>, ctx: &JObject, action: &str, request_code: i32, mutable: bool) -> JResult<JObject<'local>> {
+    pub fn broadcast_intent<'local>(
+        env: &mut Env<'local>,
+        ctx: &JObject,
+        action: &str,
+        request_code: i32,
+        mutable: bool,
+    ) -> JResult<JObject<'local>> {
         let action = env.new_string(action)?;
         let intent = env.new_object(jni_str!("android/content/Intent"), jni_sig!("(Ljava/lang/String;)V"), &[JValue::Object(&action)])?;
         let package = env.call_method(ctx, jni_str!("getPackageName"), jni_sig!("()Ljava/lang/String;"), &[])?.l()?;

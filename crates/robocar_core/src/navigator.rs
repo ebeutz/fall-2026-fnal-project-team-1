@@ -24,7 +24,11 @@
 //! Changes from the Pi: the obstacles are the camera's objects of its latest frame
 //! ([`crate::obstacles`]) instead of the lidar scan, the stereo depth and the cones kept
 //! for 600 ms; what the camera does not see (walls, kerbs, anything beside the car) is not
-//! driven around. The odometry's yaw rate is the phone's gyroscope while it reports. A GPS
+//! driven around. Because an object leaves the picture before the car has passed it, a
+//! detour now lasts until the car has driven (by odometry) past where the object was last
+//! seen, and until then it does not steer towards the object's side; on the Pi the detour
+//! ended once the way along the route was clear for a second, as the lidar kept seeing the
+//! object beside the car. The odometry's yaw rate is the phone's gyroscope while it reports. A GPS
 //! fix carries its velocity (`msgs::Fix`) instead of a separate `vel` message. Times are
 //! seconds on any clock that only moves forward, given by the caller, so the whole state
 //! machine runs on simulated time in the tests.
@@ -46,6 +50,10 @@ const POSITION_JUMP: f64 = 10.0;
 const ACQUIRE_TIMEOUT: f64 = 15.0;
 /// Obstacles and the governor's state count for this long, s.
 const INPUT_TIMEOUT: f64 = 0.5;
+/// How deep (along the car's way) an object may be beyond the nearest of its points that
+/// blocks the route, m: a parked car end-on. Only these points count towards where a
+/// detour has passed the object.
+const OBJECT_DEPTH: f64 = 2.0;
 
 /// What the navigator is doing (was robocar_interfaces/NavStatus).
 #[derive(Clone, Debug, PartialEq)]
@@ -99,8 +107,15 @@ pub struct Navigator {
     acquire_since: Option<f64>,
     /// The route was just (re)started: is the car anywhere near it?
     check_distance: bool,
-    /// The obstacles of the camera's latest frame and when it arrived.
-    points: Option<(Vec<(f64, f64)>, f64)>,
+    /// The camera's latest frame.
+    points: Option<Frame>,
+    /// How far the car has driven (by odometry, forwards or back) since the navigator
+    /// started, m.
+    travelled: f64,
+    /// During a detour: the `travelled` at which the car is past what it goes around, and
+    /// the side that is on (+1 left, -1 right). The camera loses an object before the car
+    /// is past it: this is what the detour still knows of it then (not its points).
+    avoid_pass: Option<(f64, f64)>,
     /// The governor's state, whether its emergency stop is on, and when.
     safety: Option<(u8, bool, f64)>,
     recording: Option<Recording>,
@@ -124,6 +139,15 @@ pub struct Navigator {
     unwatched: bool,
     remaining: f64,
     cross_track: f64,
+}
+
+/// What the navigator keeps of the camera's latest frame.
+struct Frame {
+    points: Vec<(f64, f64)>,
+    /// When it arrived, s.
+    at: f64,
+    /// `Navigator::travelled` then.
+    travelled: f64,
 }
 
 /// A distance for a message: "730 m", "2800 km".
@@ -182,6 +206,8 @@ impl Navigator {
             acquire_since: None,
             check_distance: false,
             points: None,
+            travelled: 0.0,
+            avoid_pass: None,
             safety: None,
             recording: None,
             speed_override: None,
@@ -269,6 +295,7 @@ impl Navigator {
         self.mode = mode::FOLLOWING;
         self.avoid_clear_since = None;
         self.avoid_far = false;
+        self.avoid_pass = None;
         Ok(())
     }
 
@@ -330,13 +357,14 @@ impl Navigator {
         if !self.active() {
             self.idle_travel += self.odom_speed.abs() * dt;
         }
+        self.travelled += self.odom_speed.abs() * dt;
     }
 
     /// A camera frame: its obstacle points and how long the model took on it (0: the
     /// model did not see it, nobody looked for people in it).
     pub fn on_frame(&mut self, points: Vec<(f64, f64)>, inference_ms: f32, now: f64) {
         self.people.frame(inference_ms, now);
-        self.points = Some((points, now));
+        self.points = Some(Frame { points, at: now, travelled: self.travelled });
     }
 
     /// The governor's state (was `safety/status`).
@@ -541,7 +569,9 @@ impl Navigator {
             let geo = self.geometry();
             // The latest frame's obstacles, while frames come: a camera that stops would
             // otherwise leave its last ones in front of the car for good.
-            let points: Vec<(f64, f64)> = self.points.as_ref().filter(|(_, t)| now - *t < INPUT_TIMEOUT).map(|(p, _)| p.clone()).unwrap_or_default();
+            let latest = self.points.as_ref().filter(|f| now - f.at < INPUT_TIMEOUT);
+            let points: Vec<(f64, f64)> = latest.map(|f| f.points.clone()).unwrap_or_default();
+            let travelled_at_frame = latest.map_or(self.travelled, |f| f.travelled);
             let held = governor.is_some_and(|(s, _, _)| matches!(s, sst::STOP_PERSON | sst::ESTOP));
             // Held by the governor: not driving, so not looking for the heading either.
             let stopped = governor.is_some_and(|(s, _, _)| !matches!(s, sst::CLEAR | sst::SLOW));
@@ -595,7 +625,24 @@ impl Navigator {
                         let around = CarGeometry { margin: geo.margin.max(c.avoid_margin), ..geo };
                         let clear_again = lidar::free_along_arc(&points, k, &around, 10.0) >= c.avoid_distance + 0.5;
                         if self.mode == mode::AVOIDING {
-                            if clear_again {
+                            // Where the car is past what blocks the route, from this frame
+                            // (the latest that still sees it).
+                            // Only what ends it: the points blocking the route within
+                            // `avoid_distance + 0.5`, and those up to an object's depth
+                            // behind the nearest of them.
+                            let reach = c.avoid_distance + 0.5 + OBJECT_DEPTH;
+                            let blocking: Vec<((f64, f64), f64)> = points.iter().map(|p| (*p, lidar::free_along_arc(&[*p], k, &around, reach))).filter(|(_, f)| *f < reach).collect();
+                            let nearest = blocking.iter().map(|(_, f)| *f).fold(f64::INFINITY, f64::min);
+                            let near: Vec<(f64, f64)> = blocking.iter().filter(|(_, f)| nearest < c.avoid_distance + 0.5 && *f <= nearest + OBJECT_DEPTH).map(|(p, _)| *p).collect();
+                            if let Some(far_x) = near.iter().map(|p| p.0).reduce(f64::max) {
+                                let side = near.iter().map(|p| p.1).sum::<f64>().signum();
+                                let at = travelled_at_frame + far_x.max(0.0) + c.rear_x + c.avoid_margin;
+                                self.avoid_pass = Some((at, if side == 0.0 { 1.0 } else { side }));
+                            }
+                        }
+                        let unpassed = self.mode == mode::AVOIDING && self.avoid_pass.is_some_and(|(at, _)| self.travelled < at);
+                        if self.mode == mode::AVOIDING {
+                            if clear_again && !unpassed {
                                 let since = *self.avoid_clear_since.get_or_insert(now);
                                 if now - since > 1.0 {
                                     self.mode = mode::FOLLOWING;
@@ -610,6 +657,7 @@ impl Navigator {
                             self.mode = mode::AVOIDING;
                             self.avoid_steer = None;
                             self.avoid_clear_since = None;
+                            self.avoid_pass = None;
                             self.message = format!("obstacle {free_path:.1} m ahead: going around");
                             self.held_up = false;
                             log::info!("{}", self.message);
@@ -625,7 +673,9 @@ impl Navigator {
                             // gives wanders by more than half a metre while the car stands:
                             // a car that set off again each time it seemed nearer to the
                             // route would creep along an obstacle for good.
-                            if pc.cross_track.abs() > c.avoid_max_offset {
+                            // Not while the car is still beside what it goes around: it would
+                            // stand there for good, as the camera no longer sees it.
+                            if pc.cross_track.abs() > c.avoid_max_offset && !unpassed {
                                 self.avoid_far = true;
                             }
                             // The circle to drive, judged the way the governor checks it,
@@ -635,7 +685,15 @@ impl Navigator {
                             let choice = if self.avoid_far {
                                 None
                             } else {
-                                lidar::best_steering(&points, &around, pp.wheelbase, pc.steer, self.avoid_steer, pp.max_steer, c.avoid_horizon, c.avoid_min_free)
+                                // Not towards an object the car has not passed: once out
+                                // of the picture nothing would stop that.
+                                let max = pp.max_steer.abs();
+                                let (lo, hi) = match self.avoid_pass.filter(|_| unpassed) {
+                                    Some((_, side)) if side > 0.0 => (-max, 0.0),
+                                    Some(_) => (0.0, max),
+                                    None => (-max, max),
+                                };
+                                lidar::best_steering_between(&points, &around, pp.wheelbase, pc.steer, self.avoid_steer, (lo, hi), c.avoid_horizon, c.avoid_min_free)
                             };
                             match choice {
                                 Some(s) => {

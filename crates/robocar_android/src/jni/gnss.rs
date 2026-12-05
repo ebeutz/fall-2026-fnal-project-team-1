@@ -125,7 +125,12 @@ mod android {
         pub fn enabled(&self) -> Option<bool> {
             with_env(|env| {
                 let provider = env.new_string(PROVIDER)?;
-                let r = env.call_method(self.manager.as_obj(), jni_str!("isProviderEnabled"), jni_sig!("(Ljava/lang/String;)Z"), &[JValue::Object(&provider)]);
+                let r = env.call_method(
+                    self.manager.as_obj(),
+                    jni_str!("isProviderEnabled"),
+                    jni_sig!("(Ljava/lang/String;)Z"),
+                    &[JValue::Object(&provider)],
+                );
                 Ok(caught(env, r).ok().and_then(|v| v.z().ok()))
             })
             .ok()
@@ -190,11 +195,7 @@ mod tests {
     #[test]
     fn velocity_needs_speed_and_bearing() {
         let now = Instant::now();
-        for l in [
-            LocationData { speed: None, ..loc() },
-            LocationData { bearing: None, ..loc() },
-            LocationData { speed: Some(0.0), ..loc() },
-        ] {
+        for l in [LocationData { speed: None, ..loc() }, LocationData { bearing: None, ..loc() }, LocationData { speed: Some(0.0), ..loc() }] {
             assert_eq!(to_fix(&l, 10_000_000_000, now).unwrap().velocity, None);
         }
         let f = to_fix(&LocationData { accuracy: None, ..loc() }, 10_000_000_000, now).unwrap();

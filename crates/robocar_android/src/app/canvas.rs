@@ -198,7 +198,7 @@ mod tests {
                 assert_eq!(buf[row * 16 + col] == 1, g[row] >> col & 1 == 1, "row {row} col {col}");
             }
         }
-        assert!(buf.iter().any(|&p| p == 1));
+        assert!(buf.contains(&1));
         // The degree sign comes from the Latin-1 table, unknown characters are '?'.
         assert_eq!(glyph('°'), LATIN_LEGACY[0xb0 - 0xa0]);
         assert_eq!(glyph('→'), BASIC_LEGACY[b'?' as usize]);

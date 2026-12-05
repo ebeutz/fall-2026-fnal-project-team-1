@@ -45,7 +45,7 @@ pub mod safety {
             STOP_OBSTACLE => "stopped: obstacle",
             STOP_PERSON => "stopped: person in path",
             ESTOP => "EMERGENCY STOP",
-            NO_SCAN => "no lidar data (speed limited)",
+            NO_SCAN => "no camera frames (speed limited)",
             _ => "unknown",
         }
     }

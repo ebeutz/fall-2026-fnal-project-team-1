@@ -153,7 +153,7 @@ fn vesc_loop(s: Arc<Shared>) {
             Ok(Found::NoPermission { name }) => set(format!("!VESC {name}: allow USB access in the dialog (replug to ask again)")),
             Ok(Found::Ready { name, device }) => match h.open(&device) {
                 Ok(mut link) => {
-                    set(format!("VESC {name}: connected"));
+                    set(format!("!VESC {name}: USB open, no answer from the VESC yet"));
                     log::info!("VESC {name}: connected");
                     let r = s.car.run_vesc(&mut link.serial);
                     link.close();
@@ -184,7 +184,7 @@ fn boottime_ns() -> i64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: clock_gettime only writes the timespec.
     unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) };
-    ts.tv_sec as i64 * 1_000_000_000 + ts.tv_nsec as i64
+    ts.tv_sec * 1_000_000_000 + ts.tv_nsec
 }
 
 fn gnss_loop(s: Arc<Shared>) {

@@ -1,5 +1,6 @@
 //! Lidar geometry: how far the car can drive before it hits something, and which way is
-//! open.
+//! open. On the phone there is no lidar: the points are the rings `obstacle_points` makes
+//! around the camera's objects.
 //!
 //! Points are moved into the car's frame with its origin at the middle of the rear axle
 //! (x forward, y left), which is where the bicycle model turns about. The car sweeps a
@@ -296,11 +297,24 @@ pub struct Steering {
 /// obstacle, and then the governor holds the car in front of it for good.
 #[allow(clippy::too_many_arguments)]
 pub fn best_steering(points: &[(f64, f64)], g: &CarGeometry, wheelbase: f64, desired: f64, previous: Option<f64>, max_steer: f64, horizon: f64, min_free: f64) -> Option<Steering> {
+    let max = max_steer.abs();
+    best_steering_between(points, g, wheelbase, desired, previous, (-max, max), horizon, min_free)
+}
+
+/// [`best_steering`] among the angles from `range.0` to `range.1` (rad, + = left) only:
+/// for a detour that must not turn towards an object it has lost sight of beside the car.
+#[allow(clippy::too_many_arguments)]
+pub fn best_steering_between(points: &[(f64, f64)], g: &CarGeometry, wheelbase: f64, desired: f64, previous: Option<f64>, range: (f64, f64), horizon: f64, min_free: f64) -> Option<Steering> {
     let steps = 20;
-    let max = max_steer.abs().clamp(1e-3, 1.3);
+    let (lo, hi) = (range.0.clamp(-1.3, 1.3), range.1.clamp(-1.3, 1.3));
+    // The scores weigh a change of angle against the whole steering range.
+    let max = lo.abs().max(hi.abs()).max(1e-3);
     let mut best: Option<(f64, Steering)> = None;
     for k in 0..=2 * steps {
         let angle = -max + max * k as f64 / steps as f64;
+        if angle < lo - 1e-9 || angle > hi + 1e-9 {
+            continue;
+        }
         let curvature = angle.tan() / wheelbase.max(0.05);
         // Beyond a quarter turn the car is no longer going where this circle started.
         let reach = if curvature.abs() > 1e-3 { horizon.min(std::f64::consts::FRAC_PI_2 / curvature.abs()) } else { horizon };

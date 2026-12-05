@@ -114,8 +114,13 @@ impl PadState {
             KEYCODE_BUTTON_START => &mut p.start,
             KEYCODE_BUTTON_SELECT => &mut p.select,
             // Buttons the car has no use for, still the controller's own.
-            KEYCODE_BUTTON_C | KEYCODE_BUTTON_Z | KEYCODE_BUTTON_L2 | KEYCODE_BUTTON_R2 | KEYCODE_BUTTON_THUMBL
-            | KEYCODE_BUTTON_THUMBR | KEYCODE_BUTTON_MODE => {
+            KEYCODE_BUTTON_C
+            | KEYCODE_BUTTON_Z
+            | KEYCODE_BUTTON_L2
+            | KEYCODE_BUTTON_R2
+            | KEYCODE_BUTTON_THUMBL
+            | KEYCODE_BUTTON_THUMBR
+            | KEYCODE_BUTTON_MODE => {
                 self.seen(device);
                 return true;
             }

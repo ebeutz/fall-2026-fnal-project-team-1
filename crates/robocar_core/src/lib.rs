@@ -15,6 +15,10 @@
 //! ([`platform::VescTransport`]), and everything is tested on any machine, including
 //! closed-loop drives on simulated time (`tests/drive`).
 
+// `!(x > 0.0)` is written on purpose all through: unlike `x <= 0.0` it is also true for
+// NaN, which must never pass as a valid distance, speed or time.
+#![allow(clippy::neg_cmp_op_on_partial_ord)]
+
 pub mod car;
 pub mod config;
 pub mod control;

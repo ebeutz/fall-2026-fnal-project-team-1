@@ -8,9 +8,7 @@ use ::jni::{jni_sig, jni_str};
 /// `InputDevice.getDeviceIds()`.
 pub fn device_ids() -> Result<Vec<i32>, String> {
     with_env(|env| {
-        let ids = env
-            .call_static_method(jni_str!("android/view/InputDevice"), jni_str!("getDeviceIds"), jni_sig!("()[I"), &[])?
-            .l()?;
+        let ids = env.call_static_method(jni_str!("android/view/InputDevice"), jni_str!("getDeviceIds"), jni_sig!("()[I"), &[])?.l()?;
         if ids.is_null() {
             return Ok(Vec::new());
         }

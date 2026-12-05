@@ -84,11 +84,14 @@ fn run(shared: Arc<Shared>, screen: Arc<Screen>) {
 }
 
 /// The status lines, most important first. Lines starting with '!' are drawn yellow.
-fn lines(shared: &Shared) -> Vec<String> {
+fn lines(shared: &Shared, estop: bool) -> Vec<String> {
+    if !estop {
+        shared.stopped_by_pause.store(false, Ordering::Relaxed);
+    }
     let st = shared.status();
     let mut v = Vec::new();
-    if shared.paused() {
-        v.push("!App was in the background: emergency stop engaged".to_string());
+    if estop && shared.stopped_by_pause.load(Ordering::Relaxed) {
+        v.push("!The app was in the background: emergency stop engaged".to_string());
     }
     if !st.missing.is_empty() {
         v.push(format!("!Permission missing: {} (tap here to ask)", st.missing.join(", ")));
@@ -97,7 +100,8 @@ fn lines(shared: &Shared) -> Vec<String> {
         v.push(format!("!{e}"));
     }
     v.extend(shared.car.screen_lines());
-    for s in [&st.vesc, &st.gps, &st.camera, &st.model, &st.calibration, &st.sensors, &st.web] {
+    let vesc = if shared.car.vesc_connected() { "VESC: connected".to_string() } else { st.vesc.clone() };
+    for s in [&vesc, &st.gps, &st.camera, &st.model, &st.calibration, &st.sensors, &st.web] {
         if !s.is_empty() {
             v.push(s.clone());
         }
@@ -123,8 +127,8 @@ fn draw(shared: &Shared, screen: &Screen, window: &NativeWindow, configured: &mu
             .map_err(|e| format!("setBuffersGeometry: {e}"))?;
         *configured = Some((win_w, win_h));
     }
-    let lines = lines(shared);
     let estop = Drive::snapshot(&*shared.car).estop;
+    let lines = lines(shared, estop);
     let hint = lock(&screen.estop).show_hint(Instant::now());
     let (frame, detections) = {
         let v = shared.view();

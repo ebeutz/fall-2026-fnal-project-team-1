@@ -1,10 +1,20 @@
-//! Robocar autonomy, without ROS. The ROS 2 nodes (`robocar-navigator`, `robocar-safety`,
-//! `robocar-detector`, `robocar-audio`) are thin wrappers around these modules, so the
-//! decisions they make can be tested with plain `cargo test -p robocar_autonomy`.
+//! Robocar autonomy: the decisions the car makes, as plain functions and small state
+//! machines tested with `cargo test -p robocar_autonomy`. On the phone `robocar_core` runs
+//! them (the navigator, the safety governor and the audio policy, in place of the ROS 2
+//! nodes of the Raspberry Pi) and `robocar_vision` the camera's.
+//!
+//! The phone has no lidar and no stereo depth: its obstacles are the objects the camera's
+//! model finds, each turned into a ring of points by `lidar::obstacle_points` (see
+//! `robocar_core::obstacles`), and `lidar`'s geometry works on those points as it did on
+//! the scan. `depth_scan` (obstacles from an OAK-D depth image) is not used on the phone.
 //!
 //! Conventions: the car's frame has x forward and y to the left (REP 103); angles are
 //! counter-clockwise in radians; the local map frame is ENU (x east, y north) in metres;
 //! yaw is measured counter-clockwise from east.
+
+// `!(x > 0.0)` is written on purpose all through: unlike `x <= 0.0` it is also true for
+// NaN, which must never pass as a valid distance, speed or time.
+#![allow(clippy::neg_cmp_op_on_partial_ord)]
 
 pub mod audio_policy;
 pub mod camera_calib;

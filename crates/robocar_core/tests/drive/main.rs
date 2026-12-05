@@ -29,7 +29,11 @@
 //!   (`blind_speed` 0), so there is no stale cone to weave around.
 //!
 //! Objects beside the car are out of the camera's view too: going around a cone, the cone
-//! leaves the picture before the car has passed it. `cone_on_the_route` drives that.
+//! leaves the picture before the car has passed it. The navigator then keeps the detour,
+//! not steering towards it, until the odometry says the car is past it;
+//! `cone_on_the_route` and `parked_car_on_the_route` drive that. A parked car square across
+//! the car's path, when the turning circle leaves no way around it, stops the car short of
+//! it for good (the navigator does not reverse), as a wall did on the Pi.
 
 mod rng;
 mod scenarios;

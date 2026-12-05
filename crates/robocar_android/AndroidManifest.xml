@@ -31,6 +31,14 @@
   <uses-feature android:name="android.hardware.camera" android:required="false"/>
   <uses-feature android:name="android.hardware.location.gps" android:required="false"/>
 
+  <!-- Android 11+ hides other apps' services unless declared: without this the
+       TextToSpeech engine is invisible and the car has no voice. -->
+  <queries>
+    <intent>
+      <action android:name="android.intent.action.TTS_SERVICE"/>
+    </intent>
+  </queries>
+
   <!-- extractNativeLibs="false": the libraries are stored uncompressed and page-aligned in
        the APK and load from there. -->
   <application
@@ -46,7 +54,7 @@
         android:name="android.app.NativeActivity"
         android:exported="true"
         android:screenOrientation="sensorLandscape"
-        android:configChanges="orientation|screenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|smallestScreenSize|density">
+        android:configChanges="orientation|screenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|smallestScreenSize|density|fontScale|layoutDirection|locale|touchscreen">
       <meta-data android:name="android.app.lib_name" android:value="robocar_android"/>
       <intent-filter>
         <action android:name="android.intent.action.MAIN"/>

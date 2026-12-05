@@ -34,7 +34,6 @@ fn builtin_code(op: &Op) -> i32 {
         Op::StridedSlice => 45,
         Op::Split { .. } => 49,
         Op::ResizeNearest => 97,
-        Op::SplitV { .. } => 102,
         Op::BatchMatMul => 126,
     }
 }
@@ -134,10 +133,6 @@ fn options<'a>(b: &mut FlatBufferBuilder<'a>, op: &Op, new_shape: Option<&[i32]>
             35
         }
         Op::ResizeNearest => 74,
-        Op::SplitV { num } => {
-            b.push_slot(slot(0), *num as i32, 0);
-            79
-        }
         Op::BatchMatMul => 101,
         Op::Logistic => 0,
     };

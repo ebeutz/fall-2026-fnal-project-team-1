@@ -55,6 +55,8 @@ pub struct Shared {
     pub sensors: Sensors,
     /// The activity is paused or stopped (no screen, no controller, maybe no camera).
     pub paused: AtomicBool,
+    /// The emergency stop was engaged by going to the background (cleared once released).
+    pub stopped_by_pause: AtomicBool,
     pub status: Mutex<Status>,
     pub view: Mutex<View>,
     pub camera_cfg: CameraConfig,
@@ -87,6 +89,7 @@ impl Shared {
         if paused && !was {
             log::warn!("app in the background: emergency stop engaged");
             self.car.set_estop(true);
+            self.stopped_by_pause.store(true, Ordering::Relaxed);
         } else if !paused && was {
             log::info!("app in the foreground again (emergency stop stays engaged until released)");
         }
@@ -273,8 +276,9 @@ fn start(app: &AndroidApp) -> Arc<Shared> {
     let shared = Arc::new(Shared {
         car,
         sensors: Sensors::start(),
-        // Until the first Resume: the activity is not on the screen yet.
+        // The first activity is being created and comes to the front; Pause sets it.
         paused: AtomicBool::new(false),
+        stopped_by_pause: AtomicBool::new(false),
         status: Mutex::new(Status { config_errors: errors, ..Status::default() }),
         view: Mutex::new(View::default()),
         camera_cfg,
@@ -287,11 +291,11 @@ fn start(app: &AndroidApp) -> Arc<Shared> {
     shared
 }
 
-/// The path of the model file once copied (None if the APK has none).
-pub fn prepare_model(app: &AndroidApp, dest: &PathBuf) -> Result<PathBuf, String> {
+/// Copy the model out of the APK (the detector reads a file) unless it is there already.
+pub fn prepare_model(app: &AndroidApp, dest: &Path) -> Result<PathBuf, String> {
     match copy_asset(app, MODEL_ASSET, dest)? {
         true => log::info!("model copied to {}", dest.display()),
         false => log::info!("model: {}", dest.display()),
     }
-    Ok(dest.clone())
+    Ok(dest.to_path_buf())
 }

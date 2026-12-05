@@ -54,8 +54,8 @@ pub const PEOPLE_QUIET: f64 = 1.0;
 /// Whether somebody is looking for people in front of the car: the detector's model saw
 /// a frame within the last `PEOPLE_QUIET` seconds. `detections` arrives for every camera
 /// frame, with `inference_ms` above zero exactly when the model looked at it; without the
-/// model (not loaded yet, no GPU, stopped) the frames still come, with obstacles from
-/// the depth image and nobody in them.
+/// model (not loaded yet, failed, stopped) the frames still come, with obstacles from
+/// the cones found by their colour and nobody in them.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PeopleWatch {
     seen_at: Option<f64>,
@@ -195,7 +195,7 @@ mod tests {
         // The model sees its first frame.
         w.frame(28.0, 2.0);
         assert!(w.looking(2.0) && w.looking(3.0));
-        // Frames go on without it (the GPU failed) or stop altogether: one second.
+        // Frames go on without it (the model failed) or stop altogether: one second.
         w.frame(0.0, 2.1);
         w.frame(f32::NAN, 2.2);
         assert!(w.looking(3.0) && !w.looking(3.01));

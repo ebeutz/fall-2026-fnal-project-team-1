@@ -60,7 +60,12 @@ impl AndroidTts {
             // "en-us" is a language tag as Locale reads it (case does not matter).
             let tag = env.new_string(voice.voice.replace('_', "-"))?;
             let locale = env
-                .call_static_method(jni_str!("java/util/Locale"), jni_str!("forLanguageTag"), jni_sig!("(Ljava/lang/String;)Ljava/util/Locale;"), &[JValue::Object(&tag)])?
+                .call_static_method(
+                    jni_str!("java/util/Locale"),
+                    jni_str!("forLanguageTag"),
+                    jni_sig!("(Ljava/lang/String;)Ljava/util/Locale;"),
+                    &[JValue::Object(&tag)],
+                )?
                 .l()?;
             let r = env.call_method(tts, jni_str!("setLanguage"), jni_sig!("(Ljava/util/Locale;)I"), &[JValue::Object(&locale)]);
             // LANG_AVAILABLE (0) and better are >= 0; LANG_MISSING_DATA -1, NOT_SUPPORTED -2.

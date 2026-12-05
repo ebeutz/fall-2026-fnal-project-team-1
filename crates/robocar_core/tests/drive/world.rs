@@ -63,7 +63,7 @@ pub struct Pose {
 
 impl Pose {
     /// A world point in the car frame (x forward, y left).
-    pub fn to_car(&self, p: (f64, f64)) -> (f64, f64) {
+    pub fn to_car(self, p: (f64, f64)) -> (f64, f64) {
         let (dx, dy) = (p.0 - self.x, p.1 - self.y);
         let (c, s) = (self.yaw.cos(), self.yaw.sin());
         (dx * c + dy * s, -dx * s + dy * c)

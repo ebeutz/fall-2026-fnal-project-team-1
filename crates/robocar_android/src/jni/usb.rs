@@ -24,8 +24,13 @@ pub enum Found {
     None,
     /// Plugged in, the user has not allowed access (yet). The name ("/dev/bus/usb/001/004")
     /// changes with every plug-in.
-    NoPermission { name: String },
-    Ready { name: String, device: Global<JObject<'static>> },
+    NoPermission {
+        name: String,
+    },
+    Ready {
+        name: String,
+        device: Global<JObject<'static>>,
+    },
 }
 
 pub struct UsbHost {
@@ -62,7 +67,12 @@ impl UsbHost {
             let name = env.call_method(&device, jni_str!("getDeviceName"), jni_sig!("()Ljava/lang/String;"), &[])?.l()?;
             let name = to_string(env, name)?;
             let allowed = env
-                .call_method(self.manager.as_obj(), jni_str!("hasPermission"), jni_sig!("(Landroid/hardware/usb/UsbDevice;)Z"), &[JValue::Object(&device)])?
+                .call_method(
+                    self.manager.as_obj(),
+                    jni_str!("hasPermission"),
+                    jni_sig!("(Landroid/hardware/usb/UsbDevice;)Z"),
+                    &[JValue::Object(&device)],
+                )?
                 .z()?;
             Ok(Some((name, allowed, env.new_global_ref(&device)?)))
         })?;
@@ -175,9 +185,7 @@ fn setup(env: &mut Env, device: &JObject, conn: &JObject) -> JResult<(i32, CdcPo
     let count = env.call_method(device, jni_str!("getInterfaceCount"), jni_sig!("()I"), &[])?.i()?;
     let mut claimed = Vec::new();
     for i in 0..count {
-        let intf = env
-            .call_method(device, jni_str!("getInterface"), jni_sig!("(I)Landroid/hardware/usb/UsbInterface;"), &[JValue::Int(i)])?
-            .l()?;
+        let intf = env.call_method(device, jni_str!("getInterface"), jni_sig!("(I)Landroid/hardware/usb/UsbInterface;"), &[JValue::Int(i)])?.l()?;
         if intf.is_null() {
             continue;
         }
@@ -188,7 +196,12 @@ fn setup(env: &mut Env, device: &JObject, conn: &JObject) -> JResult<(i32, CdcPo
         }
         // force = true: detach the kernel's cdc_acm driver if it took the interface.
         let ok = env
-            .call_method(conn, jni_str!("claimInterface"), jni_sig!("(Landroid/hardware/usb/UsbInterface;Z)Z"), &[JValue::Object(&intf), JValue::Bool(true)])?
+            .call_method(
+                conn,
+                jni_str!("claimInterface"),
+                jni_sig!("(Landroid/hardware/usb/UsbInterface;Z)Z"),
+                &[JValue::Object(&intf), JValue::Bool(true)],
+            )?
             .z()?;
         if !ok {
             let global: Vec<_> = std::mem::take(&mut claimed);
@@ -208,7 +221,8 @@ fn setup(env: &mut Env, device: &JObject, conn: &JObject) -> JResult<(i32, CdcPo
 
 fn close_interfaces(env: &mut Env, conn: &JObject, interfaces: &[Global<JObject<'static>>]) {
     for intf in interfaces {
-        let r = env.call_method(conn, jni_str!("releaseInterface"), jni_sig!("(Landroid/hardware/usb/UsbInterface;)Z"), &[JValue::Object(intf.as_obj())]);
+        let r =
+            env.call_method(conn, jni_str!("releaseInterface"), jni_sig!("(Landroid/hardware/usb/UsbInterface;)Z"), &[JValue::Object(intf.as_obj())]);
         if let Err(e) = caught(env, r) {
             log::warn!("releaseInterface: {e}");
         }

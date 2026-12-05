@@ -1,4 +1,5 @@
-//! Obstacles from the OAK-D Lite stereo depth, as a virtual laser scan.
+//! Obstacles from the OAK-D Lite stereo depth, as a virtual laser scan. (The Raspberry Pi's;
+//! the phone has no depth image and does not use this.)
 //!
 //! The LD06 lidar scans a single horizontal plane at its own height. It does not see what
 //! is lower (curbs, low traffic cones, wheel stops, a step down, a ditch) or higher (a

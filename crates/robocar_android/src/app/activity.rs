@@ -179,10 +179,9 @@ fn handle_input(event: &InputEvent, pad: &mut PadState, shared: &Arc<Shared>, sc
             };
             // The controller's buttons, also when the source says only "keyboard"
             // (some controllers report their buttons that way).
-            if gamepad::is_controller(source) || (gamepad::KEYCODE_BUTTON_A..=gamepad::KEYCODE_BUTTON_MODE).contains(&(keycode as i32)) {
-                if pad.on_key(k.device_id(), keycode as i32, down) {
-                    return (InputStatus::Handled, k.repeat_count() == 0);
-                }
+            let controller = gamepad::is_controller(source) || (gamepad::KEYCODE_BUTTON_A..=gamepad::KEYCODE_BUTTON_MODE).contains(&(keycode as i32));
+            if controller && pad.on_key(k.device_id(), keycode as i32, down) {
+                return (InputStatus::Handled, k.repeat_count() == 0);
             }
             (InputStatus::Unhandled, false)
         }

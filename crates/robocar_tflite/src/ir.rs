@@ -54,8 +54,6 @@ pub enum Op {
     Concat { axis: usize },
     /// axis int32 scalar, x (note the order) -> `num` equal parts.
     Split { num: usize },
-    /// x, sizes int32 [num], axis int32 scalar.
-    SplitV { num: usize },
     /// x, begin, end, strides (int32 [rank] each), no masks.
     StridedSlice,
     /// x [N,H,W,C], size int32 [2] (new H, new W); in = floor(out * in_size / out_size).

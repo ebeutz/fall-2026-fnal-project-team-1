@@ -20,3 +20,5 @@ prost = "0.14"
 [dev-dependencies]
 # The reference the translation is checked against, on the host.
 tract-onnx = "0.23"
+# A real photo for the end-to-end check with the TensorFlow Lite library.
+image = { version = "0.25", default-features = false, features = ["jpeg"] }

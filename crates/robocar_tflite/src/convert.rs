@@ -346,7 +346,7 @@ impl Converter<'_> {
     fn conv(&mut self, n: &NodeProto) -> Result<(), String> {
         let x = self.dyn_of(&n.input[0])?;
         let w = self.const_of(&n.input[1])?.clone();
-        let (Some(&[o, ig, kh, kw]), 4) = (w.shape.get(..4).map(|s| <&[usize; 4]>::try_from(s).unwrap()), w.shape.len()) else {
+        let [o, ig, kh, kw] = w.shape[..] else {
             return Err(format!("weights {:?} are not 2-D convolution weights", w.shape));
         };
         if x.shape.len() != 4 {
@@ -464,22 +464,30 @@ impl Converter<'_> {
             return Err(format!("split sizes {sizes:?} do not fit {dim}"));
         }
         let ax = stored_axis(axis, x.layout);
-        let ys: Vec<usize> = n
-            .output
-            .iter()
-            .zip(&sizes)
-            .map(|(name, &s)| {
-                let mut shape = x.shape.clone();
-                shape[axis] = s;
-                self.output(name, shape, x.layout)
-            })
-            .collect();
+        let stored = stored_shape(&x.shape, x.layout);
+        let equal = sizes.iter().all(|&s| s == sizes[0]);
         let at = self.g.const_i32(&format!("{}/axis", n.output[0]), vec![], vec![ax as i32]);
-        if sizes.iter().all(|&s| s == sizes[0]) {
+        let mut ys = Vec::new();
+        let mut begin = 0;
+        for (name, &s) in n.output.iter().zip(&sizes) {
+            let mut shape = x.shape.clone();
+            shape[axis] = s;
+            let y = self.output(name, shape, x.layout);
+            if !equal {
+                // Unequal parts as one STRIDED_SLICE each rather than SPLIT_V, which
+                // NNAPI (and so the NNAPI delegate) does not have.
+                let (mut b, mut e) = (vec![0; stored.len()], stored.clone());
+                (b[ax], e[ax]) = (begin, begin + s);
+                let bt = self.g.ints(&format!("{name}/begin"), &b);
+                let et = self.g.ints(&format!("{name}/end"), &e);
+                let st = self.g.ints(&format!("{name}/strides"), &vec![1; stored.len()]);
+                self.g.node(Op::StridedSlice, vec![x.t, bt, et, st], vec![y]);
+            }
+            begin += s;
+            ys.push(y);
+        }
+        if equal {
             self.g.node(Op::Split { num: parts }, vec![at, x.t], ys);
-        } else {
-            let st = self.g.ints(&format!("{}/sizes", n.output[0]), &sizes);
-            self.g.node(Op::SplitV { num: parts }, vec![x.t, st, at], ys);
         }
         Ok(())
     }
@@ -583,7 +591,8 @@ impl Converter<'_> {
     /// The output shape of a Reshape-like node on an input of shape `x`.
     fn reshaped(&self, n: &NodeProto, x: &[usize]) -> Result<Vec<usize>, String> {
         let total: usize = x.iter().product();
-        let axes = |n: &NodeProto, rank: usize| -> Result<Vec<usize>, String> {
+        // Squeeze/Unsqueeze axes (an input from opset 13, an attribute before), sorted.
+        let axes = |rank: usize| -> Result<Vec<usize>, String> {
             let a = match self.opt_const(n, 1)? {
                 Some(c) => c.as_i64()?,
                 None => n.ints("axes").unwrap_or_default(),
@@ -591,6 +600,10 @@ impl Converter<'_> {
             let mut a = a.iter().map(|&a| norm_axis(a, rank)).collect::<Result<Vec<_>, _>>()?;
             a.sort();
             Ok(a)
+        };
+        let axes_count = match self.opt_const(n, 1)? {
+            Some(c) => c.len(),
+            None => n.ints("axes").map(|a| a.len()).unwrap_or(0),
         };
         match n.op_type.as_str() {
             "Reshape" => {
@@ -614,11 +627,11 @@ impl Converter<'_> {
                 Ok(vec![x[..a].iter().product(), x[a..].iter().product()])
             }
             "Squeeze" => {
-                let a = axes(n, x.len())?;
+                let a = axes(x.len())?;
                 Ok(x.iter().enumerate().filter(|(i, &d)| if a.is_empty() { d != 1 } else { !a.contains(i) }).map(|(_, &d)| d).collect())
             }
             "Unsqueeze" => {
-                let a = axes(n, x.len() + axes(n, 1000)?.len())?;
+                let a = axes(x.len() + axes_count)?;
                 let mut s = x.to_vec();
                 for &i in &a {
                     s.insert(i, 1);

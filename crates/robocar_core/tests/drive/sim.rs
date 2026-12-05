@@ -21,6 +21,9 @@ use robocar_hw::vesc::{self as proto, Command, Decoder, Values};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+/// The gamepad's sticks over time: (throttle, steering) at a time, or released.
+pub type Stick = fn(f64) -> Option<(f64, f64)>;
+
 pub const DT: f64 = 0.005;
 /// Where the simulated world's (0, 0) is: a car park on the UCSD campus.
 pub const ORIGIN: LatLon = LatLon { lat: 32.8801, lon: -117.2340 };
@@ -177,7 +180,7 @@ pub struct Setup {
     /// The controller: Some((speed, steering)) while LB is held, as stick positions times
     /// `max_speed` (or `turbo_speed`, set to 3 m/s here, for more than 1 m/s) and
     /// `max_steering`.
-    pub teleop: Option<fn(f64) -> Option<(f64, f64)>>,
+    pub teleop: Option<Stick>,
 }
 
 impl Default for Setup {

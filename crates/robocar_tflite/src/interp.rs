@@ -146,11 +146,8 @@ pub fn run(g: &Graph, inputs: &[Vec<f32>]) -> Vec<Vec<f32>> {
                 assert_eq!(s, oshape);
                 vec![v]
             }
-            Op::Split { .. } | Op::SplitV { .. } => {
-                let (x, xs, axis) = match n.op {
-                    Op::Split { .. } => (inp(1), shape(1), int(0)[0]),
-                    _ => (inp(0), shape(0), int(2)[0]),
-                };
+            Op::Split { .. } => {
+                let (x, xs, axis) = (inp(1), shape(1), int(0)[0]);
                 let mut begin = vec![0; xs.len()];
                 n.outputs
                     .iter()
