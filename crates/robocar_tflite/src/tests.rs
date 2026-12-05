@@ -362,3 +362,18 @@ fn yolo26n_with_tflite() {
         assert!(p.0.iter().zip(&q.0).all(|(u, v)| (u - v).abs() < 1.0));
     }
 }
+
+#[test]
+fn zz_dump() {
+    let Some(p) = std::env::var_os("DUMP_ONNX") else { return };
+    let g = onnx::parse(&std::fs::read(p).unwrap()).unwrap();
+    println!("opset {} inputs {:?} outputs {:?}", g.opset, g.inputs, g.outputs);
+    let mut c = std::collections::BTreeMap::new();
+    for n in &g.nodes { *c.entry(n.op_type.clone()).or_insert(0) += 1; }
+    println!("{c:?}");
+    for n in &g.nodes {
+        let attrs: Vec<String> = n.attribute.iter().map(|a| format!("{}={:?}{}{}", a.name, a.ints, a.i, String::from_utf8_lossy(&a.s))).collect();
+        let ins: Vec<String> = n.input.iter().map(|i| match g.consts.get(i) { Some(k) if k.len() <= 8 => format!("C{:?}{:?}", k.shape, k.data), Some(k) => format!("C{:?}", k.shape), None => i.clone() }).collect();
+        println!("{} {:?} -> {:?} {:?}", n.op_type, ins, n.output, attrs);
+    }
+}

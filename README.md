@@ -110,10 +110,9 @@ What it does:
    compiled; it takes seconds, and a rerun with the same inputs does nothing. The headers
    come from the TensorFlow v2.22.0 sources (fetched with git, at a pinned commit). LiteRT
    2.x is not used: it has no C entry points for the NNAPI and GPU delegates.
-3. Downloads the model, `yolo26n_384x640.onnx`, from the
-   [yolo_vk](https://github.com/ebeutz/yolo_vk) repository at a fixed commit, checks its
-   SHA-256, and converts it to `yolo26n_384x640.tflite` with `onnx2tflite`
-   (`crates/robocar_tflite`).
+3. Downloads the stock YOLO26n model, `yolo26n.onnx`, from Ultralytics' release
+   (`ultralytics/assets`, v8.4.0), checks its SHA-256, and converts it to `yolo26n.tflite`
+   with `onnx2tflite` (`crates/robocar_tflite`): MODEL_DETAILS
 4. Packs `config/robocar.toml` as an asset.
 5. Checks that every bundled library needs only Android system libraries at the minimum API
    level, and warns about libraries not aligned for 16 KiB pages (Android 15+ devices may
@@ -453,7 +452,7 @@ The app opens the phone's back camera through NDK Camera2 at about `[camera]` wi
 height (640x480) and `fps` (15), turns each frame upright using the gravity sensor, and
 hands it to the detector (`crates/robocar_vision`). Two detectors run on it:
 
-- **YOLO26n** (`yolo26n_384x640`, COCO classes): people, bicycles, cars, motorbikes, buses,
+- **YOLO26n** (Ultralytics' stock model, COCO classes): people, bicycles, cars, motorbikes, buses,
   trucks, traffic lights, stop signs, dogs, cats (the `classes` key), with scores above
   `conf`. It runs with TensorFlow Lite (`crates/robocar_tflite`), on the hardware chosen by
   `accelerator`:
@@ -712,7 +711,7 @@ The detector on photos, on a desktop (tract on the CPU, no phone):
 
 ```bash
 cargo run --release -p robocar_vision --example detect_pictures -- \
-    target/apk-cache/yolo26n_384x640.onnx photo.jpg --pitch 5
+    target/apk-cache/yolo26n.onnx photo.jpg --pitch 5
 ```
 
 (`build-apk.sh` leaves the downloaded model in `target/apk-cache`.)
@@ -722,7 +721,7 @@ The model conversion against the real model and the real TensorFlow Lite library
 ```bash
 scripts/build-tflite.sh linux-x86_64 target/tflite-linux
 ROBOCAR_TFLITE_LIB=target/tflite-linux/lib/libtensorflowlite_c.so \
-ROBOCAR_TEST_ONNX=target/apk-cache/yolo26n_384x640.onnx ROBOCAR_TEST_PHOTO=photo.jpg \
+ROBOCAR_TEST_ONNX=target/apk-cache/yolo26n.onnx ROBOCAR_TEST_PHOTO=photo.jpg \
     cargo test --release -p robocar_tflite
 ```
 
@@ -746,8 +745,8 @@ The APK also carries two things that are not this workspace's:
 * **TensorFlow Lite**: Google's LiteRT 1.4.2 libraries, as published on Google's Maven
   repository. TensorFlow is Apache-2.0; `scripts/build-tflite.sh` copies TensorFlow's
   `LICENSE` next to the headers it installs.
-* **The model**: `yolo26n_384x640.onnx` from the
-  [ebeutz/yolo_vk](https://github.com/ebeutz/yolo_vk) repository (the commit is pinned in
-  `scripts/build-apk.sh`), converted to TensorFlow Lite. Its terms are those of that
-  repository and of the YOLO model it was exported from; this repository states no license
-  for it. Check them before handing the APK to anyone outside the team.
+* **The model**: Ultralytics' stock YOLO26n (`yolo26n.onnx` from the v8.4.0 release of
+  `ultralytics/assets`, its SHA-256 pinned in `scripts/build-apk.sh`), converted to
+  TensorFlow Lite. Ultralytics licenses its YOLO models under AGPL-3.0 (or an Ultralytics
+  Enterprise License): an APK that carries the model is under those terms. Check them before
+  handing the APK to anyone outside the team.

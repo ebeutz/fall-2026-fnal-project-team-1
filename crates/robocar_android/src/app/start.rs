@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Once, OnceLock};
 use std::time::Instant;
 
 /// The model in the APK's assets, and the config file's name.
-pub const MODEL_ASSET: &CStr = c"yolo26n_384x640.tflite";
+pub const MODEL_ASSET: &CStr = c"yolo26n.tflite";
 pub const CONFIG_ASSET: &CStr = c"robocar.toml";
 
 /// Short status texts for the screen, written by the threads.

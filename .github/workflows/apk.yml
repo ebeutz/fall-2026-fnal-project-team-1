@@ -127,7 +127,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: target/apk-cache/*.onnx
-          key: model-81534bf2316938957e8d0835c7fa515106d12703a90dc5c6fa19003fef110d19
+          key: model-2e947b787d9e787b93a16772a5f55b1d4d8c4d86f53146149c5d6a642442d6f7
 
       # TensorFlow Lite for the phone: Google's published LiteRT libraries, which
       # scripts/build-tflite.sh downloads and checks against pinned SHA-256s. Keep them,

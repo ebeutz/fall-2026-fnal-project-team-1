@@ -45,9 +45,11 @@ MIN_SDK=${ROBOCAR_MIN_SDK:-28}
 
 TARGET=aarch64-linux-android
 ABI=arm64-v8a
-MODEL_URL=https://raw.githubusercontent.com/ebeutz/yolo_vk/f9ef2ca2966ef238f8629375aad88cd3b62be0c268e7ce3331c10f12f171c10f/models/yolo26n_384x640.onnx
-MODEL_SHA256=81534bf2316938957e8d0835c7fa515106d12703a90dc5c6fa19003fef110d19
-MODEL_NAME=yolo26n_384x640
+# The stock YOLO26n (COCO classes) as Ultralytics publishes it, in its ONNX export; converted
+# to TensorFlow Lite for the phone below.
+MODEL_URL=https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo26n.onnx
+MODEL_SHA256=2e947b787d9e787b93a16772a5f55b1d4d8c4d86f53146149c5d6a642442d6f7
+MODEL_NAME=yolo26n
 # Converts the ONNX model ($1) to TensorFlow Lite ($2).
 onnx2tflite() {
   cargo run $CARGO_FLAGS --release -q -p robocar_tflite --bin onnx2tflite -- "$1" "$2"
