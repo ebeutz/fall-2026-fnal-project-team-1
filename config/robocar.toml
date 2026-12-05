@@ -107,6 +107,10 @@ executable = "robocar-oakd"
 [nodes.oakd.params]
 # The camera is on a USB 2 port (HARDWARE.md): keep the resolution and rate modest.
 # Changes take effect at the next reconnect (or restart the node).
+# Exposure and white balance are the camera's own automatic ones (the depthai crate has no
+# camera controls yet): right for a car that drives from day into night, since the line
+# finder measures colour relative to the floor. What they do in the dark (frame rate,
+# smear, flicker under street lights) is for the first night drive (README: First drive).
 width = 640
 height = 400
 fps = 15.0

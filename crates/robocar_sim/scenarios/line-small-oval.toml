@@ -1,14 +1,24 @@
 # Matrix row 2 (the track): a small oval whose ends are half circles of 1.6 m, tighter
-# than a track for this car should be (2 m: see line-sharp-bends). Most of each end is out
-# of the camera's view at once; the car follows it all the same, a little wide.
+# than a track for this car should be (2 m: see line-sharp-bends).
+#
+# Known failure, on record: in the first bend the real line finder loses the line and the
+# car stops there for good. On a circle of 1.6 m only the stretch from about 0.9 m to
+# 1.4 m ahead of the rear axle is inside the camera's 69 degrees; with dashes of 0.6 m and
+# gaps of 0.4 m that half metre is often part of one dash, or a gap, too little to count as
+# line. The navigator goes on along the line it remembers for search_distance (1.5 m),
+# stops ("the line is gone"), and the same half metre is in view from where it stands.
+# Paint bends of 2 m or more.
 name = "line-small-oval"
-description = "three laps of a 5 m oval with 1.6 m ends, tighter than a track should be"
+description = "laps of a 5 m oval with 1.6 m ends, tighter than a track should be (known failure)"
 duration = 90.0
 
 [track]
 shape = "oval"
 length = 5.0
 radius = 1.6
+
+[stack]
+known_failures = ["min_laps", "final_mode"]
 
 [criteria]
 no_collision = true
