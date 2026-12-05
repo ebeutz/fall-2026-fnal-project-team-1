@@ -1035,17 +1035,19 @@ The arm64 images are built and smoke-tested by CI on GitHub's arm64 runners (see
   cones on the line, a kerb, a drop, an overhang, a wall and a dead end; people stepping
   out, standing on the line and beside it; each node killed and each cable pulled while
   driving; the controller lost; the E-STOP, pause and resume. The last matrix, with the
-  real line finder, got through 74 of its 80 runs before the test machine stopped: 72
-  passed; `line-lost-and-found` failed before its glare was made to hide the line (see
-  below), and `line-small-oval` is the bend under [Known limits](#known-limits). Still
-  to run again: `line-lost-and-found`, `line-night-recalibrate-led` (after the fix
-  below), `line-small-oval`, and `teleop-drive`, `teleop-turbo-estop`, `teleop-wall` and
-  `teleop-wall-turbo`.
+  real line finder, got through 74 of its 80 runs before the test machine stopped; the
+  rest, and the runs a fix touched, ran again afterwards, on the merged code. Every run
+  did what its scenario file says: all passed but `line-small-oval`, the bend under
+  [Known limits](#known-limits), which stops as expected. (The three runs that need the
+  real YOLO model were not part of it.) Under glare that saturates the
+  camera, `line-lost-and-found` lost the line, stopped, and went on when the glare was
+  gone.
   * Measured there: the stack is ready 4.4 to 6.5 s after `robocar-bringup` starts, and
     has learnt the line's colour about 1 s later. On the 40 m oval at 1 m/s a lap takes
     40 s and the car keeps within 0.07 m of the line (0.02 m on average). Pressed at
     night, *Recalibrate line colour* had learnt the colour 0.8 s later under sodium lamps
-    and 4.4 s later under LEDs with the camera recalibrated at the same time. A tap on the website's E-STOP stops the car within 0.20 m;
+    and 4.5 s later under LEDs with the camera recalibrated at the same time; then the car
+    lapped within 0.07 m of the line. A tap on the website's E-STOP stops the car within 0.20 m;
     a pulled VESC cable lets it roll 0.68 m. It stands 2.75 m from a person who steps out
     ahead or stands on the line, passes cones 0.22 m away and stops 0.67 m before a wall.
   * A fault that showed only here and was fixed: with both recalibrate buttons pressed
