@@ -761,8 +761,8 @@ No phone and no car were available. Everything ran on Linux (x86_64) without har
   `nan`, `inf`, zero or negative; every way the emergency stop can be asked for; frames of
   every size and odd camera poses; people, cars and cones at every distance and offset;
   impacts, stalls and wheel slip; damaged VESC frames; malformed and oversized website
-  requests; malformed models; the model loading on one thread and running on another. Over
-  700 tests in all; about 50 bugs they found were fixed, each with the test that found it.
+  requests; malformed models; the model loading on one thread and running on another. About
+  680 tests in all; nearly 60 bugs they found were fixed, each with the test that found it.
 * **The APK**: built with `scripts/build-apk.sh` and checked with the SDK's `aapt2 dump
   badging`, `apksigner verify` (v2 and v3 signatures) and `zipalign -c -P 16`, also in CI.
   It has not been installed on a phone.
