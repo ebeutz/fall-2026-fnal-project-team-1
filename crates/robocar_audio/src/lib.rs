@@ -3,4 +3,5 @@
 
 pub mod audio;
 pub mod drive;
+pub mod speaker;
 pub mod web;

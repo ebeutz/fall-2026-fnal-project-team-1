@@ -17,8 +17,9 @@
 
 use anyhow::Result;
 use rclrs::*;
-use robocar_audio::audio::{Audio, Voice};
+use robocar_audio::audio::{Audio, Speaker, SpeakerKind, Voice};
 use robocar_audio::drive::{Drive, DriveSnapshot, SeenObject};
+use robocar_audio::speaker;
 use robocar_audio::web;
 use robocar_autonomy::audio_policy::{self, Announcer, DriveState, MoodTracker, Seen};
 use robocar_autonomy::codes::safety as safety_code;
@@ -137,13 +138,23 @@ fn main() -> Result<()> {
     let announce_seen = params::declare(&node, "announce_detections", true, "announce what the camera sees (stop signs, cones, people)")?;
     let voice = params::string(&node, "voice", "en-us", "espeak-ng voice")?;
     let rate = params::declare(&node, "speech_rate", 165i64, "speech speed, words per minute")?;
-    let alsa_card = params::string(&node, "alsa_card", "", "ALSA card for the speaker (name or number, see `aplay -l`); empty = system default")?;
+    let alsa_card = params::string(&node, "alsa_card", "", "wired speaker: ALSA card name or number (see `aplay -l`); empty = PipeWire's (or ALSA's) choice")?;
+    let bluetooth_speaker = params::string(&node, "bluetooth_speaker", "", "Bluetooth speaker address (AA:BB:CC:DD:EE:FF), paired on the Pi; empty = none")?;
+    let use_pipewire = params::declare(&node, "pipewire", true, "play through PipeWire (Bluetooth speaker, wired fallback); false = straight to the ALSA card")?;
 
     let card = alsa_card.get().to_string();
     if !card.is_empty() {
         // alsa-lib's default device reads ALSA_CARD. Set before any audio thread starts.
         std::env::set_var("ALSA_CARD", &card);
     }
+    let bluetooth = {
+        let text = bluetooth_speaker.get().to_string();
+        let address = speaker::bluetooth_address(&text);
+        if address.is_none() && !text.trim().is_empty() {
+            log::error!("bluetooth_speaker = '{text}' is not a Bluetooth address (AA:BB:CC:DD:EE:FF): no Bluetooth speaker");
+        }
+        address
+    };
     let music_dir = PathBuf::from(music_dir.get().to_string());
     for m in audio_policy::Mood::ALL {
         let _ = std::fs::create_dir_all(music_dir.join(m.folder()));
@@ -151,16 +162,26 @@ fn main() -> Result<()> {
     let routes_dir = PathBuf::from(routes_dir.get().to_string());
     let _ = std::fs::create_dir_all(&routes_dir);
 
-    // The output stream must stay alive for as long as audio should play.
-    let mut output = rodio::DeviceSinkBuilder::open_default_sink();
-    let mixer = match &mut output {
-        Ok(o) => {
-            o.log_on_drop(false);
-            Some(o.mixer().clone())
-        }
-        Err(e) => {
-            log::error!("no sound device ({e}): the website and driving controls work, sound does not. Set `alsa_card` (see `aplay -l`)");
-            None
+    // Through PipeWire the output is opened (and opened again) by the speaker thread. Straight
+    // to ALSA it is opened once here, and must stay alive for as long as audio should play.
+    let mode = speaker::Mode::choose(use_pipewire.get());
+    let (_output, mixer, direct_speaker) = match mode {
+        speaker::Mode::PipeWire => (None, None, None),
+        speaker::Mode::Direct => {
+            if bluetooth.is_some() {
+                log::warn!("bluetooth_speaker needs PipeWire (pipewire = true, in the runtime image): playing to the ALSA card only");
+            }
+            match speaker::open_direct(&card) {
+                Ok(o) => {
+                    let mixer = o.mixer().clone();
+                    let name = if card.is_empty() { "ALSA default".to_string() } else { format!("ALSA card {card}") };
+                    (Some(o), Some(mixer), Some(Speaker { kind: SpeakerKind::Wired, name, note: String::new() }))
+                }
+                Err(e) => {
+                    log::error!("no sound device ({e}): the website and driving controls work, sound does not. Set `alsa_card` (see `aplay -l`)");
+                    (None, None, Some(Speaker { note: "no sound device: set alsa_card and restart robocar-audio".into(), ..Speaker::default() }))
+                }
+            }
         }
     };
     let audio = Arc::new(Audio::new(
@@ -171,6 +192,10 @@ fn main() -> Result<()> {
         auto_music.get(),
         announcements.get(),
     ));
+    match direct_speaker {
+        Some(s) => audio.set_speaker(s),
+        None => speaker::start(audio.clone(), speaker::Config { bluetooth, alsa_card: card })?,
+    }
 
     let drive = Arc::new(RosDrive {
         latest: Mutex::new(Latest::default()),

@@ -27,7 +27,7 @@ use robocar_autonomy::route::{self, Route};
 use serde_json::{json, Value};
 use tiny_http::{Header, Method, Request, Response, Server};
 
-use crate::audio::{Audio, Outcome, Status};
+use crate::audio::{Audio, Outcome, Speaker, SpeakerKind, Status};
 use crate::drive::{Drive, DriveSnapshot};
 
 const MAX_BODY_BYTES: u64 = 16 * 1024;
@@ -901,6 +901,7 @@ impl App {
                 "announcements": s.announcements,
                 "mood": s.mood.map(|m| m.folder()),
                 "audio_device": s.device,
+                "speaker": { "kind": s.speaker.kind.as_str(), "name": s.speaker.name, "note": s.speaker.note },
                 "drive": {
                     "navigator_online": d.nav_online,
                     "mode": nav_mode::name(d.mode),
@@ -932,7 +933,19 @@ impl App {
     }
 }
 
-fn render_page(status: &Status, d: &DriveSnapshot, routes_dir: &Path, outcome: Option<Outcome>, drive_outcome: Option<DriveOutcome>) -> String {
+/// "Speaker: JBL Flip 5 (Bluetooth)", and why it is not the Bluetooth speaker.
+fn speaker_html(s: &Speaker) -> String {
+    let what = match s.kind {
+        SpeakerKind::None => "<b>none</b>".to_string(),
+        SpeakerKind::Bluetooth => format!("<b>{}</b> (Bluetooth)", escape_html(&s.name)),
+        SpeakerKind::Wired => format!("<b>{}</b> (wired)", escape_html(&s.name)),
+        SpeakerKind::Other => format!("<b>{}</b>", escape_html(&s.name)),
+    };
+    let note = if s.note.is_empty() { String::new() } else { format!(" · {}", escape_html(&s.note)) };
+    format!("<p id=\"speaker\">Speaker: {what}{note}</p>")
+}
+
+fn render_page(status: &Status,d: &DriveSnapshot, routes_dir: &Path, outcome: Option<Outcome>, drive_outcome: Option<DriveOutcome>) -> String {
     let track_options = if status.tracks.is_empty() {
         "<option value=\"\">No music found in the music folder</option>".to_owned()
     } else {
@@ -1023,7 +1036,8 @@ fn render_page(status: &Status, d: &DriveSnapshot, routes_dir: &Path, outcome: O
         Some(m) => format!("Driving situation: <b>{}</b> (music folder <code>{}/</code>)", m.folder(), m.folder()),
         None => "Driving situation: unknown".into(),
     };
-    let audio_warning = if status.device { "" } else { "<p class=\"warn\">No sound device found: plug in a speaker and restart robocar-audio.</p>" };
+    let audio_warning = if status.device { "" } else { "<p class=\"warn\">No sound output: the website and driving work, sound does not.</p>" };
+    let speaker = speaker_html(&status.speaker);
     let drive_disabled = if d.nav_online { "" } else { " disabled" };
 
     fill_template(
@@ -1045,6 +1059,7 @@ fn render_page(status: &Status, d: &DriveSnapshot, routes_dir: &Path, outcome: O
             ("announce_toggle", announce_toggle),
             ("mood", &mood),
             ("audio_warning", audio_warning),
+            ("speaker", &speaker),
             ("volume", &volume),
             ("status", message),
         ],
@@ -1279,6 +1294,26 @@ mod tests {
         }
         let online = DriveSnapshot { nav_online: true, ..Default::default() };
         assert_eq!(render_page(&speaking, &online, &dir, None, None).matches(" disabled").count(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_page_says_which_speaker_plays() {
+        let (app, _drive, dir) = test_app("speaker");
+        let d = DriveSnapshot::default();
+        let html = render_page(&app.audio.status(), &d, &dir, None, None);
+        assert!(html.contains("<p id=\"speaker\">Speaker: <b>none</b></p>"), "{html}");
+        assert!(html.contains("No sound output"));
+
+        app.audio.set_speaker(Speaker { kind: SpeakerKind::Bluetooth, name: "JBL <Flip> 5".into(), note: String::new() });
+        let html = render_page(&app.audio.status(), &d, &dir, None, None);
+        assert!(html.contains("Speaker: <b>JBL &lt;Flip&gt; 5</b> (Bluetooth)</p>"), "{html}");
+
+        let wired = Speaker { kind: SpeakerKind::Wired, name: "USB Audio Device".into(), note: "the Bluetooth speaker is away; connecting when it is back".into() };
+        assert_eq!(
+            speaker_html(&wired),
+            "<p id=\"speaker\">Speaker: <b>USB Audio Device</b> (wired) · the Bluetooth speaker is away; connecting when it is back</p>"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
