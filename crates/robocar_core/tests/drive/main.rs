@@ -36,6 +36,7 @@
 //! it for good (the navigator does not reverse), as a wall did on the Pi.
 
 mod rng;
+mod gnss;
 mod scenarios;
 mod sim;
 mod world;

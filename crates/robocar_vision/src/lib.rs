@@ -22,6 +22,23 @@
 //! loaded or if it fails later, the detector says why (`model_status`), keeps finding
 //! cones, and tries the model again later. `Detections::inference_ms` is 0 on every frame
 //! the model did not see.
+//!
+//! In the dark the detector works as in daylight, on purpose. The phone's camera keeps the
+//! picture bright with ISO (noise) rather than long exposures (smear), and lights the torch
+//! when it is dark (robocar_android's camera); how dark it is goes to the car separately
+//! (`robocar_core::msgs::Lighting`), whose driving policy slows down or waits. Here,
+//! simulated night pictures (1/32, 1/128 and 1/512 of the light, shot and read noise,
+//! gain capped at 32x) of two street photos kept the people's scores within about 0.1 of
+//! daylight down to 1/128, and lost almost everything at 1/512; brightening the picture
+//! before the model (a gamma lift to mean 0.4) found nothing more. So:
+//! - `conf` is not lowered in the dark: noisy pictures then add false people (each one
+//!   stops the car) for few real ones, and too dark is better handled by driving slowly
+//!   or not at all than by guessing;
+//! - nor raised, which would only lose the people that are still found;
+//! - the picture is not brightened for the model.
+//!
+//! Under orange street lamps (sodium) the whole picture can turn orange: watch the cone
+//! colour detector for false cones on the first night drive (`cone_sat_min` is the knob).
 
 pub mod engine;
 pub mod model;

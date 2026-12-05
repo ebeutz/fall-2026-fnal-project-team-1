@@ -163,6 +163,25 @@ pub struct SafetyConfig {
     pub cone_radius: f64,
     /// Everything else the camera names (dogs, stop signs, ...).
     pub other_radius: f64,
+    /// A horizontal deceleration this hard (m/s², over 30 ms, from the phone's
+    /// accelerometer) that the wheels confirm is a collision: emergency stop. The camera
+    /// does not see walls and posts; hitting one is the first the car knows of it. 0: off.
+    pub impact_accel: f64,
+    /// Told to drive at `min_speed` or more for this long without the wheels turning: the
+    /// car is blocked (a kerb, a wall, too steep) and stops trying, s (twice as long
+    /// uphill). 0: off.
+    pub stall_time: f64,
+    /// In the dark the camera exposes longer and a moving picture smears: the speed is
+    /// limited so that something `blur_distance` m away smears by at most `blur_px`
+    /// pixels over one exposure, with a camera of `focal_px` pixels per radian (500: 640
+    /// pixels over 65°). In daylight (exposures of a few ms) the limit is far above
+    /// `max_speed`.
+    pub blur_px: f64,
+    pub blur_distance: f64,
+    pub focal_px: f64,
+    /// Added to `reaction_time` at night and when too dark, s: the detector finds people
+    /// later in a dark, noisy picture.
+    pub night_reaction_time: f64,
 }
 
 impl Default for SafetyConfig {
@@ -192,6 +211,12 @@ impl Default for SafetyConfig {
             vehicle_radius: 1.0,
             cone_radius: 0.2,
             other_radius: 0.3,
+            impact_accel: 8.0,
+            stall_time: 2.0,
+            blur_px: 4.0,
+            blur_distance: 4.0,
+            focal_px: 500.0,
+            night_reaction_time: 0.3,
         }
     }
 }
@@ -222,10 +247,23 @@ pub struct NavConfig {
     pub acquire_speed: f64,
     /// The GPS course is used above this speed, m/s.
     pub heading_min_speed: f64,
-    /// Weight of one GPS course measurement at 10 Hz (0..1).
-    pub heading_gain: f64,
-    /// Time constant with which a fix corrects the dead-reckoned position, s (0: jump).
-    pub position_filter: f64,
+    /// The phone's GPS error that wanders slowly: its size (1 sigma per axis, m) and how
+    /// long it takes to change, s. The estimator follows the GPS no faster than this.
+    pub gps_bias: f64,
+    pub gps_bias_time: f64,
+    /// A route waits ("waiting for GPS: ±N m") while the position is worse than this
+    /// (68 %, m, like the phone's own accuracy) and goes on by itself when it is better.
+    pub max_position_error: f64,
+    /// 'start' and 'goto' wait for this many good fixes in a row.
+    pub settle_fixes: u32,
+    /// Fixes in a row that agree with each other and not with the estimate before the
+    /// estimate is moved to them (fewer are multipath and not used).
+    pub reacquire_fixes: u32,
+    /// Use the compass for the heading.
+    pub compass: bool,
+    /// A heading this good (1 sigma, degrees) at 'start' needs no straight drive to find
+    /// it: from the compass, or from driving before.
+    pub start_heading_error: f64,
     /// Refuse routes and points further away than this, m.
     pub max_route_distance: f64,
     /// Pause when this much further from the route than the nearest since the start, m (0: never).
@@ -264,17 +302,22 @@ impl Default for NavConfig {
             goal_tolerance: 2.0,
             decel: 0.8,
             max_lateral_accel: 1.5,
-            fix_timeout: 2.0,
+            fix_timeout: 3.0,
             acquire_speed: 0.7,
-            heading_min_speed: 0.3,
-            heading_gain: 0.3,
-            position_filter: 1.5,
+            heading_min_speed: 0.5,
+            gps_bias: 2.0,
+            gps_bias_time: 45.0,
+            max_position_error: 6.0,
+            settle_fixes: 3,
+            reacquire_fixes: 4,
+            compass: true,
+            start_heading_error: 15.0,
             max_route_distance: 500.0,
             off_route_distance: 10.0,
             require_people_check: true,
             avoid_distance: 2.0,
             avoid_speed: 0.6,
-            avoid_max_offset: 2.0,
+            avoid_max_offset: 2.5,
             avoid_horizon: 4.0,
             avoid_min_free: 1.0,
             record_spacing: 2.0,

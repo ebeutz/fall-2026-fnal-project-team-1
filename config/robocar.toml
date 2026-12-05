@@ -202,7 +202,15 @@ listen = "0.0.0.0:8000"
 
 [camera]
 # The phone's back camera. Stream size in the sensor's own orientation (the nearest one the
-# camera offers is used), and frames per second handed to the detector.
+# camera offers is used), and frames per second handed to the detector. The exposure is
+# kept to about one frame (67 ms at 15 fps), so moving things do not smear in the dark.
 width = 640
 height = 480
 fps = 15
+# The phone's flashlight (next to the camera) as a headlight: "auto" lights it when the
+# scene ahead is darker than torch_on_lux and puts it out when it is brighter than
+# torch_off_lux (lux, as the camera and the light sensor measure them), "on" lights it
+# whenever the camera runs, "off" never. It warms the phone and draws about a watt.
+torch = "auto"
+torch_on_lux = 5.0
+torch_off_lux = 50.0

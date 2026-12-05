@@ -1,5 +1,5 @@
-//! The phone's own camera and motion sensors, through the NDK (Camera2 + AImageReader,
-//! ASensorManager): no Java.
+//! The phone's own camera, motion sensors and light sensor, through the NDK (Camera2 +
+//! AImageReader, ASensorManager): no Java.
 //!
 //! On the Pi the OAK-D Lite gave the detector an upright colour image and stereo depth from a
 //! fixed mount whose tilt and field of view were configured. Here the phone can be mounted
@@ -10,6 +10,7 @@
 //! builds and is tested on any machine; the NDK parts only build for Android.
 
 pub mod camera;
+pub mod light;
 pub mod orientation;
 pub mod sensors;
 pub mod yuv;

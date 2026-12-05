@@ -5,9 +5,26 @@
 //! Here there is no depth, the stream size is the nearest one the phone offers to `[camera]`
 //! width x height, the frame rate is held near `fps`, and the camera reopens itself (with a
 //! growing pause) when Android takes it away (another app, the screen going off) or it stalls.
+//!
+//! Night driving, which the Pi did not know about: the camera also reports how light it is
+//! (`Camera::lighting`: the picture's mean brightness, read from the Y plane before the
+//! colour conversion, and the exposure time and ISO auto exposure chose, from the capture
+//! results), and it lights the phone's flashlight as a headlight when the scene is dark
+//! (`[camera] torch`, see `TorchPolicy`). The flash sits on the back next to the camera, so
+//! it lights what the camera sees ahead.
+//!
+//! The exposure time is capped by the auto-exposure frame-rate range (`choose_fps_range`):
+//! auto exposure never exposes longer than one frame of the range's lower end, so with
+//! `fps = 15` and the fixed [15, 15] range most phones offer the longest exposure is 67 ms
+//! (8 cm of travel at the navigator's 1.2 m/s). Without that cap a phone in the dark slows
+//! to 7 fps or less and smears anything that moves; the darker picture that remains is
+//! brightened by sensitivity (ISO) instead, which costs noise, not sharpness. The exposure
+//! actually used is reported, so the driving policy can see it.
 
 use super::orientation::LensGeometry;
+use robocar_core::msgs::Lighting;
 use serde::Deserialize;
+use std::time::{Duration, Instant};
 
 /// The `[camera]` table of robocar.toml.
 #[derive(Deserialize, Clone, Debug, PartialEq)]
@@ -20,12 +37,31 @@ pub struct CameraConfig {
     /// Frames per second handed to the detector; the camera is asked for a frame-rate range
     /// near this and extra frames are dropped before conversion.
     pub fps: u32,
+    /// The phone's flashlight as a headlight: lit when the scene is dark ("auto"), always
+    /// while the camera streams ("on"), or never ("off").
+    pub torch: TorchMode,
+    /// "auto" lights the torch once the scene is darker than `torch_on_lux` and puts it out
+    /// once it is brighter than `torch_off_lux` (lux, as the camera estimates them, see
+    /// `camera_lux`). The gap is wide because the torch brightens the picture it is judged
+    /// by; `torch_off_lux` is taken as at least twice `torch_on_lux`.
+    pub torch_on_lux: f32,
+    pub torch_off_lux: f32,
 }
 
 impl Default for CameraConfig {
     fn default() -> Self {
-        CameraConfig { width: 640, height: 480, fps: 15 }
+        CameraConfig { width: 640, height: 480, fps: 15, torch: TorchMode::Auto, torch_on_lux: 5.0, torch_off_lux: 50.0 }
     }
+}
+
+/// `[camera] torch`.
+#[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum TorchMode {
+    #[default]
+    Auto,
+    On,
+    Off,
 }
 
 /// The offered size nearest to `want`, comparing width and height ratios on a log scale (so
@@ -70,12 +106,224 @@ pub struct CameraInfo {
     /// CONTROL_AF_AVAILABLE_MODES has CONTINUOUS_VIDEO (fixed-focus cameras do not).
     pub continuous_af: bool,
     pub lens: Option<LensGeometry>,
+    /// FLASH_INFO_AVAILABLE: the camera has a flash that can be lit as a torch.
+    pub flash: bool,
+    /// NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES has FAST.
+    pub fast_noise_reduction: bool,
 }
 
 impl CameraInfo {
     /// Horizontal field of view in degrees of the image rotated by `rotation`.
     pub fn hfov_deg(&self, rotation: u32) -> Option<f64> {
         self.lens?.hfov_deg(self.stream, rotation)
+    }
+
+    /// The longest exposure auto exposure may choose (ms): one frame at the lower end of
+    /// the frame-rate range.
+    pub fn max_exposure_ms(&self) -> Option<f32> {
+        self.fps_range.filter(|r| r.0 > 0).map(|r| 1000.0 / r.0 as f32)
+    }
+}
+
+/// Pixels apart, both ways, of the samples `mean_luma` averages: 4800 of a 640x480 frame,
+/// plenty for a mean and nothing next to the colour conversion.
+const LUMA_STEP: usize = 8;
+
+/// The mean brightness (0..1) of a full-range Y plane, from every LUMA_STEP-th pixel of
+/// every LUMA_STEP-th row. None when the plane has no sample.
+pub fn mean_luma(y: &[u8], width: usize, height: usize, row_stride: usize, pixel_stride: usize) -> Option<f32> {
+    let (mut sum, mut n) = (0u64, 0u64);
+    for r in (LUMA_STEP / 2..height).step_by(LUMA_STEP) {
+        for c in (LUMA_STEP / 2..width).step_by(LUMA_STEP) {
+            if let Some(&v) = y.get(r * row_stride + c * pixel_stride) {
+                sum += v as u64;
+                n += 1;
+            }
+        }
+    }
+    (n > 0).then(|| sum as f32 / n as f32 / 255.0)
+}
+
+/// Lux from brightness / (exposure ms x ISO); see `camera_lux`.
+const CAMERA_LUX_K: f32 = 1.5e6;
+
+/// A rough estimate of the light falling on the scene (lux) from what auto exposure did:
+/// a scene twice as bright needs half the exposure x ISO for the same picture brightness.
+/// The constant comes from the light-meter equation N²/t = L·S/12.5 for an f/1.8 phone
+/// lens, a mid-grey (18 %) scene coming out at brightness 0.45, and E = πL/0.18; other
+/// lenses and the phone's own processing put it out by a factor of 2 or so, which the wide
+/// torch hysteresis absorbs. Unlike the ambient light sensor (on the screen side, facing
+/// the sky or the car) it measures the scene ahead; unlike the brightness alone it does
+/// not stay at mid-grey as auto exposure compensates. None when a value is missing.
+pub fn camera_lux(brightness: f32, exposure_ms: f32, iso: i32) -> Option<f32> {
+    let ok = brightness.is_finite() && exposure_ms.is_finite() && exposure_ms > 0.0 && iso > 0;
+    ok.then(|| CAMERA_LUX_K * brightness.max(0.0) / (exposure_ms * iso as f32))
+}
+
+/// Readings older than this are not reported (the camera stalled or is reopening).
+const METER_MAX_AGE: Duration = Duration::from_secs(1);
+/// The ambient light the app last handed in counts for this long.
+const AMBIENT_MAX_AGE: Duration = Duration::from_secs(5);
+
+/// What the camera knows about the light: written by the image and capture-result
+/// callbacks, read by the app and the torch policy.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Meter {
+    brightness: Option<(f32, Instant)>,
+    /// From the latest capture result: exposure (ms), ISO.
+    exposure: Option<(Option<f32>, Option<i32>, Instant)>,
+    /// FLASH_STATE of the latest capture result says the flash is lit; None when the camera
+    /// does not report it.
+    flash_lit: Option<(bool, Instant)>,
+    /// The repeating request asks for the torch.
+    torch_asked: bool,
+    ambient: Option<(f32, Instant)>,
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+impl Meter {
+    pub(crate) fn on_frame(&mut self, brightness: Option<f32>, at: Instant) {
+        self.brightness = brightness.filter(|b| b.is_finite()).map(|b| (b, at));
+    }
+
+    pub(crate) fn on_result(&mut self, exposure_ms: Option<f32>, iso: Option<i32>, flash_lit: Option<bool>, at: Instant) {
+        self.exposure = Some((exposure_ms.filter(|e| e.is_finite() && *e > 0.0), iso.filter(|i| *i > 0), at));
+        self.flash_lit = flash_lit.map(|l| (l, at));
+    }
+
+    pub(crate) fn set_torch_asked(&mut self, on: bool) {
+        self.torch_asked = on;
+    }
+
+    pub(crate) fn set_ambient(&mut self, lux: Option<f32>, at: Instant) {
+        self.ambient = lux.filter(|l| l.is_finite()).map(|l| (l, at));
+    }
+
+    fn fresh<T: Copy>(v: Option<(T, Instant)>, now: Instant, max: Duration) -> Option<T> {
+        v.filter(|(_, at)| now.saturating_duration_since(*at) <= max).map(|(v, _)| v)
+    }
+
+    fn brightness(&self, now: Instant) -> Option<f32> {
+        Self::fresh(self.brightness, now, METER_MAX_AGE)
+    }
+
+    fn exposure(&self, now: Instant) -> (Option<f32>, Option<i32>) {
+        self.exposure.filter(|e| now.saturating_duration_since(e.2) <= METER_MAX_AGE).map_or((None, None), |e| (e.0, e.1))
+    }
+
+    pub(crate) fn camera_lux(&self, now: Instant) -> Option<f32> {
+        let (exposure_ms, iso) = self.exposure(now);
+        camera_lux(self.brightness(now)?, exposure_ms?, iso?)
+    }
+
+    pub(crate) fn ambient_lux(&self, now: Instant) -> Option<f32> {
+        Self::fresh(self.ambient, now, AMBIENT_MAX_AGE)
+    }
+
+    /// The torch is lit: as the capture results say, else as the request asks.
+    pub(crate) fn torch(&self, now: Instant) -> bool {
+        Self::fresh(self.flash_lit, now, METER_MAX_AGE).unwrap_or(self.torch_asked)
+    }
+
+    pub(crate) fn lighting(&self, ambient_lux: Option<f32>, now: Instant) -> Lighting {
+        let (exposure_ms, iso) = self.exposure(now);
+        Lighting { stamp: now, ambient_lux, image_brightness: self.brightness(now), exposure_ms, iso, torch: self.torch(now) }
+    }
+}
+
+/// The lighting while there is no camera (not open yet, no permission): only the ambient
+/// light sensor's reading.
+pub fn lighting_without_camera(ambient_lux: Option<f32>, now: Instant) -> Lighting {
+    Meter::default().lighting(ambient_lux, now)
+}
+
+/// How long the scene must stay dark before "auto" lights the torch, and bright before it
+/// puts it out: a shadow or a passing car's lights do not switch it.
+const TORCH_ON_AFTER: Duration = Duration::from_secs(2);
+const TORCH_OFF_AFTER: Duration = Duration::from_secs(5);
+/// The least time the torch stays lit or dark after a switch, so that a scene the torch
+/// itself makes bright (a wall close ahead) blinks it at most this often.
+const TORCH_MIN_ON: Duration = Duration::from_secs(10);
+const TORCH_MIN_OFF: Duration = Duration::from_secs(5);
+/// A torch that goes out sooner than this after lighting probably lit the scene itself: the
+/// least dark time doubles each time in a row (up to TORCH_MAX_OFF), so it blinks less and
+/// less often.
+const TORCH_QUICK_OUT: Duration = Duration::from_secs(30);
+const TORCH_MAX_OFF: Duration = Duration::from_secs(60);
+
+/// `[camera] torch = "auto"`: when to light the phone's flashlight as a headlight.
+///
+/// It lights once the camera's scene estimate (`camera_lux`, or the ambient light sensor's
+/// lux when the camera does not report its exposure) stays under `torch_on_lux`, unless the
+/// ambient sensor reads over `torch_off_lux`. It goes out once the camera's estimate or the
+/// ambient sensor stays over `torch_off_lux`. The two conditions never hold together, and
+/// the ambient sensor (on the screen side) does not see the torch, so the torch cannot
+/// switch itself off by its own light except right in front of something bright; the
+/// delays and least times above bound that blinking, more so each time. With no readings
+/// it stays as it is.
+/// The torch draws about a watt and warms the phone next to the camera; it is lit only
+/// while the camera streams (closing the camera puts it out), and Android may dim or put
+/// it out when the phone is hot, which the capture results then report.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[derive(Clone, Debug)]
+pub(crate) struct TorchPolicy {
+    mode: TorchMode,
+    on_lux: f32,
+    off_lux: f32,
+    lit: bool,
+    /// When it last switched.
+    changed: Option<Instant>,
+    /// Since when the readings ask for a switch.
+    pending: Option<Instant>,
+    /// Times in a row the torch went out soon after lighting.
+    quick_outs: u32,
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+impl TorchPolicy {
+    pub(crate) fn new(cfg: &CameraConfig) -> TorchPolicy {
+        let on_lux = cfg.torch_on_lux.max(0.0);
+        TorchPolicy { mode: cfg.torch, on_lux, off_lux: cfg.torch_off_lux.max(on_lux * 2.0), lit: cfg.torch == TorchMode::On, changed: None, pending: None, quick_outs: 0 }
+    }
+
+    pub(crate) fn lit(&self) -> bool {
+        self.lit
+    }
+
+    /// Folds in the latest readings and says whether the torch should be lit.
+    pub(crate) fn update(&mut self, camera_lux: Option<f32>, ambient_lux: Option<f32>, now: Instant) -> bool {
+        match self.mode {
+            TorchMode::On => self.lit = true,
+            TorchMode::Off => self.lit = false,
+            TorchMode::Auto => {
+                let ambient_bright = ambient_lux.is_some_and(|a| a > self.off_lux);
+                let switch = if self.lit {
+                    camera_lux.is_some_and(|l| l > self.off_lux) || ambient_bright
+                } else {
+                    camera_lux.or(ambient_lux).is_some_and(|l| l < self.on_lux) && !ambient_bright
+                };
+                if !switch {
+                    self.pending = None;
+                    return self.lit;
+                }
+                let since = *self.pending.get_or_insert(now);
+                let min_off = (TORCH_MIN_OFF * 2u32.pow(self.quick_outs.min(8))).min(TORCH_MAX_OFF);
+                let (after, hold) = if self.lit { (TORCH_OFF_AFTER, TORCH_MIN_ON) } else { (TORCH_ON_AFTER, min_off) };
+                let held_for = self.changed.map(|c| now.saturating_duration_since(c));
+                if now.saturating_duration_since(since) >= after && held_for.is_none_or(|h| h >= hold) {
+                    if self.lit {
+                        // Daylight on the ambient sensor is real light, not the torch's own.
+                        let quick = !ambient_bright && held_for.is_some_and(|h| h < TORCH_QUICK_OUT);
+                        self.quick_outs = if quick { self.quick_outs + 1 } else { 0 };
+                    }
+                    self.lit = !self.lit;
+                    self.changed = Some(now);
+                    self.pending = None;
+                }
+            }
+        }
+        self.lit
     }
 }
 
@@ -84,12 +332,13 @@ pub use self::ndk::{Camera, CameraFrame};
 
 #[cfg(target_os = "android")]
 mod ndk {
-    use super::{choose_fps_range, choose_size, CameraConfig, CameraInfo};
+    use super::{choose_fps_range, choose_size, mean_luma, CameraConfig, CameraInfo, Meter, TorchPolicy};
     use crate::media::orientation::LensGeometry;
     use crate::media::yuv::{yuv420_to_rgb, Yuv420, YuvRange};
     use crate::media::{clock_ns, stamp_from_ns};
     use image::RgbImage;
     use ndk_sys::*;
+    use robocar_core::msgs::Lighting;
     use std::ffi::{c_void, CStr, CString};
     use std::ptr::null_mut;
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -109,6 +358,8 @@ mod ndk {
     const MAX_RETRY: Duration = Duration::from_secs(8);
     const CONTINUOUS_VIDEO: u8 =
         acamera_metadata_enum_acamera_control_af_mode::ACAMERA_CONTROL_AF_MODE_CONTINUOUS_VIDEO.0 as u8;
+    const FAST_NOISE_REDUCTION: u8 =
+        acamera_metadata_enum_acamera_noise_reduction_mode::ACAMERA_NOISE_REDUCTION_MODE_FAST.0 as u8;
     /// Images the reader may hold: one being converted, one arriving, one spare.
     const MAX_IMAGES: i32 = 3;
 
@@ -149,6 +400,10 @@ mod ndk {
         slot: Mutex<Slot>,
         new_frame: Condvar,
         status: Mutex<String>,
+        /// The light as the camera measures it (see `Camera::lighting`).
+        meter: Mutex<Meter>,
+        /// Decided on the watchdog thread, which owns the session and applies it.
+        torch: Mutex<TorchPolicy>,
     }
 
     fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -189,17 +444,22 @@ mod ndk {
                 slot: Mutex::new(Slot { frame: None, arrived: None }),
                 new_frame: Condvar::new(),
                 status: Mutex::new(String::new()),
+                meter: Mutex::new(Meter::default()),
+                torch: Mutex::new(TorchPolicy::new(&cfg)),
             });
             let session = Session::open(&shared, &info)?;
             shared.set_status(format!("camera {}: {}x{} starting", info.id, info.stream.0, info.stream.1));
             log::info!(
-                "camera {}: {}x{}, sensor orientation {}, fps range {:?}, lens {:?}",
+                "camera {}: {}x{}, sensor orientation {}, fps range {:?} (exposure at most {:?} ms), lens {:?}, flash {}, torch {:?}",
                 info.id,
                 info.stream.0,
                 info.stream.1,
                 info.sensor_orientation,
                 info.fps_range,
-                info.lens
+                info.max_exposure_ms(),
+                info.lens,
+                info.flash,
+                cfg.torch
             );
             let (s, i) = (shared.clone(), info.clone());
             let watchdog = std::thread::Builder::new()
@@ -252,9 +512,20 @@ mod ndk {
             self.info.hfov_deg(rotation)
         }
 
-        /// One short line for the screen, e.g. "camera 0: 640x480 at 15.0 fps".
+        /// One short line for the screen, e.g. "camera 0: 640x480 at 15.0 fps, torch on".
         pub fn status(&self) -> String {
             lock(&self.shared.status).clone()
+        }
+
+        /// How light it is: the camera's picture brightness, exposure, ISO and torch, with
+        /// `ambient_lux` (the ambient light sensor's, `LightSensor::ambient_lux`) passed
+        /// through. The camera also keeps `ambient_lux` for its torch policy, so call this
+        /// regularly (every detector frame, or at least once a second); without it the
+        /// torch goes by the camera alone. Cheap: one short lock.
+        pub fn lighting(&self, ambient_lux: Option<f32>, now: Instant) -> Lighting {
+            let mut meter = lock(&self.shared.meter);
+            meter.set_ambient(ambient_lux, now);
+            meter.lighting(ambient_lux, now)
         }
 
         /// Stops streaming and releases the camera (the same as dropping it).
@@ -313,13 +584,19 @@ mod ndk {
                         // Opens but never streams (e.g. in the background): back off too.
                         retry = (retry * 2).min(MAX_RETRY);
                     }
-                } else if now.duration_since(last_count.0) >= Duration::from_secs(2) {
-                    let fps = (frames - last_count.1) as f64 / now.duration_since(last_count.0).as_secs_f64();
-                    shared.set_status(format!(
-                        "camera {}: {}x{} at {fps:.1} fps",
-                        info.id, info.stream.0, info.stream.1
-                    ));
-                    last_count = (now, frames);
+                } else {
+                    if let Some(s) = session.as_mut() {
+                        tick_torch(&shared, &info, s, now);
+                    }
+                    if now.duration_since(last_count.0) >= Duration::from_secs(2) {
+                        let fps = (frames - last_count.1) as f64 / now.duration_since(last_count.0).as_secs_f64();
+                        let torch = if lock(&shared.meter).torch(now) { ", torch on" } else { "" };
+                        shared.set_status(format!(
+                            "camera {}: {}x{} at {fps:.1} fps{torch}",
+                            info.id, info.stream.0, info.stream.1
+                        ));
+                        last_count = (now, frames);
+                    }
                 }
             } else if now >= retry_at {
                 shared.broken.store(false, Ordering::Relaxed);
@@ -340,6 +617,34 @@ mod ndk {
             }
         }
         drop(session);
+    }
+
+    /// Lights or puts out the torch as the policy says. Runs on the watchdog thread, which
+    /// owns the session, so the request is never changed while the camera closes or
+    /// reopens (a reopened session starts with the policy's current choice).
+    fn tick_torch(shared: &Shared, info: &CameraInfo, session: &mut Session, now: Instant) {
+        let (camera_lux, ambient_lux) = {
+            let m = lock(&shared.meter);
+            (m.camera_lux(now), m.ambient_lux(now))
+        };
+        let want = lock(&shared.torch).update(camera_lux, ambient_lux, now) && info.flash;
+        if want == session.torch {
+            return;
+        }
+        let lux = |l: Option<f32>| l.map_or("?".to_string(), |l| format!("{l:.1}"));
+        // SAFETY: the session is open and owned by this thread.
+        match unsafe { session.set_torch(want) } {
+            Ok(()) => log::info!(
+                "camera {}: torch {} (scene about {} lux, ambient {} lux)",
+                info.id,
+                if want { "on" } else { "off" },
+                lux(camera_lux),
+                lux(ambient_lux)
+            ),
+            // Not retried until the camera reopens: a session that refuses a new request
+            // is usually about to report an error anyway.
+            Err(e) => log::warn!("camera {}: torch: {e}", info.id),
+        }
     }
 
     fn check(what: &str, status: camera_status_t) -> Result<(), String> {
@@ -493,6 +798,10 @@ mod ndk {
                 _ => None,
             };
             let continuous_af = self.u8s(T::ACAMERA_CONTROL_AF_AVAILABLE_MODES).contains(&CONTINUOUS_VIDEO);
+            let flash_true = acamera_metadata_enum_acamera_flash_info_available::ACAMERA_FLASH_INFO_AVAILABLE_TRUE.0 as u8;
+            let flash = self.u8s(T::ACAMERA_FLASH_INFO_AVAILABLE).first() == Some(&flash_true);
+            let fast_noise_reduction =
+                self.u8s(T::ACAMERA_NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES).contains(&FAST_NOISE_REDUCTION);
             let realtime = acamera_metadata_enum_acamera_sensor_info_timestamp_source::ACAMERA_SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME.0 as u8;
             let boottime = self.u8s(T::ACAMERA_SENSOR_INFO_TIMESTAMP_SOURCE).first() == Some(&realtime);
             let info = CameraInfo {
@@ -502,6 +811,8 @@ mod ndk {
                 fps_range: choose_fps_range(&ranges, cfg.fps),
                 continuous_af,
                 lens,
+                flash,
+                fast_noise_reduction,
             };
             Ok((info, boottime))
         }
@@ -519,10 +830,13 @@ mod ndk {
         target: *mut ACameraOutputTarget,
         request: *mut ACaptureRequest,
         session: *mut ACameraCaptureSession,
+        /// The repeating request asks for the torch.
+        torch: bool,
         // The NDK copies these, but keep them alive for the session anyway.
         _device_cb: Box<ACameraDevice_StateCallbacks>,
         _session_cb: Box<ACameraCaptureSession_stateCallbacks>,
         _image_cb: Box<AImageReader_ImageListener>,
+        capture_cb: Box<ACameraCaptureSession_captureCallbacks>,
     }
 
     // SAFETY: the NDK objects are thread-safe handles; a Session is used by one thread at a
@@ -545,6 +859,7 @@ mod ndk {
                 target: null_mut(),
                 request: null_mut(),
                 session: null_mut(),
+                torch: false,
                 _device_cb: Box::new(ACameraDevice_StateCallbacks {
                     context: ctx,
                     onDisconnected: Some(on_disconnected),
@@ -557,6 +872,18 @@ mod ndk {
                     onActive: Some(on_session_state),
                 }),
                 _image_cb: Box::new(AImageReader_ImageListener { context: ctx, onImageAvailable: Some(on_image) }),
+                // Only the completed results are used; the others are no-ops rather than
+                // null, which not every Android version accepts.
+                capture_cb: Box::new(ACameraCaptureSession_captureCallbacks {
+                    context: ctx,
+                    onCaptureStarted: Some(on_capture_started),
+                    onCaptureProgressed: Some(on_capture_result_ignored),
+                    onCaptureCompleted: Some(on_capture_completed),
+                    onCaptureFailed: Some(on_capture_failed),
+                    onCaptureSequenceCompleted: Some(on_sequence_completed),
+                    onCaptureSequenceAborted: Some(on_sequence_aborted),
+                    onCaptureBufferLost: Some(on_buffer_lost),
+                }),
             };
             // SAFETY: each NDK object is checked before use and recorded in `s`, whose Drop
             // frees whatever was created if a later step fails. `ctx` points at `shared`,
@@ -592,7 +919,8 @@ mod ndk {
                     )?;
                 }
                 check("ACaptureRequest_addTarget", ACaptureRequest_addTarget(s.request, s.target))?;
-                s.configure_request(info);
+                let torch = lock(&shared.torch).lit() && info.flash;
+                s.configure_request(info, torch);
 
                 check(
                     "creating the capture session",
@@ -601,20 +929,51 @@ mod ndk {
                 let mut req = s.request;
                 check(
                     "starting the repeating request",
-                    ACameraCaptureSession_setRepeatingRequest(s.session, null_mut(), 1, &mut req, null_mut()),
+                    ACameraCaptureSession_setRepeatingRequest(s.session, &mut *s.capture_cb, 1, &mut req, null_mut()),
                 )?;
+                s.torch = torch;
+                lock(&shared.meter).set_torch_asked(torch);
             }
             Ok(s)
+        }
+
+        /// Lights or puts out the torch by replacing the repeating request with the same one
+        /// but its flash mode. Camera2 finishes the frames in flight with the old request and
+        /// carries on with the new one, so no frame is dropped (auto exposure then takes a
+        /// few frames to settle to the new light).
+        unsafe fn set_torch(&mut self, on: bool) -> Result<(), String> {
+            type T = acamera_metadata_tag;
+            self.torch = on;
+            lock(&self.shared.meter).set_torch_asked(on);
+            let mode = flash_mode(on);
+            check("setting the flash mode", ACaptureRequest_setEntry_u8(self.request, T::ACAMERA_FLASH_MODE.0, 1, &mode))?;
+            let mut req = self.request;
+            check(
+                "updating the repeating request",
+                ACameraCaptureSession_setRepeatingRequest(self.session, &mut *self.capture_cb, 1, &mut req, null_mut()),
+            )
         }
 
         /// Frame rate, continuous-video autofocus, auto exposure and no video stabilisation
         /// (stabilisation crops and moves the picture, which would spoil the field of view
         /// the detector measures distances with). Settings the camera rejects are skipped.
-        unsafe fn configure_request(&mut self, info: &CameraInfo) {
+        /// For the dark: plain auto exposure (the torch needs AE_MODE_ON, not an auto-flash
+        /// mode, which would fire the flash for stills), the torch as asked, and FAST noise
+        /// reduction, which cleans up high-ISO pictures without slowing the frame rate
+        /// (HIGH_QUALITY may).
+        unsafe fn configure_request(&mut self, info: &CameraInfo, torch: bool) {
             type T = acamera_metadata_tag;
             let r = self.request;
             let mode = acamera_metadata_enum_acamera_control_mode::ACAMERA_CONTROL_MODE_AUTO.0 as u8;
             ACaptureRequest_setEntry_u8(r, T::ACAMERA_CONTROL_MODE.0, 1, &mode);
+            let ae = acamera_metadata_enum_acamera_control_ae_mode::ACAMERA_CONTROL_AE_MODE_ON.0 as u8;
+            ACaptureRequest_setEntry_u8(r, T::ACAMERA_CONTROL_AE_MODE.0, 1, &ae);
+            if info.flash {
+                ACaptureRequest_setEntry_u8(r, T::ACAMERA_FLASH_MODE.0, 1, &flash_mode(torch));
+            }
+            if info.fast_noise_reduction {
+                ACaptureRequest_setEntry_u8(r, T::ACAMERA_NOISE_REDUCTION_MODE.0, 1, &FAST_NOISE_REDUCTION);
+            }
             if let Some((lo, hi)) = info.fps_range {
                 let range = [lo, hi];
                 ACaptureRequest_setEntry_i32(r, T::ACAMERA_CONTROL_AE_TARGET_FPS_RANGE.0, 2, range.as_ptr());
@@ -625,6 +984,15 @@ mod ndk {
             let off = acamera_metadata_enum_acamera_control_video_stabilization_mode::ACAMERA_CONTROL_VIDEO_STABILIZATION_MODE_OFF.0 as u8;
             ACaptureRequest_setEntry_u8(r, T::ACAMERA_CONTROL_VIDEO_STABILIZATION_MODE.0, 1, &off);
         }
+    }
+
+    fn flash_mode(torch: bool) -> u8 {
+        let m = if torch {
+            acamera_metadata_enum_acamera_flash_mode::ACAMERA_FLASH_MODE_TORCH
+        } else {
+            acamera_metadata_enum_acamera_flash_mode::ACAMERA_FLASH_MODE_OFF
+        };
+        m.0 as u8
     }
 
     impl Drop for Session {
@@ -670,6 +1038,8 @@ mod ndk {
             }
             // The manager goes last, after its device is closed.
             self.manager = None;
+            // Closing the camera put the torch out.
+            lock(&self.shared.meter).set_torch_asked(false);
         }
     }
 
@@ -685,6 +1055,49 @@ mod ndk {
     }
 
     unsafe extern "C" fn on_session_state(_ctx: *mut c_void, _session: *mut ACameraCaptureSession) {}
+
+    /// One entry of a capture result, when it is there with the expected type.
+    unsafe fn result_entry(result: *const ACameraMetadata, tag: acamera_metadata_tag, ty: u32) -> Option<ACameraMetadata_const_entry> {
+        let mut e: ACameraMetadata_const_entry = std::mem::zeroed();
+        let ok = ACameraMetadata_getConstEntry(result, tag.0, &mut e) == camera_status_t::ACAMERA_OK;
+        (ok && e.type_ as u32 == ty && e.count > 0).then_some(e)
+    }
+
+    /// Every frame's result: the exposure time, the sensitivity and the flash state auto
+    /// exposure used, for `Camera::lighting` and the torch policy.
+    unsafe extern "C" fn on_capture_completed(
+        ctx: *mut c_void,
+        _session: *mut ACameraCaptureSession,
+        _request: *mut ACaptureRequest,
+        result: *const ACameraMetadata,
+    ) {
+        let shared = &*(ctx as *const Shared);
+        // A panic must not unwind into the NDK.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if result.is_null() {
+                return;
+            }
+            type T = acamera_metadata_tag;
+            // SAFETY: each entry's data holds `count` (> 0) values of the checked type and
+            // stays valid while the result does, i.e. during this callback.
+            let exposure_ms = result_entry(result, T::ACAMERA_SENSOR_EXPOSURE_TIME, ACAMERA_TYPE_INT64)
+                .and_then(|e| e.data.i64_.as_ref().copied())
+                .map(|ns| ns as f32 / 1e6);
+            let iso = result_entry(result, T::ACAMERA_SENSOR_SENSITIVITY, ACAMERA_TYPE_INT32).and_then(|e| e.data.i32_.as_ref().copied());
+            let flash = result_entry(result, T::ACAMERA_FLASH_STATE, ACAMERA_TYPE_BYTE).and_then(|e| e.data.u8_.as_ref().copied()).map(|s| {
+                type F = acamera_metadata_enum_acamera_flash_state;
+                s == F::ACAMERA_FLASH_STATE_FIRED.0 as u8 || s == F::ACAMERA_FLASH_STATE_PARTIAL.0 as u8
+            });
+            lock(&shared.meter).on_result(exposure_ms, iso, flash, Instant::now());
+        }));
+    }
+
+    unsafe extern "C" fn on_capture_started(_: *mut c_void, _: *mut ACameraCaptureSession, _: *const ACaptureRequest, _: i64) {}
+    unsafe extern "C" fn on_capture_result_ignored(_: *mut c_void, _: *mut ACameraCaptureSession, _: *mut ACaptureRequest, _: *const ACameraMetadata) {}
+    unsafe extern "C" fn on_capture_failed(_: *mut c_void, _: *mut ACameraCaptureSession, _: *mut ACaptureRequest, _: *mut ACameraCaptureFailure) {}
+    unsafe extern "C" fn on_sequence_completed(_: *mut c_void, _: *mut ACameraCaptureSession, _: i32, _: i64) {}
+    unsafe extern "C" fn on_sequence_aborted(_: *mut c_void, _: *mut ACameraCaptureSession, _: i32) {}
+    unsafe extern "C" fn on_buffer_lost(_: *mut c_void, _: *mut ACameraCaptureSession, _: *mut ACaptureRequest, _: *mut ACameraWindowType, _: i64) {}
 
     /// Runs on the reader's own thread for every new image: takes the newest one, and when a
     /// frame is due converts it to an upright RGB image.
@@ -703,7 +1116,8 @@ mod ndk {
             let now = Instant::now();
             if gate.last_convert.is_none_or(|t| now.duration_since(t) >= shared.min_interval) {
                 match convert(shared, image) {
-                    Ok(frame) => {
+                    Ok((frame, brightness)) => {
+                        lock(&shared.meter).on_frame(brightness, now);
                         gate.last_convert = Some(now);
                         FRAMES.fetch_add(1, Ordering::Relaxed);
                         let mut slot = lock(&shared.slot);
@@ -718,8 +1132,9 @@ mod ndk {
         }));
     }
 
-    /// Converts one YUV_420_888 image, rotated by the current rotation.
-    unsafe fn convert(shared: &Shared, image: *mut AImage) -> Result<CameraFrame, String> {
+    /// Converts one YUV_420_888 image, rotated by the current rotation, and measures its
+    /// mean brightness on the Y plane on the way.
+    unsafe fn convert(shared: &Shared, image: *mut AImage) -> Result<(CameraFrame, Option<f32>), String> {
         let (mut w, mut h, mut ts) = (0i32, 0i32, 0i64);
         check_media("AImage_getWidth", AImage_getWidth(image, &mut w))?;
         check_media("AImage_getHeight", AImage_getHeight(image, &mut h))?;
@@ -749,12 +1164,13 @@ mod ndk {
             uv_row_stride: uv_row,
             uv_pixel_stride: uv_pix,
         };
+        let brightness = mean_luma(y, w as usize, h as usize, y_row, y_pix);
         let rotation = shared.rotation.load(Ordering::Relaxed);
         let (ow, oh, rgb) = yuv420_to_rgb(&src, rotation, YuvRange::Full)?;
         let rgb = RgbImage::from_raw(ow as u32, oh as u32, rgb).ok_or("RGB buffer size mismatch")?;
         let clock = if shared.boottime { libc::CLOCK_BOOTTIME } else { libc::CLOCK_MONOTONIC };
         let stamp = stamp_from_ns(ts, clock_ns(clock), Instant::now());
-        Ok(CameraFrame { rgb: Arc::new(rgb), stamp, rotation })
+        Ok((CameraFrame { rgb: Arc::new(rgb), stamp, rotation }, brightness))
     }
 
     // The app shares the camera between its threads.
@@ -775,6 +1191,202 @@ mod tests {
         let c: CameraConfig = toml::from_str("width = 1280\nheight = 720").unwrap();
         assert_eq!((c.width, c.height, c.fps), (1280, 720, 15));
         assert!(toml::from_str::<CameraConfig>("widht = 1").is_err());
+    }
+
+    #[test]
+    fn torch_keys() {
+        let c = CameraConfig::default();
+        assert_eq!((c.torch, c.torch_on_lux, c.torch_off_lux), (TorchMode::Auto, 5.0, 50.0));
+        let c: CameraConfig = toml::from_str("torch = \"off\"\ntorch_on_lux = 2.5\ntorch_off_lux = 20").unwrap();
+        assert_eq!((c.torch, c.torch_on_lux, c.torch_off_lux), (TorchMode::Off, 2.5, 20.0));
+        let c: CameraConfig = toml::from_str("torch = \"on\"").unwrap();
+        assert_eq!(c.torch, TorchMode::On);
+        assert!(toml::from_str::<CameraConfig>("torch = \"sometimes\"").is_err());
+        assert!(toml::from_str::<CameraConfig>("torch = true").is_err());
+    }
+
+    #[test]
+    fn brightness_from_the_y_plane() {
+        // 64x16, row stride 80 (padding), pixel stride 1: left half black, right half white,
+        // the padding 255 (which must not count).
+        let (w, h, row) = (64, 16, 80);
+        let mut y = vec![255u8; row * h];
+        for r in 0..h {
+            y[r * row..r * row + w / 2].fill(0);
+        }
+        assert_eq!(mean_luma(&y, w, h, row, 1), Some(0.5));
+        // A pixel stride of 2 (an interleaved plane) reads every other byte.
+        let y2: Vec<u8> = y.iter().flat_map(|&v| [v, 77]).collect();
+        assert_eq!(mean_luma(&y2, w, h, row * 2, 2), Some(0.5));
+        assert_eq!(mean_luma(&[128; 640 * 480], 640, 480, 640, 1), Some(128.0 / 255.0));
+        // A short buffer counts only the samples it has; none at all is None.
+        assert_eq!(mean_luma(&[200; 64 * 4 + 10], 64, 16, 64, 1), Some(200.0 / 255.0));
+        assert_eq!(mean_luma(&[], 64, 16, 64, 1), None);
+        assert_eq!(mean_luma(&[9; 9], 3, 3, 3, 1), None);
+    }
+
+    #[test]
+    fn scene_light_from_exposure() {
+        // Daylight: 1 ms at ISO 50 for a mid-grey picture: thousands of lux.
+        let day = camera_lux(0.45, 1.0, 50).unwrap();
+        assert!((5_000.0..50_000.0).contains(&day), "{day}");
+        // A lit street: the exposure cap (67 ms) and ISO 3200 for a dim picture: about a lux.
+        let street = camera_lux(0.2, 66.7, 3200).unwrap();
+        assert!((0.3..5.0).contains(&street), "{street}");
+        // Same exposure, darker picture: darker scene.
+        assert!(camera_lux(0.05, 66.7, 3200).unwrap() < street);
+        assert_eq!(camera_lux(0.5, 0.0, 100), None);
+        assert_eq!(camera_lux(0.5, 10.0, 0), None);
+        assert_eq!(camera_lux(f32::NAN, 10.0, 100), None);
+    }
+
+    #[test]
+    fn lighting_reports_fresh_readings_only() {
+        let t = Instant::now();
+        let mut m = Meter::default();
+        let l = m.lighting(Some(3.0), t);
+        assert_eq!((l.ambient_lux, l.image_brightness, l.exposure_ms, l.iso, l.torch), (Some(3.0), None, None, None, false));
+        m.on_frame(Some(0.3), t);
+        m.on_result(Some(33.0), Some(800), None, t);
+        m.set_torch_asked(true);
+        let l = m.lighting(None, t + Duration::from_millis(500));
+        assert_eq!((l.image_brightness, l.exposure_ms, l.iso, l.torch), (Some(0.3), Some(33.0), Some(800), true));
+        assert_eq!(l.stamp, t + Duration::from_millis(500));
+        assert!(m.camera_lux(t).is_some());
+        // The flash state in the results wins over what was asked (a hot phone puts it out).
+        m.on_result(Some(33.0), Some(800), Some(false), t);
+        assert!(!m.torch(t));
+        // A stalled camera reports nothing, and the request's torch again.
+        let late = t + Duration::from_secs(2);
+        let l = m.lighting(None, late);
+        assert_eq!((l.image_brightness, l.exposure_ms, l.iso, l.torch), (None, None, None, true));
+        assert_eq!(m.camera_lux(late), None);
+        // Ambient light the app handed in counts for a while.
+        m.set_ambient(Some(12.0), t);
+        assert_eq!(m.ambient_lux(t + Duration::from_secs(4)), Some(12.0));
+        assert_eq!(m.ambient_lux(t + Duration::from_secs(6)), None);
+        assert_eq!(lighting_without_camera(Some(1.0), t).ambient_lux, Some(1.0));
+        assert_eq!(lighting_without_camera(None, t).image_brightness, None);
+    }
+
+    fn auto() -> TorchPolicy {
+        TorchPolicy::new(&CameraConfig::default())
+    }
+
+    /// Feeds the same readings every 250 ms (the watchdog's tick) for `secs`, from `*t`.
+    fn hold(p: &mut TorchPolicy, t: &mut Instant, secs: f64, camera: Option<f32>, ambient: Option<f32>) -> bool {
+        let end = *t + Duration::from_secs_f64(secs);
+        let mut lit = p.lit();
+        while *t < end {
+            *t += Duration::from_millis(250);
+            lit = p.update(camera, ambient, *t);
+        }
+        lit
+    }
+
+    #[test]
+    fn torch_lights_in_the_dark_and_goes_out_in_the_light() {
+        let mut p = auto();
+        let mut t = Instant::now();
+        assert!(!hold(&mut p, &mut t, 10.0, Some(300.0), Some(500.0)), "day");
+        assert!(!hold(&mut p, &mut t, 1.5, Some(1.0), None), "dark for a moment only");
+        assert!(hold(&mut p, &mut t, 1.0, Some(1.0), None), "dark for 2 s");
+        // Lit, the torch brightens the picture: 20 lux is between the thresholds and the
+        // torch stays on.
+        assert!(hold(&mut p, &mut t, 60.0, Some(20.0), Some(1.0)));
+        // A street lamp overhead for 3 s does not put it out.
+        assert!(hold(&mut p, &mut t, 3.0, Some(80.0), None));
+        assert!(hold(&mut p, &mut t, 0.5, Some(20.0), None));
+        // Daylight (or a bright hall) for 5 s does.
+        assert!(!hold(&mut p, &mut t, 5.25, Some(200.0), None));
+    }
+
+    #[test]
+    fn torch_blinks_at_most_every_few_seconds_against_a_wall() {
+        // Right in front of a white wall the torch makes the scene bright enough to put
+        // itself out; dark again, it lights again: no faster than the least times allow.
+        let mut p = auto();
+        let mut t = Instant::now();
+        let mut switches = Vec::new();
+        let mut lit = false;
+        for _ in 0..(120 * 4) {
+            t += Duration::from_millis(250);
+            let camera = if lit { 400.0 } else { 0.5 };
+            let now_lit = p.update(Some(camera), None, t);
+            if now_lit != lit {
+                switches.push(t);
+                lit = now_lit;
+            }
+        }
+        // On at 2 s, then 10 s on and 5, 10, 20, 40 s dark: ever longer dark spells.
+        assert!(switches.len() >= 6, "it does switch: {}", switches.len());
+        let dark: Vec<Duration> = switches.windows(2).skip(1).step_by(2).map(|w| w[1] - w[0]).collect();
+        assert!(dark.windows(2).all(|d| d[1] > d[0]), "{dark:?}");
+        assert!(dark.iter().all(|d| *d <= TORCH_MAX_OFF + Duration::from_secs(1)), "{dark:?}");
+        // Real darkness after a long lit spell starts afresh.
+        let mut p = auto();
+        let mut t = Instant::now();
+        assert!(hold(&mut p, &mut t, 2.25, Some(1.0), None));
+        assert!(!hold(&mut p, &mut t, 10.25, Some(400.0), None));
+        assert!(!hold(&mut p, &mut t, 9.5, Some(1.0), None), "10 s dark after a quick out");
+        assert!(hold(&mut p, &mut t, 0.25, Some(1.0), None));
+        assert!(!hold(&mut p, &mut t, 10.25, Some(400.0), None));
+        assert!(!hold(&mut p, &mut t, 19.5, Some(1.0), None), "20 s after two");
+        assert!(hold(&mut p, &mut t, 0.25, Some(1.0), None));
+        assert!(hold(&mut p, &mut t, 60.0, Some(10.0), None));
+        assert!(!hold(&mut p, &mut t, 5.25, Some(400.0), None));
+        assert!(hold(&mut p, &mut t, 5.25, Some(1.0), None), "a long lit spell resets the pause");
+    }
+
+    #[test]
+    fn torch_by_the_ambient_sensor() {
+        // A phone whose camera does not report its exposure: the ambient sensor decides.
+        let mut p = auto();
+        let mut t = Instant::now();
+        assert!(hold(&mut p, &mut t, 2.25, None, Some(1.0)));
+        assert!(!hold(&mut p, &mut t, 10.0, None, Some(80.0)));
+        // A bright ambient reading keeps it off even when the camera sees a dark spot
+        // (a garage door at noon) ...
+        assert!(!hold(&mut p, &mut t, 10.0, Some(1.0), Some(5000.0)));
+        // ... and with no readings at all it stays as it was.
+        assert!(!hold(&mut p, &mut t, 10.0, None, None));
+        assert!(hold(&mut p, &mut t, 2.25, Some(1.0), Some(3.0)));
+        assert!(hold(&mut p, &mut t, 30.0, None, None));
+    }
+
+    #[test]
+    fn torch_on_and_off_modes() {
+        let mut t = Instant::now();
+        let on = CameraConfig { torch: TorchMode::On, ..CameraConfig::default() };
+        let mut p = TorchPolicy::new(&on);
+        assert!(p.lit());
+        assert!(hold(&mut p, &mut t, 20.0, Some(10_000.0), Some(10_000.0)));
+        let off = CameraConfig { torch: TorchMode::Off, ..CameraConfig::default() };
+        let mut p = TorchPolicy::new(&off);
+        assert!(!hold(&mut p, &mut t, 20.0, Some(0.0), Some(0.0)));
+        // Thresholds too close together are widened.
+        let close = CameraConfig { torch_on_lux: 10.0, torch_off_lux: 11.0, ..CameraConfig::default() };
+        let mut p = TorchPolicy::new(&close);
+        assert!(hold(&mut p, &mut t, 3.0, Some(5.0), None));
+        assert!(hold(&mut p, &mut t, 20.0, Some(15.0), None));
+        assert!(!hold(&mut p, &mut t, 6.0, Some(25.0), None));
+    }
+
+    #[test]
+    fn longest_exposure_from_the_fps_range() {
+        let info = |r| CameraInfo {
+            id: "0".into(),
+            sensor_orientation: 90,
+            stream: (640, 480),
+            fps_range: r,
+            continuous_af: true,
+            lens: None,
+            flash: true,
+            fast_noise_reduction: true,
+        };
+        assert_eq!(info(Some((15, 15))).max_exposure_ms(), Some(1000.0 / 15.0));
+        assert_eq!(info(Some((7, 30))).max_exposure_ms(), Some(1000.0 / 7.0));
+        assert_eq!(info(None).max_exposure_ms(), None);
     }
 
     #[test]

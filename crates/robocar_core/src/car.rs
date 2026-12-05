@@ -1,8 +1,9 @@
 //! The car: [`Control`] behind a mutex, the 20 Hz control thread, the VESC link, the car's
 //! voice and music, and what the website and the phone's screen show.
 //!
-//! The app feeds it: GPS fixes, the gyroscope, the controller, the camera's detections,
-//! and a byte link to the VESC ([`Car::run_vesc`], on a thread of the app's, reconnecting
+//! The app feeds it: GPS fixes, the phone's motion sensors (accelerometer, gyroscope,
+//! magnetometer, barometer), the light, the controller, the camera's detections, and a
+//! byte link to the VESC ([`Car::run_vesc`], on a thread of the app's, reconnecting
 //! when it returns). The website talks to it through [`Drive`].
 //!
 //! Changes from the Pi, where each part was a ROS node: the website's commands go straight
@@ -14,7 +15,7 @@
 use crate::config::{Config, VescConfig};
 use crate::control::Control;
 use crate::drive::{Drive, DriveSnapshot, SeenObject};
-use crate::msgs::{Cmd, Detections, Fix, Gamepad};
+use crate::msgs::{Cmd, Detections, Fix, Gamepad, Imu, Lighting, Magnetic, MagneticReference};
 use crate::navigator::NavStatus;
 use crate::platform::{AudioSink, VescTransport};
 use crate::safety::SafetyStatus;
@@ -31,6 +32,17 @@ use std::time::{Duration, Instant};
 pub struct Dirs {
     /// Route files, and recordings (GPX).
     pub routes: PathBuf,
+    /// What the car learns and keeps across restarts (the compass's calibration).
+    pub data: PathBuf,
+}
+
+/// The compass calibration's file in `Dirs::data`: the hard-iron field, three numbers (µT).
+const COMPASS_FILE: &str = "compass.txt";
+
+fn load_compass(dir: &std::path::Path) -> Option<[f64; 3]> {
+    let text = std::fs::read_to_string(dir.join(COMPASS_FILE)).ok()?;
+    let v: Vec<f64> = text.split_whitespace().filter_map(|w| w.parse().ok()).collect();
+    (v.len() == 3 && v.iter().all(|x| x.is_finite())).then(|| [v[0], v[1], v[2]])
 }
 
 const CYCLE: Duration = Duration::from_millis(50);
@@ -49,6 +61,12 @@ struct Reported {
     pad: Option<(Gamepad, Instant)>,
     vesc_volts: Option<(f64, Instant)>,
     firmware: Option<String>,
+    /// The last thing the car said about itself (an impact, a stall, the light), and when.
+    alert: Option<(String, Instant)>,
+    /// The phone's sensors (position, compass, slope, light), for the screen.
+    sensors: Vec<String>,
+    compass: String,
+    lighting: String,
 }
 
 /// The car's voice and music: what robocar-audio's timer did.
@@ -71,6 +89,7 @@ pub struct Car {
     shutdown: AtomicBool,
     recalibrate: AtomicBool,
     announce_detections: AtomicBool,
+    data: PathBuf,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -86,10 +105,15 @@ impl Car {
     /// Set the car up and start its control thread.
     pub fn start(cfg: Config, dirs: Dirs, audio: Arc<dyn AudioSink>) -> Arc<Car> {
         let epoch = Instant::now();
+        let mut control = Control::new(cfg.clone(), dirs.routes, epoch);
+        if let Some(o) = load_compass(&dirs.data) {
+            log::info!("compass: calibration loaded ({:.1}, {:.1}, {:.1} µT)", o[0], o[1], o[2]);
+            control.compass.set_offset(o);
+        }
         let car = Arc::new(Car {
             epoch,
             vesc_cfg: cfg.vesc.clone(),
-            control: Mutex::new(Control::new(cfg, dirs.routes, epoch)),
+            control: Mutex::new(control),
             reported: Mutex::new(Reported::default()),
             policy: Mutex::new(Policy::default()),
             audio,
@@ -98,6 +122,7 @@ impl Car {
             shutdown: AtomicBool::new(false),
             recalibrate: AtomicBool::new(false),
             announce_detections: AtomicBool::new(true),
+            data: dirs.data,
         });
         let c = car.clone();
         std::thread::Builder::new().name("robocar-control".into()).spawn(move || c.control_loop()).expect("cannot start the control thread");
@@ -116,13 +141,24 @@ impl Car {
         };
         while !self.shutdown.load(Ordering::SeqCst) {
             let now = Instant::now();
-            let (cmd, safety, nav) = {
+            let (cmd, safety, nav, alerts, learned, sensors) = {
                 let mut c = lock(&self.control);
                 let cmd = c.tick(now);
                 let safety = due(&mut last_status, now, 100).then(|| c.safety_status().clone());
                 let nav = due(&mut last_nav, now, 200).then(|| c.nav_status(now));
-                (cmd, safety, nav)
+                let sensors = nav.is_some().then(|| (c.sensor_lines(now), c.compass_line(), c.light_line(now)));
+                (cmd, safety, nav, c.take_alerts(), c.compass.take_learned(), sensors)
             };
+            if let Some(o) = learned {
+                log::info!("compass: calibrated ({:.1}, {:.1}, {:.1} µT)", o[0], o[1], o[2]);
+                let _ = std::fs::create_dir_all(&self.data);
+                if let Err(e) = std::fs::write(self.data.join(COMPASS_FILE), format!("{} {} {}\n", o[0], o[1], o[2])) {
+                    log::warn!("compass: cannot save the calibration: {e}");
+                }
+            }
+            for a in &alerts {
+                self.audio.announce(a);
+            }
             if let Some(cmd) = cmd {
                 *lock(&self.vesc_cmd) = Some(cmd);
             }
@@ -133,6 +169,14 @@ impl Car {
                 }
                 if let Some(n) = nav {
                     r.nav = Some((n, now));
+                }
+                if let Some(a) = alerts.last() {
+                    r.alert = Some((a.clone(), now));
+                }
+                if let Some((lines, compass, light)) = sensors {
+                    r.sensors = lines;
+                    r.compass = compass;
+                    r.lighting = light;
                 }
             }
             if due(&mut last_policy, now, 200) {
@@ -188,6 +232,46 @@ impl Car {
     /// `stamp`.
     pub fn on_yaw_rate(&self, rad_per_s: f64, stamp: Instant) {
         lock(&self.control).on_yaw_rate(rad_per_s, stamp);
+    }
+
+    /// Samples of the accelerometer and gyroscope in the car's level frame, oldest first,
+    /// as they come (about 100 Hz; a batch every 10-20 ms is fine).
+    pub fn on_imu(&self, samples: &[Imu]) {
+        let mut c = lock(&self.control);
+        for s in samples {
+            c.on_imu(s);
+        }
+    }
+
+    /// Samples of the magnetometer in the car's level frame (uncalibrated), oldest first.
+    pub fn on_magnetic(&self, samples: &[Magnetic]) {
+        let mut c = lock(&self.control);
+        for s in samples {
+            c.on_magnetic(s);
+        }
+    }
+
+    /// The earth's field where the car is: once a GPS fix is known (and again when the car
+    /// has moved some kilometres).
+    pub fn set_magnetic_reference(&self, r: MagneticReference) {
+        lock(&self.control).set_magnetic_reference(r);
+    }
+
+    /// The barometer (hPa) at `stamp`, a few times a second.
+    pub fn on_pressure(&self, hpa: f64, stamp: Instant) {
+        lock(&self.control).on_pressure(hpa, stamp);
+    }
+
+    /// How light it is: with each camera frame, or at least twice a second. Without news
+    /// for 5 s the light counts as not known (no limits from it).
+    pub fn on_lighting(&self, l: &Lighting) {
+        lock(&self.control).on_lighting(l);
+    }
+
+    /// Forget the compass's calibration and learn it again: drive (or carry the car round)
+    /// a full circle.
+    pub fn calibrate_compass(&self) {
+        lock(&self.control).compass.restart_calibration();
     }
 
     /// The game controller's state. Android reports changes only: call this with the
@@ -270,7 +354,11 @@ impl Car {
             |reply| match reply {
                 Reply::Telemetry(t) => {
                     let now = Instant::now();
-                    lock(&self.control).on_odometry(t.speed, t.steer, now);
+                    {
+                        let mut c = lock(&self.control);
+                        c.on_motor_current(t.values.current_motor);
+                        c.on_odometry(t.speed, t.steer, now);
+                    }
                     lock(&self.reported).vesc_volts = Some((t.values.voltage_input, now));
                 }
                 Reply::Firmware(fw) => lock(&self.reported).firmware = Some(format!("{}.{:02} {}", fw.major, fw.minor, fw.hw_name)),
@@ -339,6 +427,12 @@ impl Car {
             Some((p, t)) if p.connected && fresh(*t, now, 1.0) => "controller connected: hold LB to drive, B = emergency stop".into(),
             _ => "controller: not connected".into(),
         });
+        lines.extend(r.sensors.iter().cloned());
+        if let Some((a, t)) = &r.alert {
+            if fresh(*t, now, 30.0) {
+                lines.push(format!("!{a}"));
+            }
+        }
         lines
     }
 }
@@ -362,6 +456,7 @@ impl Drive for Car {
             d.latitude = n.latitude;
             d.longitude = n.longitude;
             d.heading = n.heading;
+            d.position_error = n.position_error;
             d.speed = n.speed;
             d.fix = n.fix && d.nav_online;
             d.message = n.message.clone();
@@ -381,6 +476,9 @@ impl Drive for Car {
             d.speed = 0.0;
         }
         d.camera_calibration = r.calibration.clone();
+        d.compass = r.compass.clone();
+        d.lighting = r.lighting.clone();
+        d.alert = r.alert.as_ref().filter(|(_, t)| fresh(*t, now, 30.0)).map(|(a, _)| a.clone()).unwrap_or_default();
         if let Some((seen, t)) = &r.seen {
             d.camera_online = fresh(*t, now, 2.0);
             if d.camera_online {
@@ -398,6 +496,13 @@ impl Drive for Car {
     fn command(&self, cmd: &str) -> Result<(), String> {
         let now = Instant::now();
         let mut c = lock(&self.control);
+        // Not the navigator's: the compass's calibration.
+        if cmd.trim().eq_ignore_ascii_case("calibrate compass") {
+            c.compass.restart_calibration();
+            drop(c);
+            lock(&self.reported).alert = Some(("compass: calibrating, drive a full circle".into(), now));
+            return Ok(());
+        }
         let _ = c.command(cmd);
         let status = c.nav_status(now);
         drop(c);
@@ -462,7 +567,7 @@ mod tests {
     #[test]
     fn the_car_drives_the_vesc_and_stops_it_at_shutdown() {
         let dir = tempfile::tempdir().unwrap();
-        let car = Car::start(Config::default(), Dirs { routes: dir.path().to_path_buf() }, Arc::new(Silent));
+        let car = Car::start(Config::default(), Dirs { routes: dir.path().to_path_buf(), data: dir.path().join("data") }, Arc::new(Silent));
         let told = Arc::new(Mutex::new(Vec::new()));
         let unplug = Arc::new(AtomicBool::new(false));
         let runner = {
@@ -494,7 +599,7 @@ mod tests {
     #[test]
     fn a_lost_link_ends_run_vesc_and_old_commands_are_dropped() {
         let dir = tempfile::tempdir().unwrap();
-        let car = Car::start(Config::default(), Dirs { routes: dir.path().to_path_buf() }, Arc::new(Silent));
+        let car = Car::start(Config::default(), Dirs { routes: dir.path().to_path_buf(), data: dir.path().join("data") }, Arc::new(Silent));
         *lock(&car.vesc_cmd) = Some(Cmd { speed: 2.0, steer: 0.0 });
         let told = Arc::new(Mutex::new(Vec::new()));
         let unplug = Arc::new(AtomicBool::new(false));

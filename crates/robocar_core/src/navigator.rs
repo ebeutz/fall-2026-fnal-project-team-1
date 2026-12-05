@@ -39,13 +39,12 @@ use robocar_autonomy::codes::{nav as mode, safety as sst};
 use robocar_autonomy::commands::{self, NavCommand};
 use robocar_autonomy::geo::{yaw_to_course, LatLon, LocalFrame};
 use robocar_autonomy::lidar::{self, CarGeometry};
-use robocar_autonomy::pursuit::{filter_position, gain_over, HeadingEstimator, Path, PursuitParams, Tracker};
+use robocar_autonomy::estimator::{Estimator, EstimatorParams, FixVerdict};
+use robocar_autonomy::pursuit::{Path, PursuitParams, Tracker};
 use robocar_autonomy::route::{self, Route};
 use robocar_autonomy::watch::{Leaving, PeopleWatch};
 use std::path::{Path as FsPath, PathBuf};
 
-/// A fix this far (m) from the dead-reckoned position replaces it instead of correcting it.
-const POSITION_JUMP: f64 = 10.0;
 /// Longest drive straight ahead to find the heading (s).
 const ACQUIRE_TIMEOUT: f64 = 15.0;
 /// Obstacles and the governor's state count for this long, s.
@@ -71,6 +70,8 @@ pub struct NavStatus {
     /// The latest fix, NaN without a recent one.
     pub latitude: f64,
     pub longitude: f64,
+    /// How well the car's position is known (68 %, m; infinite before the first fix).
+    pub position_error: f64,
     /// Course, degrees clockwise from north; NaN while not known.
     pub heading: f64,
     /// The navigator's own command.
@@ -90,17 +91,24 @@ pub struct Navigator {
     dir: PathBuf,
     pub mode: u8,
     route: Option<Route>,
+    /// The local plane of positions: set by the first fix or route, kept from then on.
     frame: Option<LocalFrame>,
     tracker: Option<Tracker>,
-    heading: HeadingEstimator,
+    /// Position and heading.
+    est: Estimator,
+    /// 'start' or 'goto' waits for good fixes in a row.
+    settling: bool,
+    /// The heading was good enough to follow by (it is kept from then on, even when its
+    /// uncertainty grows).
+    have_heading: bool,
+    /// The yaw rate comes from the gyroscope, which also sees the car turned by hand.
+    gyro: bool,
+    /// Why a route must wait for the light ("too dark for the camera"), if it must.
+    dark: Option<String>,
     /// Latest fix (position, time).
     fix: Option<(LatLon, f64)>,
-    /// Dead-reckoned local position.
-    pos: Option<(f64, f64)>,
     odom_speed: f64,
     odom_at: Option<f64>,
-    /// When the GPS last reported a velocity.
-    vel_at: Option<f64>,
     /// How far the car has moved (by odometry) while the navigator was not driving it.
     idle_travel: f64,
     /// Since when the car has been driving straight to find its heading.
@@ -150,6 +158,11 @@ struct Frame {
     travelled: f64,
 }
 
+/// The estimator's settings from the navigator's.
+fn estimator_params(c: &NavConfig) -> EstimatorParams {
+    EstimatorParams { gps_bias: c.gps_bias, gps_bias_time: c.gps_bias_time, reacquire_fixes: c.reacquire_fixes, course_min_speed: c.heading_min_speed, ..EstimatorParams::default() }
+}
+
 /// A distance for a message: "730 m", "2800 km".
 fn far_away(m: f64) -> String {
     if m < 10_000.0 {
@@ -189,6 +202,7 @@ impl Navigator {
             log::warn!("routes folder {}: {e}", routes_dir.display());
         }
         let initial = cfg.route.clone();
+        let cfg_copy = cfg.clone();
         let mut n = Navigator {
             cfg,
             dir: routes_dir,
@@ -196,12 +210,14 @@ impl Navigator {
             route: None,
             frame: None,
             tracker: None,
-            heading: HeadingEstimator::default(),
+            est: Estimator::new(estimator_params(&cfg_copy)),
+            settling: false,
+            have_heading: false,
+            gyro: false,
+            dark: None,
             fix: None,
-            pos: None,
             odom_speed: 0.0,
             odom_at: None,
-            vel_at: None,
             idle_travel: 0.0,
             acquire_since: None,
             check_distance: false,
@@ -243,7 +259,22 @@ impl Navigator {
 
     /// The heading estimate, rad counter-clockwise from east (None: not known yet).
     pub fn yaw(&self) -> Option<f64> {
-        self.heading.yaw()
+        self.est.yaw()
+    }
+
+    /// The position estimate in the navigator's local plane (m), if any.
+    pub fn position(&self) -> Option<(f64, f64)> {
+        self.est.position()
+    }
+
+    /// The estimator, for the status lines and the tests.
+    pub fn estimator(&self) -> &Estimator {
+        &self.est
+    }
+
+    /// The navigator's local plane (set by the first fix or route).
+    pub fn frame(&self) -> Option<LocalFrame> {
+        self.frame
     }
 
     /// Say what holds the car up for now.
@@ -266,11 +297,9 @@ impl Navigator {
     }
 
     fn set_route(&mut self, r: Route) {
-        let frame = LocalFrame::new(r.waypoints[0]);
+        let frame = *self.frame.get_or_insert_with(|| LocalFrame::new(r.waypoints[0]));
         let pts = r.waypoints.iter().map(|p| frame.to_local(*p)).collect();
         self.tracker = Some(Tracker::new(Path::new(pts)));
-        self.pos = self.fix.map(|(p, _)| frame.to_local(p));
-        self.frame = Some(frame);
         self.message = format!("route '{}': {} waypoints, {:.0} m", r.name, r.waypoints.len(), r.length_m());
         log::info!("{}", self.message);
         self.route = Some(r);
@@ -282,10 +311,13 @@ impl Navigator {
     fn restart(&mut self) -> Result<(), String> {
         let r = self.route.clone().ok_or("no route loaded")?;
         // Not driving until now: the car may have been driven by hand, carried or turned
-        // round since its heading was last corrected by the GPS. Find it again.
-        if !self.active() {
-            self.heading.reset();
+        // round since its heading was last corrected by the GPS. The gyroscope (on the
+        // phone, on the car) saw any turning; without it, find the heading again.
+        if !self.active() && !self.gyro {
+            self.est.forget_heading();
         }
+        self.settling = true;
+        self.have_heading = false;
         self.idle_travel = 0.0;
         self.acquire_since = None;
         self.held_up = false;
@@ -299,43 +331,22 @@ impl Navigator {
         Ok(())
     }
 
-    /// A GPS fix (was `fix` and `vel`).
-    pub fn on_fix(&mut self, f: &Fix, now: f64) {
+    /// A GPS fix (was `fix` and `vel`), measured at `measured` and arrived at `now`.
+    pub fn on_fix(&mut self, f: &Fix, measured: f64, now: f64) {
         let p = LatLon::new(f.lat, f.lon);
         if !p.is_valid() {
             return;
         }
-        if let Some((east, north)) = f.velocity {
-            let dt = self.vel_at.map_or(0.1, |t| (now - t).clamp(0.0, 2.0));
-            self.vel_at = Some(now);
-            let hmin = self.cfg.heading_min_speed;
-            if self.odom_speed > hmin && self.last_cmd.0 > 0.0 {
-                // A course a second counts for more than one of ten a second: see gain_over.
-                self.heading.gps_velocity(east, north, hmin, gain_over(self.cfg.heading_gain, dt));
-            }
-        }
-        let since_last = self.fix.map(|(_, t)| now - t);
         self.fix = Some((p, now));
-        if let Some(frame) = self.frame {
-            let local = frame.to_local(p);
-            // Between fixes the odometry carries the position, once there is a heading to
-            // carry it along: then a fix corrects the estimate instead of replacing it.
-            // Each raw fix is off by a metre or more in a new direction; steering by it
-            // swings the car about and runs the route progress ahead of the car.
-            self.pos = Some(match (self.pos, since_last, self.heading.yaw()) {
-                (Some(est), Some(dt), Some(_)) => filter_position(est, local, dt, self.cfg.position_filter, POSITION_JUMP),
-                _ => local,
-            });
-            // Course from successive positions: only while driving forward, and only from
-            // a receiver that reports no velocity (the direction between two fixes a
-            // metre apart, each a metre off, is much the worse measurement).
-            let has_vel = self.vel_at.is_some_and(|t| now - t < 2.0);
-            if self.odom_speed > self.cfg.heading_min_speed && self.last_cmd.0 > 0.0 && !has_vel {
-                self.heading.gps_position(local, 1.5, self.cfg.heading_gain);
-            } else {
-                // Stopped, reversing or not driving: the next course starts afresh.
-                self.heading.break_track();
-            }
+        let frame = *self.frame.get_or_insert_with(|| LocalFrame::new(p));
+        let local = frame.to_local(p);
+        match self.est.gps_position(measured, local, f.accuracy) {
+            FixVerdict::Reacquired => log::warn!("GPS: the position estimate was off; moved to the last {} fixes", self.cfg.reacquire_fixes),
+            FixVerdict::Rejected => log::info!("GPS: a fix {:.0} m (±{:.0} m) from the estimate was not used", self.est.position().map_or(f64::NAN, |q| (q.0 - local.0).hypot(q.1 - local.1)), f.accuracy),
+            _ => {}
+        }
+        if let Some((east, north)) = f.velocity {
+            self.est.gps_velocity(measured, east, north, f.speed_accuracy, f.course_accuracy);
         }
         if let Some(rec) = &mut self.recording {
             if rec.points.last().is_none_or(|&q| robocar_autonomy::geo::distance_m(q, p) >= self.cfg.record_spacing) {
@@ -345,15 +356,13 @@ impl Navigator {
     }
 
     /// Odometry: speed (m/s) and yaw rate (rad/s, counter-clockwise).
-    pub fn on_odom(&mut self, speed: f64, yaw_rate: f64, now: f64) {
+    pub fn on_odom(&mut self, speed: f64, yaw_rate: f64, gyro: bool, slip: bool, now: f64) {
         let dt = self.odom_at.map(|t| now - t).unwrap_or(0.0).clamp(0.0, 0.5);
         self.odom_at = Some(now);
         // A speed that is not a number would stay in the position for good.
         self.odom_speed = if speed.is_finite() { speed } else { 0.0 };
-        self.heading.predict(yaw_rate, dt);
-        if let (Some(yaw), Some(pos)) = (self.heading.yaw(), self.pos) {
-            self.pos = Some((pos.0 + self.odom_speed * yaw.cos() * dt, pos.1 + self.odom_speed * yaw.sin() * dt));
-        }
+        self.gyro = gyro;
+        self.est.odometry(now, self.odom_speed, if yaw_rate.is_finite() { yaw_rate } else { 0.0 }, gyro, slip);
         if !self.active() {
             self.idle_travel += self.odom_speed.abs() * dt;
         }
@@ -365,6 +374,33 @@ impl Navigator {
     pub fn on_frame(&mut self, points: Vec<(f64, f64)>, inference_ms: f32, now: f64) {
         self.people.frame(inference_ms, now);
         self.points = Some(Frame { points, at: now, travelled: self.travelled });
+    }
+
+    /// A compass heading measured at `t` (rad, counter-clockwise from east) with its
+    /// variance; the estimator decides whether it fits.
+    pub fn on_compass(&mut self, t: f64, yaw: f64, var: f64) {
+        if self.cfg.compass {
+            self.est.compass(t, yaw, var);
+        }
+    }
+
+    /// The car stood still up to `t`: the gyroscope's mean reading is its bias.
+    pub fn on_standing(&mut self, t: f64, mean_rate: f64, var: f64) {
+        self.est.standing(t, mean_rate, var);
+    }
+
+    /// Whether routes must wait for the light, and why (None: they need not).
+    pub fn set_dark(&mut self, why: Option<String>) {
+        self.dark = why;
+    }
+
+    /// Pause the route for a reason found elsewhere (the car stalled).
+    pub fn pause_for(&mut self, why: &str) {
+        if self.active() {
+            self.mode = mode::PAUSED;
+            self.message = why.into();
+            log::warn!("{why}");
+        }
     }
 
     /// The governor's state (was `safety/status`).
@@ -439,9 +475,11 @@ impl Navigator {
                 if self.mode != mode::PAUSED {
                     return Err("not paused".into());
                 }
-                // Moved while paused (with the controller): the heading is no longer known.
-                if self.idle_travel > 0.3 {
-                    self.heading.reset();
+                // Moved while paused (with the controller): without the gyroscope's record of
+                // the turns the heading is no longer known.
+                if self.idle_travel > 0.3 && !self.gyro {
+                    self.est.forget_heading();
+                    self.have_heading = false;
                 }
                 self.idle_travel = 0.0;
                 self.acquire_since = None;
@@ -491,6 +529,22 @@ impl Navigator {
         }
     }
 
+    /// Why a route must wait for the GPS, if it must: before the first good fixes after
+    /// 'start' or 'goto', and while the position is worse than `max_position_error`.
+    fn gps_wait(&mut self) -> Option<String> {
+        let c = &self.cfg;
+        let err = self.est.position_error();
+        if self.settling {
+            let n = self.est.fixes_in_a_row();
+            if n >= c.settle_fixes && err <= c.max_position_error {
+                self.settling = false;
+                return None;
+            }
+            return Some(format!("waiting for GPS to settle: {} of {} good fixes, ±{:.0} m", n.min(c.settle_fixes), c.settle_fixes, err.min(999.0)));
+        }
+        (err > c.max_position_error).then(|| format!("waiting for GPS: ±{:.0} m (needs {:.0} m)", err.min(999.0), c.max_position_error))
+    }
+
     fn geometry(&self) -> CarGeometry {
         let c = &self.cfg;
         CarGeometry { half_width: c.half_width, margin: c.margin, lidar_x: 0.0, front_x: c.front_x, rear_x: c.rear_x }
@@ -528,7 +582,7 @@ impl Navigator {
         // longitude the wrong way round (still valid coordinates, on another continent).
         // "From the nearest point" would be a straight line towards it, for ever.
         if self.active() && self.check_distance && fix_ok {
-            let far = match (self.pos, self.tracker.as_ref()) {
+            let far = match (self.est.position(), self.tracker.as_ref()) {
                 (Some(pos), Some(t)) => Some(t.path.project(pos, 0.0, f64::INFINITY).offset.abs()),
                 _ => None,
             };
@@ -545,10 +599,23 @@ impl Navigator {
 
         let cmd = if !self.active() {
             None
-        } else if !fix_ok || self.pos.is_none() {
+        } else if !fix_ok || self.est.position().is_none() {
             self.mode = mode::NO_FIX;
             self.hold_up("no GPS fix: waiting for one");
             Some((0.0, 0.0))
+        } else if let Some(why) = self.gps_wait() {
+            // A position worse than the route can be followed by: stand until the GPS is
+            // good again (the car drives on by itself then). The wheels stay where they
+            // are: the car may still be rolling.
+            self.mode = mode::NO_FIX;
+            self.hold_up(&why);
+            Some((0.0, self.last_cmd.1))
+        } else if let Some(why) = self.dark.clone() {
+            self.mode = mode::WAITING;
+            self.unwatched = true;
+            self.hold_up(&why);
+            self.acquire_since = None;
+            Some((0.0, self.last_cmd.1))
         } else if c.require_people_check && !self.people.looking(now) {
             // Nobody is looking for people: the camera's model has not loaded yet, or has
             // failed, or the camera has stopped. Without the model a person is not even an
@@ -575,8 +642,11 @@ impl Navigator {
             let held = governor.is_some_and(|(s, _, _)| matches!(s, sst::STOP_PERSON | sst::ESTOP));
             // Held by the governor: not driving, so not looking for the heading either.
             let stopped = governor.is_some_and(|(s, _, _)| !matches!(s, sst::CLEAR | sst::SLOW));
-            let pos = self.pos.unwrap();
-            match self.heading.yaw() {
+            let pos = self.est.position().unwrap_or_default();
+            let good_enough = self.est.yaw_sigma() <= c.start_heading_error.to_radians();
+            let yaw = self.est.yaw().filter(|_| self.have_heading || good_enough);
+            self.have_heading = yaw.is_some();
+            match yaw {
                 None => {
                     // Heading unknown: drive straight until GPS shows which way the car points.
                     let free = lidar::free_along_arc(&points, 0.0, &geo, 10.0);
@@ -768,7 +838,8 @@ impl Navigator {
             cross_track: self.cross_track,
             latitude: pos.map(|p| p.lat).unwrap_or(f64::NAN),
             longitude: pos.map(|p| p.lon).unwrap_or(f64::NAN),
-            heading: self.heading.yaw().map(yaw_to_course).unwrap_or(f64::NAN),
+            position_error: self.est.position_error(),
+            heading: self.est.yaw().map(yaw_to_course).unwrap_or(f64::NAN),
             speed: self.last_cmd.0,
             steering: self.last_cmd.1,
             fix: fix_ok,
@@ -806,9 +877,9 @@ mod tests {
         n.command("record walk").unwrap();
         assert!(n.command("record stop").is_err(), "no fixes");
         n.command("record walk").unwrap();
-        n.on_fix(&fix(32.88, -117.23), 0.0);
-        n.on_fix(&fix(32.8801, -117.23), 1.0);
-        n.on_fix(&fix(32.8802, -117.23), 2.0);
+        n.on_fix(&fix(32.88, -117.23), 0.0, 0.0);
+        n.on_fix(&fix(32.8801, -117.23), 1.0, 1.0);
+        n.on_fix(&fix(32.8802, -117.23), 2.0, 2.0);
         assert_eq!(n.status(2.0).recorded_points, 3);
         n.command("record stop").unwrap();
         let r = load_route(&dir, "walk").unwrap();
@@ -817,7 +888,7 @@ mod tests {
 
         // "goto" with latitude and longitude the wrong way round is a valid position
         // (88° south) 14 000 km away: not a place to set off for.
-        n.on_fix(&fix(41.8401, -88.2573), 3.0);
+        n.on_fix(&fix(41.8401, -88.2573), 3.0, 3.0);
         let e = n.command("goto -88.2573,41.8401").unwrap_err();
         assert!(e.contains("km away"), "{e}");
         assert_eq!(n.mode, mode::IDLE);
@@ -835,7 +906,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("r.txt"), "32.8800,-117.2340\n32.8804,-117.2340\n").unwrap();
         let mut n = Navigator::new(NavConfig::default(), dir.path().to_path_buf());
-        n.on_fix(&fix(32.8800, -117.2340), 0.0);
+        n.on_fix(&fix(32.8800, -117.2340), 0.0, 0.0);
         n.command("start r").unwrap();
         // Frames without the model.
         n.on_frame(Vec::new(), 0.0, 0.1);

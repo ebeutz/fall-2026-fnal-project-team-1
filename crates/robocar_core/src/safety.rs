@@ -15,6 +15,12 @@
 //! frame they come from (capture to now, which includes the time the model took on it)
 //! instead of the lidar's revolution time. Reversing is checked only against what the
 //! camera sees ahead (the nose swinging out), not against anything behind the car.
+//!
+//! New on the phone: downhill (the slope from the barometer and the tilt, see
+//! `robocar_autonomy::grade`) the braking assumed is `decel` less what gravity takes from
+//! it, so the car keeps its stopping distance on a hill; uphill it is not counted on. In
+//! the dark ([`Governor::set_light`]) the speed is limited for the camera's motion blur
+//! and the reaction time is longer. An emergency stop can carry its reason (an impact).
 
 use crate::config::SafetyConfig;
 use crate::msgs::Cmd;
@@ -78,12 +84,64 @@ pub struct Governor {
     last_bad_cmd: Option<f64>,
     /// The free distances ahead and behind used in the last cycle, and when.
     free_used: Option<(f64, f64, f64)>,
+    /// The road's slope (rise over run, + uphill ahead), if known.
+    grade: Option<f64>,
+    /// The light's speed limit (m/s), added reaction time (s) and why.
+    light: (f64, f64, String),
+    /// Why the emergency stop is on, if it was not a person's choice.
+    estop_why: String,
 }
 
 impl Governor {
     pub fn new(cfg: SafetyConfig) -> Governor {
         let estop = cfg.estop_at_start;
-        Governor { cfg, teleop: None, nav: None, frame: None, person: PersonLatch::default(), detections_at: None, people_checked_at: None, estop, last_source: "", last_bad_cmd: None, free_used: None }
+        Governor {
+            cfg,
+            teleop: None,
+            nav: None,
+            frame: None,
+            person: PersonLatch::default(),
+            detections_at: None,
+            people_checked_at: None,
+            estop,
+            last_source: "",
+            last_bad_cmd: None,
+            free_used: None,
+            grade: None,
+            light: (f64::INFINITY, 0.0, String::new()),
+            estop_why: String::new(),
+        }
+    }
+
+    /// The road's slope ahead (rise over run, + uphill), None when not known.
+    pub fn set_grade(&mut self, grade: Option<f64>) {
+        self.grade = grade.filter(|g| g.is_finite());
+    }
+
+    /// The light's speed limit (m/s; infinite: none), the reaction time to add (s), and
+    /// what to say when the limit holds the car back.
+    pub fn set_light(&mut self, limit: f64, extra_reaction: f64, why: &str) {
+        self.light = (if limit > 0.0 { limit } else { f64::INFINITY }, extra_reaction.max(0.0), why.to_string());
+    }
+
+    /// The braking the car can count on for a command of `speed` on the slope, m/s².
+    pub fn braking(&self, speed: f64) -> f64 {
+        let c = &self.cfg;
+        match self.grade {
+            // Going downhill (forwards with the slope down ahead, or backwards with it up
+            // ahead), gravity pulls with g sin(slope) against the brakes.
+            Some(g) if g * speed.signum() < 0.0 => {
+                let sin = (g / (1.0 + g * g).sqrt()).abs();
+                (c.decel - robocar_autonomy::inertial::G * sin).max(0.2 * c.decel).max(0.1)
+            }
+            _ => c.decel,
+        }
+    }
+
+    /// Engage the emergency stop for a reason the car found itself (an impact).
+    pub fn estop_because(&mut self, why: &str, now: f64) {
+        self.set_estop(true, now);
+        self.estop_why = why.to_string();
     }
 
     fn geometry(&self) -> CarGeometry {
@@ -139,6 +197,9 @@ impl Governor {
             }
         }
         self.estop = on;
+        if !on {
+            self.estop_why.clear();
+        }
     }
 
     /// One control cycle.
@@ -213,12 +274,13 @@ impl Governor {
             age,
             person_age: self.person.age(now),
         };
+        let requested_now = cmd.map(|c| c.speed).unwrap_or(0.0);
         let p = SafetyParams {
             stop_distance: c.stop_distance,
-            decel: c.decel,
-            reaction_time: c.reaction_time,
-            max_speed: c.max_speed,
-            max_reverse: c.max_reverse,
+            decel: self.braking(requested_now),
+            reaction_time: c.reaction_time + self.light.1,
+            max_speed: c.max_speed.min(self.light.0),
+            max_reverse: c.max_reverse.min(self.light.0),
             blind_speed: c.blind_speed,
             min_speed: c.min_speed,
         };
@@ -256,7 +318,9 @@ impl Governor {
             st::SLOW => format!("obstacle {:.1} m ahead: limited to {:.2} m/s", arc.unwrap_or(0.0), d.limit),
             st::NO_SCAN if d.limit > 0.0 => format!("the camera is not running: obstacles are not seen, limited to {:.2} m/s", d.limit),
             st::NO_SCAN => "the camera is not running: obstacles are not seen, not driving".to_string(),
+            st::ESTOP if !self.estop_why.is_empty() => format!("emergency stop: {}", self.estop_why),
             st::ESTOP => "emergency stop".to_string(),
+            _ if self.light.0 < c.max_speed && requested.abs() > self.light.0 + 1e-9 => format!("{}: limited to {:.1} m/s", self.light.2, self.light.0),
             _ if !camera_ok => "camera detections unavailable: people are not checked".to_string(),
             _ if !people_ok => "the camera's model is not running: only traffic cones are seen, not people or vehicles".to_string(),
             _ => String::new(),

@@ -42,6 +42,15 @@ pub struct DriveSnapshot {
     pub seen: Vec<SeenObject>,
     /// The camera's self-calibration, as robocar-detector reports it ("" = not heard).
     pub camera_calibration: String,
+    /// How well the position is known (68 %, m; NaN: not known).
+    pub position_error: f64,
+    /// The compass's state ("compass: good, ±4°", "compass: not calibrated, ...").
+    pub compass: String,
+    /// The light: "day", "dusk", "night", "too dark" or "not known".
+    pub lighting: String,
+    /// The last thing the car said about itself within 30 s (an impact, a stall, the
+    /// light changing); "" if none.
+    pub alert: String,
 }
 
 impl Default for DriveSnapshot {
@@ -71,6 +80,10 @@ impl Default for DriveSnapshot {
             camera_online: false,
             seen: Vec::new(),
             camera_calibration: String::new(),
+            position_error: f64::NAN,
+            compass: String::new(),
+            lighting: String::new(),
+            alert: String::new(),
         }
     }
 }

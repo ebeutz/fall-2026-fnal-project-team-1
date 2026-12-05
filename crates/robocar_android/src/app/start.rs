@@ -6,6 +6,7 @@ use super::estop::TapMemory;
 use super::workers;
 use crate::jni::{self as aj, dirs::AppDirs};
 use crate::media::camera::CameraConfig;
+use crate::media::light::LightSensor;
 use crate::media::sensors::Sensors;
 use android_activity::AndroidApp;
 use image::RgbImage;
@@ -56,6 +57,10 @@ pub struct View {
 pub struct Shared {
     pub car: Arc<Car>,
     pub sensors: Sensors,
+    /// The ambient light sensor, for `Camera::lighting` (night driving).
+    // Read once the detector loop hands `Camera::lighting` to `Car::on_lighting`.
+    #[allow(dead_code)]
+    pub light: LightSensor,
     pub status: Mutex<Status>,
     pub view: Mutex<View>,
     pub camera_cfg: CameraConfig,
@@ -376,6 +381,7 @@ fn start(app: &AndroidApp, process: &'static Process) -> Arc<Shared> {
     let shared = Arc::new(Shared {
         car,
         sensors: Sensors::start(),
+        light: LightSensor::start(),
         status: Mutex::new(Status { config_errors: errors, ..Status::default() }),
         view: Mutex::new(View::default()),
         camera_cfg,
