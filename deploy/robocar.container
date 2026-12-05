@@ -14,7 +14,7 @@ Network=host
 # container. --privileged grants access to them.
 Volume=/dev:/dev
 Volume=/etc/robocar:/etc/robocar:ro
-# Routes, music and the GPU kernel cache (scripts/install-host.sh creates it).
+# Music, the calibrations and the GPU kernel cache (scripts/install-host.sh creates it).
 Volume=/var/lib/robocar:/var/lib/robocar
 Environment=ROS_DOMAIN_ID=1
 PodmanArgs=--privileged --stop-timeout=10

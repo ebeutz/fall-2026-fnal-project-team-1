@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # One-time host setup on the Pi (run with sudo):
-#   * udev rules: /dev/robocar/{vesc,lidar,gps,gps_rtcm,joystick} symlinks and permissions
+#   * udev rules: /dev/robocar/{vesc,lidar,joystick} symlinks and permissions
 #     (generated from the same device table the container uses: `robocar-ports udev-rules`)
 #   * /etc/robocar/{robocar.toml,fastdds.xml} (an existing robocar.toml is kept)
 #   * /etc/sysctl.d/90-robocar.conf: socket buffers large enough for camera images over DDS
-#   * /var/lib/robocar/{routes,music/<situation>,calibration,cache}: data that outlives the container
+#   * /var/lib/robocar/{music/<situation>,calibration,cache}: data that outlives the container
 #   * Quadlet unit /etc/containers/systemd/robocar.container -> `systemctl start robocar`
 #
 # The unit runs $IMAGE:latest. For the prebuilt image from GitHub:
@@ -44,9 +44,9 @@ if [ -n "$rmem" ] && [ "$(sysctl -n net.core.rmem_max)" -lt "$rmem" ]; then
     echo "net.core.rmem_max raised to $rmem (/etc/sysctl.d/90-robocar.conf)"
 fi
 
-install -d /var/lib/robocar/routes /var/lib/robocar/cache /var/lib/robocar/calibration
-for m in idle manual cruise caution stopped arrived; do install -d "/var/lib/robocar/music/$m"; done
-echo "Data in /var/lib/robocar: put music in music/<situation>/ (idle, manual, cruise, caution, stopped, arrived)"
+install -d /var/lib/robocar/cache /var/lib/robocar/calibration
+for m in idle manual cruise caution stopped; do install -d "/var/lib/robocar/music/$m"; done
+echo "Data in /var/lib/robocar: put music in music/<situation>/ (idle, manual, cruise, caution, stopped)"
 
 UNIT=/etc/containers/systemd/robocar.container
 if [ -n "${IMAGE:-}" ]; then

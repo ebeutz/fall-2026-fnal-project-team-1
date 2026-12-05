@@ -10,33 +10,34 @@
 //!
 //! ```text
 //! 12.345 safety/estop true
-//! 12.901 nav/command "start loop" -> accepted: Start(Some("loop")); route file: loop.gpx
+//! 12.901 nav/command "start" -> accepted: Start
 //! ```
 //!
 //! `nav/command` texts are parsed with robocar-navigator's own parser
-//! (`robocar_autonomy::commands`) and route names are looked up the way the navigator
-//! does, so "accepted" means the navigator would take that exact text.
+//! (`robocar_autonomy::commands`), so "accepted" means the navigator would take that
+//! exact text. "Recalibrate line colour" plays out as the detector does it: learning for
+//! about a second, or, in the `noline` scene, "no yellow line in view".
 //!
 //! Environment:
 //! - `LISTEN`: address, default `127.0.0.1:8000`
-//! - `ROUTES_DIR`, `MUSIC_DIR`: default to folders under the system temp directory
+//! - `MUSIC_DIR`: defaults to a folder under the system temp directory
 //! - `SOUND`: `none` (default: no sound device, as in CI), `default` (the machine's
 //!   speaker), `virtual` (a device that plays to nowhere in real time and prints when
 //!   it goes quiet or loud) or `stalled` (a device that never takes a sample, like a
 //!   USB speaker that hung)
 //! - `SCENE`: what the stand-in car reports: `parked` (default), `driving`, `person`,
-//!   `offline` (no navigator, safety or camera) or `hostile` (markup in every text the
-//!   page shows, to check it is escaped)
+//!   `noline` (standing off the track), `offline` (no navigator, safety or camera) or
+//!   `hostile` (markup in every text the page shows, to check it is escaped)
 
 use robocar_audio::audio::{Audio, Voice};
-use robocar_audio::drive::{Drive, DriveSnapshot, SeenObject};
+use robocar_audio::drive::{colour_state, steering_state, Drive, DriveSnapshot, LineView, Recalibration, SeenObject};
 use robocar_audio::web;
 use robocar_autonomy::audio_policy::Mood;
 use robocar_autonomy::codes::{nav, safety};
 use robocar_autonomy::commands::{self, NavCommand};
-use robocar_autonomy::route;
+use robocar_autonomy::line_colour::{says_no_line, NO_LINE_TEXT};
 use std::num::NonZero;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -64,27 +65,69 @@ impl log::Log for PrintLog {
     fn flush(&self) {}
 }
 
-/// The route file robocar-navigator would load for `name` (its `route_file`).
-fn navigator_route_file(dir: &Path, name: &str) -> Option<PathBuf> {
-    let stem = route::sanitize_name(name)?;
-    let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_file() && p.file_stem().and_then(|s| s.to_str()) == Some(stem.as_str()))
-        .collect();
-    found.sort();
-    found.into_iter().next()
+/// A stand-in detector: the colour of the line, relearnt on a press.
+struct StubLine {
+    /// The line is in view (not in the `noline` scene).
+    in_view: bool,
+    pressed: Option<Instant>,
+    recal: Option<Recalibration>,
+    camera_pressed: Option<Instant>,
+    camera_recal: Option<Recalibration>,
+}
+
+/// How long the stand-in takes to learn the colour: about `LEARN_FRAMES` frames.
+const LEARN_TIME: Duration = Duration::from_millis(800);
+/// And to measure the floor again after "Recalibrate camera".
+const FLOOR_TIME: Duration = Duration::from_millis(1500);
+
+impl StubLine {
+    /// The detector's report now, as `track/line` would carry it.
+    fn report(&mut self, now: Instant, line: &mut LineView) {
+        let since = self.pressed.map(|t| now.saturating_duration_since(t));
+        let learning = match since {
+            // The reset arrives with the next frame.
+            Some(s) if s >= Duration::from_millis(70) => !self.in_view || s < LEARN_TIME,
+            _ => !self.in_view,
+        };
+        line.colour_state = if learning { colour_state::LEARNING } else { colour_state::LEARNT };
+        line.colour_progress = match since {
+            Some(s) if learning && self.in_view => (s.as_secs_f32() / LEARN_TIME.as_secs_f32()).min(1.0),
+            _ => 0.0,
+        };
+        line.calibration = if !learning {
+            "Line colour recalibrated (hue 84°, saturation 0.41, 1.9 x as bright as the floor).".into()
+        } else if !self.in_view && since.is_none_or(|s| s >= Duration::from_secs(3)) {
+            format!("{NO_LINE_TEXT}: stand the car on the track with the line ahead of it.")
+        } else {
+            "Learning the line colour.".into()
+        };
+        line.found = self.in_view && !learning;
+        line.camera_ready = self.camera_pressed.is_none_or(|t| now.saturating_duration_since(t) >= FLOOR_TIME);
+        if let Some(r) = &mut self.recal {
+            r.report(now, learning, says_no_line(&line.calibration));
+        }
+        if let Some(r) = &mut self.camera_recal {
+            r.report(now, !line.camera_ready, false);
+        }
+    }
 }
 
 struct StubDrive {
     state: Mutex<DriveSnapshot>,
-    routes_dir: PathBuf,
+    line: Mutex<StubLine>,
 }
 
 impl Drive for StubDrive {
     fn snapshot(&self) -> DriveSnapshot {
-        self.state.lock().unwrap().clone()
+        let mut d = self.state.lock().unwrap().clone();
+        let now = Instant::now();
+        let mut l = self.line.lock().unwrap();
+        if d.line_online {
+            l.report(now, &mut d.line);
+        }
+        d.line_recal = l.recal.map(|r| r.view(now));
+        d.camera_recal = l.camera_recal.map(|r| r.view(now));
+        d
     }
 
     fn command(&self, cmd: &str) -> Result<(), String> {
@@ -95,49 +138,19 @@ impl Drive for StubDrive {
                 s.message = e;
             }
             Ok(c) => {
-                let mut note = String::new();
                 match &c {
-                    NavCommand::Start(Some(name)) | NavCommand::Load(name) => match navigator_route_file(&self.routes_dir, name) {
-                        Some(p) => {
-                            note = format!("; route file: {}", p.file_name().unwrap_or_default().to_string_lossy());
-                            s.route = name.clone();
-                            if matches!(c, NavCommand::Start(_)) {
-                                s.mode = nav::FOLLOWING;
-                            }
-                        }
-                        None => note = "; REJECTED: the navigator finds no such route file".into(),
-                    },
-                    NavCommand::Start(None) => {
-                        if s.route.is_empty() {
-                            note = "; REJECTED: no route loaded".into();
-                        } else {
-                            s.mode = nav::FOLLOWING;
-                        }
-                    }
-                    NavCommand::Goto(_) => {
-                        s.route = "goto".into();
-                        s.mode = nav::FOLLOWING;
-                    }
+                    NavCommand::Start | NavCommand::Resume => s.mode = nav::FOLLOWING,
                     NavCommand::Pause => s.mode = nav::PAUSED,
-                    NavCommand::Resume => s.mode = nav::FOLLOWING,
                     NavCommand::Stop => s.mode = nav::IDLE,
-                    NavCommand::Record(_) => {
-                        s.recording = true;
-                        s.recorded_points = 0;
+                    NavCommand::Speed(v) => s.cruise_speed = *v,
+                    NavCommand::SteeringReset => {
+                        s.steering_trim = 0.0;
+                        s.steering_state = steering_state::LEARNING;
+                        s.steering_progress = 0.0;
+                        s.steering_calibration = "Steering trim forgotten: learning it on straight line.".into();
                     }
-                    NavCommand::Mark => s.recorded_points += 1,
-                    NavCommand::RecordStop | NavCommand::RecordCancel => s.recording = false,
-                    NavCommand::Reverse => {
-                        if s.route.is_empty() {
-                            note = "; REJECTED: no route loaded".into();
-                        } else {
-                            // The name `Route::reversed` gives it.
-                            s.route = format!("{} (reversed)", s.route);
-                        }
-                    }
-                    NavCommand::Speed(_) => {}
                 }
-                say(&format!("nav/command {cmd:?} -> accepted: {c:?}{note}"));
+                say(&format!("nav/command {cmd:?} -> accepted: {c:?}"));
                 s.message = format!("{c:?}");
             }
         }
@@ -148,9 +161,9 @@ impl Drive for StubDrive {
         let mut s = self.state.lock().unwrap();
         s.estop = on;
         s.safety_state = if on { safety::ESTOP } else { safety::IDLE };
-        // As robocar-navigator: the emergency stop pauses a running route, and it stays
-        // paused when the stop is released ('resume' goes on).
-        if on && matches!(s.mode, nav::FOLLOWING | nav::WAITING | nav::AVOIDING | nav::NO_FIX) {
+        // As robocar-navigator: the emergency stop pauses it, and it stays paused when
+        // the stop is released ('resume' goes on).
+        if on && nav::active(s.mode) {
             s.mode = nav::PAUSED;
         }
         say(&format!("safety/estop {on}"));
@@ -159,19 +172,50 @@ impl Drive for StubDrive {
 
     fn recalibrate_camera(&self) -> Result<(), String> {
         say("camera/calibration/reset \"reset\"");
+        let now = Instant::now();
+        let mut l = self.line.lock().unwrap();
+        l.camera_pressed = Some(now);
+        l.camera_recal = Some(Recalibration::pressed(now));
+        Ok(())
+    }
+
+    fn recalibrate_line(&self) -> Result<(), String> {
+        say("track/line/reset \"reset\"");
+        let now = Instant::now();
+        let mut l = self.line.lock().unwrap();
+        l.pressed = Some(now);
+        l.recal = Some(Recalibration::pressed(now));
         Ok(())
     }
 }
 
 fn scene(name: &str) -> DriveSnapshot {
+    let line = LineView {
+        found: true,
+        confidence: 0.85,
+        points: (0..32).map(|i| i as f32 * 0.1).map(|s| (0.6 + s, 0.05 + 0.04 * s * s)).collect(),
+        offset: 0.05,
+        heading: 0.0,
+        curvature: 0.08,
+        range: 3.1,
+        segments: 3,
+        camera_ready: true,
+        colour_state: colour_state::LEARNT,
+        colour_rgb: [228, 186, 46],
+        frame_ms: 21.0,
+        calibration: String::new(),
+        ..Default::default()
+    };
     let online = DriveSnapshot {
         nav_online: true,
         safety_online: true,
         camera_online: true,
-        fix: true,
-        latitude: 32.8803,
-        longitude: -117.2342,
-        heading: 45.0,
+        line_online: true,
+        line,
+        cruise_speed: 1.0,
+        steering_state: steering_state::LEARNT,
+        steering_trim: 0.021,
+        steering_calibration: "Steering trim 1.2° left, learnt on 9 s of straight line.".into(),
         camera_calibration: "field of view 68.2°, aimed 1.4° left, 0.41 m ahead of the rear axle; 0.21 m high, tilted 7.5° down (from the floor)".into(),
         ..Default::default()
     };
@@ -180,13 +224,10 @@ fn scene(name: &str) -> DriveSnapshot {
         "offline" => DriveSnapshot::default(),
         "driving" => DriveSnapshot {
             mode: nav::FOLLOWING,
-            route: "loop".into(),
-            waypoint_index: 1,
-            waypoint_count: 3,
-            route_length: 120.0,
-            distance_remaining: 80.0,
-            cross_track: 0.4,
-            speed: 1.2,
+            line_seen: true,
+            line_offset: 0.05,
+            distance: 42.0,
+            speed: 0.9,
             safety_state: safety::CLEAR,
             source: "nav".into(),
             seen: vec![seen("traffic cone", 4.2, false), seen("person", f32::NAN, false)],
@@ -194,10 +235,7 @@ fn scene(name: &str) -> DriveSnapshot {
         },
         "person" => DriveSnapshot {
             mode: nav::WAITING,
-            route: "loop".into(),
-            waypoint_count: 3,
-            route_length: 120.0,
-            distance_remaining: 80.0,
+            line_seen: true,
             safety_state: safety::STOP_PERSON,
             safety_reason: "person 2.1 m ahead in the path".into(),
             source: "nav".into(),
@@ -205,17 +243,24 @@ fn scene(name: &str) -> DriveSnapshot {
             seen: vec![seen("person", 2.1, true)],
             ..online
         },
+        "noline" => {
+            let mut d = DriveSnapshot { mode: nav::IDLE, ..online };
+            d.line = LineView { camera_ready: true, colour_rgb: [200, 170, 60], ..Default::default() };
+            d
+        }
         "hostile" => {
             let x = "<script>alert(1)</script><img src=x onerror=alert(2)>\"'&{{status}}";
-            DriveSnapshot {
-                route: x.into(),
+            let mut d = DriveSnapshot {
                 message: x.into(),
                 safety_reason: x.into(),
                 source: x.into(),
                 camera_calibration: x.into(),
+                steering_calibration: x.into(),
                 seen: vec![seen(x, 1.0, true)],
                 ..online
-            }
+            };
+            d.line.calibration = x.into();
+            d
         }
         _ => online,
     }
@@ -253,9 +298,7 @@ fn main() {
     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
     let listen = env("LISTEN").unwrap_or_else(|| "127.0.0.1:8000".into());
     let tmp = std::env::temp_dir().join("robocar-web-stub");
-    let routes_dir = env("ROUTES_DIR").map(PathBuf::from).unwrap_or_else(|| tmp.join("routes"));
     let music_dir = env("MUSIC_DIR").map(PathBuf::from).unwrap_or_else(|| tmp.join("music"));
-    std::fs::create_dir_all(&routes_dir).expect("routes dir");
     for m in Mood::ALL {
         std::fs::create_dir_all(music_dir.join(m.folder())).expect("music dir");
     }
@@ -283,7 +326,8 @@ fn main() {
     };
     let audio = Arc::new(Audio::new(mixer, music_dir, Voice::default(), 0.6, true, true));
     let scene_name = env("SCENE").unwrap_or_else(|| "parked".into());
-    let drive = Arc::new(StubDrive { state: Mutex::new(scene(&scene_name)), routes_dir: routes_dir.clone() });
+    let line = StubLine { in_view: scene_name != "noline", pressed: None, recal: None, camera_pressed: None, camera_recal: None };
+    let drive = Arc::new(StubDrive { state: Mutex::new(scene(&scene_name)), line: Mutex::new(line) });
 
     // What the node's 5 Hz timer does for the music.
     {
@@ -302,8 +346,8 @@ fn main() {
         });
     }
 
-    say(&format!("website on http://{listen}, scene '{scene_name}', routes in {}", routes_dir.display()));
-    let app = web::App { audio, drive, routes_dir, estop_taps: Default::default() };
+    say(&format!("website on http://{listen}, scene '{scene_name}'"));
+    let app = web::App { audio, drive, estop_taps: Default::default() };
     if let Err(e) = web::serve(app, &listen, 4) {
         eprintln!("website: {e}");
         std::process::exit(1);

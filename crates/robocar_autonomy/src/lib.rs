@@ -3,20 +3,19 @@
 //! decisions they make can be tested with plain `cargo test -p robocar_autonomy`.
 //!
 //! Conventions: the car's frame has x forward and y to the left (REP 103); angles are
-//! counter-clockwise in radians; the local map frame is ENU (x east, y north) in metres;
-//! yaw is measured counter-clockwise from east.
+//! counter-clockwise in radians; a frame on the ground (the follower's memory of the line)
+//! has x and y in metres and yaw counter-clockwise from its x axis.
 
 pub mod audio_policy;
 pub mod camera_calib;
 pub mod codes;
 pub mod commands;
 pub mod depth_scan;
-pub mod geo;
+pub mod follow;
 pub mod lidar;
 pub mod line_colour;
-pub mod pursuit;
-pub mod route;
 pub mod safety;
+pub mod steer_cal;
 pub mod track_line;
 pub mod vision;
 pub mod watch;

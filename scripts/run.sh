@@ -14,8 +14,8 @@
 # --network host is needed for DDS discovery on ROS_DOMAIN_ID=1, and serves the phone
 # website on port 8000.
 #
-# Data: $DATA_DIR (default /var/lib/robocar) holds routes/, music/<situation>/, the camera
-# calibration and the GPU kernel cache, and survives the container.
+# Data: $DATA_DIR (default /var/lib/robocar) holds music/<situation>/, the calibrations (camera,
+# line colour, steering) and the GPU kernel cache, and survives the container.
 set -euo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 # The image: $IMAGE, else the one the installed unit runs (scripts/install-host.sh), else
@@ -29,9 +29,9 @@ DATA_DIR=${DATA_DIR:-/var/lib/robocar}
 SUDO=""; [ "$(id -u)" -eq 0 ] || SUDO="sudo"
 TTY=(); [ -t 0 ] && TTY=(-it)
 
-if [ ! -d "$DATA_DIR/routes" ]; then
-    $SUDO mkdir -p "$DATA_DIR/routes" "$DATA_DIR/cache"
-    for m in idle manual cruise caution stopped arrived; do $SUDO mkdir -p "$DATA_DIR/music/$m"; done
+if [ ! -d "$DATA_DIR/music" ]; then
+    $SUDO mkdir -p "$DATA_DIR/calibration" "$DATA_DIR/cache"
+    for m in idle manual cruise caution stopped; do $SUDO mkdir -p "$DATA_DIR/music/$m"; done
 fi
 
 COMMON=(

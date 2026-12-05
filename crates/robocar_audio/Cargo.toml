@@ -1,6 +1,6 @@
 [package]
 name = "robocar_audio"
-description = "robocar-audio: situation music, voice announcements and the phone website (music, volume, text-to-speech, driving, routes, emergency stop). Based on github.com/ebeutz/Autonomous-Robocar-Sound."
+description = "robocar-audio: situation music, voice announcements and the phone website (music, volume, text-to-speech, following the track, calibration, emergency stop). Based on github.com/ebeutz/Autonomous-Robocar-Sound."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

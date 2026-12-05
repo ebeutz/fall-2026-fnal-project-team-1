@@ -5,8 +5,13 @@
 //! - `oakd/stereo/depth` (sensor_msgs/Image, 16UC1 mm, aligned to the colour image)
 //! - `scan` (sensor_msgs/LaserScan), `odom` (nav_msgs/Odometry): for the calibration
 //! - `camera/calibration/reset` (std_msgs/String): forget the calibration and start over
+//! - `track/line/reset` (std_msgs/String): forget the learnt colour of the line and learn
+//!   it again from what the camera sees now (the website's recalibrate button)
 //!
 //! Publishes:
+//! - `track/line` (robocar_interfaces/TrackLine) for every processed frame: the track's
+//!   yellow centre line on the ground in the car frame (see robocar_autonomy::track_line
+//!   and line_colour), found before the objects so that the navigator gets it first
 //! - `detections` (robocar_interfaces/Detections) for every processed frame
 //! - `detections/image` (sensor_msgs/Image, rgb8, boxes drawn) when `annotate` is true
 //! - `camera/calibration` (std_msgs/String): the current calibration, every 2 s
@@ -48,10 +53,12 @@ use rclrs::*;
 use robocar_autonomy::camera_calib::{self, AutoCalibrator, CameraCalibration, Sample, Update};
 use robocar_autonomy::depth_scan::{self, DepthScanParams};
 use robocar_autonomy::lidar::{self, CarGeometry, Scan};
+use robocar_autonomy::line_colour::{ColourState, LineColour, LineTracker};
+use robocar_autonomy::track_line::{DepthImage, LineFix, LineParams};
 use robocar_autonomy::vision::{self, BBox, ConeParams};
 use robocar_nodes::{init_logging, params};
 use ros_env::nav_msgs::msg::Odometry;
-use ros_env::robocar_interfaces::msg::{Detection, Detections};
+use ros_env::robocar_interfaces::msg::{Detection, Detections, TrackLine};
 use ros_env::sensor_msgs::msg::{Image, LaserScan};
 use ros_env::std_msgs::msg::String as StringMsg;
 use std::collections::HashSet;
@@ -116,6 +123,8 @@ struct Settings {
     annotate: bool,
     max_depth_age: Duration,
     auto_calibrate: bool,
+    /// Image blocks of the track's line in this frame, drawn on the annotated image.
+    line_pixels: Vec<(u32, u32)>,
 }
 
 /// An object seen with stereo depth: a candidate camera/lidar match for the calibration.
@@ -173,12 +182,19 @@ fn main() -> Result<()> {
     let depth_max_height = params::declare(&node, "depth_max_height", 0.6, "highest point that counts as an obstacle (m above the floor; the car's height plus margin)")?;
     let depth_max_range = params::declare(&node, "depth_max_range", 4.0, "farthest obstacle taken from the stereo depth (m)")?;
     let detect_drops = params::declare(&node, "detect_drops", true, "report steps down and ditches (ground well below the floor) as obstacles")?;
+    let line_follow = params::declare(&node, "line", true, "find the track's yellow centre line and publish track/line")?;
+    let line_colour_file = params::string(&node, "line_colour_file", "/var/lib/robocar/calibration/line.json", "where the learnt colour of the line is kept between runs; empty = not kept")?;
+    let line_max_range = params::declare(&node, "line_max_range", 4.0, "farthest the line is looked for (m along the ground)")?;
+    let line_max_gap = params::declare(&node, "line_max_gap", 1.0, "longest gap bridged between two paint marks: the gap between dashes, a worn stretch (m)")?;
+    let line_max_width = params::declare(&node, "line_max_width", 0.22, "a mark wider than this is not line (m on the ground)")?;
 
     let det_pub = node.create_publisher::<Detections>("detections")?;
     let img_pub = node.create_publisher::<Image>("detections/image".keep_last(2))?;
     let cal_pub = node.create_publisher::<StringMsg>("camera/calibration")?;
     let depth_scan_pub = node.create_publisher::<LaserScan>("scan/depth".keep_last(2))?;
+    let line_pub = node.create_publisher::<TrackLine>("track/line".keep_last(2))?;
     let reset = Arc::new(AtomicBool::new(false));
+    let line_reset = Arc::new(AtomicBool::new(false));
 
     let inbox = Arc::new((Mutex::new(Inbox::default()), Condvar::new()));
     let _rgb_sub = {
@@ -217,6 +233,12 @@ fn main() -> Result<()> {
             reset.store(true, Ordering::SeqCst);
         })?
     };
+    let _line_reset_sub = {
+        let line_reset = line_reset.clone();
+        node.create_subscription("track/line/reset", move |_: StringMsg| {
+            line_reset.store(true, Ordering::SeqCst);
+        })?
+    };
 
     let read = move || Settings {
         conf: conf.get().clamp(0.01, 1.0) as f32,
@@ -242,6 +264,7 @@ fn main() -> Result<()> {
         annotate: annotate.get(),
         max_depth_age: Duration::from_millis(400),
         auto_calibrate: auto_calibrate.get(),
+        line_pixels: Vec::new(),
     };
 
     let prior = CameraCalibration::configured(hfov.get().clamp(35.0, 120.0), camera_x.get(), camera_height.get(), camera_pitch.get());
@@ -252,6 +275,15 @@ fn main() -> Result<()> {
         _ => log::info!("camera not calibrated yet: starting from the configured values; it calibrates itself while the car runs"),
     }
     let mut calib = AutoCalibrator::new(prior, saved);
+
+    let line_path = Some(line_colour_file.get().to_string()).filter(|p| !p.is_empty()).map(PathBuf::from);
+    let saved_colour = line_path.as_deref().and_then(LineColour::load);
+    match (&saved_colour, &line_path) {
+        (Some(m), Some(p)) => log::info!("line colour from {}: hue {:.0}°, saturation {:.2}", p.display(), m.mean[0], m.mean[1]),
+        _ => log::info!("line colour not learnt yet: it is learnt from the first frames that show a yellow line"),
+    }
+    let mut tracker = LineTracker::new(saved_colour, LineParams::default());
+    let started = Instant::now();
 
     let model_path = model.get().to_string();
     let names_path = class_names.get().to_string();
@@ -272,6 +304,9 @@ fn main() -> Result<()> {
         let mut last_save: Option<Instant> = None;
         let mut unsaved = false;
         let mut last_cal_log = Instant::now();
+        let mut last_line_save = Instant::now();
+        // Line frames, their time (ms) and how many found the line, since the last log.
+        let mut line_stats = (0u32, 0f64, 0u32);
         let mut frame = move || {
             // Wait for a frame newer than the last one processed, then take it.
             let (rgb, depth, scan, odom) = {
@@ -305,9 +340,73 @@ fn main() -> Result<()> {
                 std::thread::sleep(min_period - last.elapsed());
             }
             last = Instant::now();
-            let s = read();
+            let mut s = read();
             let depth = depth.filter(|(d, at)| at.elapsed() < s.max_depth_age && usable_depth(d));
             let cal = calib.cal;
+
+            // The track's line first: the navigator steers by it.
+            if line_reset.swap(false, Ordering::SeqCst) {
+                tracker.colour.reset(started.elapsed().as_secs_f64());
+                log::info!("line colour reset: learning it again from what the camera sees now");
+            }
+            if line_follow.get() {
+                tracker.params = LineParams { max_range: line_max_range.get(), max_gap: line_max_gap.get(), max_width: line_max_width.get(), ..LineParams::default() };
+                // With calibration off, the configured height and tilt are the floor.
+                let line_cal = if s.auto_calibrate { cal } else { CameraCalibration { ground_fits: cal.ground_fits.max(1), ..cal } };
+                let before = tracker.colour.state;
+                let t = Instant::now();
+                let fix = match to_rgb(&rgb) {
+                    Ok(img) => {
+                        let dimg = depth.as_ref().map(|(d, _)| DepthImage { data: &d.data, width: d.width as usize, height: d.height as usize, stride: (d.step / 2) as usize });
+                        tracker.process(img.as_raw(), img.width() as usize, img.height() as usize, dimg, &line_cal, started.elapsed().as_secs_f64())
+                    }
+                    Err(_) => LineFix::default(),
+                };
+                let ms = t.elapsed().as_secs_f64() * 1e3;
+                let now_s = started.elapsed().as_secs_f64();
+                let colour = &mut tracker.colour;
+                if colour.state != before && colour.state == ColourState::Learnt {
+                    log::info!("{}", colour.describe(now_s));
+                }
+                // Saved when (re)learnt, and once a minute while it follows the light.
+                if colour.dirty || (colour.state == ColourState::Learnt && last_line_save.elapsed() >= Duration::from_secs(60)) {
+                    colour.dirty = false;
+                    last_line_save = Instant::now();
+                    if let Some(p) = &line_path {
+                        if let Err(e) = colour.save(p) {
+                            log::warn!("cannot save the line colour to {}: {e}", p.display());
+                        }
+                    }
+                }
+                let mut msg = TrackLine {
+                    found: fix.found,
+                    confidence: fix.confidence as f32,
+                    x: fix.points.iter().map(|p| p.0 as f32).collect(),
+                    y: fix.points.iter().map(|p| p.1 as f32).collect(),
+                    offset: fix.offset as f32,
+                    heading: fix.heading as f32,
+                    curvature: fix.curvature as f32,
+                    range: fix.range as f32,
+                    segments: fix.segments as u32,
+                    camera_ready: fix.camera_ready,
+                    colour_state: colour.state as u8,
+                    colour_progress: colour.progress() as f32,
+                    colour_rgb: colour.swatch(),
+                    frame_ms: ms as f32,
+                    calibration: colour.describe(now_s),
+                    ..Default::default()
+                };
+                msg.header.stamp = rgb.header.stamp.clone();
+                msg.header.frame_id = "base_link".into();
+                let _ = line_pub.publish(msg);
+                line_stats.0 += 1;
+                line_stats.1 += ms;
+                line_stats.2 += fix.found as u32;
+                if s.annotate {
+                    s.line_pixels = fix.pixels;
+                }
+            }
+
             match process(&rgb, depth.as_ref().map(|(d, _)| d), model.as_mut(), &names, &s, &cal) {
                 Ok((msg, annotated, candidates)) => {
                     stats.0 += 1;
@@ -395,6 +494,16 @@ fn main() -> Result<()> {
                             stats.1 / stats.0.max(1) as f64,
                             summary(&msg)
                         );
+                        if line_stats.0 > 0 {
+                            log::info!(
+                                "line: found in {} of {} frames, {:.1} ms/frame; {}",
+                                line_stats.2,
+                                line_stats.0,
+                                line_stats.1 / line_stats.0 as f64,
+                                tracker.colour.describe(started.elapsed().as_secs_f64())
+                            );
+                        }
+                        line_stats = (0, 0.0, 0);
                         stats = (0, 0.0, Instant::now());
                     }
                 }
@@ -626,12 +735,18 @@ fn process(
         });
     }
 
-    let annotated = s.annotate.then(|| annotate(Arc::try_unwrap(img).unwrap_or_else(|i| (*i).clone()), &out, rgb));
+    let annotated = s.annotate.then(|| annotate(Arc::try_unwrap(img).unwrap_or_else(|i| (*i).clone()), &out, rgb, &s.line_pixels));
     Ok((out, annotated, candidates))
 }
 
-fn annotate(mut img: RgbImage, dets: &Detections, src: &Image) -> Image {
+fn annotate(mut img: RgbImage, dets: &Detections, src: &Image, line_pixels: &[(u32, u32)]) -> Image {
     let (w, h) = img.dimensions();
+    // The line's blocks, in magenta (it stands out on yellow).
+    for &(u, v) in line_pixels {
+        if u < w && v < h {
+            img.put_pixel(u, v, Rgb([255, 0, 255]));
+        }
+    }
     for d in &dets.detections {
         let col = if d.in_path { Rgb([255, 40, 40]) } else if d.source == "color" { Rgb([255, 140, 0]) } else { Rgb([40, 220, 90]) };
         let (x1, y1) = ((d.x_min.max(0.0) as u32).min(w - 1), (d.y_min.max(0.0) as u32).min(h - 1));
@@ -711,6 +826,7 @@ mod tests {
             annotate: true,
             max_depth_age: Duration::from_millis(400),
             auto_calibrate: true,
+            line_pixels: Vec::new(),
         }
     }
 

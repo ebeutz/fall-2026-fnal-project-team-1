@@ -46,6 +46,14 @@ pub const NO_LINE_AFTER: f64 = 3.0;
 pub const FOLLOW_RATE: f64 = 0.02;
 /// The learnt hue is kept within this (deg): yellow, never orange or green.
 pub const HUE_LIMITS: (f64, f64) = (66.0, 112.0);
+/// How `LineColour::describe` begins when it has nothing to learn from: the website and
+/// the car's voice look for it (`says_no_line`).
+pub const NO_LINE_TEXT: &str = "No yellow line in view";
+
+/// Whether a calibration text from `LineColour::describe` says no line is in view.
+pub fn says_no_line(text: &str) -> bool {
+    text.starts_with(NO_LINE_TEXT)
+}
 /// A frame teaches only when this much line (m) was seen in it.
 const MIN_RANGE: f64 = 0.8;
 const MIN_BLOCKS: usize = 40;
@@ -294,14 +302,14 @@ impl LineColour {
             ColourState::Learning => {
                 let quiet = now - if self.last_seen.is_nan() || self.last_seen < self.started { self.started } else { self.last_seen };
                 if self.learnt_frames == 0 && quiet >= NO_LINE_AFTER {
-                    format!("No yellow line in view: stand the car on the track with the line ahead of it.{dark}")
+                    format!("{NO_LINE_TEXT}: stand the car on the track with the line ahead of it.{dark}")
                 } else {
                     format!("Learning the line colour ({} of {} frames).{dark}", self.learnt_frames, LEARN_FRAMES)
                 }
             }
             ColourState::Prior => {
                 if self.last_seen.is_nan() && now - self.started >= NO_LINE_AFTER {
-                    format!("Not learnt yet: no yellow line in view.{dark}")
+                    format!("{NO_LINE_TEXT} (the colour is not learnt yet): stand the car on the track with the line ahead of it.{dark}")
                 } else {
                     format!("Not learnt yet: looking for a yellow line.{dark}")
                 }
