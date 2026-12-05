@@ -1,6 +1,8 @@
 //! The simulator's ROS 2 side, for runs with the real stack: the OAK-D's two image
 //! topics published in place of robocar-oakd, a stand-in for the detector's GPU model
-//! where wanted, and ears on the topics that say what the stack is doing.
+//! where wanted, with `--line oracle` the ideal `track/line` in place of the detector's
+//! line finder (which is then switched off), and ears on the topics that say what the
+//! stack is doing (the navigator's and governor's statuses, the line and its colour).
 //!
 //! The image topics are robocar-oakd's (crates/robocar_oakd/src/main.rs and frames.rs):
 //! `oakd/rgb/image_raw` (rgb8) and `oakd/stereo/depth` (16UC1, millimetres, little

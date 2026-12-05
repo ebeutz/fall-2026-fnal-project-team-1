@@ -15,20 +15,22 @@ shape = "straight"
 length = 40.0
 worn = [[25.0, 26.2]]          # metres along the line from its start (1 m behind the car)
 
-# The long glare: everything near white, the paint too.
+# The long glare: the sensor saturated, paint and floor alike white. (Glare that leaves the
+# paint a little yellower than the floor around it does not hide the line: colour is
+# measured relative to the floor. With gain 2.5 and add 120 the line was followed through.)
 [[world.light_patches]]
 at = [14.0, 0.0]
 size = [8.0, 4.0]
-gain = 2.5
-add = 120.0
+gain = 3.0
+add = 240.0
 until = 30.0
 
 # A spot of glare on the line, for good.
 [[world.light_patches]]
 at = [32.0, 0.0]
 size = [0.8, 1.5]
-gain = 2.5
-add = 120.0
+gain = 3.0
+add = 240.0
 
 [criteria]
 no_collision = true
