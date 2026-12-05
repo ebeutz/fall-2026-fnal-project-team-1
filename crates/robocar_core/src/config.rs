@@ -69,8 +69,27 @@ pub struct VescConfig {
     /// Telemetry rate, Hz.
     pub poll_rate: f64,
     /// Front-to-rear axle distance, m: the yaw rate from the steering angle when the phone's
-    /// gyroscope is not reporting.
+    /// gyroscope is not reporting, and the circle a steering angle asks for.
     pub wheelbase: f64,
+    /// Steering by the gyroscope on a route: the servo command is corrected until the car
+    /// turns at the yaw rate the asked angle means (`robocar_autonomy::steering`). The
+    /// controller's is `[teleop] gyro_steering`.
+    pub gyro_steering: bool,
+    /// No correction below this speed, m/s (the yaw rate is too small to tell there).
+    pub gyro_steering_min_speed: f64,
+    /// The correction's integral gain, 1/s (how fast it takes out a steady error).
+    pub gyro_steering_gain: f64,
+    /// The correction is at most this fraction of half the servo's steering range.
+    pub gyro_steering_max: f64,
+    /// The correction changes by at most this much, rad/s.
+    pub gyro_steering_rate: f64,
+    /// Learn the servo's trim from straight driving and keep it across restarts; the
+    /// website's "reset steering" forgets it.
+    pub learn_trim: bool,
+    /// The learnt trim is at most this, rad.
+    pub max_trim: f64,
+    /// Learn the steering's effective gain (servo, linkage, understeer) from steady turns.
+    pub learn_steering_gain: bool,
 }
 
 impl Default for VescConfig {
@@ -86,6 +105,14 @@ impl Default for VescConfig {
             cmd_timeout: 0.5,
             poll_rate: 20.0,
             wheelbase: 0.33,
+            gyro_steering: true,
+            gyro_steering_min_speed: 0.5,
+            gyro_steering_gain: 3.0,
+            gyro_steering_max: 0.3,
+            gyro_steering_rate: 0.5,
+            learn_trim: true,
+            max_trim: 0.1,
+            learn_steering_gain: true,
         }
     }
 }
@@ -104,11 +131,30 @@ pub struct TeleopConfig {
     pub invert_steering: bool,
     /// The controller counts as gone after this long without its state, s.
     pub joy_timeout: f64,
+    /// The steering stick within this of the centre (0..1) is centred: straight ahead
+    /// (a stick at rest does not sit at exactly 0).
+    pub deadzone: f64,
+    /// Steering by the gyroscope while driving by controller: the stick asks for a circle
+    /// and the car holds it, whatever the servo's trim.
+    pub gyro_steering: bool,
+    /// With the stick centred and the car driving straight, keep its heading (a side slope,
+    /// a crosswind, a bump do not turn it) until the stick moves.
+    pub heading_hold: bool,
 }
 
 impl Default for TeleopConfig {
     fn default() -> Self {
-        TeleopConfig { max_speed: 1.0, turbo_speed: 2.5, max_steering: 0.4, invert_throttle: false, invert_steering: false, joy_timeout: 0.5 }
+        TeleopConfig {
+            max_speed: 1.0,
+            turbo_speed: 2.5,
+            max_steering: 0.4,
+            invert_throttle: false,
+            invert_steering: false,
+            joy_timeout: 0.5,
+            deadzone: 0.08,
+            gyro_steering: true,
+            heading_hold: true,
+        }
     }
 }
 

@@ -82,6 +82,21 @@ impl LevelFrame {
         // -z is the camera; its upward component is -up_z.
         (self.up[2]).clamp(-1.0, 1.0).asin()
     }
+
+    /// How far the phone leans about the camera's axis, rad, + = the car's left side up:
+    /// its lean in the mount plus the road's slope across the car. The phone's sideways
+    /// axis is the one of its screen's axes (x or y) nearest the horizontal, a fixed
+    /// direction in the phone however the road tilts it: the screen axis nearest to up,
+    /// crossed with the camera's direction, points to the car's left (portrait, y up:
+    /// -x; landscape, x up: y).
+    pub fn roll(&self) -> f64 {
+        let up = self.up;
+        let k = if up[0].abs() > up[1].abs() { 0 } else { 1 };
+        let mut axis = [0.0; 3];
+        axis[k] = up[k].signum();
+        let left = cross(axis, [0.0, 0.0, -1.0]);
+        dot(up, left).clamp(-1.0, 1.0).asin()
+    }
 }
 
 /// Thresholds of [`MotionWatch`].
@@ -328,6 +343,16 @@ mod tests {
         assert!((f.left[1] - 1.0).abs() < 1e-9, "{:?}", f.left);
         // Flat face-down: the camera looks at the ground, no forward.
         assert!(LevelFrame::new([0.0, 0.0, -9.8], 0.0).is_none());
+        assert!(f.roll().abs() < 1e-9);
+        // The car leans with its left side 5° up: in this phone the screen's top (+y, the
+        // car's left) points 5° above the horizontal.
+        let r = 5f64.to_radians();
+        let up = [p.cos() * r.cos(), r.sin(), p.sin() * r.cos()];
+        let f = LevelFrame::new([9.8 * up[0], 9.8 * up[1], 9.8 * up[2]], 0.0).unwrap();
+        assert!((f.roll() - r).abs() < 1e-3, "{}", f.roll().to_degrees());
+        // Portrait (y up): the car's left is -x.
+        let f = LevelFrame::new([-9.8 * r.sin(), 9.8 * r.cos(), 0.0], 0.0).unwrap();
+        assert!((f.roll() - r).abs() < 1e-9, "{}", f.roll().to_degrees());
     }
 
     #[test]

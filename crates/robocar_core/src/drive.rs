@@ -48,6 +48,9 @@ pub struct DriveSnapshot {
     pub compass: String,
     /// The light: "day", "dusk", "night", "too dark" or "not known".
     pub lighting: String,
+    /// The steering by the gyroscope: "steering trim +1.8°, learnt; gyro correction
+    /// +0.2°" ("" = not heard).
+    pub steering: String,
     /// The last thing the car said about itself within 30 s (an impact, a stall, the
     /// light changing); "" if none.
     pub alert: String,
@@ -83,6 +86,7 @@ impl Default for DriveSnapshot {
             position_error: f64::NAN,
             compass: String::new(),
             lighting: String::new(),
+            steering: String::new(),
             alert: String::new(),
         }
     }

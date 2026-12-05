@@ -96,6 +96,10 @@ pub struct Imu {
     /// How far below the horizon the camera looks, rad (the phone's tilt in its mount plus
     /// the road's slope); NaN if not known.
     pub pitch: f64,
+    /// How far the car leans, rad, + = left side up (the phone's lean in its mount plus the
+    /// road's slope across the car); NaN if not known. Only its changes are used: the
+    /// steering learns nothing on a side slope.
+    pub roll: f64,
 }
 
 /// One magnetometer sample in the car's level frame (as `Imu`), µT, as measured: the

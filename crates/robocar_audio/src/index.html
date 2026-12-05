@@ -27,6 +27,9 @@ button.estop{width:100%;background:#d62828;border:3px solid #ff8787;font-size:22
 <section id="camera"><h2>Camera sees</h2>{{seen}}{{camera_calibration}}
 <form method="post" action="/drive"><button name="action" value="recalibrate_camera">Recalibrate camera</button></form><p>The camera's field of view and tilt come from the phone itself (its lens data and its tilt sensor); recalibrate after moving the phone in its mount.</p></section>
 
+<section id="sensors"><h2>Phone sensors</h2>{{sensors}}
+<form method="post" action="/drive"><button name="action" value="calibrate_compass">Calibrate compass</button><button name="action" value="reset_steering">Reset steering trim</button></form><p>To calibrate the compass, press the button and drive (or carry) the car round one full circle in an open space, away from parked cars and steel. Reset the steering trim after adjusting the servo or its linkage: the car learns it again while driving straight.</p></section>
+
 <section id="speech"><h2>Text to speech</h2><form method="post" action="/speak"><textarea name="text" rows="3" maxlength="300" placeholder="Type a message for the car…"></textarea><button class="primary">Speak through car</button><button name="preset" value="Excuse me, please.">Excuse me</button> <button name="preset" value="Please move out of the way.">Clear path</button> <button name="preset" value="Thank you!">Thank you</button> <button name="preset" value="Hello! I am an autonomous robocar.">Hello</button></form>
 <form method="post" action="/auto">{{announce_toggle}}</form><p>Announcements: people in the path, obstacles, traffic cones, stop signs, arriving.</p></section>
 

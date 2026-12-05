@@ -31,6 +31,7 @@ pub mod lighting;
 pub mod pursuit;
 pub mod route;
 pub mod safety;
+pub mod steering;
 pub mod vision;
 pub mod watch;
 

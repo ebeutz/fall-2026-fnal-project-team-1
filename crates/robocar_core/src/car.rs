@@ -32,7 +32,8 @@ use std::time::{Duration, Instant};
 pub struct Dirs {
     /// Route files, and recordings (GPX).
     pub routes: PathBuf,
-    /// What the car learns and keeps across restarts (the compass's calibration).
+    /// What the car learns and keeps across restarts (the compass's calibration, the
+    /// steering's trim).
     pub data: PathBuf,
 }
 
@@ -43,6 +44,29 @@ fn load_compass(dir: &std::path::Path) -> Option<[f64; 3]> {
     let text = std::fs::read_to_string(dir.join(COMPASS_FILE)).ok()?;
     let v: Vec<f64> = text.split_whitespace().filter_map(|w| w.parse().ok()).collect();
     (v.len() == 3 && v.iter().all(|x| x.is_finite())).then(|| [v[0], v[1], v[2]])
+}
+
+/// The steering's learnt trim (rad) and gain in `Dirs::data`, two numbers.
+const STEERING_FILE: &str = "steering.txt";
+
+fn load_steering(dir: &std::path::Path) -> Option<(f64, f64)> {
+    let text = std::fs::read_to_string(dir.join(STEERING_FILE)).ok()?;
+    let v: Vec<f64> = text.split_whitespace().filter_map(|w| w.parse().ok()).collect();
+    (v.len() == 2 && v.iter().all(|x| x.is_finite()) && v[1] > 0.0).then(|| (v[0], v[1]))
+}
+
+/// Write a learnt value to its file in `dir`, saying so in the log if it cannot.
+fn save(dir: &std::path::Path, file: &str, text: String) {
+    let _ = std::fs::create_dir_all(dir);
+    if let Err(e) = std::fs::write(dir.join(file), text) {
+        log::warn!("cannot save {file}: {e}");
+    }
+}
+
+/// The website's command that forgets the steering's trim and gain.
+fn is_reset_steering(cmd: &str) -> bool {
+    let c = cmd.trim().to_ascii_lowercase();
+    c == "reset steering" || c == "reset steering trim"
 }
 
 const CYCLE: Duration = Duration::from_millis(50);
@@ -67,6 +91,7 @@ struct Reported {
     sensors: Vec<String>,
     compass: String,
     lighting: String,
+    steering: String,
 }
 
 /// The car's voice and music: what robocar-audio's timer did.
@@ -110,6 +135,11 @@ impl Car {
             log::info!("compass: calibration loaded ({:.1}, {:.1}, {:.1} µT)", o[0], o[1], o[2]);
             control.compass.set_offset(o);
         }
+        // A trim is the servo's, kept while learning it is on.
+        if let Some((trim, gain)) = load_steering(&dirs.data).filter(|_| cfg.vesc.learn_trim) {
+            log::info!("steering: trim {:+.1}°, gain {:.2} loaded", trim.to_degrees(), gain);
+            control.steering.set_learned(trim, gain);
+        }
         let car = Arc::new(Car {
             epoch,
             vesc_cfg: cfg.vesc.clone(),
@@ -146,15 +176,17 @@ impl Car {
                 let cmd = c.tick(now);
                 let safety = due(&mut last_status, now, 100).then(|| c.safety_status().clone());
                 let nav = due(&mut last_nav, now, 200).then(|| c.nav_status(now));
-                let sensors = nav.is_some().then(|| (c.sensor_lines(now), c.compass_line(), c.light_line(now)));
-                (cmd, safety, nav, c.take_alerts(), c.compass.take_learned(), sensors)
+                let sensors = nav.is_some().then(|| (c.sensor_lines(now), c.compass_line(), c.light_line(now), c.steering_line()));
+                let t = c.secs(now);
+                (cmd, safety, nav, c.take_alerts(), (c.compass.take_learned(), c.steering.take_learned(t)), sensors)
             };
-            if let Some(o) = learned {
+            if let Some(o) = learned.0 {
                 log::info!("compass: calibrated ({:.1}, {:.1}, {:.1} µT)", o[0], o[1], o[2]);
-                let _ = std::fs::create_dir_all(&self.data);
-                if let Err(e) = std::fs::write(self.data.join(COMPASS_FILE), format!("{} {} {}\n", o[0], o[1], o[2])) {
-                    log::warn!("compass: cannot save the calibration: {e}");
-                }
+                save(&self.data, COMPASS_FILE, format!("{} {} {}\n", o[0], o[1], o[2]));
+            }
+            if let Some((trim, gain)) = learned.1 {
+                log::info!("steering: trim {:+.1}°, gain {:.2} learnt", trim.to_degrees(), gain);
+                save(&self.data, STEERING_FILE, format!("{trim} {gain}\n"));
             }
             for a in &alerts {
                 self.audio.announce(a);
@@ -173,10 +205,11 @@ impl Car {
                 if let Some(a) = alerts.last() {
                     r.alert = Some((a.clone(), now));
                 }
-                if let Some((lines, compass, light)) = sensors {
+                if let Some((lines, compass, light, steering)) = sensors {
                     r.sensors = lines;
                     r.compass = compass;
                     r.lighting = light;
+                    r.steering = steering;
                 }
             }
             if due(&mut last_policy, now, 200) {
@@ -266,6 +299,12 @@ impl Car {
     /// for 5 s the light counts as not known (no limits from it).
     pub fn on_lighting(&self, l: &Lighting) {
         lock(&self.control).on_lighting(l);
+    }
+
+    /// Forget the steering's learnt trim and gain and learn them again (after a crash, or
+    /// work on the servo or the linkage).
+    pub fn reset_steering(&self) {
+        lock(&self.control).steering.reset();
     }
 
     /// Forget the compass's calibration and learn it again: drive (or carry the car round)
@@ -478,6 +517,7 @@ impl Drive for Car {
         d.camera_calibration = r.calibration.clone();
         d.compass = r.compass.clone();
         d.lighting = r.lighting.clone();
+        d.steering = r.steering.clone();
         d.alert = r.alert.as_ref().filter(|(_, t)| fresh(*t, now, 30.0)).map(|(a, _)| a.clone()).unwrap_or_default();
         if let Some((seen, t)) = &r.seen {
             d.camera_online = fresh(*t, now, 2.0);
@@ -501,6 +541,13 @@ impl Drive for Car {
             c.compass.restart_calibration();
             drop(c);
             lock(&self.reported).alert = Some(("compass: calibrating, drive a full circle".into(), now));
+            return Ok(());
+        }
+        // Nor this: the steering's trim, learnt again from straight driving.
+        if is_reset_steering(cmd) {
+            c.steering.reset();
+            drop(c);
+            lock(&self.reported).alert = Some(("steering: trim forgotten, learning it again (drive straight)".into(), now));
             return Ok(());
         }
         let _ = c.command(cmd);
@@ -594,6 +641,31 @@ mod tests {
         runner.join().unwrap().unwrap();
         assert_eq!(told.lock().unwrap().last(), Some(&proto::STOP));
         assert!(!car.vesc_connected());
+    }
+
+    /// The steering's trim is read from its file at the start, shown, and written back as
+    /// "0 1" when the website resets it.
+    #[test]
+    fn the_steering_trim_is_kept_and_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join(STEERING_FILE), "0.0314 0.9\n").unwrap();
+        let car = Car::start(Config::default(), Dirs { routes: dir.path().to_path_buf(), data: data.clone() }, Arc::new(Silent));
+        std::thread::sleep(Duration::from_millis(300));
+        let s = car.snapshot().steering;
+        assert!(s.starts_with("steering trim +1.8°, learnt, gain 0.90"), "{s}");
+        assert!(car.screen_lines().iter().any(|l| l.starts_with("steering trim +1.8°")), "{:?}", car.screen_lines());
+        car.command("Reset steering").unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(std::fs::read_to_string(data.join(STEERING_FILE)).unwrap().trim(), "0 1");
+        assert!(car.snapshot().steering.starts_with("steering trim +0.0°, learning (0%)"));
+        car.shutdown();
+        // A file that is not two numbers, or a gain that is not one, is not used.
+        std::fs::write(data.join(STEERING_FILE), "0.03\n").unwrap();
+        assert_eq!(load_steering(&data), None);
+        std::fs::write(data.join(STEERING_FILE), "0.03 -1\n").unwrap();
+        assert_eq!(load_steering(&data), None);
     }
 
     #[test]

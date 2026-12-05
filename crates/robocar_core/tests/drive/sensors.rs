@@ -30,14 +30,14 @@ fn said(sim: &Sim, what: &str) -> Option<f64> {
 // ------------------------------------------------------------------------------------
 // The accelerometer.
 
-/// A post (a short piece of wall, 1.2 m wide) on the route, which the camera does not see: the car hits it at cruise speed.
+/// A post (a short piece of wall, 2 m wide: wider than the GPS is off) on the route, which the camera does not see: the car hits it at cruise speed.
 /// The accelerometer (confirmed by the wheels) engages the emergency stop, and the car
 /// says so. Without the accelerometer the motor pushes on until the stall watch stops it.
 #[test]
 fn an_impact_stops_the_car() {
     for seed in 1..=3 {
         let mut setup = straight_route(seed);
-        setup.obstacles = vec![Obstacle::post((20.0, 0.0), 0.6)];
+        setup.obstacles = vec![Obstacle::post((20.0, 0.0), 1.0)];
         let mut sim = Sim::new(setup);
         sim.run_until(40.0);
         let hit = sim.out.contact_speed.unwrap_or(f64::NAN);
@@ -52,7 +52,7 @@ fn an_impact_stops_the_car() {
     }
     // Without the accelerometer: stalled, two seconds of pushing later.
     let mut setup = Setup { imu: ImuModel::default(), ..straight_route(1) };
-    setup.obstacles = vec![Obstacle::post((20.0, 0.0), 0.6)];
+    setup.obstacles = vec![Obstacle::post((20.0, 0.0), 1.0)];
     let mut sim = Sim::new(setup);
     sim.run_until(40.0);
     let at = sim.out.trace.iter().find(|s| s.gap <= 0.0).map_or(f64::NAN, |s| s.t);

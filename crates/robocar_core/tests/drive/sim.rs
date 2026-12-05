@@ -47,6 +47,17 @@ pub struct CarModel {
     pub steer_rate: f64,
     /// The wheels' angle when the servo is told "straight", rad (trim error).
     pub steer_offset: f64,
+    /// The wheels' angle per radian the servo is told (servo throw, linkage geometry).
+    pub steer_gain: f64,
+    /// Play in the steering, rad (all of it, both ways): the wheels sit anywhere within it
+    /// around where the servo puts them, pushed towards straight by the road while moving.
+    pub backlash: f64,
+    /// Understeer: the circle driven is that of the wheels' angle / (1 + understeer v²)
+    /// (s²/m²; a small car's tyres, about 0.03-0.08).
+    pub understeer: f64,
+    /// On a slope across the car, the tyres slide downhill: the car turns as if steered
+    /// this many radians downhill per unit of side slope (rise over run).
+    pub slope_steer: f64,
     /// Odometry speed / true speed (wheel diameter, gear ratio, slip).
     pub odom_scale: f64,
     /// Delay from the driver writing to the VESC acting on it (USB, the loop), ticks.
@@ -65,6 +76,10 @@ impl Default for CarModel {
             coast_decel: 1.0,
             steer_rate: 3.0,
             steer_offset: 0.0,
+            steer_gain: 1.0,
+            backlash: 0.0,
+            understeer: 0.0,
+            slope_steer: 0.3,
             odom_scale: 1.0,
             cmd_latency: 4,
         }
@@ -143,11 +158,13 @@ pub struct ImuModel {
     pub vibration: f64,
     /// The camera's tilt below the horizon in its mount, rad.
     pub mount_tilt: f64,
+    /// The phone's lean in its mount, rad (+ left side up).
+    pub mount_roll: f64,
 }
 
 impl Default for ImuModel {
     fn default() -> Self {
-        ImuModel { enabled: false, rate_hz: 100.0, noise: 0.05, vibration: 0.4, mount_tilt: 0.1 }
+        ImuModel { enabled: false, rate_hz: 100.0, noise: 0.05, vibration: 0.4, mount_tilt: 0.1, mount_roll: 0.04 }
     }
 }
 
@@ -417,8 +434,14 @@ pub struct Sim {
     /// of it (what the current pays for).
     accel: f64,
     motor_accel: f64,
-    /// The slope under the car (rise over run along its heading).
+    /// The slope under the car (rise over run along its heading), and across it (rise to
+    /// the left over run).
     slope: f64,
+    side_slope: f64,
+    /// Where the servo has the steering now, as a steering angle (rad).
+    servo_angle: f64,
+    /// The car's true yaw rate, rad/s.
+    pub yaw_rate: f64,
 }
 
 fn within(windows: &[(f64, f64)], t: f64) -> bool {
@@ -466,6 +489,9 @@ impl Sim {
             accel: 0.0,
             motor_accel: 0.0,
             slope: 0.0,
+            side_slope: 0.0,
+            servo_angle: 0.0,
+            yaw_rate: 0.0,
             setup,
         };
         if sim.setup.mag.enabled {
@@ -737,15 +763,27 @@ impl Sim {
             self.v = if self.v.abs() <= dv { 0.0 } else { self.v - dv * self.v.signum() };
         }
         self.accel = (self.v - v0) / DT;
-        let wheels = self.vesc.servo.map_or(0.0, |s| self.setup.cfg.vesc.angle_for_servo(s));
-        let target = wheels + car.steer_offset;
+        // The servo slews to its command; the wheels follow through the linkage, within
+        // its play, which the road pushes towards straight while the car moves.
+        let commanded = self.vesc.servo.map_or(0.0, |s| self.setup.cfg.vesc.angle_for_servo(s));
         let step = car.steer_rate * DT;
-        self.steer += (target - self.steer).clamp(-step, step);
+        self.servo_angle += (commanded - self.servo_angle).clamp(-step, step);
+        let want = car.steer_gain * self.servo_angle + car.steer_offset;
+        let half = car.backlash / 2.0;
+        if self.v.abs() > 0.1 {
+            self.steer -= self.steer.clamp(-0.5 * DT, 0.5 * DT);
+        }
+        self.steer = self.steer.clamp(want - half, want + half);
+        // Across the slope: the tyres slide downhill, the car turns that way.
+        let (lx, ly) = (-s, c);
+        self.side_slope = (self.height(self.pose.x + 0.1 * lx, self.pose.y + 0.1 * ly) - self.height(self.pose.x - 0.1 * lx, self.pose.y - 0.1 * ly)) / 0.2;
+        let effective = self.steer / (1.0 + car.understeer * self.v * self.v) - car.slope_steer * self.side_slope;
+        self.yaw_rate = self.v * effective.tan() / car.wheelbase;
         // Along the slope: the map distance is the horizontal part.
         let flat = self.v * theta.cos();
         self.pose.x += flat * self.pose.yaw.cos() * DT;
         self.pose.y += flat * self.pose.yaw.sin() * DT;
-        self.pose.yaw += self.v * self.steer.tan() / car.wheelbase * DT;
+        self.pose.yaw += self.yaw_rate * DT;
         self.history.push_back((self.pose, self.v));
         if self.history.len() > 400 {
             self.history.pop_front();
@@ -793,7 +831,7 @@ impl Sim {
         if !g.enabled {
             return f64::NAN;
         }
-        self.v * self.steer.tan() / self.setup.car.wheelbase + g.bias + g.noise * self.rng.gauss()
+        self.yaw_rate + g.bias + g.noise * self.rng.gauss()
     }
 
     /// The accelerometer: the car's acceleration without gravity in its level frame, with
@@ -808,15 +846,18 @@ impl Sim {
         let theta = self.slope.atan();
         let sigma = m.noise + m.vibration * self.v.abs();
         let yaw_rate = self.gyro_rate();
-        let true_rate = self.v * self.steer.tan() / self.setup.car.wheelbase;
+        let true_rate = self.yaw_rate;
         let accel = [
             self.accel * theta.cos() + sigma * self.rng.gauss(),
             self.v * true_rate + sigma * self.rng.gauss(),
             self.accel * theta.sin() + sigma * self.rng.gauss(),
         ];
         let pitch = m.mount_tilt - theta + 0.3 * self.accel / G + 0.003 * self.rng.gauss();
+        // Leaning with the side slope, and a little with the turn (as the pitch with the
+        // acceleration).
+        let roll = m.mount_roll + self.side_slope.atan() + 0.3 * self.v * true_rate / G + 0.003 * self.rng.gauss();
         let delay = (0.01 / DT).round() as u64;
-        self.send(delay, Msg::Imu(Imu { stamp: self.at(now), accel, yaw_rate, pitch }));
+        self.send(delay, Msg::Imu(Imu { stamp: self.at(now), accel, yaw_rate, pitch, roll }));
     }
 
     /// The magnetometer: the earth's field at the car's true heading, the hard iron, the

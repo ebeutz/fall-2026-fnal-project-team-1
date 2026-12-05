@@ -20,6 +20,12 @@
 //!
 //! What the car should say about them (an impact, a stall, the light changing) is queued
 //! in [`Control::take_alerts`] for the voice, the screen and the website.
+//!
+//! Last in each cycle, the steering by the gyroscope (`robocar_autonomy::steering`): the
+//! governor's command asks for a steering angle, a circle; the servo command sent is
+//! corrected until the gyroscope measures the yaw rate of that circle, and the servo's
+//! trim and the steering's gain are learnt from it. By controller, a centred stick also
+//! holds the heading. The governor and the navigator get the steering's real reach.
 
 use crate::config::Config;
 use crate::msgs::{Cmd, Detections, Fix, Gamepad, Imu, Lighting, Magnetic, MagneticReference};
@@ -31,6 +37,7 @@ use robocar_autonomy::compass::{Compass, CompassParams, Reference};
 use robocar_autonomy::grade::Grade;
 use robocar_autonomy::inertial::{Motion, MotionParams, MotionWatch, G};
 use robocar_autonomy::lighting::{blur_speed, Light, LightWatch};
+use robocar_autonomy::steering::{HeadingHold, SideSlope, SteerInput, SteeringLoop, SteeringParams};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -62,6 +69,32 @@ pub struct Control {
     /// Stalled: no throttle until the driver lets go.
     stall_hold: bool,
     alerts: Vec<String>,
+    /// The steering by the gyroscope, the controller's heading hold, the road's side slope.
+    pub steering: SteeringLoop,
+    hold: HeadingHold,
+    side: SideSlope,
+    /// The gyroscope's readings since the last cycle: sum and count.
+    gyro_sum: (f64, u32),
+}
+
+/// The servo's reach as steering angles (right, left), rad, from its stops.
+fn servo_reach(v: &crate::config::VescConfig) -> (f64, f64) {
+    let (a, b) = (v.angle_for_servo(v.servo_min), v.angle_for_servo(v.servo_max));
+    (a.min(b).min(0.0), a.max(b).max(0.0))
+}
+
+fn steering_params(c: &Config) -> SteeringParams {
+    let v = &c.vesc;
+    SteeringParams {
+        wheelbase: v.wheelbase,
+        reach: servo_reach(v),
+        min_speed: v.gyro_steering_min_speed,
+        ki: v.gyro_steering_gain.max(0.0),
+        max_correction: v.gyro_steering_max.clamp(0.0, 1.0),
+        rate: v.gyro_steering_rate.max(0.0),
+        max_trim: v.max_trim.abs(),
+        ..SteeringParams::default()
+    }
 }
 
 impl Control {
@@ -86,6 +119,10 @@ impl Control {
             asked: 0.0,
             stall_hold: false,
             alerts: Vec::new(),
+            steering: SteeringLoop::new(steering_params(&cfg)),
+            hold: HeadingHold::default(),
+            side: SideSlope::default(),
+            gyro_sum: (0.0, 0),
             cfg,
         }
     }
@@ -105,10 +142,10 @@ impl Control {
     pub fn on_imu(&mut self, s: &Imu) {
         let t = self.secs(s.stamp);
         if s.yaw_rate.is_finite() {
-            self.gyro = Some((s.yaw_rate, t));
-            self.compass.on_gyro(t, s.yaw_rate - self.navigator.estimator().gyro_bias());
+            self.on_gyro(s.yaw_rate, t);
         }
         self.grade.on_tilt(t, s.pitch);
+        self.side.on_roll(t, s.roll);
         if let Some(m) = self.motion.on_imu(t, s.accel, s.yaw_rate) {
             self.on_motion(m, t);
         }
@@ -207,8 +244,35 @@ impl Control {
     pub fn on_yaw_rate(&mut self, rate: f64, stamp: Instant) {
         if rate.is_finite() {
             let t = self.secs(stamp);
-            self.gyro = Some((rate, t));
-            self.compass.on_gyro(t, rate - self.navigator.estimator().gyro_bias());
+            self.on_gyro(rate, t);
+        }
+    }
+
+    fn on_gyro(&mut self, rate: f64, t: f64) {
+        self.gyro = Some((rate, t));
+        let corrected = rate - self.navigator.estimator().gyro_bias();
+        self.compass.on_gyro(t, corrected);
+        self.hold.on_gyro(t, corrected);
+        self.gyro_sum = (self.gyro_sum.0 + rate, self.gyro_sum.1 + 1);
+    }
+
+    /// The yaw rate for this cycle, less the gyroscope's bias: the mean of the readings
+    /// since the last cycle (the latest if none came, while it is fresh).
+    fn cycle_yaw_rate(&mut self, now: f64) -> Option<f64> {
+        let (sum, n) = std::mem::take(&mut self.gyro_sum);
+        let rate = match self.gyro {
+            Some((_, at)) if (now - at).abs() < GYRO_FRESH && n > 0 => sum / n as f64,
+            Some((r, at)) if (now - at).abs() < GYRO_FRESH => r,
+            _ => return None,
+        };
+        Some(rate - self.navigator.estimator().gyro_bias())
+    }
+
+    /// The car's horizontal speed by the wheels now (0 if not heard for half a second).
+    fn ground_speed(&self, now: f64) -> f64 {
+        match self.wheels {
+            Some((t, v)) if now - t < 0.5 => v / (1.0 + self.grade.grade(now).unwrap_or(0.0).powi(2)).sqrt(),
+            _ => 0.0,
         }
     }
 
@@ -241,9 +305,11 @@ impl Control {
         if !speed.is_finite() {
             return;
         }
+        // Without the gyroscope: the angle the servo was sent, through the learnt trim and
+        // gain, is the one the car steers at.
         let (yaw_rate, gyro) = match self.gyro {
             Some((rate, at)) if (now - at).abs() < GYRO_FRESH => (rate, true),
-            _ => (speed * steer.tan() / self.cfg.vesc.wheelbase.max(0.01), false),
+            _ => (speed * self.steering.effective(steer).tan() / self.cfg.vesc.wheelbase.max(0.01), false),
         };
         let (ds, accel) = match self.wheels {
             Some((t0, v0)) if now > t0 => (speed * (now - t0).min(0.5), (speed - v0) / (now - t0)),
@@ -251,6 +317,7 @@ impl Control {
         };
         self.wheels = Some((now, speed));
         self.grade.on_travel(now, ds, accel);
+        self.side.on_travel(ds);
         let grade = self.grade.grade(now);
         self.motion.set_grade(grade);
         self.governor.set_grade(grade);
@@ -285,6 +352,14 @@ impl Control {
         };
         self.governor.set_light(limit, extra, why);
         self.navigator.set_dark(dark);
+        // What the steering really does, for the circles the governor checks and the
+        // navigator plans: the learnt reach, and the circle the gyroscope sees driven.
+        let yaw_rate = self.cycle_yaw_rate(now);
+        let speed = self.ground_speed(now);
+        let reach = self.steering.reach();
+        let driven = yaw_rate.filter(|_| speed.abs() >= 0.3).map(|r| r / speed);
+        self.governor.set_steering(Some(reach), driven);
+        self.navigator.set_steering_reach(Some(reach));
         if let Some(c) = self.teleop.tick(&self.cfg.teleop, now) {
             self.governor.on_teleop(c, now);
         }
@@ -304,9 +379,41 @@ impl Control {
                 out.status.reason = "stalled: let go of the throttle to drive again".into();
             }
         }
+        if let Some(c) = &mut out.cmd {
+            c.steer = self.steer(c.steer, out.status.source == "teleop", speed, yaw_rate, now);
+        }
         self.asked = out.cmd.map_or(0.0, |c| c.speed);
         self.safety = out.status;
         out.cmd
+    }
+
+    /// The servo's steering angle for an asked one: the heading hold (controller, stick
+    /// centred), then the gyroscope's correction and the learnt trim and gain.
+    fn steer(&mut self, asked: f64, teleop: bool, speed: f64, yaw_rate: Option<f64>, now: f64) -> f64 {
+        let (v, t) = (&self.cfg.vesc, &self.cfg.teleop);
+        let asked = if teleop && t.heading_hold && t.gyro_steering {
+            self.hold.steer(now, asked, speed, yaw_rate, v.gyro_steering_min_speed, v.wheelbase)
+        } else {
+            self.hold.release();
+            asked
+        };
+        let input = SteerInput {
+            t: now,
+            asked,
+            speed,
+            yaw_rate,
+            slipping: self.motion.slipping(now),
+            side_slope: self.side.slope(now),
+            feedback: if teleop { t.gyro_steering } else { v.gyro_steering },
+            learn_trim: v.learn_trim,
+            learn_gain: v.learn_steering_gain,
+        };
+        let was = self.steering.distrusted();
+        let servo = self.steering.update(&input);
+        if !was && self.steering.distrusted() {
+            self.alert("Steering: the gyroscope turns against the steering; correction off until 'reset steering'.".into());
+        }
+        servo
     }
 
     /// Status lines about the phone's own sensors, for the screen.
@@ -318,12 +425,18 @@ impl Control {
             lines.push(format!("position ±{:.1} m, heading ±{:.0}°, gyro bias {:+.2}°/s", est.position_error(), est.yaw_sigma().to_degrees().min(999.0), est.gyro_bias().to_degrees()));
         }
         lines.push(self.compass.quality().describe());
+        lines.push(self.steering.describe());
         lines.push(self.grade.describe(t));
         lines.push(match self.light.class(t) {
             Some(l) => format!("light: {}{}", l.name(), if self.light.torch() { ", headlight on" } else { "" }),
             None => "light: not known".into(),
         });
         lines
+    }
+
+    /// The steering's trim and correction in a few words.
+    pub fn steering_line(&self) -> String {
+        self.steering.describe()
     }
 
     /// The compass's state in a few words.

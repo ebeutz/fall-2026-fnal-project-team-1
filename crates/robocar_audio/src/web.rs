@@ -562,7 +562,22 @@ fn drive_status_html(d: &DriveSnapshot) -> String {
         _ => "",
     };
     let _ = write!(s, "<p>{} · speed {:.1} m/s{who}</p><p>{}</p>", escape_html(&gps), d.speed, escape_html(&safety));
+    if !d.alert.is_empty() {
+        let _ = write!(s, "<p class=\"warn\">{}</p>", escape_html(&d.alert));
+    }
     s
+}
+
+/// What the phone's own sensors make of things: how well the position is known, the
+/// compass, the light and the gyroscope's steering correction. (The Pi had the GNSS fix
+/// alone; the phone's estimator, compass, light classes and steering loop are new.)
+fn sensors_html(d: &DriveSnapshot) -> String {
+    let position = if d.position_error.is_finite() { format!("position known to ±{:.1} m", d.position_error) } else { "position not known yet".to_string() };
+    let or = |t: &str, none: &str| if t.is_empty() { none.to_string() } else { t.to_string() };
+    let light = if d.lighting.is_empty() { "light: not known".to_string() } else { format!("light: {}", d.lighting) };
+    let items = [position, or(&d.compass, "compass: not reported"), light, or(&d.steering, "steering: not reported")];
+    let items: String = items.iter().map(|t| format!("<li>{}</li>", escape_html(t))).collect();
+    format!("<ul>{items}</ul>")
 }
 
 fn seen_html(d: &DriveSnapshot) -> String {
@@ -788,6 +803,8 @@ impl App {
                 None => DriveOutcome::BadRequest,
             },
             "delete" => delete_route(&self.routes_dir, route_name.unwrap_or_default()),
+            "calibrate_compass" => self.send("calibrate compass"),
+            "reset_steering" => self.send("reset steering"),
             "recalibrate_camera" => match self.drive.recalibrate_camera() {
                 Ok(()) => DriveOutcome::Recalibrating,
                 Err(_) => DriveOutcome::Failed,
@@ -896,6 +913,11 @@ impl App {
                     "camera_online": d.camera_online,
                     "seen": d.seen.iter().map(|o| json!({"class": o.class, "distance_m": num(o.distance as f64), "in_path": o.in_path})).collect::<Vec<_>>(),
                     "camera_calibration": d.camera_calibration,
+                    "position_error_m": num(d.position_error),
+                    "compass": d.compass,
+                    "lighting": d.lighting,
+                    "steering": d.steering,
+                    "alert": d.alert,
                 },
                 "routes": list_routes(&self.routes_dir),
             }),
@@ -1010,6 +1032,7 @@ fn render_page(status: &Status, d: &DriveSnapshot, routes_dir: &Path, outcome: O
             ("delete_block", &delete_block),
             ("seen", &seen_html(d)),
             ("camera_calibration", &calibration_html(d)),
+            ("sensors", &sensors_html(d)),
             ("track_options", &track_options),
             ("now_playing", &now_playing),
             ("music_toggle", music_toggle),
@@ -1130,13 +1153,25 @@ mod tests {
         assert_eq!(app.record_action("start", "my walk"), DriveOutcome::Sent);
         assert_eq!(app.drive_action("launch", None, None, None), DriveOutcome::BadRequest);
         assert_eq!(app.drive_action("recalibrate_camera", None, None, None), DriveOutcome::Recalibrating);
+        assert_eq!(app.drive_action("calibrate_compass", None, None, None), DriveOutcome::Sent);
+        assert_eq!(app.drive_action("reset_steering", None, None, None), DriveOutcome::Sent);
         assert_eq!(
             *drive.0.lock().unwrap(),
-            vec!["start loop", "estop true", "speed 1.5", "goto 32.8801000,-117.2340000", "record my_walk", "recalibrate camera"]
+            vec![
+                "start loop",
+                "estop true",
+                "speed 1.5",
+                "goto 32.8801000,-117.2340000",
+                "record my_walk",
+                "recalibrate camera",
+                "calibrate compass",
+                "reset steering"
+            ]
         );
         let html = render_page(&app.audio.status(), &app.drive.snapshot(), &dir, None, Some(DriveOutcome::Sent));
         assert!(html.contains("EMERGENCY STOP") && html.contains("<option value=\"loop\">loop</option>") && !html.contains("{{"));
         assert!(html.contains("recalibrate_camera") && html.contains("<b>Calibration</b>"));
+        assert!(html.contains("calibrate_compass") && html.contains("reset_steering") && html.contains("Phone sensors"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

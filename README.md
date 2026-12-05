@@ -262,12 +262,19 @@ the car. Android maps its buttons and sticks itself, so there are no numbers to 
 | **LB** (hold) | dead-man button: the car drives only while it is held |
 | left stick up/down | speed, up to `max_speed` (1.0 m/s) |
 | **RB** (with LB) | turbo: up to `turbo_speed` (2.5 m/s) |
-| right stick left/right | steering, up to `max_steering` |
+| right stick left/right | steering, up to `max_steering`; within `deadzone` (0.08) of the centre, straight ahead |
 | **B** | emergency stop (released on the screen or the website) |
 
 `invert_throttle` and `invert_steering` under `[teleop]` flip a direction. Releasing LB
 gives one stop command, and the navigator may drive again. The controller wins over a route
 while LB is held.
+
+The steering stick asks for a circle, and the gyroscope makes the car drive it (see
+[Steering by the gyroscope](#steering-by-the-gyroscope)): the same stick turns the car the
+same whatever the servo's trim. With the stick centred and the car going straight, it
+**holds its heading**: a side slope or a bump does not turn it, until the stick moves.
+`gyro_steering = false` under `[teleop]` gives the stick straight to the servo as before;
+`heading_hold = false` keeps the correction without the hold.
 
 The app repeats the controller's state 20 times a second. When the controller disconnects
 the car stops within `joy_timeout` (0.5 s). The app checks once a second that the
@@ -290,6 +297,10 @@ The page has:
 - what the camera sees, with distances, and the camera calibration with a *Recalibrate*
   button (it forgets the smoothed tilt and measures it again, for after the phone has been
   moved in its mount);
+- the phone's sensors: how well the position is known, the compass, the light and the
+  steering trim, with *Calibrate compass* (then drive or carry the car round one full
+  circle) and *Reset steering trim* (after adjusting the servo or its linkage), and the
+  car's latest alert (an impact, a stall, the light changing);
 - typed messages to speak, quick phrases, and an on/off switch for announcements;
 - music: situation music on/off, a track list, play/pause/stop, volume.
 
@@ -321,7 +332,7 @@ topics are method calls. Everything that decides how the car drives is in
 around them). Neither depends on Android; both are tested on any machine, including
 closed-loop drives on a simulated car. One control cycle, 20 times a second: the
 controller's command, then the navigator's, then the governor picks one and limits its
-speed.
+speed, and last the gyroscope corrects its steering so the car turns as asked.
 
 ### Safety governor
 
@@ -425,7 +436,8 @@ reverse order; *Go to* drives straight to one point (a `lat,lon` or a Google Map
 route or a point more than `max_route_distance` (500 m) from the car is refused: it is the
 wrong file, or latitude and longitude the wrong way round.
 
-Steering is pure pursuit on a local metric frame, with a lookahead that grows with speed.
+Steering is pure pursuit on a local metric frame, with a lookahead that grows with speed;
+the gyroscope makes the car turn as pure pursuit asks (see below).
 
 **Where the car is.** A Kalman filter (`robocar_autonomy::estimator`) keeps the position,
 the heading, the gyroscope's bias, the odometry's scale and the GPS's slowly wandering
@@ -488,20 +500,81 @@ were given ("waiting for GPS to settle: 1 of 3 good fixes, ±4.2 m"). A fix olde
 `fix_timeout` (3 s) counts as lost, and the car stands until GPS is back. Driving with the
 controller is never held by any of this.
 
-What this gave in the closed-loop tests (`crates/robocar_core/tests/drive/gnss.rs`: an 80
-m route with a turn, 8 runs each, phone-like GNSS at 1 Hz with a 2.5 m wandering error and
-0.3-0.8 s latency), compared with the previous fixed-gain filter on the same runs:
+What this gave in the closed-loop tests (`crates/robocar_core/tests/drive/gnss.rs`: 100 m
+around a block with three turns, 8 runs each, phone-like GNSS at 1 Hz with a 2.5 m
+wandering error and 0.3-0.8 s latency, a car with a 2° steering trim), compared with the
+previous fixed-gain filter on the same runs:
 
 | GNSS | Arrived (before → now) | Off the route, rms / worst (m) | Stopped from the goal, worst (m) | False stops |
 | --- | --- | --- | --- | --- |
-| Open sky | 4/8 → 8/8 | 2.34 / 6.86 → 1.54 / 3.68 | 33.7 → 3.9 | 4 → 0 |
-| 20 s at ±20 m, then 6 s without | 0/8 → 8/8 | 2.46 / 8.42 → 1.69 / 4.08 | 39.1 → 3.5 | 8 → 0 |
-| Multipath jumps every ~12 s | 0/8 → 8/8 | 2.41 / 9.75 → 1.89 / 4.71 | 39.6 → 5.4 | 8 → 0 |
+| Open sky | 4/8 → 8/8 | 2.34 / 6.86 → 1.41 / 3.43 | 33.7 → 3.7 | 4 → 0 |
+| 20 s at ±20 m, then 6 s without | 0/8 → 8/8 | 2.46 / 8.42 → 1.58 / 4.05 | 39.1 → 3.6 | 8 → 0 |
+| Multipath jumps every ~12 s | 0/8 → 8/8 | 2.41 / 9.75 → 1.83 / 4.27 | 39.6 → 5.5 | 8 → 0 |
 
 A car that goes away from the route instead of along it is not steering (the VESC's servo
 output is off, or the linkage is loose). When it has been `off_route_distance` (10 m)
 further from the route than the nearest it has been since *Start* or *Resume*, for 2 s, the
 route is paused and the website says how far off the car is.
+
+#### Steering by the gyroscope
+
+A steering angle asks for a circle: at speed v a yaw rate of v·tan(δ)/L. What the car
+drives differs: the servo's trim (straight is not straight), its throw and its play, a
+loose linkage, understeer, a side slope or a crosswind that pulls it aside. The gyroscope
+measures the yaw rate the car really has, so the servo command is corrected until it
+matches (`robocar_autonomy::steering`), long before the difference shows as a metre off the
+route at the next GPS fix:
+
+- *The loop* compares the asked angle with the angle the measured yaw rate means,
+  atan(L·r/v): divided by the speed like this, one set of gains holds from walking pace to
+  full speed. A PI correction (`gyro_steering_gain` 3/s) crosses over near 3 rad/s with a
+  phase margin of 80° or more and a gain margin of 8 dB or more over 0.6-4 m/s and a
+  steering 0.6-1.3 times as strong as assumed. Pure pursuit steers on a scale of seconds,
+  five to ten times slower, so the two do not fight, and pursuit sees a car that turns as
+  asked.
+- *Bounds.* The correction is never more than `gyro_steering_max` (0.3) of half the servo's
+  range (about 5°), changes by at most `gyro_steering_rate` (0.5 rad/s), and its integral
+  stops at the servo's stops (anti-windup). It waits 0.4 s after a sudden change of the
+  command, and compares against how the car would follow the command, so the car's own lag
+  is not taken for an error.
+- *Off* (the correction held as it is): below `gyro_steering_min_speed` (0.5 m/s; the gains
+  ramp up to twice that), reversing, while the wheels slip (the accelerometer and the
+  wheels disagree), and without a fresh gyroscope reading. If the car is measured turning
+  against a clear turn for 1.5 s (a gyroscope whose sign is wrong), the correction goes off
+  until `reset steering`, and the car says so.
+- *The trim* is the slow part of the correction while driving straight (asked within 2°,
+  0.8 m/s or more, not slipping, settled, not on a side slope: the phone's roll less its
+  lean in the mount). It is learnt with a time constant of 10 s, at most `max_trim`
+  (0.1 rad), kept in the app's files across restarts, and shown on the screen and the
+  website: "steering trim +1.8°, learnt; gyro correction +0.2°". `reset steering` on the
+  website forgets it (after work on the servo, or a crash). With `learn_trim = false` no
+  trim is learnt or used.
+- *The gain* (servo throw, linkage, understeer) is learnt the same way from steady turns
+  once the trim is known (`learn_steering_gain`), within 0.6-1.3. The safety governor checks
+  the circles the car can really drive with it (the servo's stops through the learnt trim
+  and gain, so a trimmed car turns tighter one way than the other), and also the circle the
+  gyroscope says it is driving; the navigator asks for no more than the car reaches.
+
+`gyro_steering = false` under `[vesc]` turns it off on routes (`[teleop]` has its own).
+In the closed-loop tests (`tests/drive/steering.rs`), with the correction off (as before)
+and on:
+
+| Car | Off: rms / worst off the route (m), arrived | On |
+| --- | --- | --- |
+| Perfect | 1.28 / 4.55, 4/4 | 1.28 / 4.57, 4/4 |
+| 3° trim | 1.75 / 6.25, 4/4 | 1.31 / 4.75, 4/4 |
+| Worn: 3° trim, 2° play, 85 % servo throw, understeer | 2.04 / 7.02, 4/4 | 1.31 / 4.78, 4/4 |
+| Worn, on a 10 % slope | 4.28 / 10.0, 1/4 (3 paused, off the route) | 1.34 / 4.63, 4/4 |
+
+(Routes around the block with the phone's GNSS; most of what is left is the GPS's own
+error.) By controller, stick centred at 1.2 m/s with a 3° trim: before, the car drove a
+circle of 6 m; now the heading changed by at most 1.6° and the car was 0.40 m off a
+straight line after 24 m (worn car: 1.8°, 0.42 m). A stick held at 0.1 rad on the worn car
+turned it 8 % too fast before, now within 1 %. The trim was learnt to 0.05° on one route,
+and a restart with it drives straight from the first metre (0.2° in 8 m, against 4.3°
+without). With 2° of play the wheels stay within ±0.2° and the yaw rate is 0.1°/s RMS: no
+hunting. While the wheels slip, the correction is held. Across a 12 % side slope the car
+holds its line (0.4°, 0.11 m) and learns no trim from it.
 
 **Detours.** A cone, a parked car or any other recognised object on the path within
 `avoid_distance` (2 m) makes the navigator leave the route at `avoid_speed`: it drives the
@@ -527,7 +600,7 @@ controller is not affected by this (but see *No camera, no driving* above).
 
 The website's commands are the navigator's text commands: `start [route]`, `load <route>`,
 `goto <lat,lon>`, `reverse`, `pause`, `resume`, `stop`, `speed <m/s>`, `record <name>`,
-`mark`, `record stop`, `record cancel`; and `calibrate compass`.
+`mark`, `record stop`, `record cancel`; and `calibrate compass`, `reset steering`.
 
 GPS accuracy limits what the car can follow. A phone's GNSS is good to about 3-5 m in the
 open, worse near buildings and trees, and the filter cannot remove the slow part of that
@@ -704,6 +777,12 @@ What the software does not solve. Each is a decision for whoever drives the car.
   part of the error (2-3 m wandering over a minute) cannot be filtered out: nothing on the
   phone measures it. The whole path shifts with it, and a detour's `avoid_max_offset` is
   measured from where the GPS puts the route.
+* **The steering's correction trusts the gyroscope.** A gyroscope with its sign wrong is
+  caught only at the first clear turn; until then the correction can steer up to about 5°
+  the wrong way. The heading hold drifts with whatever is left of the gyroscope's bias
+  (a tenth of a degree a second or so once the phone has lain still). A car that sets off
+  on a long side slope takes it for the phone's lean in the mount and learns some trim from
+  it, which level ground takes back out.
 * **Kerbs are found by touching them.** The camera does not see them; the stall watch stops
   the car after `stall_time` against one, and the impact watch after hitting something
   hard. Neither prevents the touch.
@@ -763,7 +842,7 @@ computer.
    (raw), barometer`, and what is missing ("no barometer": no slope; "no compass": the car
    drives a few metres to find its heading). Outdoors, after the first fix, the compass line
    says "not calibrated, turn a full circle": that is right until it is calibrated on the
-   car (step 16).
+   car (step 17).
 6. **Sound.** A quick phrase on the website is spoken in the chosen voice; music plays
    from `music/idle`.
 7. **Background.** Press home and come back: the bar is yellow, "The app was in the
@@ -803,7 +882,15 @@ computer.
     screen within about 10 %. If they are all too long or too short, check `camera_height`
     and the tilt. A cone 1 m to the left is placed left (yaw sign). A real cone is a
     `traffic cone`; somebody in an orange top is not.
-16. **Turning and the compass.** Away from cars and steel, on the website give `calibrate
+16. **Steering by the gyroscope.** By controller at 1-1.5 m/s with the stick centred, on
+    level ground: the car drives straight, and the screen's steering line goes from
+    "learning" to "steering trim ±N°, learnt" within a minute or so; N is the servo's trim
+    (more than 3° is worth taking out with `steering_angle_to_servo_offset`). Hold the stick
+    a quarter left: the car circles left steadily, without the steering twitching. If it
+    swings from side to side, or the screen says "the gyroscope turns against the
+    steering", set `gyro_steering = false` (both tables) and check the gyroscope's sign
+    (next step). Restart the app: the trim is still there.
+17. **Turning and the compass.** Away from cars and steel, on the website give `calibrate
     compass` and drive one slow full circle each way by controller: "compass: good, ±N°"
     (the calibration is kept). The GPS heading, the gyroscope and the compass must agree
     while the car circles (a gyroscope or a compass whose sign is wrong makes routes swing:
@@ -811,25 +898,25 @@ computer.
     straight kerb on a map): the website's heading should be within about 10°. Note what the
     compass line says with the motor running hard: "disturbed (...)" there means the
     phone sits too close to the motor or the battery cables.
-17. **Impact and stall.** By controller at walking pace, drive gently into a cardboard box
+18. **Impact and stall.** By controller at walking pace, drive gently into a cardboard box
     held in place: "Impact!" and the emergency stop, or, if too soft for that, "Stalled"
     within 2-4 s. Drive into a kerb: "Stalled" and the throttle cut until the stick is let
     go. Drive hard over a bump and brake hard: no impact. If bumps trigger it, raise
     `impact_accel`; if the box does not, the phone may sit loose in its mount.
-18. **Braking.** From 1, 2 and 2.5 m/s to zero: measure the distance. `decel` must not be
+19. **Braking.** From 1, 2 and 2.5 m/s to zero: measure the distance. `decel` must not be
     more than the car really does, `reaction_time` not less than its delay. Until this is
     measured keep `max_speed` and `turbo_speed` at 2.0 or below.
-19. **A person.** Walk into the path at 1 m/s: the car slows from about 4 m and stands about
+20. **A person.** Walk into the path at 1 m/s: the car slows from about 4 m and stands about
     3 m away, and drives on by itself when the path is clear. Then walk beside the path,
     1 m and 2 m from it: note where the car stops for you and where it passes.
-20. **A parked car or a large box.** Driven at by hand: the car stops short of a car; it does
+21. **A parked car or a large box.** Driven at by hand: the car stops short of a car; it does
     **not** stop for a box the model does not recognise. Know which things it sees.
 
 ### 4. Outdoors, on a route
 
-21. **Links.** Paste one real Google Maps directions link and one place link and check the
+22. **Links.** Paste one real Google Maps directions link and one place link and check the
     waypoints on the website's map before driving them.
-22. **First route** at 0.5 m/s (`speed 0.5`) in an open car park: the car first drives a
+23. **First route** at 0.5 m/s (`speed 0.5`) in an open car park: the car first drives a
     few metres straight to find its heading, then follows; it stops within `goal_tolerance`
     of the end. With a calibrated compass it sets off along the route at once instead.
     *Start* first waits for three good fixes ("waiting for GPS to settle"). Cover the camera
@@ -837,13 +924,13 @@ computer.
     past a tall building or under trees: "waiting for GPS: ±N m" when the phone's accuracy
     is worse than 6 m, and on by itself after; note how often it waits and raise
     `max_position_error` only if the paths are wide enough.
-23. **E-STOP on the route**, then walk the website's phone out of Wi-Fi range while the car
+24. **E-STOP on the route**, then walk the website's phone out of Wi-Fi range while the car
     drives: it keeps driving. The website is not a dead-man's switch; the controller's LB is.
-24. **Cone on the route**, then a parked car beside it: round it and back, about 0.3 m from
+25. **Cone on the route**, then a parked car beside it: round it and back, about 0.3 m from
     it.
-25. **Battery.** Note how fast the phone's battery drains while driving with the screen on
+26. **Battery.** Note how fast the phone's battery drains while driving with the screen on
     and the model running, and charge it between drives.
-26. **A slope and the dusk.** Drive a ramp: the slope line shows it (within about 3 %),
+27. **A slope and the dusk.** Drive a ramp: the slope line shows it (within about 3 %),
     and the car brakes earlier going down. At dusk the screen's light line goes to dusk and
     night and the car slows to about 1 m/s; note the light at which it says "too dark".
 

@@ -22,6 +22,12 @@
 //! share, so the car keeps its stopping distance on a hill; uphill it is not counted on. In
 //! the dark ([`Governor::set_light`]) the speed is limited for the camera's motion blur
 //! and the reaction time is longer. An emergency stop can carry its reason (an impact).
+//!
+//! The circles it checks are what the car really drives ([`Governor::set_steering`]): the
+//! one asked for, the one the car reaches when that is beyond its lock as the steering has
+//! learnt it (the servo's stops through the learnt trim and gain, so a car with a trim
+//! turns tighter one way than the other), and the one the gyroscope says it is driving
+//! now (a loose linkage, a slide), each checked for room.
 
 use crate::config::SafetyConfig;
 use crate::msgs::Cmd;
@@ -91,6 +97,10 @@ pub struct Governor {
     light: (f64, f64, String),
     /// Why the emergency stop is on, if it was not a person's choice.
     estop_why: String,
+    /// The steering angles the car really reaches (right, left), rad, and the curvature it
+    /// is driving now by the gyroscope (1/m), if known.
+    reach: Option<(f64, f64)>,
+    driven: Option<f64>,
 }
 
 impl Governor {
@@ -109,6 +119,8 @@ impl Governor {
             last_bad_cmd: None,
             free_used: None,
             grade: None,
+            reach: None,
+            driven: None,
             light: (f64::INFINITY, 0.0, String::new()),
             estop_why: String::new(),
         }
@@ -123,6 +135,14 @@ impl Governor {
     /// what to say when the limit holds the car back.
     pub fn set_light(&mut self, limit: f64, extra_reaction: f64, why: &str) {
         self.light = (if limit > 0.0 { limit } else { f64::INFINITY }, extra_reaction.max(0.0), why.to_string());
+    }
+
+    /// What the steering really does: the angles it reaches either way (right negative,
+    /// left positive; None: `max_steering` both ways) and the curvature the car is driving
+    /// now by the gyroscope (None: not known or standing).
+    pub fn set_steering(&mut self, reach: Option<(f64, f64)>, driven: Option<f64>) {
+        self.reach = reach.filter(|(r, l)| r.is_finite() && l.is_finite() && *r <= 0.0 && *l >= 0.0);
+        self.driven = driven.filter(|k| k.is_finite());
     }
 
     /// The braking the car can count on for a command of `speed` on the slope, m/s².
@@ -244,7 +264,17 @@ impl Governor {
         let steer = cmd.map(|c| c.steer).unwrap_or(0.0);
         // The circle asked for, and the one the car will drive if the servo cannot turn
         // that far: free on both, or not free.
-        let circles = lidar::curvatures(steer, c.max_steering, c.wheelbase);
+        let [asked, reached] = lidar::curvatures(steer, c.max_steering, c.wheelbase);
+        let reached = match self.reach {
+            // The learnt reach either way, within the configured lock.
+            Some((right, left)) => {
+                let lock = if c.max_steering > 0.0 { c.max_steering } else { f64::INFINITY };
+                steer.clamp(right.max(-lock), left.min(lock)).tan() / c.wheelbase.max(0.05)
+            }
+            None => reached,
+        };
+        let mut circles = vec![asked, reached];
+        circles.extend(self.driven);
         let arc = points.map(|p| circles.iter().map(|&k| lidar::free_along_arc(p, k, &geo, range)).fold(range, f64::min));
         // Backing up, the car follows the same circle the other way.
         let behind = points.map(|p| circles.iter().map(|&k| lidar::free_behind_arc(p, k, &geo, range)).fold(range, f64::min));
@@ -379,6 +409,35 @@ mod tests {
         g.on_teleop(Cmd { speed: 3.0, steer: 0.0 }, 1.0);
         let o = g.tick(1.0);
         assert!((o.cmd.unwrap().speed - 3.0 * 0.674f64.sqrt()).abs() < 0.05, "{:?}", o.cmd);
+    }
+
+    /// A car that can steer only 3° left (a worn servo, as learnt) cannot turn away from
+    /// something 2 m ahead however hard it is told to: the governor checks the circle it
+    /// can drive, and the one the gyroscope says it drives, not only the one asked for.
+    #[test]
+    fn the_circles_are_what_the_car_really_drives() {
+        let points: Vec<(f64, f64)> = (-3..=3).map(|i| (2.0, i as f64 * 0.05)).collect();
+        let speed = |reach: Option<(f64, f64)>, driven: Option<f64>| {
+            let mut g = gov();
+            for i in 0..=10 {
+                let t = i as f64 * 0.1;
+                g.on_frame(points.clone(), None, true, t, t);
+            }
+            g.set_steering(reach, driven);
+            g.on_teleop(Cmd { speed: 2.0, steer: 0.26 }, 1.0);
+            g.tick(1.0).cmd.unwrap().speed
+        };
+        let free = speed(None, None);
+        let worn = speed(Some((-0.26, 0.05)), None);
+        let sliding = speed(None, Some(0.0));
+        assert!(free > 1.5, "a full-lock turn misses it: {free}");
+        assert!(worn < 1.2 && sliding < 1.2, "{worn} {sliding}");
+        // The steering is never changed.
+        let mut g = gov();
+        g.set_steering(Some((-0.26, 0.05)), None);
+        g.on_frame(Vec::new(), None, true, 0.0, 0.0);
+        g.on_teleop(Cmd { speed: 1.0, steer: 0.26 }, 0.0);
+        assert_eq!(g.tick(0.0).cmd.unwrap().steer, 0.26);
     }
 
     #[test]

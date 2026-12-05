@@ -30,6 +30,24 @@ cmd_timeout = 0.5
 # Telemetry rate (Hz): speed for the odometry, battery voltage.
 poll_rate = 20.0
 wheelbase = 0.33
+# Steering by the phone's gyroscope (on a route; by controller: [teleop] gyro_steering).
+# An angle asked for is a circle, a yaw rate at the car's speed; the servo command is
+# corrected until the gyroscope measures that yaw rate (servo trim, play, understeer, a side
+# slope). Not below gyro_steering_min_speed (m/s), not reversing, not while the wheels slip.
+# The correction takes out a steady error at gyro_steering_gain (1/s), is at most
+# gyro_steering_max of half the servo's range, and changes by at most gyro_steering_rate
+# (rad/s).
+gyro_steering = true
+gyro_steering_min_speed = 0.5
+gyro_steering_gain = 3.0
+gyro_steering_max = 0.3
+gyro_steering_rate = 0.5
+# The steady part of the correction while driving straight is the servo's trim: learnt
+# (at most max_trim, rad) and kept across restarts; "reset steering" on the website forgets
+# it. The steering's gain (understeer, the linkage) is learnt from steady turns.
+learn_trim = true
+max_trim = 0.1
+learn_steering_gain = true
 
 [teleop]
 # Any Android gamepad (an Xbox controller paired over Bluetooth): hold LB to drive, RB for
@@ -42,6 +60,12 @@ invert_throttle = false
 invert_steering = false
 # The car stops when the controller has been silent this long (s) or disconnects.
 joy_timeout = 0.5
+# The steering stick within deadzone (0..1) of the centre is straight ahead.
+deadzone = 0.08
+# By the gyroscope: the stick asks for a circle and the car holds it; with the stick
+# centred the car drives straight and keeps its heading until the stick moves.
+gyro_steering = true
+heading_hold = true
 
 [safety]
 # Car outline relative to the rear axle (m). Measure these on the car.

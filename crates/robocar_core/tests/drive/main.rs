@@ -40,4 +40,5 @@ mod gnss;
 mod scenarios;
 mod sensors;
 mod sim;
+mod steering;
 mod world;

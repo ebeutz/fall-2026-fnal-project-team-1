@@ -2,7 +2,8 @@
 //!
 //! While LB (the dead-man button) is held, every control cycle gives a command: speed =
 //! left stick up/down x `max_speed` (`turbo_speed` while RB is held too), steering angle =
-//! right stick left/right x `max_steering` (left positive, as the VESC driver expects).
+//! right stick left/right x `max_steering` (left positive, as the VESC driver expects),
+//! exactly 0 within `deadzone` of the centre.
 //! Releasing LB, or the controller going quiet for `joy_timeout`, gives one zero command
 //! and then nothing, so the navigator can drive.
 //!
@@ -47,7 +48,10 @@ impl Teleop {
         let cmd = self.pad.filter(|(p, t)| p.connected && p.lb && now - *t <= c.joy_timeout).map(|(p, _)| {
             let speed = if p.rb { c.turbo_speed } else { c.max_speed };
             let flip = |invert: bool| if invert { -1.0 } else { 1.0 };
-            Cmd { speed: p.left_y as f64 * speed * flip(c.invert_throttle), steer: p.right_x as f64 * c.max_steering * flip(c.invert_steering) }
+            // A stick at rest sits a little off the centre: within the dead zone it is
+            // straight ahead, exactly, which is also what lets the heading hold engage.
+            let stick = if (p.right_x as f64).abs() < c.deadzone { 0.0 } else { p.right_x as f64 };
+            Cmd { speed: p.left_y as f64 * speed * flip(c.invert_throttle), steer: stick * c.max_steering * flip(c.invert_steering) }
         });
         match cmd {
             Some(cmd) => {
@@ -88,6 +92,17 @@ mod tests {
         // Disconnected with LB held: no command.
         t.on_gamepad(Gamepad { connected: false, ..pad }, 1.2);
         assert_eq!(t.tick(&c, 1.2), None);
+    }
+
+    #[test]
+    fn a_stick_at_rest_is_straight_ahead() {
+        let c = TeleopConfig::default();
+        let mut t = Teleop::default();
+        let pad = Gamepad { connected: true, lb: true, left_y: 0.5, right_x: 0.05, ..Default::default() };
+        t.on_gamepad(pad, 0.0);
+        assert_eq!(t.tick(&c, 0.0).unwrap().steer, 0.0);
+        t.on_gamepad(Gamepad { right_x: 0.1, ..pad }, 0.05);
+        assert!((t.tick(&c, 0.05).unwrap().steer - 0.04).abs() < 1e-6);
     }
 
     #[test]

@@ -108,6 +108,9 @@ pub struct Navigator {
     gyro: bool,
     /// Why a route must wait for the light ("too dark for the camera"), if it must.
     dark: Option<String>,
+    /// The steering angles the car really reaches (right, negative; left), rad, as the
+    /// gyroscope's steering loop has learnt them.
+    reach: Option<(f64, f64)>,
     /// Latest fix (position, time).
     fix: Option<(LatLon, f64)>,
     odom_speed: f64,
@@ -219,6 +222,7 @@ impl Navigator {
             have_heading: false,
             gyro: false,
             dark: None,
+            reach: None,
             fix: None,
             odom_speed: 0.0,
             odom_at: None,
@@ -406,6 +410,23 @@ impl Navigator {
         self.dark = why;
     }
 
+    /// The steering angles the car really reaches either way (from the learnt trim and
+    /// gain): pure pursuit asks for no more than the smaller, a detour for no more than
+    /// each side's. The steering loop makes the car drive the angle asked, so the
+    /// navigator's curvature-to-angle mapping stays tan(δ)/L; only the reach changes.
+    pub fn set_steering_reach(&mut self, reach: Option<(f64, f64)>) {
+        self.reach = reach.filter(|(r, l)| r.is_finite() && l.is_finite() && *r < 0.0 && *l > 0.0);
+    }
+
+    /// The configured lock, limited by the learnt reach: (right, left).
+    fn steering_limits(&self) -> (f64, f64) {
+        let max = self.cfg.max_steering.abs();
+        match self.reach {
+            Some((r, l)) => (r.max(-max), l.min(max)),
+            None => (-max, max),
+        }
+    }
+
     /// Pause the route for a reason found elsewhere (the car stalled).
     pub fn pause_for(&mut self, why: &str) {
         if self.active() {
@@ -574,7 +595,10 @@ impl Navigator {
             lookahead_min: c.lookahead_min,
             lookahead_gain: c.lookahead_gain,
             lookahead_max: c.lookahead_max,
-            max_steer: c.max_steering,
+            max_steer: {
+                let (r, l) = self.steering_limits();
+                (-r).min(l)
+            },
             cruise_speed: self.speed_override.unwrap_or(c.cruise_speed),
             min_speed: c.min_speed,
             decel: c.decel,
@@ -781,11 +805,11 @@ impl Navigator {
                             } else {
                                 // Not towards an object the car has not passed: once out
                                 // of the picture nothing would stop that.
-                                let max = pp.max_steer.abs();
+                                let (right, left) = self.steering_limits();
                                 let (lo, hi) = match self.avoid_pass.filter(|_| unpassed) {
-                                    Some((_, side)) if side > 0.0 => (-max, 0.0),
-                                    Some(_) => (0.0, max),
-                                    None => (-max, max),
+                                    Some((_, side)) if side > 0.0 => (right, 0.0),
+                                    Some(_) => (0.0, left),
+                                    None => (right, left),
                                 };
                                 lidar::best_steering_between(&points, &around, pp.wheelbase, pc.steer, self.avoid_steer, (lo, hi), c.avoid_horizon, c.avoid_min_free)
                             };

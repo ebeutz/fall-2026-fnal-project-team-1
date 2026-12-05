@@ -132,7 +132,8 @@ impl Fusion {
         let Some(g) = self.fresh_gravity(at) else { return };
         let Some(frame) = LevelFrame::new(g, self.mount_yaw) else { return };
         let yaw_rate = self.yaw_rate(at).map_or(f64::NAN, |(r, _)| r);
-        push(&mut self.imu, Imu { stamp: at, accel: frame.to_level(sub(a, g)), yaw_rate, pitch: frame.camera_pitch() });
+        let imu = Imu { stamp: at, accel: frame.to_level(sub(a, g)), yaw_rate, pitch: frame.camera_pitch(), roll: frame.roll() };
+        push(&mut self.imu, imu);
     }
 
     /// A magnetometer sample (µT, device frame), queued in the level frame.
@@ -543,6 +544,8 @@ mod tests {
         let s = f.imu.pop_front().unwrap();
         assert!((s.accel[0] + 2.0).abs() < 1e-9 && s.accel[1].abs() < 1e-9 && s.accel[2].abs() < 1e-9, "{:?}", s.accel);
         assert!((s.yaw_rate - 0.2).abs() < 1e-9 && (s.pitch - p).abs() < 1e-9);
+        // Landscape, x up, level across: no roll.
+        assert!(s.roll.abs() < 1e-9, "{}", s.roll);
         // A field pointing north and down, the car facing north: forward and down in the level frame.
         let field = [20.0 * fwd[0] - 40.0 * up[0], 20.0 * fwd[1] - 40.0 * up[1], 20.0 * fwd[2] - 40.0 * up[2]];
         f.on_magnetic(field, t);
