@@ -42,9 +42,9 @@ impl Screen {
         self.set_window(None);
     }
 
-    /// Whether a touch at window pixel (x, y) is on the emergency stop bar.
-    pub fn touch_in_bar(&self, x: f32, y: f32) -> bool {
-        let _ = x;
+    /// Whether a touch at window pixel row `y` is on the emergency stop bar (which spans
+    /// the whole width).
+    pub fn touch_in_bar(&self, y: f32) -> bool {
         match *lock(&self.layout) {
             Some((l, _win_w, win_h)) if win_h > 0 => {
                 let by = (y * l.height as f32 / win_h as f32) as i32;

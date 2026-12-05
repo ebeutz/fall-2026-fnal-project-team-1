@@ -29,11 +29,6 @@ impl Rng {
         (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
     }
 
-    /// Uniform in [lo, hi).
-    pub fn range(&mut self, lo: f64, hi: f64) -> f64 {
-        lo + (hi - lo) * self.uniform()
-    }
-
     /// Standard normal (Box-Muller).
     pub fn gauss(&mut self) -> f64 {
         let u1 = self.uniform().max(1e-300);

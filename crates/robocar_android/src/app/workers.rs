@@ -237,7 +237,8 @@ fn gnss_loop(s: Arc<Shared>) {
             }
         }
         let line = gnss::status_line(last_fix.as_ref().map(|(f, t)| (f, *t)), enabled, now);
-        s.status().gps = if line.contains(": ") && last_fix.is_some_and(|(_, t)| now.saturating_duration_since(t) < Duration::from_secs(3)) { line } else { format!("!{line}") };
+        let fresh = last_fix.is_some_and(|(_, t)| now.saturating_duration_since(t) < Duration::from_secs(3));
+        s.status().gps = if fresh { line } else { format!("!{line}") };
     }
 }
 
