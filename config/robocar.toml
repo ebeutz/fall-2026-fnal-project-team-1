@@ -2,9 +2,11 @@
 #
 # This file is packed into the APK. On first start the app copies it to
 #   Android/data/edu.ucsd.robocar/files/robocar.toml
-# on the phone's storage, where you can edit it (USB file transfer, or a file manager app).
-# The app reads that copy at start; restart the app after changing it. A table with an error
-# runs on its defaults and the error is shown on the phone's screen.
+# on the phone's storage, where you can edit it over USB file transfer from a computer (most
+# file manager apps cannot open Android/data on Android 11 and newer). The file is read once
+# when the app's process starts, and the car keeps running after the screen is closed: after
+# a change, use Settings > Apps > Robocar > Force stop, then open the app again. A table with
+# an error runs on its defaults and the error is shown on the phone's screen.
 #
 # Every key is optional: a missing key keeps the default shown here. An unknown key is an
 # error, so a typo does not go unnoticed.

@@ -1,6 +1,6 @@
 [package]
 name = "robocar_tflite"
-description = "Runs YOLO26n with TensorFlow Lite (LiteRT) on the phone: `onnx2tflite` translates the ONNX model into a .tflite file at build time, and `Model` runs that file through the TensorFlow Lite C library (GPU delegate, else XNNPACK on the CPU), loaded at run time."
+description = "Runs YOLO26n with TensorFlow Lite (LiteRT) on the phone: `onnx2tflite` translates the ONNX model into a .tflite file at build time, and `Model` runs that file through the TensorFlow Lite C library (NNAPI for an NPU/TPU, the GPU delegate, else XNNPACK on the CPU), loaded at run time."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

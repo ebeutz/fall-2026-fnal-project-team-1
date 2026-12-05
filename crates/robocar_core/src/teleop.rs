@@ -7,7 +7,7 @@
 //! and then nothing, so the navigator can drive.
 //!
 //! Changes from the Pi: Android reports a standard gamepad, so there are no axis and
-//! button numbers to configure. B engages the emergency stop (released on the website),
+//! button numbers to configure. B engages the emergency stop (released on the phone's screen or the website),
 //! whatever else is held. Android sends the controller's state when it changes, not 20
 //! times a second as the Linux joystick node did: the app repeats the latest state (see
 //! [`crate::car::Car::on_gamepad`]), and `joy_timeout` counts from the last time it did.

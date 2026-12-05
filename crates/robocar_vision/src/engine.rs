@@ -3,7 +3,7 @@
 //! On the Raspberry Pi the model ran on the GPU through yolo_vk (WGSL kernels on Mesa's
 //! v3dv driver), which only the Pi's GPU could run well. On the phone it runs through
 //! TensorFlow Lite (`robocar_tflite`: the ONNX model translated into a .tflite file when
-//! the APK is built, run by the phone's GPU delegate or XNNPACK on its CPU). tract, a
+//! the APK is built, run by the phone's NPU/TPU through NNAPI, its GPU delegate, or XNNPACK on its CPU). tract, a
 //! pure-Rust ONNX runtime, runs the ONNX file on the CPU of any other machine: the
 //! reference for the tests and for trying the detector on a desktop. It is never built
 //! into the APK.

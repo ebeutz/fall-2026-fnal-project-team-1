@@ -14,9 +14,8 @@
 //! - CPU: XNNPACK with N threads.
 //!
 //! A delegate that cannot be applied, or takes no op at all, is skipped for the next one,
-//! and `device()` says why. How many ops a delegate took comes from TFLite's own log line
-//! ("Replacing N out of M node(s) with delegate ..."), read from stderr while the
-//! interpreter is made: the C API has no call for the execution plan.
+//! and `device()` says why. How many ops a delegate took is counted by a probe delegate
+//! of our own (`Probe`): the C API has no call for the execution plan.
 //!
 //! Threads: with the GPU delegate on OpenGL ES the GL context belongs to the thread that
 //! loaded the model, so load and run the model on the same thread.
@@ -139,6 +138,8 @@ struct Api {
     copy_from_buffer: unsafe extern "C" fn(Ptr, *const c_void, usize) -> Status,
     copy_to_buffer: unsafe extern "C" fn(Ptr, *mut c_void, usize) -> Status,
     version: unsafe extern "C" fn() -> *const c_char,
+    /// For the probe delegate (`Probe`), if the library has the opaque delegate API.
+    probe: Option<ProbeApi>,
     xnnpack: Option<DelegateApi>,
     nnapi: Option<DelegateApi>,
     gpu: Option<DelegateApi>,
@@ -201,6 +202,15 @@ impl Api {
                 copy_from_buffer: sym(&lib, "TfLiteTensorCopyFromBuffer")?,
                 copy_to_buffer: sym(&lib, "TfLiteTensorCopyToBuffer")?,
                 version: sym(&lib, "TfLiteVersion")?,
+                probe: (|| {
+                    Some(ProbeApi {
+                        create: sym(&lib, "TfLiteOpaqueDelegateCreate").ok()?,
+                        delete: sym(&lib, "TfLiteOpaqueDelegateDelete").ok()?,
+                        plan: sym(&lib, "TfLiteOpaqueContextGetExecutionPlan").ok()?,
+                        node: sym(&lib, "TfLiteOpaqueContextGetNodeAndRegistration").ok()?,
+                        code: sym(&lib, "TfLiteOperatorGetBuiltInCode").ok()?,
+                    })
+                })(),
                 xnnpack: delegate_api(&lib, "TfLiteXNNPackDelegateOptionsDefault", "TfLiteXNNPackDelegateCreate", "TfLiteXNNPackDelegateDelete"),
                 nnapi: delegate_api(&lib, "TfLiteNnapiDelegateOptionsDefault", "TfLiteNnapiDelegateCreate", "TfLiteNnapiDelegateDelete"),
                 gpu,
@@ -282,17 +292,139 @@ fn capture_stderr<T>(f: impl FnOnce() -> T) -> (T, String) {
     }
 }
 
-/// From TFLite's log: (ops given to a delegate, ops in the graph). The first such line is
-/// our delegate's: it is applied when the interpreter is made, before XNNPACK may take
-/// what is left on the CPU (logged after it).
-fn delegated_ops(log: &str) -> Option<(usize, usize)> {
-    log.lines().find_map(|l| {
-        let rest = &l[l.find("Replacing ")? + 10..];
-        let mut w = rest.split_whitespace();
-        let n = w.next()?.parse().ok()?;
-        let (_, _) = (w.next()?, w.next()?);
-        Some((n, w.next()?.parse().ok()?))
-    })
+/// What a delegate took is not in the C API, so it is measured with a delegate of our own,
+/// applied after the real one: TFLite calls its Prepare with the execution plan as the
+/// real delegate left it, where each node is either one of the delegate's kernels
+/// (builtin code DELEGATE) or an op left to the CPU. It takes nothing itself.
+#[derive(Clone, Copy)]
+struct ProbeApi {
+    create: unsafe extern "C" fn(*const DelegateBuilder) -> Ptr,
+    delete: DeleteFn,
+    plan: unsafe extern "C" fn(Ptr, *mut *const c_int) -> Status,
+    node: unsafe extern "C" fn(Ptr, c_int, *mut Ptr, *mut Ptr) -> Status,
+    code: unsafe extern "C" fn(Ptr) -> c_int,
+}
+
+/// TfLiteOpaqueDelegateBuilder (core/c/common.h).
+#[repr(C)]
+struct DelegateBuilder {
+    data: *mut c_void,
+    prepare: Option<unsafe extern "C" fn(Ptr, Ptr, *mut c_void) -> Status>,
+    copy_from_buffer_handle: Option<unsafe extern "C" fn()>,
+    copy_to_buffer_handle: Option<unsafe extern "C" fn()>,
+    free_buffer_handle: Option<unsafe extern "C" fn()>,
+    flags: i64,
+}
+
+/// kTfLiteBuiltinDelegate
+const BUILTIN_DELEGATE: c_int = 51;
+
+/// The probe's findings: delegate kernels and the builtin codes of the other nodes in the
+/// plan; None until run.
+struct Probe {
+    api: ProbeApi,
+    counts: Option<(usize, Vec<c_int>)>,
+}
+
+unsafe extern "C" fn probe_prepare(context: Ptr, _delegate: Ptr, data: *mut c_void) -> Status {
+    // SAFETY: `data` is the Probe given to the builder, alive while the delegate is; the
+    // plan is a TfLiteIntArray { int size; int data[]; } owned by the context.
+    let probe = &mut *(data as *mut Probe);
+    let mut plan: *const c_int = std::ptr::null();
+    if (probe.api.plan)(context, &mut plan) != OK || plan.is_null() {
+        return OK;
+    }
+    let (mut kernels, mut others) = (0, Vec::new());
+    for i in 0..*plan {
+        let (mut node, mut reg) = (std::ptr::null_mut(), std::ptr::null_mut());
+        if (probe.api.node)(context, *plan.add(1 + i as usize), &mut node, &mut reg) != OK || reg.is_null() {
+            return OK;
+        }
+        match (probe.api.code)(reg) {
+            BUILTIN_DELEGATE => kernels += 1,
+            code => others.push(code),
+        }
+    }
+    probe.counts = Some((kernels, others));
+    OK
+}
+
+impl Probe {
+    /// A probe delegate (to add to the interpreter options last) and where its findings
+    /// will be. The Box must outlive the delegate.
+    fn new(api: &Api) -> Option<(Ptr, Box<Probe>)> {
+        let api = api.probe?;
+        let mut probe = Box::new(Probe { api, counts: None });
+        let b = DelegateBuilder {
+            data: (&mut *probe as *mut Probe).cast(),
+            prepare: Some(probe_prepare),
+            copy_from_buffer_handle: None,
+            copy_to_buffer_handle: None,
+            free_buffer_handle: None,
+            flags: 0,
+        };
+        // SAFETY: Create copies the builder.
+        let d = unsafe { (api.create)(&b) };
+        (!d.is_null()).then_some((d, probe))
+    }
+}
+
+/// The number of ops in the model at `path`: the plan a probe sees with no other delegate.
+fn count_ops(api: &Api, path: &CStr) -> Option<usize> {
+    let (d, probe) = Probe::new(api)?;
+    // SAFETY: create/delete pairs of the C API; the interpreter is deleted before the probe.
+    unsafe {
+        let model = (api.model_create_from_file)(path.as_ptr());
+        let options = (api.options_create)();
+        (api.options_add_delegate)(options, d);
+        let interp = if model.is_null() { std::ptr::null_mut() } else { (api.interpreter_create)(model, options) };
+        if !interp.is_null() {
+            (api.interpreter_delete)(interp);
+        }
+        (api.options_delete)(options);
+        if !model.is_null() {
+            (api.model_delete)(model);
+        }
+        (api.probe?.delete)(d);
+    }
+    probe.counts.as_ref().map(|(k, o)| k + o.len())
+}
+
+/// TFLite's name of a builtin op this crate writes (`flatbuf::builtin_code`).
+fn op_name(code: c_int) -> String {
+    let name = match code {
+        0 => "ADD",
+        2 => "CONCATENATION",
+        3 => "CONV_2D",
+        4 => "DEPTHWISE_CONV_2D",
+        14 => "LOGISTIC",
+        17 => "MAX_POOL_2D",
+        18 => "MUL",
+        22 => "RESHAPE",
+        25 => "SOFTMAX",
+        34 => "PAD",
+        39 => "TRANSPOSE",
+        41 => "SUB",
+        42 => "DIV",
+        45 => "STRIDED_SLICE",
+        49 => "SPLIT",
+        97 => "RESIZE_NEAREST_NEIGHBOR",
+        126 => "BATCH_MATMUL",
+        c => return format!("op {c}"),
+    };
+    name.into()
+}
+
+/// "LOGISTIC x2, SUB" for the ops a delegate left.
+fn left_ops(codes: &[c_int]) -> String {
+    let mut counts: Vec<(c_int, usize)> = Vec::new();
+    for &c in codes {
+        match counts.iter_mut().find(|(k, _)| *k == c) {
+            Some((_, n)) => *n += 1,
+            None => counts.push((c, 1)),
+        }
+    }
+    counts.iter().map(|&(c, n)| if n == 1 { op_name(c) } else { format!("{} x{n}", op_name(c)) }).collect::<Vec<_>>().join(", ")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -310,6 +442,8 @@ struct Interp {
     delegate: Option<(Ptr, DeleteFn)>,
     /// The NNAPI device name given to the delegate, kept for as long as the delegate.
     _accel_name: Option<CString>,
+    /// The probe delegate and its findings, kept for as long as the interpreter.
+    probe: Option<(Ptr, Box<Probe>)>,
 }
 
 // SAFETY: a TfLiteInterpreter may be used from any thread, one at a time (the Mutex in
@@ -343,9 +477,10 @@ impl Model {
             Accelerator::Gpu => &[Choice::Gpu, Choice::Cpu],
             Accelerator::Cpu => &[Choice::Cpu],
         };
+        let total = count_ops(&api, &cpath);
         let mut skipped = Vec::new();
         for &choice in order {
-            match Self::try_load(&api, &cpath, choice, threads) {
+            match Self::try_load(&api, &cpath, choice, threads, total) {
                 Ok((interp, mut device)) => {
                     let mut m = Model { api, interp: Mutex::new(interp), device: String::new(), input_shape: [0; 4] };
                     m.input_shape = m.check_io()?;
@@ -370,7 +505,7 @@ impl Model {
 
     /// Makes the interpreter with the delegate of `choice`. Ok: the interpreter and the
     /// device line; Err: why this choice cannot run the model.
-    fn try_load(api: &Api, path: &CStr, choice: Choice, threads: usize) -> Result<(Interp, String), String> {
+    fn try_load(api: &Api, path: &CStr, choice: Choice, threads: usize, total: Option<usize>) -> Result<(Interp, String), String> {
         // The delegate's options, and what to call the device.
         let mut accel_name = None;
         let (delegate, label) = match choice {
@@ -428,20 +563,28 @@ impl Model {
         // SAFETY: the C API's create/delete pairs; every pointer is checked for null and
         // freed on every path (Interp's owner frees the rest).
         unsafe {
-            let free_delegate = || {
+            let probe = if delegate.is_some() { Probe::new(api) } else { None };
+            let free_delegates = || {
                 if let Some((p, del)) = delegate {
                     del(p)
+                }
+                if let (Some((p, _)), Some(pa)) = (&probe, api.probe) {
+                    (pa.delete)(*p)
                 }
             };
             let model = (api.model_create_from_file)(path.as_ptr());
             if model.is_null() {
-                free_delegate();
+                free_delegates();
                 return Err(format!("TensorFlow Lite {} cannot read {}", CStr::from_ptr((api.version)()).to_string_lossy(), path.to_string_lossy()));
             }
             let options = (api.options_create)();
             (api.options_set_num_threads)(options, threads as i32);
             if let Some((p, _)) = delegate {
                 (api.options_add_delegate)(options, p);
+            }
+            // Last, so that it sees what the real delegate did.
+            if let Some((p, _)) = &probe {
+                (api.options_add_delegate)(options, *p);
             }
             let (interp, log) = capture_stderr(|| {
                 let i = (api.interpreter_create)(model, options);
@@ -458,7 +601,7 @@ impl Model {
                 if !interp.is_null() {
                     (api.interpreter_delete)(interp);
                 }
-                free_delegate();
+                free_delegates();
                 (api.options_delete)(options);
                 (api.model_delete)(model);
                 let errors: Vec<&str> = log.lines().filter(|l| l.contains("ERROR")).collect();
@@ -475,15 +618,13 @@ impl Model {
                     device += " (OpenGL ES)";
                 }
             }
+            // (ops the delegate took, ops in the model, the ops it left)
+            let taken = probe.as_ref().and_then(|(_, p)| p.counts.as_ref()).zip(total).map(|((_, others), total)| (total.saturating_sub(others.len()), total, left_ops(others)));
             if choice != Choice::Cpu {
-                // A delegate that fails while being applied may be undone by TFLite, which
-                // then runs everything on its CPU kernels.
-                if log.contains("Restored original execution plan") {
-                    return fail(format!("{device}: failed while being applied"));
-                }
-                match delegated_ops(&log) {
-                    Some((0, _)) => return fail(format!("{device}: took none of the ops")),
-                    Some((n, total)) => device += &format!(", {n}/{total} ops"),
+                match taken {
+                    Some((0, _, _)) => return fail(format!("{device}: took none of the ops")),
+                    Some((n, total, _)) if n == total => device += &format!(", {n}/{total} ops"),
+                    Some((n, total, left)) => device += &format!(", {n}/{total} ops (CPU: {left})"),
                     None => device += ", partial delegation unknown",
                 }
             } else {
@@ -492,11 +633,11 @@ impl Model {
                     device = format!("XNNPACK CPU, {threads} threads");
                 }
                 // Ops XNNPACK does not take run on TFLite's slower built-in kernels.
-                if let Some((n, total)) = delegated_ops(&log).filter(|(n, total)| n < total) {
-                    device += &format!(", {n}/{total} ops on XNNPACK");
+                if let Some((n, total, left)) = taken.filter(|(n, total, _)| n < total) {
+                    device += &format!(", {n}/{total} ops on XNNPACK (not: {left})");
                 }
             }
-            Ok((Interp { interp, options, model, delegate, _accel_name: accel_name }, device))
+            Ok((Interp { interp, options, model, delegate, _accel_name: accel_name, probe }, device))
         }
     }
 
@@ -590,6 +731,9 @@ impl Drop for Model {
             if let Some((p, del)) = it.delegate {
                 del(p);
             }
+            if let (Some((p, _)), Some(pa)) = (&it.probe, self.api.probe) {
+                (pa.delete)(*p);
+            }
             (self.api.options_delete)(it.options);
             (self.api.model_delete)(it.model);
         }
@@ -599,13 +743,6 @@ impl Drop for Model {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn reads_delegation_from_the_log() {
-        let log = "INFO: Created TensorFlow Lite delegate for GPU.\nINFO: Replacing 341 out of 368 node(s) with delegate (TfLiteGpuDelegateV2) node, yielding 3 partitions for the whole graph.\n";
-        assert_eq!(delegated_ops(log), Some((341, 368)));
-        assert_eq!(delegated_ops("nothing"), None);
-    }
 
     #[test]
     fn stderr_is_captured() {

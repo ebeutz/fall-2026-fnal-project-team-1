@@ -8,7 +8,7 @@
 #                    (to test the packaging with another NativeActivity library)
 #   --no-config      leave assets/robocar.toml out (the app then uses its built-in defaults)
 #   --no-tflite      leave the TensorFlow Lite libraries out
-#   --model KIND     tflite (default: the ONNX model converted), onnx (as downloaded) or none
+#   --model KIND     tflite (default: the ONNX model converted) or none (the cone detector only)
 #
 # Needs: Rust (rustup; the aarch64-linux-android target is added if missing), the Android
 # NDK (r26 or newer) and a platform android.jar (API 28 or newer, for the manifest's
@@ -75,7 +75,7 @@ while [ $# -gt 0 ]; do
     *) die "unknown option $1 (see --help)" ;;
   esac
 done
-case $model in tflite|onnx|none) ;; *) die "--model takes tflite, onnx or none" ;; esac
+case $model in tflite|none) ;; *) die "--model takes tflite or none" ;; esac
 CARGO_FLAGS=${ROBOCAR_CARGO_FLAGS:-}
 
 # --- Tools -----------------------------------------------------------------------------
@@ -216,15 +216,12 @@ if [ "$model" != none ]; then
     [ "$got" = "$MODEL_SHA256" ] || { rm -f "$onnx.part"; die "model checksum mismatch: got $got, want $MODEL_SHA256"; }
     mv "$onnx.part" "$onnx"
   fi
-  if [ "$model" = onnx ]; then
-    assets+=(--asset "$MODEL_NAME.onnx=$onnx")
-  else
-    say "converting the model to TensorFlow Lite"
-    onnx2tflite "$onnx" "$stage/assets/$MODEL_NAME.tflite" \
-      || die "converting $onnx failed (or pass --model onnx / --model none)"
-    [ -s "$stage/assets/$MODEL_NAME.tflite" ] || die "onnx2tflite wrote no $MODEL_NAME.tflite"
-    assets+=(--asset "$MODEL_NAME.tflite=$stage/assets/$MODEL_NAME.tflite")
-  fi
+  # The phone runs only TensorFlow Lite (tract, which reads ONNX, is never in the APK).
+  say "converting the model to TensorFlow Lite"
+  onnx2tflite "$onnx" "$stage/assets/$MODEL_NAME.tflite" \
+    || die "converting $onnx failed (or pass --model none)"
+  [ -s "$stage/assets/$MODEL_NAME.tflite" ] || die "onnx2tflite wrote no $MODEL_NAME.tflite"
+  assets+=(--asset "$MODEL_NAME.tflite=$stage/assets/$MODEL_NAME.tflite")
 fi
 if [ "$with_config" = 1 ]; then
   config=${ROBOCAR_CONFIG:-$repo/config/robocar.toml}
