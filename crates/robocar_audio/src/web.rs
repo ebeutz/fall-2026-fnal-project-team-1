@@ -27,12 +27,12 @@ use serde_json::{json, Value};
 use tiny_http::{Header, Method, Request, Response, Server};
 
 use crate::audio::{Audio, Outcome, Status};
-use crate::drive::{Drive, DriveSnapshot};
+use robocar_core::drive::{Drive, DriveSnapshot};
 
 const MAX_BODY_BYTES: u64 = 16 * 1024;
 const MAX_UPLOAD_BYTES: u64 = 4 * 1024 * 1024;
 /// Requests announcing a larger body than this are refused unread (see `App::handle`).
-/// Well above the largest upload accepted, far below the memory of any Pi.
+/// Well above the largest upload accepted, far below the memory of any phone.
 const MAX_ANNOUNCED_BODY: usize = 64 * 1024 * 1024;
 const PAGE_TEMPLATE: &str = include_str!("index.html");
 const PAGE_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
@@ -105,8 +105,8 @@ impl DriveOutcome {
             DriveOutcome::BadName => "Give the route a name (letters, digits, - and _)",
             DriveOutcome::UnknownRoute => "No such route",
             DriveOutcome::BadRequest => "Invalid request",
-            DriveOutcome::Failed => "The car's ROS 2 link failed",
-            DriveOutcome::Recalibrating => "Camera calibration restarted: put the car on the ground and let people or cones pass in front of it at different angles",
+            DriveOutcome::Failed => "The car did not take the command",
+            DriveOutcome::Recalibrating => "Camera calibration restarted",
             DriveOutcome::ReleaseTooSoon => "EMERGENCY STOP still engaged: wait 3 seconds after the last tap, then release it",
         }
     }
@@ -389,7 +389,7 @@ pub fn list_routes(dir: &Path) -> Vec<String> {
 }
 
 /// The files of the route `name`: the ones `list_routes` lists it for (so also
-/// "Campus.KML", copied to the car by hand), in the order robocar-navigator looks for a
+/// "Campus.KML", copied to the phone by hand), in the order the navigator looks for a
 /// route file. The first one is the route the navigator drives.
 fn route_files(dir: &Path, name: &str) -> Vec<PathBuf> {
     let (Some(stem), Ok(entries)) = (route::sanitize_name(name), std::fs::read_dir(dir)) else {
@@ -525,7 +525,7 @@ fn fmt_m(m: f64) -> String {
 fn drive_status_html(d: &DriveSnapshot) -> String {
     let mut s = String::new();
     if !d.nav_online {
-        s += "<p class=\"warn\">Navigator not running (no nav/status).</p>";
+        s += "<p class=\"warn\">Navigator not running.</p>";
     }
     let mode = nav_mode::name(d.mode);
     let route = if d.route.is_empty() { "no route loaded".to_string() } else { format!("route <b>{}</b>", escape_html(&d.route)) };
@@ -544,7 +544,7 @@ fn drive_status_html(d: &DriveSnapshot) -> String {
         let heading = if d.heading.is_finite() { format!(", heading {:.0}°", d.heading) } else { ", heading unknown".to_string() };
         format!("GPS {:.6}, {:.6}{heading}", d.latitude, d.longitude)
     } else {
-        "GPS: no fix (the antenna needs open sky)".to_string()
+        "GPS: no fix (the phone needs open sky)".to_string()
     };
     let safety = if d.safety_online {
         let mut t = format!("Safety: {}", safety_state::name(d.safety_state));
@@ -566,7 +566,7 @@ fn drive_status_html(d: &DriveSnapshot) -> String {
 
 fn seen_html(d: &DriveSnapshot) -> String {
     if !d.camera_online {
-        return "<p class=\"warn\">Camera detector not running.</p>".into();
+        return "<p class=\"warn\">Camera not running: the camera is how the car sees obstacles.</p>".into();
     }
     if d.seen.is_empty() {
         return "<p>Nothing detected.</p>".into();
@@ -584,8 +584,19 @@ fn seen_html(d: &DriveSnapshot) -> String {
 }
 
 fn calibration_html(d: &DriveSnapshot) -> String {
-    let text = if d.camera_calibration.is_empty() { "not reported yet (the detector reports it every 2 s)".to_string() } else { d.camera_calibration.clone() };
+    let text = if d.camera_calibration.is_empty() { "not reported yet".to_string() } else { d.camera_calibration.clone() };
     format!("<p><b>Calibration</b>: {}</p>", escape_html(&text))
+}
+
+/// Where a folder of the app is found from a computer the phone is plugged into over USB:
+/// its path from "Android/data/" on (the phone's shared storage shows as the top of the
+/// phone). Elsewhere (the desktop stub) the whole path.
+fn usb_path(dir: &Path) -> String {
+    let path = dir.to_string_lossy();
+    match path.find("/Android/data/") {
+        Some(i) => path[i + 1..].to_string(),
+        None => path.into_owned(),
+    }
 }
 
 /// Parse a JSON volume the way the original API did: a number or numeric string.
@@ -604,7 +615,7 @@ impl App {
             // buffer as large as the client announced. With "Content-Length:
             // 1000000000000" that allocation fails and aborts the whole process, before
             // the request is even looked at. Answer, then never drop the request: this
-            // leaks the connection (a thread and a socket until the node restarts), which
+            // leaks the connection (a thread and a socket until the app restarts), which
             // is the lesser evil.
             log::warn!("website: refused a request announcing a {} byte body from {:?}", request.body_length().unwrap_or(0), request.remote_addr());
             std::mem::forget(request.upgrade("none", text(413, "Request body too large")));
@@ -718,7 +729,7 @@ impl App {
         match self.drive.command(cmd) {
             Ok(()) => DriveOutcome::Sent,
             Err(e) => {
-                log::warn!("nav/command '{cmd}': {e}");
+                log::warn!("navigator command '{cmd}': {e}");
                 DriveOutcome::Failed
             }
         }
@@ -893,7 +904,7 @@ impl App {
 
 fn render_page(status: &Status, d: &DriveSnapshot, routes_dir: &Path, outcome: Option<Outcome>, drive_outcome: Option<DriveOutcome>) -> String {
     let track_options = if status.tracks.is_empty() {
-        "<option value=\"\">No music found in the music folder</option>".to_owned()
+        "<option value=\"\">No music on the phone yet (see below)</option>".to_owned()
     } else {
         status
             .tracks
@@ -982,7 +993,7 @@ fn render_page(status: &Status, d: &DriveSnapshot, routes_dir: &Path, outcome: O
         Some(m) => format!("Driving situation: <b>{}</b> (music folder <code>{}/</code>)", m.folder(), m.folder()),
         None => "Driving situation: unknown".into(),
     };
-    let audio_warning = if status.device { "" } else { "<p class=\"warn\">No sound device found: plug in a speaker and restart robocar-audio.</p>" };
+    let audio_warning = if status.device { "" } else { "<p class=\"warn\">No sound output: the phone's speaker could not be opened. Restart the app.</p>" };
     let drive_disabled = if d.nav_online { "" } else { " disabled" };
 
     fill_template(
@@ -1005,6 +1016,8 @@ fn render_page(status: &Status, d: &DriveSnapshot, routes_dir: &Path, outcome: O
             ("mood", &mood),
             ("audio_warning", audio_warning),
             ("volume", &volume),
+            ("music_folder", &escape_html(&usb_path(&status.music_dir))),
+            ("routes_folder", &escape_html(&usb_path(routes_dir))),
             ("status", message),
         ],
     )
@@ -1013,6 +1026,7 @@ fn render_page(status: &Status, d: &DriveSnapshot, routes_dir: &Path, outcome: O
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::Espeak;
     use std::io::Write as _;
     use std::net::TcpStream;
 
@@ -1025,6 +1039,20 @@ mod tests {
     #[test]
     fn escapes_markup() {
         assert_eq!(escape_html("<a href=\"x\">&'"), "&lt;a href=&quot;x&quot;&gt;&amp;&#39;");
+    }
+
+    #[test]
+    fn the_page_says_where_to_copy_music_and_routes_over_usb() {
+        let phone = Path::new("/storage/emulated/0/Android/data/org.example.robocar/files/music");
+        assert_eq!(usb_path(phone), "Android/data/org.example.robocar/files/music");
+        assert_eq!(usb_path(Path::new("/tmp/stub/music")), "/tmp/stub/music");
+        let (app, _drive, dir) = test_app("usb");
+        let status = Status { music_dir: phone.to_path_buf(), ..app.audio.status() };
+        let html = render_page(&status, &DriveSnapshot::default(), &dir, None, None);
+        assert!(html.contains("<code>Android/data/org.example.robocar/files/music/</code> folder"));
+        assert!(html.contains(&format!("<code>{}/</code> on the phone", dir.display())));
+        assert!(!html.contains("{{"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1090,7 +1118,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("robocar-web-drive-{}", std::process::id()));
         save_route(&dir, Some("loop"), None, "32.88,-117.23\n32.881,-117.231").unwrap();
         let drive = Arc::new(FakeDrive(Mutex::new(Vec::new())));
-        let audio = Arc::new(Audio::new(None, dir.clone(), Default::default(), 0.5, true, true));
+        let audio = Arc::new(Audio::new(None, dir.clone(), Default::default(), 0.5, true, true, Box::new(Espeak), dir.join("tmp")));
         let app = App { audio, drive: drive.clone(), routes_dir: dir.clone(), estop_taps: Default::default() };
         assert_eq!(app.drive_action("start", Some("loop"), None, None), DriveOutcome::Sent);
         assert_eq!(app.drive_action("start", Some("nope"), None, None), DriveOutcome::UnknownRoute);
@@ -1117,7 +1145,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let drive = Arc::new(FakeDrive(Mutex::new(Vec::new())));
-        let audio = Arc::new(Audio::new(None, dir.clone(), Default::default(), 0.5, true, true));
+        let audio = Arc::new(Audio::new(None, dir.clone(), Default::default(), 0.5, true, true, Box::new(Espeak), dir.join("tmp")));
         let app = App { audio, drive: drive.clone(), routes_dir: dir.clone(), estop_taps: Default::default() };
         (app, drive, dir)
     }

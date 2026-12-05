@@ -16,20 +16,20 @@ button.estop{width:100%;background:#d62828;border:3px solid #ff8787;font-size:22
 {{route_map}}{{maps_link}}
 <form method="post" action="/drive"><div class="row"><input name="speed" type="number" min="0.1" max="10" step="0.1" placeholder="Cruise speed, m/s" aria-label="Cruise speed"><button name="action" value="speed"{{drive_disabled}}>Set speed</button></div></form>
 <form method="post" action="/drive"><input name="target" placeholder="Go to: lat,lon or a Google Maps place link" aria-label="Destination"><button name="action" value="goto"{{drive_disabled}}>Drive straight there</button></form>
-<p>The safety system stops for people in the path and for obstacles, and resumes when the path is clear. Traffic cones are driven around.</p></section>
+<p>The safety system watches through the phone's camera: it stops for people and obstacles in the path, and resumes when the path is clear. Traffic cones are driven around.</p></section>
 
 <section id="routes"><h2>Routes</h2>
-<p>Plan a route in <a href="https://www.google.com/mymaps" rel="noreferrer" target="_blank">Google My Maps</a>: draw a line along the path, then ⋮ → Export to KML/KMZ → "Export as KML" (not KMZ), and upload the file here. GPX and GeoJSON files, a Google Maps directions link with coordinates, or one "lat,lon" per line work too.</p>
+<p>Plan a route in <a href="https://www.google.com/mymaps" rel="noreferrer" target="_blank">Google My Maps</a>: draw a line along the path, then ⋮ → Export to KML/KMZ → "Export as KML" (not KMZ), and upload the file here. GPX and GeoJSON files, a Google Maps directions link with coordinates, or one "lat,lon" per line work too. Route files can also be copied over USB into <code>{{routes_folder}}/</code> on the phone.</p>
 <form method="post" action="/route" enctype="multipart/form-data"><input name="name" placeholder="Route name (optional for files)" maxlength="64"><input name="file" type="file" accept=".kml,.gpx,.geojson,.json,.csv,.txt"><textarea name="text" rows="3" placeholder="…or paste KML/GPX, a Google Maps link, or lat,lon lines"></textarea><button class="primary">Save route</button></form>
 <h2>Record a route</h2><p>Drive (or push) the car along the path with GPS fix; a waypoint is stored every 2 m.</p>{{record_block}}
 {{delete_block}}</section>
 
 <section id="camera"><h2>Camera sees</h2>{{seen}}{{camera_calibration}}
-<form method="post" action="/drive"><button name="action" value="recalibrate_camera">Recalibrate camera</button></form><p>The camera calibrates itself against the floor and the lidar while the car runs; recalibrate after moving the camera.</p></section>
+<form method="post" action="/drive"><button name="action" value="recalibrate_camera">Recalibrate camera</button></form><p>The camera's field of view and tilt come from the phone itself (its lens data and its tilt sensor); recalibrate after moving the phone in its mount.</p></section>
 
 <section id="speech"><h2>Text to speech</h2><form method="post" action="/speak"><textarea name="text" rows="3" maxlength="300" placeholder="Type a message for the car…"></textarea><button class="primary">Speak through car</button><button name="preset" value="Excuse me, please.">Excuse me</button> <button name="preset" value="Please move out of the way.">Clear path</button> <button name="preset" value="Thank you!">Thank you</button> <button name="preset" value="Hello! I am an autonomous robocar.">Hello</button></form>
 <form method="post" action="/auto">{{announce_toggle}}</form><p>Announcements: people in the path, obstacles, traffic cones, stop signs, arriving.</p></section>
 
-<section id="music"><h2>Music</h2>{{audio_warning}}<p>{{mood}}</p><form method="post" action="/auto">{{music_toggle}}</form>
+<section id="music"><h2>Music</h2>{{audio_warning}}<p>{{mood}}</p><p>To add music, copy mp3, ogg, wav or flac files over USB into the phone's <code>{{music_folder}}/</code> folder, into one subfolder per driving situation: <code>idle</code>, <code>manual</code>, <code>cruise</code>, <code>caution</code>, <code>stopped</code>, <code>arrived</code>. Files directly in <code>{{music_folder}}/</code> play when a situation's folder is empty.</p><form method="post" action="/auto">{{music_toggle}}</form>
 <form method="post" action="/music"><select name="track" aria-label="Track">{{track_options}}</select><button name="action" value="play">Play</button> <button name="action" value="pause">Pause</button> <button name="action" value="resume">Resume</button> <button name="action" value="stop">Stop</button><p>{{now_playing}}</p><p>Choosing a track turns situation music off.</p><h2>Volume</h2><input name="value" type="range" min="0" max="100" value="{{volume}}" aria-label="Volume"><span>Current: {{volume}}%</span><br><button name="action" value="volume">Set volume</button></form></section>
 </html>

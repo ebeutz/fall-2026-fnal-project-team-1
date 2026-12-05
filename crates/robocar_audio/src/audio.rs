@@ -102,7 +102,7 @@ impl Outcome {
             Outcome::UnknownTrack => "Unknown track",
             Outcome::UnknownAction => "Unknown action",
             Outcome::PlaybackFailed => "Could not play track",
-            Outcome::NoAudioDevice => "No sound device on the car",
+            Outcome::NoAudioDevice => "No sound output on the phone",
         }
     }
 
@@ -118,6 +118,8 @@ impl Outcome {
 
 /// Snapshot of the audio system for status displays.
 pub struct Status {
+    /// The music folder (its `<mood>/` subfolders hold the situation music).
+    pub music_dir: PathBuf,
     pub tracks: Vec<String>,
     pub track: Option<String>,
     pub speaking: bool,
@@ -273,6 +275,7 @@ impl Audio {
         let s = self.lock();
         let busy = s.music.as_ref().is_some_and(|p| !p.empty());
         Status {
+            music_dir: self.music_dir.clone(),
             tracks,
             track: s.track.clone(),
             speaking: s.speaking,

@@ -1,40 +1,44 @@
-//! The phone website and the sound engine without ROS and without the car, for testing
-//! from a laptop with curl or a browser:
+//! The phone website and the sound engine without the phone and without the car, for
+//! testing from a laptop with curl or a browser:
 //!
 //! ```text
-//! cargo run -p robocar_audio --no-default-features --example web_stub
+//! cargo run -p robocar_audio --example web_stub
 //! ```
 //!
-//! The real `web::serve` and `Audio` run against a stand-in for the ROS side. Every
-//! message the node would publish is printed, one line each, with the time since start:
+//! The real `web::serve` and `Audio` run against a stand-in for the car
+//! (`robocar_core::car::Car` on the phone). Every command the website gives the car is
+//! printed, one line each, with the time since start:
 //!
 //! ```text
-//! 12.345 safety/estop true
-//! 12.901 nav/command "start loop" -> accepted: Start(Some("loop")); route file: loop.gpx
+//! 12.345 estop true
+//! 12.901 command "start loop" -> accepted: Start(Some("loop")); route file: loop.gpx
 //! ```
 //!
-//! `nav/command` texts are parsed with robocar-navigator's own parser
+//! Navigator commands are parsed with the navigator's own parser
 //! (`robocar_autonomy::commands`) and route names are looked up the way the navigator
 //! does, so "accepted" means the navigator would take that exact text.
+//!
+//! Speech uses espeak-ng (`Espeak`), where the phone uses Android's TextToSpeech.
 //!
 //! Environment:
 //! - `LISTEN`: address, default `127.0.0.1:8000`
 //! - `ROUTES_DIR`, `MUSIC_DIR`: default to folders under the system temp directory
-//! - `SOUND`: `none` (default: no sound device, as in CI), `default` (the machine's
-//!   speaker), `virtual` (a device that plays to nowhere in real time and prints when
-//!   it goes quiet or loud) or `stalled` (a device that never takes a sample, like a
-//!   USB speaker that hung)
+//! - `SOUND`: `none` (default: no sound output, as in CI), `default` (the machine's
+//!   speaker, opened with `Speaker` as on the phone), `virtual` (an output that plays to
+//!   nowhere in real time and prints when it goes quiet or loud) or `stalled` (an output
+//!   that never takes a sample, like a sound device that hung)
 //! - `SCENE`: what the stand-in car reports: `parked` (default), `driving`, `person`,
 //!   `offline` (no navigator, safety or camera) or `hostile` (markup in every text the
 //!   page shows, to check it is escaped)
 
-use robocar_audio::audio::{Audio, Voice};
-use robocar_audio::drive::{Drive, DriveSnapshot, SeenObject};
-use robocar_audio::web;
+use robocar_audio::audio::{Audio, AudioHandle, Espeak, Voice};
+use robocar_audio::{web, Speaker};
 use robocar_autonomy::audio_policy::Mood;
 use robocar_autonomy::codes::{nav, safety};
 use robocar_autonomy::commands::{self, NavCommand};
 use robocar_autonomy::route;
+use robocar_core::drive::{Drive, DriveSnapshot, SeenObject};
+use robocar_core::platform::AudioSink;
 use std::num::NonZero;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -49,7 +53,7 @@ fn say(line: &str) {
     println!("{:.3} {line}", since_start());
 }
 
-/// Prints the library's own log lines (what the node writes to the journal).
+/// Prints the library's own log lines (what the app writes to logcat).
 struct PrintLog;
 
 impl log::Log for PrintLog {
@@ -64,7 +68,7 @@ impl log::Log for PrintLog {
     fn flush(&self) {}
 }
 
-/// The route file robocar-navigator would load for `name` (its `route_file`).
+/// The route file the navigator would load for `name` (its `route_file`).
 fn navigator_route_file(dir: &Path, name: &str) -> Option<PathBuf> {
     let stem = route::sanitize_name(name)?;
     let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
@@ -91,7 +95,7 @@ impl Drive for StubDrive {
         let mut s = self.state.lock().unwrap();
         match commands::parse(cmd) {
             Err(e) => {
-                say(&format!("nav/command {cmd:?} -> REJECTED by the navigator's parser: {e}"));
+                say(&format!("command {cmd:?} -> REJECTED by the navigator's parser: {e}"));
                 s.message = e;
             }
             Ok(c) => {
@@ -137,7 +141,7 @@ impl Drive for StubDrive {
                     }
                     NavCommand::Speed(_) => {}
                 }
-                say(&format!("nav/command {cmd:?} -> accepted: {c:?}{note}"));
+                say(&format!("command {cmd:?} -> accepted: {c:?}{note}"));
                 s.message = format!("{c:?}");
             }
         }
@@ -148,17 +152,17 @@ impl Drive for StubDrive {
         let mut s = self.state.lock().unwrap();
         s.estop = on;
         s.safety_state = if on { safety::ESTOP } else { safety::IDLE };
-        // As robocar-navigator: the emergency stop pauses a running route, and it stays
+        // As the navigator: the emergency stop pauses a running route, and it stays
         // paused when the stop is released ('resume' goes on).
         if on && matches!(s.mode, nav::FOLLOWING | nav::WAITING | nav::AVOIDING | nav::NO_FIX) {
             s.mode = nav::PAUSED;
         }
-        say(&format!("safety/estop {on}"));
+        say(&format!("estop {on}"));
         Ok(())
     }
 
     fn recalibrate_camera(&self) -> Result<(), String> {
-        say("camera/calibration/reset \"reset\"");
+        say("recalibrate camera");
         Ok(())
     }
 }
@@ -172,7 +176,7 @@ fn scene(name: &str) -> DriveSnapshot {
         latitude: 32.8803,
         longitude: -117.2342,
         heading: 45.0,
-        camera_calibration: "field of view 68.2°, aimed 1.4° left, 0.41 m ahead of the rear axle; 0.21 m high, tilted 7.5° down (from the floor)".into(),
+        camera_calibration: "field of view 66.0° (camera), 0.20 m high, tilted 7.5° down (gravity)".into(),
         ..Default::default()
     };
     let seen = |class: &str, distance: f32, in_path: bool| SeenObject { class: class.into(), distance, in_path };
@@ -221,7 +225,7 @@ fn scene(name: &str) -> DriveSnapshot {
     }
 }
 
-/// A sound device that goes nowhere: takes samples in real time and reports when the
+/// A sound output that goes nowhere: takes samples in real time and reports when the
 /// output turns quiet or loud.
 fn virtual_device() -> rodio::mixer::Mixer {
     let rate = 44_100u32;
@@ -260,17 +264,17 @@ fn main() {
         std::fs::create_dir_all(music_dir.join(m.folder())).expect("music dir");
     }
 
-    // Kept alive until the process ends, like the node does.
-    let mut output = None;
+    // Kept alive until the process ends, like the app does.
+    let mut speaker = None;
     let (mixer, _stalled) = match env("SOUND").as_deref() {
-        Some("default") => match rodio::DeviceSinkBuilder::open_default_sink() {
-            Ok(o) => {
-                let m = o.mixer().clone();
-                output = Some(o);
+        Some("default") => match Speaker::open() {
+            Ok(s) => {
+                let m = s.mixer();
+                speaker = Some(s);
                 (Some(m), None)
             }
             Err(e) => {
-                say(&format!("no sound device: {e}"));
+                say(&format!("no sound output: {e}"));
                 (None, None)
             }
         },
@@ -281,32 +285,32 @@ fn main() {
         }
         _ => (None, None),
     };
-    let audio = Arc::new(Audio::new(mixer, music_dir, Voice::default(), 0.6, true, true));
+    let audio = Arc::new(Audio::new(mixer, music_dir, Voice::default(), 0.6, true, true, Box::new(Espeak), tmp.join("cache")));
     let scene_name = env("SCENE").unwrap_or_else(|| "parked".into());
     let drive = Arc::new(StubDrive { state: Mutex::new(scene(&scene_name)), routes_dir: routes_dir.clone() });
 
-    // What the node's 5 Hz timer does for the music.
+    // What the car's control loop does for the music (through the same `AudioSink`).
     {
-        let (audio, drive) = (audio.clone(), drive.clone());
+        let (sink, drive) = (AudioHandle(audio.clone()), drive.clone());
         std::thread::spawn(move || {
             let mut moods = robocar_autonomy::audio_policy::MoodTracker::default();
             loop {
                 let d = drive.snapshot();
                 let state = robocar_autonomy::audio_policy::DriveState { nav_mode: d.mode, safety_state: d.safety_state, manual: d.source == "teleop" };
                 if let Some(m) = moods.update(Instant::now(), robocar_autonomy::audio_policy::mood(&state)) {
-                    audio.set_mood(m);
+                    sink.set_mood(m);
                 }
-                audio.tick();
+                sink.tick();
                 std::thread::sleep(Duration::from_millis(200));
             }
         });
     }
 
-    say(&format!("website on http://{listen} (user 'car'), scene '{scene_name}', routes in {}", routes_dir.display()));
+    say(&format!("website on http://{listen}, scene '{scene_name}', routes in {}", routes_dir.display()));
     let app = web::App { audio, drive, routes_dir, estop_taps: Default::default() };
     if let Err(e) = web::serve(app, &listen, 4) {
         eprintln!("website: {e}");
         std::process::exit(1);
     }
-    drop(output);
+    drop(speaker);
 }

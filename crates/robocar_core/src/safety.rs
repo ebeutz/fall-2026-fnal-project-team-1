@@ -1,0 +1,329 @@
+//! The safety governor (was `robocar-safety`): command mux and collision guard, between
+//! every driver and the VESC.
+//!
+//! Each control cycle it takes the controller's command while that is fresh, else the
+//! navigator's, and passes it on with its speed limited (never its steering) so the car
+//! can stop before the nearest obstacle along its steering arc; zero while a person is in
+//! the path or the emergency stop is on. With nobody commanding it gives nothing, so the
+//! VESC driver's own timeout stops the motor; the emergency stop holds the car (zero
+//! speed, sent continuously) until it is released.
+//!
+//! Changes from the Pi: the obstacles are the camera's objects ([`crate::obstacles`]), not
+//! the lidar scan and the stereo depth. A camera that has sent no frame for
+//! `scan_timeout` is what a missing scan was: `blind_speed` (0: no driving), and the
+//! status says that the camera is not running. The age of the obstacles is the age of the
+//! frame they come from (capture to now, which includes the time the model took on it)
+//! instead of the lidar's revolution time. Reversing is checked only against what the
+//! camera sees ahead (the nose swinging out), not against anything behind the car.
+
+use crate::config::SafetyConfig;
+use crate::msgs::Cmd;
+use robocar_autonomy::codes::safety as st;
+use robocar_autonomy::lidar::{self, CarGeometry};
+use robocar_autonomy::safety::{govern, Decision, PersonLatch, SafetyParams, Situation};
+
+/// The camera counts as stopped after this long without a frame (s); also for the person
+/// latch.
+pub const CAMERA_QUIET: f64 = 1.0;
+
+/// What the governor is doing and why (was robocar_interfaces/SafetyStatus).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SafetyStatus {
+    /// `robocar_autonomy::codes::safety`.
+    pub state: u8,
+    /// Who is driving: "teleop", "nav" or "".
+    pub source: &'static str,
+    pub requested_speed: f64,
+    pub speed: f64,
+    pub speed_limit: f64,
+    /// m; NaN with nobody in the path.
+    pub person_distance: f64,
+    pub estop: bool,
+    pub reason: String,
+}
+
+/// One cycle's result.
+#[derive(Clone, Debug)]
+pub struct SafetyOut {
+    /// The command for the VESC, if any.
+    pub cmd: Option<Cmd>,
+    pub decision: Decision,
+    pub status: SafetyStatus,
+    /// Free distance along the commanded arc, as the governor saw it (None: no camera).
+    pub arc: Option<f64>,
+}
+
+/// The obstacles of the latest camera frame.
+struct Frame {
+    points: Vec<(f64, f64)>,
+    /// When it arrived and when it was captured, s.
+    arrived: f64,
+    captured: f64,
+}
+
+pub struct Governor {
+    pub cfg: SafetyConfig,
+    teleop: Option<(Cmd, f64)>,
+    nav: Option<(Cmd, f64)>,
+    frame: Option<Frame>,
+    /// The person in the path to stop for.
+    person: PersonLatch,
+    detections_at: Option<f64>,
+    /// When the camera's model last looked for people: a frame it saw.
+    people_checked_at: Option<f64>,
+    estop: bool,
+    /// Last source that commanded, to send one zero when it goes quiet.
+    last_source: &'static str,
+    /// When a command that is not a number was last reported.
+    last_bad_cmd: Option<f64>,
+}
+
+impl Governor {
+    pub fn new(cfg: SafetyConfig) -> Governor {
+        let estop = cfg.estop_at_start;
+        Governor { cfg, teleop: None, nav: None, frame: None, person: PersonLatch::default(), detections_at: None, people_checked_at: None, estop, last_source: "", last_bad_cmd: None }
+    }
+
+    fn geometry(&self) -> CarGeometry {
+        let c = &self.cfg;
+        // The points are in the car frame already: no sensor offset.
+        CarGeometry { half_width: c.half_width, margin: c.margin, lidar_x: 0.0, front_x: c.front_x, rear_x: c.rear_x }
+    }
+
+    /// The controller's command (was `cmd_vel/teleop`).
+    pub fn on_teleop(&mut self, cmd: Cmd, now: f64) {
+        self.teleop = Some((cmd, now));
+    }
+
+    /// The navigator's command (was `cmd_vel/nav`).
+    pub fn on_nav(&mut self, cmd: Cmd, now: f64) {
+        self.nav = Some((cmd, now));
+    }
+
+    /// A camera frame arrived at `now`, captured at `captured`: its obstacle points, the
+    /// nearest person in the path, and whether the model saw it.
+    pub fn on_frame(&mut self, points: Vec<(f64, f64)>, person: Option<f64>, people_checked: bool, captured: f64, now: f64) {
+        let captured = captured.min(now);
+        self.frame = Some(Frame { points, arrived: now, captured });
+        self.detections_at = Some(now);
+        // The detector sends every frame, also while its model is loading or has failed:
+        // only the cone colours were looked at then. Such a frame does not show the path
+        // clear of people. For the person latch it is no frame at all, so a person seen
+        // before stays held, as with a camera that stopped.
+        if people_checked {
+            self.people_checked_at = Some(now);
+            self.person.frame(person, captured);
+        }
+    }
+
+    pub fn estop(&self) -> bool {
+        self.estop
+    }
+
+    /// Engage (true) or release (false) the emergency stop (was `safety/estop`).
+    pub fn set_estop(&mut self, on: bool, now: f64) {
+        if self.estop != on {
+            if on {
+                log::warn!("EMERGENCY STOP engaged");
+            } else {
+                log::info!("emergency stop released");
+                // The way out when the camera died with a person in view: whoever releases
+                // the stop has looked. A camera that still runs and still sees them keeps
+                // the car stopped.
+                if self.person.waiting_for_camera(now, CAMERA_QUIET) {
+                    log::warn!("releasing the stop for a person the camera can no longer confirm");
+                    self.person.clear();
+                }
+            }
+        }
+        self.estop = on;
+    }
+
+    /// One control cycle.
+    pub fn tick(&mut self, now: f64) -> SafetyOut {
+        let c = self.cfg.clone();
+        let fresh = |t: f64, timeout: f64| now - t <= timeout;
+        let geo = self.geometry();
+        let range = c.max_range;
+
+        let (mut cmd, source) = match (&self.teleop, &self.nav) {
+            (Some((t, at)), _) if fresh(*at, c.cmd_timeout) => (Some(*t), "teleop"),
+            (_, Some((t, at))) if fresh(*at, c.cmd_timeout) => (Some(*t), "nav"),
+            _ => (None, ""),
+        };
+        // A speed or steering angle that is not a number (a bug upstream) is nothing to
+        // follow: a NaN steering angle has no arc to check and would put the servo at one
+        // end. Stop instead.
+        if let Some(cm) = &mut cmd {
+            if !cm.speed.is_finite() || !cm.steer.is_finite() {
+                if self.last_bad_cmd.is_none_or(|t| now - t >= 2.0) {
+                    log::warn!("{source} commanded speed {} and steering {}: not numbers, stopping", cm.speed, cm.steer);
+                    self.last_bad_cmd = Some(now);
+                }
+                *cm = Cmd::default();
+            }
+        }
+
+        // The camera's obstacles while its frames keep coming. Without them there is
+        // nothing to judge the way by.
+        let frame = self.frame.as_ref().filter(|f| fresh(f.arrived, c.scan_timeout));
+        let points = frame.map(|f| f.points.as_slice());
+        // How long ago the frame was captured: the car has driven on since, so the
+        // obstacles are nearer than the points say.
+        let age = frame.map_or(0.0, |f| now - f.captured);
+        let steer = cmd.map(|c| c.steer).unwrap_or(0.0);
+        // The circle asked for, and the one the car will drive if the servo cannot turn
+        // that far: free on both, or not free.
+        let circles = lidar::curvatures(steer, c.max_steering, c.wheelbase);
+        let arc = points.map(|p| circles.iter().map(|&k| lidar::free_along_arc(p, k, &geo, range)).fold(range, f64::min));
+        // Backing up, the car follows the same circle the other way.
+        let behind = points.map(|p| circles.iter().map(|&k| lidar::free_behind_arc(p, k, &geo, range)).fold(range, f64::min));
+
+        // Held until the camera shows the path clear for `person_hold`: a camera that
+        // stops sending frames has not seen the person leave.
+        let person = self.person.person(c.person_hold);
+        let person_unconfirmed = self.person.waiting_for_camera(now, CAMERA_QUIET);
+        let situation = Situation {
+            free_ahead: arc,
+            free_behind: behind,
+            // Seen in the path and then not at all: they can be anywhere by now.
+            person_in_path: if person_unconfirmed { Some(0.0) } else { person },
+            estop: self.estop,
+            age,
+            person_age: self.person.age(now),
+        };
+        let p = SafetyParams {
+            stop_distance: c.stop_distance,
+            decel: c.decel,
+            reaction_time: c.reaction_time,
+            max_speed: c.max_speed,
+            max_reverse: c.max_reverse,
+            blind_speed: c.blind_speed,
+            min_speed: c.min_speed,
+        };
+        let requested = cmd.map(|c| c.speed).unwrap_or(0.0);
+        let d = govern(requested, &situation, &p, c.person_stop_distance);
+
+        let out = match (&cmd, self.estop) {
+            (Some(cm), _) => {
+                self.last_source = source;
+                Some(Cmd { speed: d.speed, steer: cm.steer })
+            }
+            (None, true) => Some(Cmd::default()),
+            (None, false) if !self.last_source.is_empty() => {
+                // The driver went quiet: one zero, then silence (VESC timeout).
+                self.last_source = "";
+                Some(Cmd::default())
+            }
+            (None, false) => None,
+        };
+
+        let camera_ok = self.detections_at.is_some_and(|t| fresh(t, CAMERA_QUIET));
+        let people_ok = self.people_checked_at.is_some_and(|t| fresh(t, CAMERA_QUIET));
+        let reason = match d.state {
+            st::STOP_PERSON if person_unconfirmed => format!(
+                "person last seen {:.1} m ahead, then the camera stopped: holding (engage and release the emergency stop to go on)",
+                person.unwrap_or(f64::NAN)
+            ),
+            st::STOP_PERSON => format!("person {:.1} m ahead in the path", person.unwrap_or(f64::NAN)),
+            st::STOP_OBSTACLE if requested < 0.0 => format!("obstacle {:.2} m behind", behind.unwrap_or(0.0)),
+            st::SLOW if requested < 0.0 => format!("obstacle {:.1} m behind: limited to {:.2} m/s", behind.unwrap_or(0.0), d.limit),
+            st::STOP_OBSTACLE => format!("obstacle {:.2} m ahead", arc.unwrap_or(0.0)),
+            st::SLOW if person.is_some() => {
+                format!("person {:.1} m and obstacle {:.1} m ahead: limited to {:.2} m/s", person.unwrap_or(f64::NAN), arc.unwrap_or(0.0), d.limit)
+            }
+            st::SLOW => format!("obstacle {:.1} m ahead: limited to {:.2} m/s", arc.unwrap_or(0.0), d.limit),
+            st::NO_SCAN if d.limit > 0.0 => format!("the camera is not running: obstacles are not seen, limited to {:.2} m/s", d.limit),
+            st::NO_SCAN => "the camera is not running: obstacles are not seen, not driving".to_string(),
+            st::ESTOP => "emergency stop".to_string(),
+            _ if !camera_ok => "camera detections unavailable: people are not checked".to_string(),
+            _ if !people_ok => "the camera's model is not running: only traffic cones are seen, not people or vehicles".to_string(),
+            _ => String::new(),
+        };
+        let status = SafetyStatus {
+            state: d.state,
+            source,
+            requested_speed: requested,
+            speed: d.speed,
+            speed_limit: d.limit,
+            person_distance: person.unwrap_or(f64::NAN),
+            estop: self.estop,
+            reason,
+        };
+        SafetyOut { cmd: out, decision: d, status, arc }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gov() -> Governor {
+        Governor::new(SafetyConfig::default())
+    }
+
+    #[test]
+    fn a_frame_the_model_did_not_see_does_not_show_the_path_clear() {
+        let mut g = gov();
+        g.on_frame(Vec::new(), Some(2.0), true, 0.0, 0.0);
+        // The model fails: frames keep coming at 15 Hz, with the cones only.
+        for i in 1..=45 {
+            let t = i as f64 / 15.0;
+            g.on_frame(Vec::new(), None, false, t, t);
+        }
+        assert_eq!(g.person.person(1.0), Some(2.0), "nobody has looked for the person since");
+        assert!(g.person.waiting_for_camera(3.0, CAMERA_QUIET));
+        g.on_nav(Cmd { speed: 1.0, steer: 0.0 }, 3.0);
+        let o = g.tick(3.0);
+        assert_eq!((o.status.state, o.cmd.unwrap().speed), (st::STOP_PERSON, 0.0));
+        assert!(o.status.reason.contains("then the camera stopped"), "{}", o.status.reason);
+        // The model is back and sees the path clear for longer than person_hold.
+        for i in 0..=20 {
+            let t = 3.0 + i as f64 / 15.0;
+            g.on_frame(Vec::new(), None, true, t, t);
+        }
+        assert_eq!(g.person.person(1.0), None);
+        g.on_nav(Cmd { speed: 1.0, steer: 0.0 }, 4.4);
+        assert_eq!(g.tick(4.4).status.state, st::CLEAR);
+    }
+
+    #[test]
+    fn no_camera_no_driving_and_the_status_says_why() {
+        let mut g = gov();
+        g.on_teleop(Cmd { speed: 1.0, steer: 0.1 }, 0.0);
+        let o = g.tick(0.0);
+        assert_eq!((o.status.state, o.cmd, o.status.source), (st::NO_SCAN, Some(Cmd { speed: 0.0, steer: 0.1 }), "teleop"));
+        assert!(o.status.reason.contains("camera is not running"), "{}", o.status.reason);
+        // Frames come: driving, with nothing in the way.
+        g.on_frame(Vec::new(), None, true, 0.9, 1.0);
+        g.on_teleop(Cmd { speed: 1.0, steer: 0.1 }, 1.0);
+        assert_eq!(g.tick(1.0).cmd.unwrap().speed, 1.0);
+        // Then they stop for longer than scan_timeout.
+        g.on_teleop(Cmd { speed: 1.0, steer: 0.1 }, 1.6);
+        assert_eq!(g.tick(1.6).status.state, st::NO_SCAN);
+        // A cone 1 m ahead in a fresh frame.
+        g.on_frame(lidar::obstacle_points(1.5, 0.0, 0.2), None, true, 1.6, 1.7);
+        let o = g.tick(1.7);
+        assert_eq!(o.status.state, st::STOP_OBSTACLE, "{}", o.status.reason);
+        // The next frame without it replaces it.
+        g.on_frame(Vec::new(), None, true, 1.75, 1.8);
+        assert_eq!(g.tick(1.8).status.state, st::CLEAR);
+    }
+
+    #[test]
+    fn one_zero_when_the_driver_goes_quiet_and_the_stop_holds() {
+        let mut g = gov();
+        g.on_frame(Vec::new(), None, true, 0.0, 0.0);
+        g.on_nav(Cmd { speed: 1.0, steer: 0.0 }, 0.0);
+        assert!(g.tick(0.0).cmd.is_some());
+        g.on_frame(Vec::new(), None, true, 0.6, 0.6);
+        assert_eq!(g.tick(0.6).cmd, Some(Cmd::default()));
+        assert_eq!(g.tick(0.65).cmd, None);
+        g.set_estop(true, 0.7);
+        let o = g.tick(0.7);
+        assert_eq!((o.cmd, o.status.state, o.status.estop), (Some(Cmd::default()), st::ESTOP, true));
+        g.on_nav(Cmd { speed: f64::NAN, steer: 0.0 }, 0.75);
+        g.set_estop(false, 0.75);
+        assert_eq!(g.tick(0.75).cmd, Some(Cmd::default()), "NaN is a stop");
+    }
+}
