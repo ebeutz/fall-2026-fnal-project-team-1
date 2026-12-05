@@ -582,13 +582,15 @@ mod tests {
         inbox: Vec<u8>,
         told: Arc<Mutex<Vec<Command>>>,
         unplug: Arc<AtomicBool>,
+        /// USB connected, the battery not: told everything, answers nothing.
+        silent: bool,
     }
 
     impl VescTransport for Emulated {
         fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
             for p in self.dec.push(data) {
                 if let Some(c) = Command::parse(&p) {
-                    if c == Command::GetValues {
+                    if c == Command::GetValues && !self.silent {
                         self.inbox.extend(proto::encode(&Values { erpm: 0.0, voltage_input: 12.4, ..Default::default() }.payload()));
                     }
                     self.told.lock().unwrap().push(c);
@@ -619,7 +621,7 @@ mod tests {
         let unplug = Arc::new(AtomicBool::new(false));
         let runner = {
             let (car, told, unplug) = (car.clone(), told.clone(), unplug.clone());
-            std::thread::spawn(move || car.run_vesc(&mut Emulated { dec: Decoder::default(), inbox: Vec::new(), told, unplug }))
+            std::thread::spawn(move || car.run_vesc(&mut Emulated { dec: Decoder::default(), inbox: Vec::new(), told, unplug, silent: false }))
         };
         // The controller with frames from the camera.
         for _ in 0..12 {
@@ -677,12 +679,89 @@ mod tests {
         let unplug = Arc::new(AtomicBool::new(false));
         let runner = {
             let (car, told, unplug) = (car.clone(), told.clone(), unplug.clone());
-            std::thread::spawn(move || car.run_vesc(&mut Emulated { dec: Decoder::default(), inbox: Vec::new(), told, unplug }))
+            std::thread::spawn(move || car.run_vesc(&mut Emulated { dec: Decoder::default(), inbox: Vec::new(), told, unplug, silent: false }))
         };
         std::thread::sleep(Duration::from_millis(100));
         unplug.store(true, Ordering::SeqCst);
         assert!(runner.join().unwrap().is_err());
         assert!(!told.lock().unwrap().contains(&Command::SetRpm(2.0 * 4614.0)), "a command from before the link was replayed");
         car.shutdown();
+    }
+
+    /// The emergency stop from the website or the app (the `Drive` trait) while the car is
+    /// driven by controller: from the next cycle on the VESC is told to brake, the snapshot
+    /// shows it at once, and it stays until released. The link is unplugged and plugged in
+    /// again (the app reconnects): driving goes on through the new link; a second link at
+    /// the same time is refused. A VESC that does not answer (no battery) shows on the
+    /// screen. Shut down mid-drive, the last word to the VESC is the stop, and a link opened
+    /// after that only sends the stop.
+    #[test]
+    fn the_stop_reconnects_and_shutdown_through_the_car() {
+        let dir = tempfile::tempdir().unwrap();
+        let car = Car::start(Config::default(), Dirs { routes: dir.path().to_path_buf(), data: dir.path().join("data") }, Arc::new(Silent));
+        let plug = |silent: bool| {
+            let told = Arc::new(Mutex::new(Vec::new()));
+            let unplug = Arc::new(AtomicBool::new(false));
+            let runner = {
+                let (car, told, unplug) = (car.clone(), told.clone(), unplug.clone());
+                std::thread::spawn(move || car.run_vesc(&mut Emulated { dec: Decoder::default(), inbox: Vec::new(), told, unplug, silent }))
+            };
+            (told, unplug, runner)
+        };
+        let drive = |ms: u64| {
+            for _ in 0..ms / 50 {
+                car.on_detections(&Detections { stamp: Instant::now(), width: 640, height: 480, inference_ms: 50.0, objects: Vec::new() });
+                car.on_gamepad(Gamepad { connected: true, lb: true, left_y: 0.5, ..Default::default() });
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        let (told, unplug, runner) = plug(false);
+        drive(600);
+        assert!(told.lock().unwrap().contains(&Command::SetRpm(2307.0)));
+        // A second link while the first drives: refused.
+        assert!(car.run_vesc(&mut Emulated { dec: Decoder::default(), inbox: Vec::new(), told: Default::default(), unplug: Default::default(), silent: false }).is_err());
+
+        Drive::set_estop(&*car, true).unwrap();
+        assert!(car.snapshot().estop, "shown before the next status");
+        told.lock().unwrap().clear();
+        drive(1000);
+        let after: Vec<Command> = told.lock().unwrap().iter().filter(|c| matches!(c, Command::SetRpm(_))).copied().collect();
+        assert!(!after.is_empty() && after.iter().all(|c| *c == proto::STOP), "{after:?}");
+        assert!(car.screen_lines().iter().any(|l| l.contains("emergency stop") || l.contains("ESTOP") || l.contains("estop")), "{:?}", car.screen_lines());
+        Drive::set_estop(&*car, false).unwrap();
+        told.lock().unwrap().clear();
+        drive(600);
+        assert!(told.lock().unwrap().contains(&Command::SetRpm(2307.0)), "released: drives again");
+
+        // Unplugged and plugged in again.
+        unplug.store(true, Ordering::SeqCst);
+        assert!(runner.join().unwrap().is_err());
+        assert!(!car.vesc_connected());
+        assert!(car.screen_lines().iter().any(|l| l == "VESC: not connected"));
+        let (told, _unplug, runner) = plug(false);
+        drive(600);
+        assert!(told.lock().unwrap().contains(&Command::SetRpm(2307.0)), "{:?}", told.lock().unwrap());
+        assert_eq!(told.lock().unwrap().first(), Some(&Command::FwVersion));
+
+        // Shut down mid-drive.
+        car.shutdown();
+        runner.join().unwrap().unwrap();
+        assert_eq!(told.lock().unwrap().last(), Some(&proto::STOP));
+        let (told, _unplug, runner) = plug(false);
+        runner.join().unwrap().unwrap();
+        assert_eq!(*told.lock().unwrap(), vec![proto::STOP]);
+
+        // A VESC that does not answer, on a new car.
+        let car2 = Car::start(Config::default(), Dirs { routes: dir.path().to_path_buf(), data: dir.path().join("data") }, Arc::new(Silent));
+        let (told, unplug) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicBool::new(false)));
+        let runner = {
+            let (car2, told, unplug) = (car2.clone(), told.clone(), unplug.clone());
+            std::thread::spawn(move || car2.run_vesc(&mut Emulated { dec: Decoder::default(), inbox: Vec::new(), told, unplug, silent: true }))
+        };
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(car2.screen_lines().iter().any(|l| l.contains("not answering")), "{:?}", car2.screen_lines());
+        car2.shutdown();
+        runner.join().unwrap().unwrap();
+        assert_eq!(told.lock().unwrap().last(), Some(&proto::STOP));
     }
 }
