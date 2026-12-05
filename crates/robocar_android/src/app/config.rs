@@ -101,4 +101,15 @@ a = 1
         let t: Table = wrapped("camera", &s.camera).parse().unwrap();
         assert_eq!(t["camera"]["width"].as_integer(), Some(640));
     }
+
+    /// The file packed into the APK has only known tables, and its [camera] table parses.
+    #[test]
+    fn shipped_file_splits_cleanly() {
+        let s = split(include_str!("../../../../config/robocar.toml"));
+        assert!(s.errors.is_empty(), "{:?}", s.errors);
+        let cam: crate::media::camera::CameraConfig = toml::Value::Table(s.camera).try_into().unwrap();
+        assert_eq!(cam, crate::media::camera::CameraConfig::default());
+        assert!(!s.detector.is_empty());
+    }
+
 }

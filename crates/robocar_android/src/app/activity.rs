@@ -10,12 +10,11 @@
 use super::estop::Tap;
 use super::gamepad::{self, Axes, PadState};
 use super::render::{self, Screen};
-use super::start::{self, Shared};
+use super::start::{self, Process};
 use crate::jni::{self as aj, input_devices, permissions};
 use android_activity::input::{Axis, InputEvent, KeyAction, MotionAction, MotionEvent};
 use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent, WindowManagerFlags};
-use robocar_core::drive::Drive;
-use std::sync::{Arc, Once};
+use std::sync::Once;
 use std::time::{Duration, Instant};
 
 fn init_logging() {
@@ -55,9 +54,11 @@ pub fn run(app: AndroidApp) {
         // Without a context nothing of the framework is reachable; still show the screen.
         log::error!("application context: {e}");
     }
-    let shared = start::shared(&app);
+    // Starts the car in the background (once per process): this thread must answer
+    // Android's lifecycle calls at once.
+    let process = start::process(&app);
     app.set_window_flags(WindowManagerFlags::KEEP_SCREEN_ON, WindowManagerFlags::empty());
-    let screen = render::spawn(shared.clone());
+    let screen = render::spawn(process);
 
     let mut pad = PadState::default();
     let mut asked = false;
@@ -72,11 +73,11 @@ pub fn run(app: AndroidApp) {
                     MainEvent::InitWindow { .. } => screen.set_window(app.native_window()),
                     MainEvent::TerminateWindow { .. } => screen.set_window(None),
                     MainEvent::Pause | MainEvent::Stop => {
-                        shared.set_paused(true);
+                        process.set_paused(true);
                         pad.reset();
                     }
                     MainEvent::Resume { .. } => {
-                        shared.set_paused(false);
+                        process.set_paused(false);
                         if !asked {
                             asked = true;
                             ask_permissions(&app);
@@ -99,7 +100,7 @@ pub fn run(app: AndroidApp) {
         match app.input_events_iter() {
             Ok(mut iter) => loop {
                 let more = iter.next(|event| {
-                    let (status, changed) = handle_input(event, &mut pad, &shared, &screen, &app);
+                    let (status, changed) = handle_input(event, &mut pad, process, &screen, &app);
                     pad_changed |= changed;
                     status
                 });
@@ -123,12 +124,15 @@ pub fn run(app: AndroidApp) {
                 }
             }
         }
-        if !shared.paused() && focused {
-            if let Some(p) = pad.publish(now, pad_changed) {
+        // Until the car has started the controller's input goes nowhere.
+        if let Some(shared) = process.shared() {
+            if !process.paused() && focused {
+                if let Some(p) = pad.publish(now, pad_changed) {
+                    shared.car.on_gamepad(p);
+                }
+            } else if let Some(p) = pad.publish(now, false).filter(|p| !p.connected) {
                 shared.car.on_gamepad(p);
             }
-        } else if let Some(p) = pad.publish(now, false).filter(|p| !p.connected) {
-            shared.car.on_gamepad(p);
         }
     }
     screen.stop();
@@ -151,7 +155,7 @@ fn axes(m: &MotionEvent) -> Axes {
 }
 
 /// One input event; whether it was handled, and whether the controller state changed.
-fn handle_input(event: &InputEvent, pad: &mut PadState, shared: &Arc<Shared>, screen: &Screen, app: &AndroidApp) -> (InputStatus, bool) {
+fn handle_input(event: &InputEvent, pad: &mut PadState, process: &Process, screen: &Screen, app: &AndroidApp) -> (InputStatus, bool) {
     match event {
         InputEvent::MotionEvent(m) => {
             let source: u32 = m.source().into();
@@ -163,7 +167,7 @@ fn handle_input(event: &InputEvent, pad: &mut PadState, shared: &Arc<Shared>, sc
                 let down = matches!(m.action(), MotionAction::Down | MotionAction::PointerDown);
                 if down {
                     let p = m.pointer_at_index(m.pointer_index());
-                    touch(p.y(), shared, screen, app);
+                    touch(p.y(), process, screen, app);
                 }
                 return (InputStatus::Handled, false);
             }
@@ -190,22 +194,25 @@ fn handle_input(event: &InputEvent, pad: &mut PadState, shared: &Arc<Shared>, sc
 }
 
 /// A finger touched the screen at height `y` (window pixels).
-fn touch(y: f32, shared: &Arc<Shared>, screen: &Screen, app: &AndroidApp) {
+fn touch(y: f32, process: &Process, screen: &Screen, app: &AndroidApp) {
+    let shared = process.shared();
     if screen.touch_in_bar(y) {
-        let engaged = Drive::snapshot(&*shared.car).estop;
-        let tap = screen.estop.lock().unwrap_or_else(|p| p.into_inner()).tap(engaged, Instant::now());
-        match tap {
-            Tap::Engage => {
+        let engaged = process.estop();
+        let tap = screen.estop.lock().unwrap_or_else(|p| p.into_inner()).tap(&*process.taps, engaged, Instant::now());
+        match (tap, shared) {
+            (Tap::Engage, _) => {
+                // Before the car exists this is latched and engaged when it does.
                 log::warn!("emergency stop: engaged on the screen");
-                shared.car.set_estop(true);
+                process.engage_estop();
             }
-            Tap::Release => {
+            (Tap::Release, Some(s)) => {
                 log::info!("emergency stop: released on the screen");
-                shared.car.set_estop(false);
+                s.car.set_estop(false);
             }
-            Tap::TooSoon => log::info!("emergency stop: release refused (tapped within 3 s)"),
+            (Tap::Release, None) => log::info!("emergency stop: no release before the car has started"),
+            (Tap::TooSoon, _) => log::info!("emergency stop: release refused (tapped within 3 s)"),
         }
-    } else if !shared.status().missing.is_empty() {
+    } else if shared.is_none_or(|s| !s.status().missing.is_empty()) {
         ask_permissions(app);
     }
 }

@@ -2,8 +2,8 @@
 # tensorflow/lite project plus our libtensorflowlite_c.so. It stands in for
 # tensorflow/lite/c/CMakeLists.txt, which links the C library against the static
 # tensorflow-lite archive and so only exports the C functions c_api.cc happens to pull in;
-# here the XNNPACK delegate's entry points, which the app looks up with dlsym, are pulled in
-# explicitly. (Android uses Google's prebuilt library, see scripts/build-tflite.sh.)
+# here c_api_opaque.h's functions and the XNNPACK delegate's entry points, which the app
+# looks up with dlsym, are pulled in explicitly (Google's Android library exports both). (Android uses Google's prebuilt library, see scripts/build-tflite.sh.)
 cmake_minimum_required(VERSION 3.16)
 project(robocar-tflite C CXX)
 
@@ -20,6 +20,7 @@ set(CMAKE_CXX_STANDARD 20)
 add_library(tensorflowlite_c SHARED
   "${TFLITE_SOURCE_DIR}/core/c/c_api.cc"
   "${TFLITE_SOURCE_DIR}/core/c/c_api_experimental.cc"
+  "${TFLITE_SOURCE_DIR}/core/c/c_api_opaque.cc"
   "${TFLITE_SOURCE_DIR}/core/c/common.cc"
   "${TFLITE_SOURCE_DIR}/core/c/operator.cc"
 )

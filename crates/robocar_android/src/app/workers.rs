@@ -38,11 +38,11 @@ pub fn spawn_all(shared: &Arc<Shared>, app: AndroidApp, detector_cfg: DetectorCo
 
 /// The website, as robocar-audio served it on the Pi. Anyone on the phone's network (its
 /// Wi-Fi or hotspot) can reach it.
-pub fn spawn_web(shared: &Arc<Shared>, drive: Arc<dyn Drive>, audio: Arc<Audio>, routes_dir: PathBuf) {
+pub fn spawn_web(shared: &Arc<Shared>, drive: Arc<dyn Drive>, audio: Arc<Audio>, routes_dir: PathBuf, estop_taps: Arc<web::EstopTaps>) {
     let s = shared.clone();
     spawn("web", move || {
         let listen = s.listen.clone();
-        let app = web::App { audio, drive, routes_dir, estop_taps: Default::default() };
+        let app = web::App { audio, drive, routes_dir, estop_taps };
         s.status().web = format!("website on port {}", net::listen_port(&listen));
         if let Err(e) = web::serve(app, &listen, 4) {
             log::error!("website on {listen}: {e}");

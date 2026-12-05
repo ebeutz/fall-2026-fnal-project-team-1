@@ -2,12 +2,14 @@
 //! its threads.
 
 use super::config;
+use super::estop::TapMemory;
 use super::workers;
 use crate::jni::{self as aj, dirs::AppDirs};
 use crate::media::camera::CameraConfig;
 use crate::media::sensors::Sensors;
 use android_activity::AndroidApp;
 use image::RgbImage;
+use robocar_audio::web::EstopTaps;
 use robocar_audio::{Audio, AudioConfig, AudioHandle, Speaker, Synthesizer, Voice};
 use robocar_autonomy::audio_policy::Mood;
 use robocar_core::car::{Car, Dirs};
@@ -19,7 +21,8 @@ use std::ffi::CStr;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, Once, OnceLock};
+use std::time::Instant;
 
 /// The model in the APK's assets, and the config file's name.
 pub const MODEL_ASSET: &CStr = c"yolo26n_384x640.tflite";
@@ -49,14 +52,10 @@ pub struct View {
     pub detections: Option<Detections>,
 }
 
-/// Everything the threads share.
+/// Everything the threads share once the car has started.
 pub struct Shared {
     pub car: Arc<Car>,
     pub sensors: Sensors,
-    /// The activity is paused or stopped (no screen, no controller, maybe no camera).
-    pub paused: AtomicBool,
-    /// The emergency stop was engaged by going to the background (cleared once released).
-    pub stopped_by_pause: AtomicBool,
     pub status: Mutex<Status>,
     pub view: Mutex<View>,
     pub camera_cfg: CameraConfig,
@@ -75,6 +74,103 @@ impl Shared {
     pub fn view(&self) -> MutexGuard<'_, View> {
         lock(&self.view)
     }
+}
+
+/// The car as far as it has started.
+#[derive(Default)]
+struct Startup {
+    shared: Option<Arc<Shared>>,
+    /// The emergency stop was asked for (a tap, the app going to the background) before
+    /// the car existed: engaged as soon as it does.
+    latched_estop: bool,
+}
+
+/// What lives for the whole process, from the first `android_main` on. Starting the car
+/// (configuration, sound, text-to-speech, the car's threads) takes a moment and runs on a
+/// thread of its own, so that `android_main` answers Android's lifecycle calls at once
+/// (a blocked one for 5 s is "Application Not Responding"); until it is done the screen
+/// says "starting" and the controller's input is dropped.
+pub struct Process {
+    startup: Mutex<Startup>,
+    /// What the start is busy with, for the screen.
+    pub starting: Mutex<String>,
+    /// The activity is paused or stopped (no screen, no controller, maybe no camera).
+    paused: AtomicBool,
+    /// The emergency stop was engaged by going to the background (cleared once released).
+    pub stopped_by_pause: AtomicBool,
+    /// The last tap on an emergency stop button, the screen's or the website's.
+    pub taps: Arc<EstopTaps>,
+}
+
+impl TapMemory for EstopTaps {
+    fn engaged(&self, now: Instant) {
+        EstopTaps::engaged(self, now)
+    }
+
+    fn may_release(&self, now: Instant) -> bool {
+        EstopTaps::may_release(self, now)
+    }
+}
+
+static PROCESS: OnceLock<Process> = OnceLock::new();
+static STARTED: Once = Once::new();
+
+/// The process's state; the first call starts the car in the background.
+pub fn process(app: &AndroidApp) -> &'static Process {
+    let p = PROCESS.get_or_init(|| Process {
+        startup: Mutex::new(Startup::default()),
+        starting: Mutex::new("starting".into()),
+        paused: AtomicBool::new(false),
+        stopped_by_pause: AtomicBool::new(false),
+        taps: Arc::new(EstopTaps::default()),
+    });
+    STARTED.call_once(|| {
+        let app = app.clone();
+        let spawned = std::thread::Builder::new().name("startup".into()).spawn(move || {
+            let shared = start(&app, p);
+            p.started(shared);
+        });
+        if let Err(e) = spawned {
+            log::error!("cannot start the car's startup thread: {e}");
+            *lock(&p.starting) = format!("cannot start: {e}");
+        }
+    });
+    p
+}
+
+impl Process {
+    /// The car and its threads, once started.
+    pub fn shared(&self) -> Option<Arc<Shared>> {
+        lock(&self.startup).shared.clone()
+    }
+
+    fn started(&self, shared: Arc<Shared>) {
+        let mut st = lock(&self.startup);
+        if st.latched_estop {
+            log::warn!("emergency stop asked for while starting: engaged");
+            shared.car.set_estop(true);
+        }
+        st.shared = Some(shared);
+        log::info!("the car has started");
+    }
+
+    /// Engage the emergency stop now, or as soon as the car exists.
+    pub fn engage_estop(&self) {
+        let mut st = lock(&self.startup);
+        match &st.shared {
+            Some(s) => s.car.set_estop(true),
+            None => st.latched_estop = true,
+        }
+    }
+
+    /// Whether the stop is engaged (or latched, before the car exists).
+    pub fn estop(&self) -> bool {
+        let st = lock(&self.startup);
+        match &st.shared {
+            Some(s) => Drive::snapshot(&*s.car).estop,
+            None => st.latched_estop,
+        }
+    }
 
     pub fn paused(&self) -> bool {
         self.paused.load(Ordering::Relaxed)
@@ -88,7 +184,7 @@ impl Shared {
         let was = self.paused.swap(paused, Ordering::Relaxed);
         if paused && !was {
             log::warn!("app in the background: emergency stop engaged");
-            self.car.set_estop(true);
+            self.engage_estop();
             self.stopped_by_pause.store(true, Ordering::Relaxed);
         } else if !paused && was {
             log::info!("app in the foreground again (emergency stop stays engaged until released)");
@@ -96,21 +192,17 @@ impl Shared {
     }
 }
 
-static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
-
-/// The process's car and threads, started at the first call.
-pub fn shared(app: &AndroidApp) -> Arc<Shared> {
-    SHARED.get_or_init(|| start(app)).clone()
-}
-
 /// The website's view of the car: as the car's own, except that while the app is in the
 /// background it says so and refuses to release the emergency stop.
-struct AppDrive(Arc<Shared>);
+struct AppDrive {
+    car: Arc<Car>,
+    process: &'static Process,
+}
 
 impl Drive for AppDrive {
     fn snapshot(&self) -> DriveSnapshot {
-        let mut s = Drive::snapshot(&*self.0.car);
-        if self.0.paused() {
+        let mut s = Drive::snapshot(&*self.car);
+        if self.process.paused() {
             let note = "The car's app is not on the phone's screen: emergency stop engaged. Open the app on the phone to drive again.";
             s.message = if s.message.is_empty() { note.to_string() } else { format!("{note} {}", s.message) };
         }
@@ -118,18 +210,18 @@ impl Drive for AppDrive {
     }
 
     fn command(&self, cmd: &str) -> Result<(), String> {
-        Drive::command(&*self.0.car, cmd)
+        Drive::command(&*self.car, cmd)
     }
 
     fn set_estop(&self, on: bool) -> Result<(), String> {
-        if !on && self.0.paused() {
+        if !on && self.process.paused() {
             return Err("the car's app is not on the phone's screen (no camera, no controller): open it first".into());
         }
-        Drive::set_estop(&*self.0.car, on)
+        Drive::set_estop(&*self.car, on)
     }
 
     fn recalibrate_camera(&self) -> Result<(), String> {
-        Drive::recalibrate_camera(&*self.0.car)
+        Drive::recalibrate_camera(&*self.car)
     }
 }
 
@@ -203,7 +295,12 @@ fn copy_default_config(app: &AndroidApp, path: &Path) -> Result<bool, String> {
     copy_asset(app, CONFIG_ASSET, path)
 }
 
-fn start(app: &AndroidApp) -> Arc<Shared> {
+fn start(app: &AndroidApp, process: &'static Process) -> Arc<Shared> {
+    let step = |what: &str| {
+        log::info!("starting: {what}");
+        *lock(&process.starting) = format!("starting: {what}");
+    };
+    step("folders and robocar.toml");
     let dirs = aj::dirs::app_dirs(app.internal_data_path());
     log::info!("folders: {dirs:?}");
     let user = dirs.user().clone();
@@ -244,6 +341,7 @@ fn start(app: &AndroidApp) -> Arc<Shared> {
     }
 
     // Sound: the speaker (kept for the life of the process) and the voice.
+    step("sound output");
     static SPEAKER: OnceLock<Option<Speaker>> = OnceLock::new();
     let speaker = SPEAKER.get_or_init(|| match Speaker::open() {
         Ok(s) => Some(s),
@@ -252,6 +350,7 @@ fn start(app: &AndroidApp) -> Arc<Shared> {
             None
         }
     });
+    step("text-to-speech");
     let synth: Box<dyn Synthesizer> = match aj::tts::AndroidTts::new() {
         Ok(t) => Box::new(t),
         Err(e) => {
@@ -270,15 +369,13 @@ fn start(app: &AndroidApp) -> Arc<Shared> {
         temp,
     ));
 
+    step("the car");
     let car = Car::start(core_cfg, Dirs { routes: routes.clone() }, Arc::new(AudioHandle(audio.clone())));
     car.set_announce_detections(audio_cfg.announce_detections);
 
     let shared = Arc::new(Shared {
         car,
         sensors: Sensors::start(),
-        // The first activity is being created and comes to the front; Pause sets it.
-        paused: AtomicBool::new(false),
-        stopped_by_pause: AtomicBool::new(false),
         status: Mutex::new(Status { config_errors: errors, ..Status::default() }),
         view: Mutex::new(View::default()),
         camera_cfg,
@@ -287,7 +384,8 @@ fn start(app: &AndroidApp) -> Arc<Shared> {
 
     let model = dirs.files.join("models").join(MODEL_ASSET.to_string_lossy().as_ref());
     workers::spawn_all(&shared, app.clone(), detector_cfg, model);
-    workers::spawn_web(&shared, Arc::new(AppDrive(shared.clone())), audio, routes);
+    let drive = Arc::new(AppDrive { car: shared.car.clone(), process });
+    workers::spawn_web(&shared, drive, audio, routes, process.taps.clone());
     shared
 }
 

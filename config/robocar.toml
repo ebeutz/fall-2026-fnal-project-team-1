@@ -1,43 +1,20 @@
-# Robocar configuration (team 1). Read by robocar-bringup, robocar-ports and every node.
-# Mounted at /etc/robocar/robocar.toml (override with ROBOCAR_CONFIG).
+# Robocar configuration (team 1), Android app.
 #
-# Device ports: every node takes `port = "auto"`, which finds the device by USB identity
-# (vendor:product, serial number, interface) through sysfs. Port numbers such as ttyUSB0
-# change on replug, so do not hard-code them. Run `robocar-ports` to see what is found.
-
-[bringup]
-restart_delay_s = 2.0
-
-# ---------------------------------------------------------------------------------------
-# Device identification. The built-in rules match HARDWARE.md; a [devices.<role>] table
-# here replaces the built-in rule for that role. Examples:
+# This file is packed into the APK. On first start the app copies it to
+#   Android/data/edu.ucsd.robocar/files/robocar.toml
+# on the phone's storage, where you can edit it (USB file transfer, or a file manager app).
+# The app reads that copy at start; restart the app after changing it. A table with an error
+# runs on its defaults and the error is shown on the phone's screen.
 #
-# [devices.lidar]              # pin to one adapter if a second CP2102 is ever plugged in
-# vid = "10c4"
-# pid = "ea60"
-# serial = "0001"
-#
-# [devices.vesc]               # or bypass discovery entirely
-# path = "/dev/robocar/vesc"   # symlink from udev/99-robocar.rules
-#
-# Built-in rules (see `robocar-ports list`):
-#   vesc      usb 0483:5740                (VESC, STM32 ChibiOS virtual COM port)
-#   lidar     usb 10c4:ea60                (LD06 behind a CP2102)
-#   gps       usb 10c4:ea70, interface 1   (CP2105 port 1: NMEA only)
-#   gps_rtcm  usb 10c4:ea70, interface 0   (CP2105 port 0: NMEA + RTCM3)
-#   joystick  js device named *Xbox*
-#   oakd      usb 03e7:2485|f63b|f63c
+# Every key is optional: a missing key keeps the default shown here. An unknown key is an
+# error, so a typo does not go unnoticed.
 
-# ---------------------------------------------------------------------------------------
-# Nodes. Each runs as its own process: `executable --ros-args -r __node:=<name> -p ...`.
-# Keys: executable, enabled (default true), restart (default true), args, remap, params.
-
-[nodes.vesc]
-executable = "robocar-vesc"
-[nodes.vesc.params]
-port = "auto"
-# cmd_vel (geometry_msgs/Twist): linear.x is speed in m/s, angular.z is the steering
-# angle in rad (Ackermann convention). Calibrate the gains for this car.
+[vesc]
+# The VESC is on the phone's USB-C port through an OTG adapter (USB host); the app asks for
+# permission to use it the first time it is plugged in.
+#
+# Commands: speed in m/s, steering angle in rad (Ackermann convention). Calibrate the gains
+# for this car.
 speed_to_erpm_gain = 4614.0
 speed_to_erpm_offset = 0.0
 steering_angle_to_servo_gain = -1.2135
@@ -48,160 +25,73 @@ max_erpm = 20000.0
 # Stop the motor (brake) if no command arrives for this long (s). The servo keeps its
 # position.
 cmd_timeout = 0.5
-# Telemetry rate (Hz): vesc/state, odom, battery.
+# Telemetry rate (Hz): speed for the odometry, battery voltage.
 poll_rate = 20.0
 wheelbase = 0.33
-publish_odom = true
-publish_tf = false
-odom_frame = "odom"
-base_frame = "base_link"
 
-[nodes.lidar]
-executable = "robocar-ld06"
-[nodes.lidar.params]
-port = "auto"
-frame_id = "laser"
-# 450 beams = 0.8 deg, about what the LD06 delivers per revolution at 10 Hz.
-beams = 450
-counterclockwise = true
-angle_offset_deg = 0.0
-range_min = 0.02
-range_max = 12.0
-min_intensity = 0
-
-[nodes.gps]
-executable = "robocar-gps"
-[nodes.gps.params]
-port = "auto"
-role = "gps"          # CP2105 port 1 (NMEA only); "gps_rtcm" for port 0
-baud = 460800
-frame_id = "gps"
-# Receiver position error (m) at HDOP 1, used for the NavSatFix covariance.
-position_uere = 2.5
-
-[nodes.joy]
-executable = "robocar-joy"
-[nodes.joy.params]
-device = "auto"
-deadzone = 0.05
-autorepeat_rate = 20.0
-# The last state is repeated for as long as the js device exists. A controller that is
-# switched off or out of range sends nothing, but its device stays until the Bluetooth
-# stack removes it (BlueZ 5.73 to 5.76 never do). With idle_timeout > 0 the state is no
-# longer repeated after that many seconds without an event, and teleop then stops; a
-# controller held perfectly still sends no events either, so try the value on the car.
-idle_timeout = 0.0
-
-[nodes.teleop]
-executable = "robocar-teleop"
-# Into the safety governor, which forwards it to the VESC (see [nodes.safety]).
-remap = { cmd_vel = "cmd_vel/teleop" }
-[nodes.teleop.params]
-# Xbox Wireless Controller over Bluetooth with the xpadneo driver: left stick up/down is
-# axis 1, right stick left/right is axis 3, LB is button 4, RB is button 5. The mapping
-# depends on the kernel driver: check with `robocar-ports joy-test`.
-axis_throttle = 1
-axis_steering = 3
-enable_button = 4
-turbo_button = 5
+[teleop]
+# Any Android gamepad (an Xbox controller paired over Bluetooth): hold LB to drive, RB for
+# turbo, left stick up/down is throttle, right stick left/right is steering, B is the
+# emergency stop. Android maps the buttons itself, so there are no axis numbers to set.
 max_speed = 1.0
 turbo_speed = 2.5
 max_steering = 0.4
 invert_throttle = false
 invert_steering = false
+# The car stops when the controller has been silent this long (s) or disconnects.
 joy_timeout = 0.5
 
-[nodes.oakd]
-# OAK-D Lite on the experimental `depthai` crate. Only one process can open the camera:
-# stop any other depthai program (and other containers using it) first. Not in images
-# built with WITH_OAKD=0; bringup then skips it with a warning.
-executable = "robocar-oakd"
-[nodes.oakd.params]
-# The camera is on a USB 2 port (HARDWARE.md): keep the resolution and rate modest.
-# Changes take effect at the next reconnect (or restart the node).
-width = 640
-height = 400
-fps = 15.0
-rgb = true
-depth = true
-# Depth aligned to the colour camera: same size, and published in rgb_frame_id.
-align_depth = true
-stereo_preset = "robotics"
-lr_check = true
-subpixel = false
-extended_disparity = false
-rgb_frame_id = "oakd_rgb_optical_frame"
-depth_frame_id = "oakd_right_optical_frame"
-# Reconnect if no frame arrives for this long (s): recovers from X_LINK_ERROR.
-stall_timeout = 5.0
-
-# ---------------------------------------------------------------------------------------
-# Autonomy. Every speed command reaches the VESC through the safety governor:
-#
-#   teleop ──cmd_vel/teleop──┐
-#                            ├─> safety ──cmd_vel──> vesc
-#   navigator ──cmd_vel/nav──┘     ^ scan (lidar), detections (camera), safety/estop (phone)
-#
-# The controller (hold LB) always wins over the navigator. The governor limits the speed so
-# the car can stop before obstacles along its steering arc, and holds it while a person is
-# in the path or the emergency stop is engaged.
-
-[nodes.safety]
-executable = "robocar-safety"
-[nodes.safety.params]
+[safety]
 # Car outline relative to the rear axle (m). Measure these on the car.
 half_width = 0.15
 margin = 0.10
-lidar_x = 0.25
 front_x = 0.45
 rear_x = 0.10
 wheelbase = 0.33
-# The steering angle the servo reaches at full lock (rad). From [nodes.vesc.params]:
+# The steering angle the servo reaches at full lock (rad). From [vesc]:
 # (0.5304 - 0.15) / 1.2135 = 0.31 to the left, (0.85 - 0.5304) / 1.2135 = 0.26 to the
-# right. A command beyond it is also checked on the circle the car will really drive.
-# Measure the turning radius at full lock (wheelbase / tan(angle)) and correct this.
+# right. Measure the turning radius at full lock (wheelbase / tan(angle)) and correct this.
 max_steering = 0.26
 # Always keep this much room (m); brake at decel (m/s^2) after reaction_time (s) plus the
-# age of the scan. Cautious until measured on the car: decel must not be more than the car
-# really brakes at when its speed command drops, and reaction_time covers the governor's
-# cycle, the VESC and the motor's lag. With 2.0 and 0.25 a simulated car that brakes at
-# 2 m/s^2 with 0.35 s of lag reached a wall from 2.5 m/s.
+# age of the camera frame. Cautious until measured on the car.
 stop_distance = 0.35
 decel = 1.0
 reaction_time = 0.5
 max_speed = 3.0
 max_reverse = 1.0
-# Speed allowed when the lidar is not publishing (0 = do not move).
+# Speed allowed while the camera is not delivering detections (0 = do not move).
 blind_speed = 0.0
-# The lowest speed the motor controller regulates (m/s). Asked for less, the VESC brakes:
-# its speed controller starts at s_pid_min_erpm (900 by default), which is 900 / 4614
-# (speed_to_erpm_gain above) = 0.195 m/s. When the room left allows no more than this the
-# governor stops the car and says so (stop_obstacle, stop_person) instead of asking for a
-# speed at which the car stands anyway. Change it with either of the two numbers.
+# The lowest speed the motor controller regulates (m/s): 900 erpm (the VESC's
+# s_pid_min_erpm) / 4614 (speed_to_erpm_gain) = 0.195 m/s.
 min_speed = 0.2
 person_stop_distance = 3.0
 person_hold = 1.0
-# Also stop for obstacles in the camera's stereo depth (scan/depth from the detector).
-use_depth = true
 estop_at_start = false
-# Inputs older than these count as missing (s): a scan (blind_speed then applies) and a
-# speed command (the car then stops).
+# Inputs older than these count as missing (s): the camera's detections (blind_speed then
+# applies) and a speed command (the car then stops).
 scan_timeout = 0.5
 cmd_timeout = 0.5
 # Clearance beyond this is reported as this (m).
 max_range = 10.0
+# There is no lidar: obstacles are the objects the camera recognises, each a disc of this
+# radius (m) around the point the detector places it at. Walls, kerbs and anything the
+# model does not know are NOT seen. Drive with a hand on the controller.
+person_radius = 0.3
+vehicle_radius = 1.0
+cone_radius = 0.2
+other_radius = 0.3
+# How fast the free room ahead may grow from one frame to the next (m/s), so one missed
+# detection does not let the car lunge forward.
+free_growth_rate = 2.0
 
-[nodes.navigator]
-executable = "robocar-navigator"
-[nodes.navigator.params]
-# Route files (GPX/KML/GeoJSON/links/lat,lon lists); the phone website stores uploads here.
-routes_dir = "/var/lib/robocar/routes"
+[navigator]
+# Route files (GPX/KML/GeoJSON/links/lat,lon lists) live in
+# Android/data/edu.ucsd.robocar/files/routes; the phone website stores uploads there.
 route = ""
 cruise_speed = 1.2
 min_speed = 0.4
 wheelbase = 0.33
-# Not more than the servo reaches (see max_steering of the governor): planning with 0.4
-# asked for turns of 0.78 m radius from a car that turns in 1.0 to 1.2 m.
+# Not more than the servo reaches (see max_steering of [safety]).
 max_steering = 0.26
 lookahead_min = 2.0
 lookahead_gain = 1.0
@@ -210,12 +100,13 @@ goal_tolerance = 2.0
 # Slowing down: before the end of the route (m/s^2), and in turns (sideways, m/s^2).
 decel = 0.8
 max_lateral_accel = 1.5
-# A fix older than this counts as lost (s): the car stands until GPS is back. With a
-# receiver that reports once a second, 3.0 rides out one lost sentence.
-fix_timeout = 2.0
+# A fix older than this counts as lost (s): the car stands until GPS is back. Phones report
+# about once a second; 3.0 rides out one late fix.
+fix_timeout = 3.0
 # Heading: after 'start' the car drives straight at acquire_speed until the GPS course
 # shows which way it points. The course is used above heading_min_speed (keep it below
-# min_speed, or the heading is never corrected), each one with weight heading_gain.
+# min_speed), each one with weight heading_gain. Between fixes the phone's gyroscope turns
+# the heading.
 acquire_speed = 0.7
 heading_min_speed = 0.3
 heading_gain = 0.3
@@ -225,112 +116,91 @@ position_filter = 1.5
 # 'start' and 'goto' are refused when the route or the point is further from the car than
 # this (m): the wrong file, or latitude and longitude the wrong way round.
 max_route_distance = 500.0
-# A car that goes away from its route instead of along it cannot steer (the VESC's servo
-# output is off, a linkage is loose): when it is this much further from the route (m)
-# than the nearest it has been since 'start' or 'resume', for 2 s, the route is paused.
-# 0: never.
+# When the car is this much further from the route (m) than the nearest it has been since
+# 'start' or 'resume', for 2 s, the route is paused (it cannot steer). 0: never.
 off_route_distance = 10.0
-# A route waits while nobody looks for people: while robocar-detector's model has not
-# seen a frame for 1 s (it has not loaded yet, it failed, or the camera stopped). To the
-# lidar a person is an obstacle like a cone, and the car would be steered around them as
-# closely as around one. The status says why, and the route goes on by itself when the
-# model looks again. Driving with the controller is not affected.
-# false: drive routes without the camera, by lidar and depth alone.
+# A route waits while nobody looks for people: while the detector's model has not seen a
+# frame for 1 s (it is loading, it failed, or the camera stopped). Driving with the
+# controller is not affected.
 require_people_check = true
-# Going around obstacles (traffic cones) found on the path within avoid_distance (m).
+# Going around obstacles (traffic cones, parked cars) found on the path within
+# avoid_distance (m).
 avoid_distance = 2.0
 avoid_speed = 0.6
-# A detour goes no further from the route than this (m, as the GPS sees it); beyond it the
-# car waits for the way back to clear, and stays where it is until the scan shows it clear
-# (or until Stop, Pause, Resume or Start), however the GPS position wanders meanwhile.
+# A detour goes no further from the route than this (m); beyond it the car waits for the
+# way back to clear.
 avoid_max_offset = 2.0
 avoid_horizon = 4.0
 avoid_min_free = 1.0
-# Radius given to a cone the camera reports (m).
-cone_radius = 0.2
 record_spacing = 2.0
 half_width = 0.15
-# Something counts as in the way of the route when it is within this of the car's side
-# (m). The way around it keeps avoid_margin beside the car, and the detour is over when
-# the route is clear by as much. The scan is a revolution old and the car does not drive
-# the chosen circle exactly: with 0.15 m for both it passed walls, kerbs and cones at
-# 0.12-0.17 m. avoid_margin is not less than margin.
+# Something counts as in the way of the route when it is within margin of the car's side
+# (m). The way around it keeps avoid_margin beside the car (not less than margin).
 margin = 0.15
 avoid_margin = 0.30
-lidar_x = 0.25
 front_x = 0.45
 rear_x = 0.10
 
-[nodes.detector]
-# YOLO26n on the Pi 5 GPU (Vulkan, yolo_vk) on the OAK-D colour image, plus a traffic-cone
-# colour detector; distances from the OAK-D stereo depth.
-executable = "robocar-detector"
-[nodes.detector.params]
-model = "/opt/robocar/models/yolo26n_384x640.onnx"
-# For a custom model (e.g. trained with a cone class): one class name per line.
-class_names = ""
-f16 = true
+[detector]
+# YOLO (COCO classes) run with TensorFlow Lite. The model is packed into the APK.
 conf = 0.35
-classes = "person,bicycle,car,motorcycle,bus,truck,traffic light,stop sign,dog,cat,traffic cone,cone"
+# Classes to report; [] = all 80. "traffic cone"/"cone" come from the orange-colour detector.
+classes = ["person", "bicycle", "car", "motorcycle", "bus", "truck", "traffic light",
+           "stop sign", "dog", "cat", "traffic cone", "cone"]
+# A file with one class name per line, for a model trained on other classes ("" = COCO).
+class_names = ""
+# Where the model runs: "auto" tries the phone's NPU/TPU (NNAPI), then the GPU, then the CPU;
+# "npu", "gpu" or "cpu" use only that one (falling back to the CPU if it cannot load).
+# The screen and the website show which one is in use and its time per frame.
+accelerator = "auto"
+# CPU threads (when the model runs on the CPU).
+threads = 4
+# Frames per second at most.
 max_rate = 15.0
-# The camera calibrates itself: height and tilt from the floor (stereo depth), field of
-# view, aim and position by matching what it sees with the lidar. The result is kept in
-# calibration_file and loaded at start; the website shows it and can restart it. These
-# four are only the starting values (no need to measure them).
-auto_calibrate = true
-calibration_file = "/var/lib/robocar/calibration/camera.json"
-hfov_deg = 69.0
+# Where the phone sits on the car (m, from the rear axle and above the ground) and where its
+# back camera looks (yaw, + = left). Measure these: distances come from where an object
+# meets the ground in the picture, so the height matters.
 camera_x = 0.40
 camera_height = 0.20
+camera_yaw_deg = 0.0
+# Used only when the phone does not report them: the horizontal field of view (degrees),
+# and the tilt (degrees, down positive; normally from the phone's gravity sensor).
+hfov_deg = 66.0
 camera_pitch_deg = 0.0
-# Car outline (as in [nodes.safety]), to read the lidar scan for the calibration.
-lidar_x = 0.25
-front_x = 0.45
-rear_x = 0.10
+# An object is "in path" when within half_width + path_margin of the car's centre line
+# (person_margin for people) and nearer than in_path_range (m).
 half_width = 0.15
 path_margin = 0.15
 person_margin = 0.45
 in_path_range = 4.0
+# The orange-cone colour detector (HSV thresholds).
 cone_detector = true
-cone_height = 0.45
-# Cone colour: hue range in degrees (negative wraps through red), lowest saturation and
-# brightness (0..1), and the smallest blob in 4x4-pixel cells.
 cone_hue_min = -8.0
 cone_hue_max = 28.0
 cone_sat_min = 0.55
 cone_val_min = 0.35
 cone_min_cells = 8
-# Once the camera has found the floor, cone-coloured things that do not stand on it
-# (faces, clothes, walls) are dropped.
+cone_height = 0.45
+# Ignore orange blobs that do not stand on the ground (only while the tilt comes from gravity).
 cone_floor_check = true
-# Obstacles from the stereo depth (scan/depth), merged with the lidar by the safety node and
-# the navigator. The LD06 scans one horizontal plane at its own height and misses curbs,
-# low cones, steps down and overhangs; the depth covers about 70° ahead, to about 4 m.
-# Starts once the floor has been found (camera calibration).
-depth_obstacles = true
-depth_min_height = 0.05
-depth_max_height = 0.6
-depth_max_range = 4.0
-detect_drops = true
-# Publish detections/image (boxes drawn) for debugging; costs some CPU.
-annotate = false
 
-[nodes.audio]
-# Music by driving situation, voice announcements and the phone website
-# (http://<pi>:8000, no password: anyone who can reach it can drive the car).
-executable = "robocar-audio"
-[nodes.audio.params]
-# Music: <music_dir>/<situation>/*.mp3|ogg|wav|flac for idle, manual, cruise, caution,
-# stopped and arrived; files directly in music_dir are used when a folder is empty.
-music_dir = "/var/lib/robocar/music"
-routes_dir = "/var/lib/robocar/routes"
-listen = "0.0.0.0:8000"
+[audio]
+# Music and voice through the phone's speaker. Music goes in
+# Android/data/edu.ucsd.robocar/files/music/<mood>/ (idle, manual, cruise, caution, stopped, arrived).
 volume = 0.6
 auto_music = true
 announcements = true
 announce_detections = true
+# The voice is the phone's text-to-speech engine; this is its language tag.
 voice = "en-us"
+# Speech speed, words per minute (165 is normal).
 speech_rate = 165
-# Speaker: ALSA card name or number (`scripts/run.sh shell` then `aplay -l`). The Pi 5 has
-# no headphone jack: use a USB speaker/DAC ("Device", "UACDemoV10", ...) or HDMI ("vc4hdmi0").
-alsa_card = ""
+# The phone website: http://<phone's Wi-Fi address>:8000
+listen = "0.0.0.0:8000"
+
+[camera]
+# The phone's back camera. Stream size in the sensor's own orientation (the nearest one the
+# camera offers is used), and frames per second handed to the detector.
+width = 640
+height = 480
+fps = 15

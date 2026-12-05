@@ -258,20 +258,28 @@ fn yolo26n() {
     };
     let bytes = std::fs::read(path).unwrap();
     let shape = [1, 3, 384, 640];
-    // A smooth picture with edges rather than noise, so the scores are not all ~0.
-    let x: Vec<f32> = (0..3 * 384 * 640)
-        .map(|i| {
-            let (c, y, x) = (i / (384 * 640), (i / 640) % 384, i % 640);
-            let blob = if (x / 80 + y / 64 + c) % 3 == 0 { 0.8 } else { 0.2 };
-            (blob + 0.1 * ((x as f32 * 0.05).sin() + (y as f32 * 0.07).cos())).clamp(0.0, 1.0)
-        })
-        .collect();
+    // A photo if there is one, else a smooth picture with edges, so that not all scores are ~0.
+    let x: Vec<f32> = match std::env::var_os("ROBOCAR_TEST_PHOTO") {
+        Some(p) => letterbox(p.as_ref(), 640, 384),
+        None => (0..3 * 384 * 640)
+            .map(|i| {
+                let (c, y, x) = (i / (384 * 640), (i / 640) % 384, i % 640);
+                let blob = if (x / 80 + y / 64 + c) % 3 == 0 { 0.8 } else { 0.2 };
+                (blob + 0.1 * ((x as f32 * 0.05).sin() + (y as f32 * 0.07).cos())).clamp(0.0, 1.0)
+            })
+            .collect(),
+    };
     let a = tract_run(&bytes, &shape, &x);
     let b = ours(&bytes, &shape, &x);
     let e = max_err(&a, &b);
-    let boxes = a[0].1[..4 * 5040].iter().fold(0f32, |m, v| m.max(v.abs()));
-    eprintln!("yolo26n: interpreter vs tract max abs error {e} (boxes up to {boxes})");
+    let score_err = a[0].1[4 * 5040..].iter().zip(&b[0].1[4 * 5040..]).fold(0f32, |m, (p, q)| m.max((p - q).abs()));
+    let (da, db) = (detections(&a[0].1, 5040), detections(&b[0].1, 5040));
+    eprintln!("yolo26n: interpreter vs tract max abs error {e} (boxes in pixels), {score_err} (scores); {} vs {} detections", da.len(), db.len());
     assert!(e < 1e-2, "max abs error {e}");
+    assert_eq!(da.len(), db.len());
+    for (p, q) in da.iter().zip(&db) {
+        assert_eq!(p.1, q.1);
+    }
 }
 
 /// A photo letterboxed into the model's input (gray 114 around it), NCHW 0..1.

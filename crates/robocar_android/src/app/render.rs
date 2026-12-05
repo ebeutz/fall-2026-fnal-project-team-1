@@ -6,10 +6,9 @@
 use super::canvas::Canvas;
 use super::estop::ScreenEstop;
 use super::screen::{self, Layout, ScreenModel};
-use super::start::Shared;
+use super::start::{Process, Shared};
 use ndk::hardware_buffer_format::HardwareBufferFormat;
 use ndk::native_window::NativeWindow;
-use robocar_core::drive::Drive;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -56,23 +55,23 @@ impl Screen {
 }
 
 /// Start the drawing thread for one activity.
-pub fn spawn(shared: Arc<Shared>) -> Arc<Screen> {
+pub fn spawn(process: &'static Process) -> Arc<Screen> {
     let screen = Arc::new(Screen::default());
     let s = screen.clone();
-    if let Err(e) = std::thread::Builder::new().name("screen".into()).spawn(move || run(shared, s)) {
+    if let Err(e) = std::thread::Builder::new().name("screen".into()).spawn(move || run(process, s)) {
         log::error!("cannot start the screen thread: {e}");
     }
     screen
 }
 
-fn run(shared: Arc<Shared>, screen: Arc<Screen>) {
+fn run(process: &'static Process, screen: Arc<Screen>) {
     let mut configured: Option<(i32, i32)> = None;
     while !screen.stop.load(Ordering::Relaxed) {
         let started = Instant::now();
         {
             let window = lock(&screen.window);
             if let Some(w) = window.as_ref() {
-                if let Err(e) = draw(&shared, &screen, w, &mut configured) {
+                if let Err(e) = draw(process, &screen, w, &mut configured) {
                     log::warn!("screen: {e}");
                 }
             } else {
@@ -84,15 +83,22 @@ fn run(shared: Arc<Shared>, screen: Arc<Screen>) {
 }
 
 /// The status lines, most important first. Lines starting with '!' are drawn yellow.
-fn lines(shared: &Shared, estop: bool) -> Vec<String> {
+fn lines(process: &Process, shared: Option<&Shared>, estop: bool) -> Vec<String> {
     if !estop {
-        shared.stopped_by_pause.store(false, Ordering::Relaxed);
+        process.stopped_by_pause.store(false, Ordering::Relaxed);
     }
-    let st = shared.status();
     let mut v = Vec::new();
-    if estop && shared.stopped_by_pause.load(Ordering::Relaxed) {
+    if estop && process.stopped_by_pause.load(Ordering::Relaxed) {
         v.push("!The app was in the background: emergency stop engaged".to_string());
     }
+    let Some(shared) = shared else {
+        v.push(format!("{}...", lock(&process.starting)));
+        if estop {
+            v.push("!Emergency stop: engaged as soon as the car has started".into());
+        }
+        return v;
+    };
+    let st = shared.status();
     if !st.missing.is_empty() {
         v.push(format!("!Permission missing: {} (tap here to ask)", st.missing.join(", ")));
     }
@@ -115,7 +121,7 @@ fn lines(shared: &Shared, estop: bool) -> Vec<String> {
     v
 }
 
-fn draw(shared: &Shared, screen: &Screen, window: &NativeWindow, configured: &mut Option<(i32, i32)>) -> Result<(), String> {
+fn draw(process: &Process, screen: &Screen, window: &NativeWindow, configured: &mut Option<(i32, i32)>) -> Result<(), String> {
     let (win_w, win_h) = (window.width(), window.height());
     if win_w <= 0 || win_h <= 0 {
         return Ok(());
@@ -127,12 +133,16 @@ fn draw(shared: &Shared, screen: &Screen, window: &NativeWindow, configured: &mu
             .map_err(|e| format!("setBuffersGeometry: {e}"))?;
         *configured = Some((win_w, win_h));
     }
-    let estop = Drive::snapshot(&*shared.car).estop;
-    let lines = lines(shared, estop);
+    let shared = process.shared();
+    let estop = process.estop();
+    let lines = lines(process, shared.as_deref(), estop);
     let hint = lock(&screen.estop).show_hint(Instant::now());
-    let (frame, detections) = {
-        let v = shared.view();
-        (v.frame.clone(), v.detections.clone())
+    let (frame, detections) = match &shared {
+        Some(s) => {
+            let v = s.view();
+            (v.frame.clone(), v.detections.clone())
+        }
+        None => (None, None),
     };
     let mut buf = window.lock(None).map_err(|e| format!("ANativeWindow_lock: {e}"))?;
     let (w, h, stride) = (buf.width(), buf.height(), buf.stride());

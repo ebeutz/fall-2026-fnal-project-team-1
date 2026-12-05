@@ -3,8 +3,11 @@
 //! Threads (all started once per process, see [`start`]; an activity that Android
 //! re-creates in the same process, e.g. after a configuration change, finds them running):
 //! - `android_main` ([`activity`]): lifecycle and input events (gamepad, touches),
-//!   permissions; one per activity;
-//! - `screen` ([`render`]): draws the window ~12 times a second; one per activity;
+//!   permissions; one per activity; it never waits for the car to start;
+//! - `screen` ([`render`]): draws the window ~12 times a second ("starting" until the car
+//!   has started); one per activity;
+//! - `startup`: reads the configuration, opens the sound and text-to-speech, starts the
+//!   car and the threads below, then ends;
 //! - `detector`: camera frame → `Detector::process` → `Car::on_detections`;
 //! - `yaw`: the gyroscope's yaw rate → `Car::on_yaw_rate` at 50 Hz;
 //! - `vesc`: finds the VESC on USB, runs `Car::run_vesc`, reconnects;
