@@ -4,6 +4,11 @@
 //! executable and its ROS parameters; every node runs as its own process (so a crash in
 //! one driver does not take down the others) and is restarted if it exits.
 //! SIGINT/SIGTERM are forwarded to the nodes so they can stop the motor cleanly.
+//!
+//! A table with `ros = false` runs a program that is not a ROS node (the PipeWire sound
+//! server): it gets its `args` and nothing else. `wait_for = "<path>"` holds a program back
+//! until that file exists (WirePlumber until PipeWire's socket is there), at its first start
+//! and at every restart.
 
 mod params;
 
@@ -35,6 +40,8 @@ struct NodeSpec {
     name: String,
     argv: Vec<String>,
     restart: bool,
+    /// Not started before this file exists.
+    wait_for: Option<PathBuf>,
 }
 
 /// The configuration the image ships (`config/robocar.toml`). It gives every parameter of
@@ -75,6 +82,20 @@ fn node_specs(cfg: &RobocarConfig, only: &[String]) -> Result<Vec<NodeSpec>> {
         if let Some(extra) = table.get("args").and_then(|v| v.as_array()) {
             argv.extend(extra.iter().filter_map(|a| a.as_str().map(String::from)));
         }
+        let restart = table.get("restart").and_then(|v| v.as_bool()).unwrap_or(true);
+        let wait_for = match table.get("wait_for") {
+            None => None,
+            Some(v) => Some(PathBuf::from(v.as_str().with_context(|| format!("[nodes.{name}] wait_for: must be a path"))?)),
+        };
+        if !table.get("ros").and_then(|v| v.as_bool()).unwrap_or(true) {
+            for key in ["params", "remap"] {
+                if table.contains_key(key) {
+                    bail!("[nodes.{name}] has `{key}`, which only a ROS node takes (ros = false)");
+                }
+            }
+            specs.push(NodeSpec { name: name.clone(), argv, restart, wait_for });
+            continue;
+        }
         argv.extend(["--ros-args".into(), "-r".into(), format!("__node:={name}")]);
         if let Some(remaps) = table.get("remap").and_then(|v| v.as_table()) {
             for (from, to) in remaps {
@@ -90,8 +111,7 @@ fn node_specs(cfg: &RobocarConfig, only: &[String]) -> Result<Vec<NodeSpec>> {
             }
             argv.extend(args);
         }
-        let restart = table.get("restart").and_then(|v| v.as_bool()).unwrap_or(true);
-        specs.push(NodeSpec { name: name.clone(), argv, restart });
+        specs.push(NodeSpec { name: name.clone(), argv, restart, wait_for });
     }
     for o in only {
         if !cfg.nodes.contains_key(o) {
@@ -107,6 +127,24 @@ struct Running {
     restart_at: Option<Instant>,
     failures: u32,
     started: Instant,
+    /// "waiting for <wait_for>" has been logged since the last start.
+    waiting: bool,
+}
+
+/// Whether the file a node waits for (`wait_for`) is there; says once that it is not.
+fn may_start(n: &mut Running) -> bool {
+    let Some(path) = &n.spec.wait_for else {
+        return true;
+    };
+    if path.exists() {
+        n.waiting = false;
+        return true;
+    }
+    if !n.waiting {
+        n.waiting = true;
+        log::info!("{}: waiting for {} before starting it", n.spec.name, path.display());
+    }
+    false
 }
 
 /// Look `exe` up like execvp does: as a path if it contains a slash, else in $PATH.
@@ -193,10 +231,17 @@ fn main() -> Result<()> {
 
     let mut nodes: Vec<Running> = specs
         .into_iter()
-        .map(|spec| Running { child: spawn(&spec), spec, restart_at: None, failures: 0, started: Instant::now() })
+        .map(|spec| Running { child: None, spec, restart_at: None, failures: 0, started: Instant::now(), waiting: false })
         .collect();
-    for n in nodes.iter_mut().filter(|n| n.child.is_none()) {
-        n.restart_at = Some(Instant::now() + Duration::from_secs_f64(restart_delay));
+    for n in &mut nodes {
+        if may_start(n) {
+            n.child = spawn(&n.spec);
+            if n.child.is_none() {
+                n.restart_at = Some(Instant::now() + Duration::from_secs_f64(restart_delay));
+            }
+        } else {
+            n.restart_at = Some(Instant::now());
+        }
     }
 
     while !stop.load(Ordering::SeqCst) {
@@ -214,7 +259,7 @@ fn main() -> Result<()> {
                     }
                 }
             } else if let Some(at) = n.restart_at {
-                if Instant::now() >= at {
+                if Instant::now() >= at && may_start(n) {
                     n.restart_at = None;
                     n.started = Instant::now();
                     n.child = spawn(&n.spec);
@@ -364,6 +409,34 @@ mod tests {
         assert_eq!(params("mine"), "-p gain:=2");
     }
 
+    /// A program that is not a ROS node gets its arguments alone, and can wait for a file.
+    #[test]
+    fn programs_that_are_not_ros_nodes() {
+        let cfg = RobocarConfig::parse(
+            r#"
+            [nodes.pipewire]
+            executable = "pipewire"
+            ros = false
+
+            [nodes.wireplumber]
+            executable = "wireplumber"
+            args = ["--profile", "robocar"]
+            ros = false
+            wait_for = "/run/pipewire/pipewire-0"
+            "#,
+        )
+        .unwrap();
+        let specs = node_specs(&cfg, &[]).unwrap();
+        assert_eq!(specs[0].argv, ["pipewire"]);
+        assert_eq!(specs[0].wait_for, None);
+        assert_eq!(specs[1].argv, ["wireplumber", "--profile", "robocar"]);
+        assert_eq!(specs[1].wait_for.as_deref(), Some(std::path::Path::new("/run/pipewire/pipewire-0")));
+
+        let bad = |text: &str| node_specs(&RobocarConfig::parse(text).unwrap(), &[]).unwrap_err().to_string();
+        assert!(bad("[nodes.x]\nexecutable = \"x\"\nros = false\nparams = { a = 1 }").contains("only a ROS node takes"));
+        assert!(bad("[nodes.x]\nexecutable = \"x\"\nwait_for = 1").contains("wait_for"));
+    }
+
     #[test]
     fn remaps_args_and_switches() {
         let cfg = RobocarConfig::parse(
@@ -496,6 +569,9 @@ mod tests {
         let cfg = RobocarConfig::parse(BUILTIN_CONFIG).unwrap();
         let mut checked = 0;
         for (name, table) in &cfg.nodes {
+            if table.get("ros").and_then(|v| v.as_bool()) == Some(false) {
+                continue;
+            }
             let exe = table["executable"].as_str().unwrap();
             let path = sources.iter().find(|(e, _)| *e == exe).unwrap_or_else(|| panic!("[nodes.{name}]: add {exe} to this test")).1;
             let declared = declared_params(&std::fs::read_to_string(crates.join(path)).unwrap());

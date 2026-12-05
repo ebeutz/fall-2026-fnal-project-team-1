@@ -244,3 +244,50 @@ fn dry_run_and_only_start_nothing_they_should_not() {
     assert!(only.wait(Duration::from_secs(4)).unwrap().success());
     assert!(lines(&a_out).is_empty(), "--only b started a");
 }
+
+/// The sound server's session manager waits for the server's socket: a program with
+/// `wait_for` starts once that file is there, and after it exits only when it is there
+/// again. `ros = false` passes no ROS arguments.
+#[test]
+fn a_program_waits_for_its_file_at_start_and_at_every_restart() {
+    let d = dir("waitfor");
+    let socket = d.join("server-socket");
+    let (server, server_out) = script(&d, "server", POLITE);
+    // Exits once its file is gone, as WirePlumber does when PipeWire goes away.
+    let client_body = format!(
+        "echo \"started $*\" >> \"$OUT\"\ntrap 'exit 0' INT\nwhile [ -e '{}' ]; do sleep 0.05; done\nexit 0",
+        socket.display()
+    );
+    let (client, client_out) = script(&d, "client", &client_body);
+    let config = format!(
+        "[bringup]\nrestart_delay_s = 0.2\n\
+         [nodes.server]\nexecutable = '{}'\nros = false\n\
+         [nodes.client]\nexecutable = '{}'\nargs = [\"--profile\", \"robocar\"]\nros = false\nwait_for = '{}'\n",
+        server.display(),
+        client.display(),
+        socket.display()
+    );
+    let mut bringup = Bringup::start(&d, &config, &[]);
+    wait_for("the server to start", Duration::from_secs(10), || lines(&server_out).len() == 1);
+    assert!(lines(&server_out)[0].starts_with("started  config="), "ROS arguments given: {:?}", lines(&server_out));
+    std::thread::sleep(Duration::from_millis(800));
+    assert!(lines(&client_out).is_empty(), "started before its file existed");
+    let waiting = format!("client: waiting for {} before starting it", socket.display());
+    assert!(bringup.log().contains(&waiting), "{}", bringup.log());
+
+    fs::write(&socket, "").unwrap();
+    wait_for("the client to start", Duration::from_secs(5), || lines(&client_out).len() == 1);
+    assert_eq!(lines(&client_out)[0], "started --profile robocar");
+
+    // The file goes away: the client exits and is not started again until it is back.
+    fs::remove_file(&socket).unwrap();
+    wait_for("the client to exit", Duration::from_secs(5), || bringup.log().contains("client exited"));
+    std::thread::sleep(Duration::from_millis(1000));
+    assert_eq!(lines(&client_out).len(), 1, "restarted without its file");
+    fs::write(&socket, "").unwrap();
+    wait_for("the client to start again", Duration::from_secs(5), || lines(&client_out).len() == 2);
+
+    bringup.signal(libc::SIGTERM);
+    assert!(bringup.wait(Duration::from_secs(4)).unwrap().success(), "{}", bringup.log());
+    assert_eq!(lines(&server_out).last().map(String::as_str), Some("stopped"));
+}
