@@ -335,8 +335,12 @@ fn yolo26n_with_tflite() {
     let tfl = std::env::temp_dir().join(format!("robocar_tflite_test_{}.tflite", std::process::id()));
     crate::convert_file(onnx_path.as_ref(), &tfl).unwrap();
     let m = crate::Model::load(&tfl, crate::Accelerator::Cpu, 4).unwrap();
-    std::fs::remove_file(&tfl).unwrap();
     eprintln!("TensorFlow Lite: {}", m.device());
+    // The model loaded through the whole fallback chain (here no NPU, no GPU delegate).
+    let auto = crate::Model::load(&tfl, crate::Accelerator::Auto, 2).unwrap();
+    eprintln!("TensorFlow Lite, Auto: {}", auto.device());
+    drop(auto);
+    std::fs::remove_file(&tfl).unwrap();
     assert_eq!(m.input_shape(), [1, 3, 384, 640]);
     let x = letterbox(photo.as_ref(), 640, 384);
     let t = std::time::Instant::now();

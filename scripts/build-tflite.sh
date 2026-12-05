@@ -162,6 +162,7 @@ else
     cmake -G "$GENERATOR" -S "$PIN_DIR" -B "$BUILD" \
         -DCMAKE_BUILD_TYPE=Release \
         -DTENSORFLOW_SOURCE_DIR="$SRC" \
+        -DTF_RELEASE="${TF_TAG#v}" \
         -DTFLITE_ENABLE_XNNPACK=ON \
         -DTFLITE_ENABLE_INSTALL=OFF \
         -DFETCHCONTENT_QUIET=ON \

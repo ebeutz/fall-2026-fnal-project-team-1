@@ -486,9 +486,15 @@ impl Model {
                     Some((n, total)) => device += &format!(", {n}/{total} ops"),
                     None => device += ", partial delegation unknown",
                 }
-            } else if delegate.is_none() && log.contains("XNNPACK") {
-                // The library applies XNNPACK by itself.
-                device = format!("XNNPACK CPU, {threads} threads");
+            } else {
+                if delegate.is_none() && log.contains("XNNPACK") {
+                    // The library applies XNNPACK by itself.
+                    device = format!("XNNPACK CPU, {threads} threads");
+                }
+                // Ops XNNPACK does not take run on TFLite's slower built-in kernels.
+                if let Some((n, total)) = delegated_ops(&log).filter(|(n, total)| n < total) {
+                    device += &format!(", {n}/{total} ops on XNNPACK");
+                }
             }
             Ok((Interp { interp, options, model, delegate, _accel_name: accel_name }, device))
         }
