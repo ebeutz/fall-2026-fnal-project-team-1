@@ -181,10 +181,8 @@ pub struct Governor {
     last_bad_cmd: Option<f64>,
     /// The free distances ahead and behind used in the last cycle, and when.
     free_used: Option<(f64, f64, f64)>,
-    /// Stopped for something in the way: the direction (+1 forward, -1 back), the state
-    /// it was stopped in, and since when (time, frame count) the room would let it go, if
-    /// it would.
-    stopped: Option<(f64, u8, Option<(f64, u64)>)>,
+    /// Stopped for something in the way.
+    stopped: Option<Stopped>,
     /// Camera frames received.
     frames: u64,
     /// The road's slope (rise over run, + uphill ahead), if known.
@@ -197,6 +195,17 @@ pub struct Governor {
     /// is driving now by the gyroscope (1/m), if known.
     reach: Option<(f64, f64)>,
     driven: Option<f64>,
+}
+
+/// Stopped for something in the way.
+#[derive(Clone, Copy, Debug)]
+struct Stopped {
+    /// +1 forward, -1 back.
+    direction: f64,
+    /// The state it was stopped in.
+    state: u8,
+    /// Since when (time, frames received) the room would let it go, if it would.
+    free_since: Option<(f64, u64)>,
 }
 
 impl Governor {
@@ -443,7 +452,7 @@ impl Governor {
         let direction = if requested < 0.0 { -1.0 } else { 1.0 };
         // Stopped for something in the way, and asked to go on the same way: the room must
         // be RESTART_ROOM more than the stop needed, for RESTART_AFTER and RESTART_FRAMES.
-        let held = self.stopped.filter(|s| s.0 == direction);
+        let held = self.stopped.filter(|s| s.direction == direction);
         let situation = match held {
             Some(_) => Situation {
                 free_ahead: situation.free_ahead.map(|f| f - RESTART_ROOM),
@@ -454,21 +463,21 @@ impl Governor {
             None => situation,
         };
         let mut d = govern(requested, &situation, &p, c.person_stop_distance);
-        if let Some((_, state, since)) = held {
+        if let Some(Stopped { state, free_since, .. }) = held {
             if d.limit > 0.0 && matches!(d.state, st::CLEAR | st::SLOW | st::IDLE) {
-                let since = since.unwrap_or((now, self.frames));
+                let since = free_since.unwrap_or((now, self.frames));
                 if now - since.0 < RESTART_AFTER || self.frames - since.1 < RESTART_FRAMES {
-                    self.stopped = Some((direction, state, Some(since)));
+                    self.stopped = Some(Stopped { direction, state, free_since: Some(since) });
                     d = Decision { speed: 0.0, state, limit: 0.0 };
                 } else {
                     self.stopped = None;
                 }
             } else if let Some(s) = &mut self.stopped {
-                s.2 = None;
+                s.free_since = None;
             }
         }
-        if matches!(d.state, st::STOP_OBSTACLE | st::STOP_PERSON) && self.stopped.is_none_or(|s| s.0 != direction || s.2.is_none()) {
-            self.stopped = Some((direction, d.state, None));
+        if matches!(d.state, st::STOP_OBSTACLE | st::STOP_PERSON) && self.stopped.is_none_or(|s| s.direction != direction || s.free_since.is_none()) {
+            self.stopped = Some(Stopped { direction, state: d.state, free_since: None });
         }
 
         let out = match (&cmd, self.estop) {
@@ -726,7 +735,8 @@ mod tests {
     /// zero every cycle even when nobody commands. Only `set_estop(false)` lets go.
     #[test]
     fn the_emergency_stop_holds_whatever_asks_and_only_a_release_ends_it() {
-        let engage: [(&str, fn(&mut Governor, f64)); 3] = [
+        type Engage = fn(&mut Governor, f64);
+        let engage: [(&str, Engage); 3] = [
             ("set_estop", |g, t| g.set_estop(true, t)),
             ("impact", |g, t| g.estop_because("impact at 1.0 m/s", t)),
             ("estop_at_start", |_, _| {}),

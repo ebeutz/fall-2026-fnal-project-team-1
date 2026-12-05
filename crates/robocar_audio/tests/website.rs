@@ -1008,11 +1008,67 @@ fn malformed_requests_do_not_bring_the_server_down() {
         let _ = try_raw(s.port, j, Duration::from_secs(3));
         assert_eq!(s.get("/api/status").status, 200, "after {:?}", String::from_utf8_lossy(j));
     }
-    // A long header line (1 MiB) and many headers.
-    let long = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Long: {}\r\n\r\n", "a".repeat(1 << 20));
-    let _ = try_raw(s.port, long.as_bytes(), Duration::from_secs(5));
-    let many = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n{}\r\n", "X-A: b\r\n".repeat(10_000));
-    let _ = try_raw(s.port, many.as_bytes(), Duration::from_secs(5));
     assert_eq!(s.api("/api/drive", r#"{"action":"estop"}"#).status, 200);
     assert!(s.car.log().contains(&"estop true".to_string()));
+}
+
+/// Send `head` from another thread (the server may stop reading it) and return the status
+/// of the reply, read while it is still being sent.
+fn status_while_sending(port: u16, head: Vec<u8>) -> Result<u16, String> {
+    let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut w = c.try_clone().unwrap();
+    let sender = std::thread::spawn(move || {
+        let _ = w.write_all(&head); // Fails once the server has closed: expected.
+    });
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let status = loop {
+        match c.read(&mut chunk) {
+            Ok(0) => break None,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e) => return Err(format!("{e} after {:?}", String::from_utf8_lossy(&buf))),
+        }
+        if let Some(line) = buf.split(|&b| b == b'\n').next().filter(|_| buf.contains(&b'\n')) {
+            break String::from_utf8_lossy(line).split(' ').nth(1).and_then(|c| c.parse().ok());
+        }
+    };
+    drop(c);
+    sender.join().unwrap();
+    status.ok_or_else(|| format!("no status line in {:?}", String::from_utf8_lossy(&buf)))
+}
+
+/// tiny_http used to read a header line of any length, and any number of them, into
+/// memory: one client sending a header without end grew the app until Android killed it
+/// (third_party/tiny_http/ROBOCAR.md). Heads over the limits are now answered and the
+/// connection closed; the server stays up.
+#[test]
+fn oversized_request_heads_are_refused_and_the_server_stays_up() {
+    let s = site("head-limits");
+    let mib = "a".repeat(1 << 20);
+    let cases: Vec<(&str, String, u16)> = vec![
+        ("a 1 MiB header line", format!("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Long: {mib}\r\n\r\n"), 431),
+        ("10,000 headers", format!("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n{}\r\n", "X-A: b\r\n".repeat(10_000)), 431),
+        ("101 headers", format!("GET / HTTP/1.1\r\n{}\r\n", "X-A: b\r\n".repeat(101)), 431),
+        ("80 headers of 1 KiB (80 KiB in all)", format!("GET / HTTP/1.1\r\n{}\r\n", format!("X-A: {}\r\n", "b".repeat(1024)).repeat(80)), 431),
+        ("a 1 MiB path", format!("GET /{mib} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"), 414),
+        ("a 1 MiB line with no end", format!("GET / HTTP/1.1\r\nX-Long: {mib}{mib}"), 431),
+        ("a 1 MiB request line with no end", format!("GET /{mib}"), 414),
+    ];
+    for (what, head, status) in cases {
+        let asked = Instant::now();
+        assert_eq!(status_while_sending(s.port, head.into_bytes()), Ok(status), "{what}");
+        assert!(asked.elapsed() < Duration::from_secs(2), "{what}: answered after {:?}", asked.elapsed());
+        assert_eq!(s.api("/api/drive", r#"{"action":"estop"}"#).status, 200, "E-STOP after {what}");
+    }
+    assert_eq!(s.car.take_log(), vec!["estop true"; 7]);
+    // At the limits is served: 100 headers, an 8 KiB line, a long path.
+    let line = format!("X-Long: {}", "b".repeat(8 * 1024 - 8));
+    let ok = format!("GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n{line}\r\n{}\r\n", "X-A: b\r\n".repeat(97));
+    assert_eq!(raw(s.port, ok.as_bytes()).status, 200);
+    let path = format!("GET /api/status?{} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", "x".repeat(8000));
+    assert_eq!(raw(s.port, path.as_bytes()).status, 200);
+    // One byte more on that line is refused.
+    let over = format!("GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Long: {}\r\n\r\n", "b".repeat(8 * 1024 - 7));
+    assert_eq!(status_while_sending(s.port, over.into_bytes()), Ok(431));
 }

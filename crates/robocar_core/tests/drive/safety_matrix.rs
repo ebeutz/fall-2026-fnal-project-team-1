@@ -289,7 +289,7 @@ fn the_controller_goes_silent_or_disconnects_mid_drive() {
             if t + 1e-9 >= next {
                 next += 0.05;
                 let p = match t {
-                    t if t < 5.0 || t >= 10.0 => Some(pad),
+                    t if !(5.0..10.0).contains(&t) => Some(pad),
                     _ if how == "disconnected" => Some(Gamepad { connected: false, ..pad }),
                     _ => None,
                 };

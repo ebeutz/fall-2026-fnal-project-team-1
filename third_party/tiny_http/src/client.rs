@@ -36,9 +36,25 @@ pub struct ClientConnection {
     secure: bool,
 }
 
+// robocar: limits on the request head. tiny_http 0.12.0 read a header line of any length
+// and any number of headers into memory, so one client sending a header without end
+// could grow the app's memory until Android killed it.
+/// Longest request line (method, path, version) accepted; longer is answered 414.
+const MAX_REQUEST_LINE: usize = 8 * 1024;
+/// Longest header line accepted; longer is answered 431.
+const MAX_HEADER_LINE: usize = 8 * 1024;
+/// Most header lines accepted; more is answered 431.
+const MAX_HEADERS: usize = 100;
+/// Most bytes in all the header lines together; more is answered 431.
+const MAX_HEAD: usize = 64 * 1024;
+
 /// Error that can happen when reading a request.
 #[derive(Debug)]
 enum ReadError {
+    // robocar: a request line over MAX_REQUEST_LINE (answered 414, connection closed).
+    RequestLineTooLong,
+    // robocar: a header line, header count or head over the limits (431, connection closed).
+    HeadTooLarge,
     WrongRequestLine,
     WrongHeader(HTTPVersion),
     /// the client sent an unrecognized `Expect` header
@@ -77,7 +93,12 @@ impl ClientConnection {
     ///
     /// Reads until `CRLF` is reached. The next read will start
     ///  at the first byte of the new line.
-    fn read_next_line(&mut self) -> IoResult<AsciiString> {
+    // robocar: `limit` added; a line longer (CRLF not counted) is an error, read no further.
+    fn read_next_line(
+        &mut self,
+        limit: usize,
+        too_long: fn() -> ReadError,
+    ) -> Result<AsciiString, ReadError> {
         let mut buf = Vec::new();
         let mut prev_byte_was_cr = false;
 
@@ -85,14 +106,28 @@ impl ClientConnection {
             let byte = self.next_header_source.by_ref().bytes().next();
 
             let byte = match byte {
-                Some(b) => b?,
-                None => return Err(IoError::new(ErrorKind::ConnectionAborted, "Unexpected EOF")),
+                Some(b) => b.map_err(ReadError::ReadIoError)?,
+                None => {
+                    return Err(ReadError::ReadIoError(IoError::new(
+                        ErrorKind::ConnectionAborted,
+                        "Unexpected EOF",
+                    )))
+                }
             };
 
             if byte == b'\n' && prev_byte_was_cr {
                 buf.pop(); // removing the '\r'
-                return AsciiString::from_ascii(buf)
-                    .map_err(|_| IoError::new(ErrorKind::InvalidInput, "Header is not in ASCII"));
+                return AsciiString::from_ascii(buf).map_err(|_| {
+                    ReadError::ReadIoError(IoError::new(
+                        ErrorKind::InvalidInput,
+                        "Header is not in ASCII",
+                    ))
+                });
+            }
+
+            // robocar: refuse a line over the limit instead of reading it without end.
+            if buf.len() > limit {
+                return Err(too_long());
             }
 
             prev_byte_was_cr = byte == b'\r';
@@ -107,7 +142,9 @@ impl ClientConnection {
         let (method, path, version, headers) = {
             // reading the request line
             let (method, path, version) = {
-                let line = self.read_next_line().map_err(ReadError::ReadIoError)?;
+                // robocar: limit on the request line.
+                let line =
+                    self.read_next_line(MAX_REQUEST_LINE, || ReadError::RequestLineTooLong)?;
 
                 parse_request_line(
                     line.as_str().trim(), // TODO: remove this conversion
@@ -117,12 +154,18 @@ impl ClientConnection {
             // getting all headers
             let headers = {
                 let mut headers = Vec::new();
+                // robocar: limits on each header line, the number of headers and their total.
+                let mut head_bytes = 0;
                 loop {
-                    let line = self.read_next_line().map_err(ReadError::ReadIoError)?;
+                    let line = self.read_next_line(MAX_HEADER_LINE, || ReadError::HeadTooLarge)?;
 
                     if line.is_empty() {
                         break;
                     };
+                    head_bytes += line.len() + 2;
+                    if headers.len() >= MAX_HEADERS || head_bytes > MAX_HEAD {
+                        return Err(ReadError::HeadTooLarge);
+                    }
                     headers.push(match FromStr::from_str(line.as_str().trim()) {
                         // TODO: remove this conversion
                         Ok(h) => h,
@@ -185,6 +228,26 @@ impl Iterator for ClientConnection {
 
         loop {
             let rq = match self.read() {
+                // robocar: answer a head over the limits, then close: the rest of it is
+                // still unread, so where the next request would start is unknown.
+                Err(ReadError::RequestLineTooLong) => {
+                    let writer = self.sink.next().unwrap();
+                    let response = Response::new_empty(StatusCode(414));
+                    response
+                        .raw_print(writer, HTTPVersion(1, 1), &[], false, None)
+                        .ok();
+                    return None;
+                }
+
+                Err(ReadError::HeadTooLarge) => {
+                    let writer = self.sink.next().unwrap();
+                    let response = Response::new_empty(StatusCode(431));
+                    response
+                        .raw_print(writer, HTTPVersion(1, 1), &[], false, None)
+                        .ok();
+                    return None;
+                }
+
                 Err(ReadError::WrongRequestLine) => {
                     let writer = self.sink.next().unwrap();
                     let response = Response::new_empty(StatusCode(400));
