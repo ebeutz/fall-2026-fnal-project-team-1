@@ -783,7 +783,7 @@ mod tests {
     use std::time::Instant;
 
     fn fix(lat: f64, lon: f64) -> Fix {
-        Fix { stamp: Instant::now(), lat, lon, accuracy: 3.0, velocity: None }
+        Fix { accuracy: 3.0, ..Fix::new(Instant::now(), lat, lon) }
     }
 
     #[test]

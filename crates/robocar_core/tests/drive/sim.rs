@@ -85,17 +85,29 @@ pub struct GnssModel {
     pub vel_sigma: f64,
     /// The fixes carry a velocity (Android: hasSpeed and hasBearing).
     pub velocity: bool,
+    /// Each fix is late by `latency` plus up to this much more, s (uniform).
+    pub latency_jitter: f64,
+    /// Chance per fix that multipath starts: the position is off by 10-40 m in a random
+    /// direction for 1-3 fixes, and the reported accuracy does not say so.
+    pub multipath: f64,
 }
 
 impl Default for GnssModel {
     fn default() -> Self {
-        GnssModel { rate_hz: 10.0, white_sigma: 0.5, bias_sigma: 1.0, bias_tau: 60.0, latency: 0.2, vel_sigma: 0.1, velocity: true }
+        GnssModel { rate_hz: 10.0, white_sigma: 0.5, bias_sigma: 1.0, bias_tau: 60.0, latency: 0.2, vel_sigma: 0.1, velocity: true, latency_jitter: 0.0, multipath: 0.0 }
     }
 }
 
 impl GnssModel {
     pub fn perfect() -> Self {
-        GnssModel { rate_hz: 10.0, white_sigma: 0.0, bias_sigma: 0.0, bias_tau: 60.0, latency: 0.0, vel_sigma: 0.0, velocity: true }
+        GnssModel { rate_hz: 10.0, white_sigma: 0.0, bias_sigma: 0.0, bias_tau: 60.0, latency: 0.0, vel_sigma: 0.0, velocity: true, latency_jitter: 0.0, multipath: 0.0 }
+    }
+
+    /// A phone's receiver as it is in the open: once a second, 0.3-1 s late, a bias of
+    /// 2.5 m wandering over 45 s, 1 m of noise on each fix, a speed good to 0.2 m/s, and a
+    /// multipath jump about once a minute.
+    pub fn phone() -> Self {
+        GnssModel { rate_hz: 1.0, white_sigma: 1.0, bias_sigma: 2.5, bias_tau: 45.0, latency: 0.3, vel_sigma: 0.2, velocity: true, latency_jitter: 0.7, multipath: 0.015 }
     }
 }
 
@@ -173,6 +185,9 @@ pub struct Setup {
     pub events: Vec<(f64, Event)>,
     /// Windows (from, until) in which a sensor delivers nothing.
     pub gnss_off: Vec<(f64, f64)>,
+    /// Windows (from, until, sigma) of bad reception (trees, buildings): an extra error of
+    /// `sigma` m per axis, wandering over 5 s, which the reported accuracy shows.
+    pub gnss_bad: Vec<(f64, f64, f64)>,
     pub camera_off: Vec<(f64, f64)>,
     /// Windows in which the detector's model does not see the frames (not loaded yet,
     /// failed): the cones are still found, by their colour, and nobody else.
@@ -199,6 +214,7 @@ impl Default for Setup {
             routes: Vec::new(),
             events: Vec::new(),
             gnss_off: Vec::new(),
+            gnss_bad: Vec::new(),
             camera_off: Vec::new(),
             model_off: Vec::new(),
             teleop: None,
@@ -284,6 +300,10 @@ pub struct Sim {
     history: VecDeque<(Pose, f64)>,
     bias: (f64, f64),
     jump: (f64, f64),
+    /// The bad-reception error now, m.
+    bad: (f64, f64),
+    /// A multipath error and the number of fixes it lasts yet.
+    multipath: ((f64, f64), u32),
     control_alive: bool,
     press_b: bool,
     events: Vec<(f64, Event)>,
@@ -325,6 +345,8 @@ impl Sim {
             history: VecDeque::new(),
             bias,
             jump: (0.0, 0.0),
+            bad: (0.0, 0.0),
+            multipath: ((0.0, 0.0), 0),
             control_alive: true,
             press_b: false,
             events,
@@ -599,13 +621,47 @@ impl Sim {
         self.bias.1 += -self.bias.1 * k + g.bias_sigma * (2.0 * k).sqrt() * self.rng.gauss();
         let (wx, wy) = (g.white_sigma * self.rng.gauss(), g.white_sigma * self.rng.gauss());
         let (vx, vy) = (g.vel_sigma * self.rng.gauss(), g.vel_sigma * self.rng.gauss());
+        // Bad reception: its own error, wandering over 5 s.
+        let bad_sigma = self.setup.gnss_bad.iter().filter(|w| now >= w.0 && now < w.1).map(|w| w.2).fold(0.0, f64::max);
+        let kb = (dt / 5.0).min(1.0);
+        self.bad.0 += -self.bad.0 * kb + bad_sigma * (2.0 * kb).sqrt() * self.rng.gauss();
+        self.bad.1 += -self.bad.1 * kb + bad_sigma * (2.0 * kb).sqrt() * self.rng.gauss();
+        if bad_sigma == 0.0 {
+            self.bad = (0.0, 0.0);
+        }
+        if self.multipath.1 == 0 && self.rng.uniform() < g.multipath {
+            let (size, dir) = (10.0 + 30.0 * self.rng.uniform(), std::f64::consts::TAU * self.rng.uniform());
+            self.multipath = ((size * dir.cos(), size * dir.sin()), 1 + (self.rng.uniform() * 3.0) as u32);
+        }
+        let mp = if self.multipath.1 > 0 {
+            self.multipath.1 -= 1;
+            self.multipath.0
+        } else {
+            (0.0, 0.0)
+        };
+        let jitter = g.latency_jitter * self.rng.uniform();
+        let spread = self.rng.uniform();
         if within(&self.setup.gnss_off, now) {
             return;
         }
-        let (pose, v) = self.pose_at(g.latency);
-        let p = self.world.to_global(pose.x + self.bias.0 + self.jump.0 + wx, pose.y + self.bias.1 + self.jump.1 + wy);
-        let velocity = g.velocity.then(|| (v * pose.yaw.cos() + vx, v * pose.yaw.sin() + vy));
-        let fix = Fix { stamp: self.at(now), lat: p.lat, lon: p.lon, accuracy: 2.0 * (g.white_sigma + g.bias_sigma), velocity };
+        let latency = g.latency + jitter;
+        let (pose, v) = self.pose_at(latency);
+        let p = self.world.to_global(pose.x + self.bias.0 + self.bad.0 + self.jump.0 + mp.0 + wx, pose.y + self.bias.1 + self.bad.1 + self.jump.1 + mp.1 + wy);
+        // Android reports no bearing below about 0.5 m/s.
+        let moving = v.abs() > 0.5 || g.vel_sigma == 0.0;
+        let velocity = (g.velocity && moving).then(|| (v * pose.yaw.cos() + vx, v * pose.yaw.sin() + vy));
+        // The receiver's own accuracy (68 %): it knows its noise and bad reception about
+        // right (to 30 %), not multipath.
+        let sigma = (g.white_sigma.powi(2) + g.bias_sigma.powi(2) + bad_sigma.powi(2)).sqrt();
+        let accuracy = (1.51 * sigma * (0.7 + 0.6 * spread)).max(0.5);
+        let fix = Fix {
+            accuracy,
+            velocity,
+            time: Some(self.at(now - latency)),
+            speed_accuracy: g.vel_sigma.max(0.05),
+            course_accuracy: if v.abs() > 0.1 { (g.vel_sigma / v.abs()).atan().max(0.02) } else { f64::NAN },
+            ..Fix::new(self.at(now), p.lat, p.lon)
+        };
         self.send(0, Msg::Fix(fix));
     }
 

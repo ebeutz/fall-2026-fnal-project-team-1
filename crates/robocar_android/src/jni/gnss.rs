@@ -49,7 +49,7 @@ pub fn to_fix(loc: &LocationData, now_boot_ns: i64, now: Instant) -> Option<Fix>
         }
         _ => None,
     };
-    Some(Fix { stamp: now, lat: loc.lat, lon: loc.lon, accuracy, velocity })
+    Some(Fix { accuracy, velocity, ..Fix::new(now, loc.lat, loc.lon) })
 }
 
 /// The status line for the screen.
