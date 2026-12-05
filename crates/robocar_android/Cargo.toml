@@ -1,0 +1,14 @@
+[package]
+name = "robocar_android"
+description = "The robocar Android app: a NativeActivity in Rust (no Java), on the phone's camera, GNSS and sensors, driving the VESC over USB."
+version.workspace = true
+edition.workspace = true
+# Links robocar_vision and yolo_vk (AGPL-3.0-or-later).
+license = "AGPL-3.0-or-later"
+rust-version.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]

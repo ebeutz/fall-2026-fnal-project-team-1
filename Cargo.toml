@@ -3,28 +3,18 @@ resolver = "2"
 members = [
     "crates/robocar_hw",
     "crates/robocar_autonomy",
-    "crates/robocar_ports",
-    "crates/robocar_bringup",
-    "crates/robocar_nodes",
-    "crates/robocar_oakd",
+    "crates/robocar_core",
     "crates/robocar_vision",
     "crates/robocar_audio",
-    "crates/robocar_sim",
+    "crates/robocar_android",
     "crates/yolo_vk",
 ]
-# robocar_oakd builds DepthAI-Core from source (a long C++ build that needs clang and
-# network access for vcpkg), so a plain `cargo build`/`cargo test` leaves it out. Build it
-# with `cargo build -p robocar_oakd` (the Containerfile's oakd-build stage does).
-# robocar_sim is the simulator the stack is tested against. It is left out as well, so that
-# the image build neither compiles it nor ships it on the car (the Containerfile copies
-# every robocar* binary a plain build produces). Build and test it with `-p robocar_sim`;
-# scripts/ci-test.sh does.
+# robocar_android is the app itself (a cdylib for aarch64-linux-android, built into the APK
+# by scripts/build-apk.sh). Everything else builds and tests on any machine.
 default-members = [
     "crates/robocar_hw",
     "crates/robocar_autonomy",
-    "crates/robocar_ports",
-    "crates/robocar_bringup",
-    "crates/robocar_nodes",
+    "crates/robocar_core",
     "crates/robocar_vision",
     "crates/robocar_audio",
     "crates/yolo_vk",
@@ -39,6 +29,9 @@ rust-version = "1.85"
 [workspace.dependencies]
 robocar_hw = { path = "crates/robocar_hw" }
 robocar_autonomy = { path = "crates/robocar_autonomy" }
+robocar_core = { path = "crates/robocar_core" }
+robocar_vision = { path = "crates/robocar_vision" }
+robocar_audio = { path = "crates/robocar_audio", default-features = false }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 ctrlc = { version = "3", features = ["termination"] }
@@ -50,18 +43,9 @@ serde = { version = "1", features = ["derive"] }
 serialport = { version = "4", default-features = false }
 tempfile = "3"
 toml = "0.9"
-# ROS 2 Rust client library. Message crates come from the ROS install via ros-env.
-rclrs = "0.8"
-ros-env = "0.3"
 
 [profile.release]
 opt-level = 3
 lto = "thin"
 strip = true
 
-# The simulator renders camera frames and steps the world in real time while the nodes
-# under test run beside it: unoptimised it needs 70 ms a frame, more than a frame period.
-# Optimising this one package keeps a debug build of the workspace usable for simulation
-# without a release build of everything.
-[profile.dev.package.robocar_sim]
-opt-level = 2
