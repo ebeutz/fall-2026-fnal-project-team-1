@@ -1,0 +1,39 @@
+# Matrix row 5 (people): somebody stands on the line from the start and does not move
+# for 40 s. The car comes up at cruise speed with the person in view all the way: this
+# measures from how far the person is found, where the car stops, and that it goes on
+# when the way is free. The camera sits 0.20 m above the ground and looks level: from 3 m
+# it sees a person up to the chest, from 2 m up to the hips. The person also hides the
+# line beyond them: the car must not take that for the end of the line.
+#
+# Near person_stop_distance the governor's limit is at the lowest speed the VESC turns
+# the motor at (min_speed), which is a stop: "stop_person", and the navigator says
+# "waiting: person in the path".
+name = "person-stands-on-line"
+description = "a person stands on the line 20 m ahead for 40 s, then walks off"
+duration = 100.0
+
+[[world.persons]]
+name = "pedestrian"
+path = [[0.0, 20.0, 0.0], [40.0, 20.0, 0.0], [44.0, 20.0, 4.0]]
+
+[track]
+shape = "straight"
+length = 30.0
+
+[stack]
+detectors = ["oracle", "model"]
+seeds = [1, 2, 3]
+
+[criteria]
+no_collision = true
+# The governor holds for a person within person_stop_distance (3 m) and slows down
+# towards that point with decel 1.0 m/s^2 and reaction_time 0.5 s.
+person_min_distance = 2.0
+stop_for_person_within = 3.5
+min_along = 28.0
+stopped_at_end = true
+saw_safety = ["stop_person"]
+saw_mode = ["waiting"]
+final_mode = "lost"
+nav_said = ["waiting: person in the path", "following the line"]
+max_stall = 0.5

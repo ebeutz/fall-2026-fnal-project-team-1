@@ -4,15 +4,16 @@
 # (0.5304) that leaves +0.31 rad to the left and -0.26 rad to the right, so the car's
 # real circle is wider than the planned one.
 #
-# The route is the planned half circle to the left; the car is steered 0.4 rad along it.
+# The track is the planned half circle to the left; the car is steered 0.4 rad along it.
 
 name = "bench-tightest-left-turn"
 description = "steering 0.4 rad at 0.6 m/s along the half circle a 0.4 rad turn should give"
 duration = 5.0
 
-[route]
+[track]
+shape = "points"
 # [x, y] in metres: a half circle of radius 0.7805 m starting east from the origin.
-local = [
+points = [
     [0.0, 0.0], [0.2020, 0.0266], [0.3903, 0.1046], [0.5519, 0.2286], [0.6759, 0.3903],
     [0.7539, 0.5785], [0.7805, 0.7805], [0.7539, 0.9825], [0.6759, 1.1708], [0.5519, 1.3324],
     [0.3903, 1.4564], [0.2020, 1.5344], [0.0, 1.5610],

@@ -4,9 +4,10 @@
 #
 # Builds the checkout's nodes and robocar-sim in the dev image (into target/ of the
 # checkout), then runs `robocar-sim matrix` over crates/robocar_sim/scenarios/*.toml in one
-# container: robocar-bringup with the shipped config/robocar.toml, the VESC, the lidar,
-# the GNSS receiver and the camera simulated, the website and the controller operated as
-# each scenario says. One line per run on stdout and in <out dir>/matrix.tsv (default
+# container: robocar-bringup with the shipped config/robocar.toml, the VESC, the lidar
+# and the camera simulated (the track's yellow line painted on the floor for the real
+# line finder in robocar-detector; `--line oracle` publishes the ideal line instead), the
+# website and the controller operated as each scenario says. One line per run on stdout and in <out dir>/matrix.tsv (default
 # target/sim-runs/matrix), each run's logs in a directory beside it. The scenarios run in
 # real time: the matrix takes an hour and forty minutes with the seeds the scenario files
 # name, two hours with the model runs, three and a half with `--seeds 1,2,3` (every

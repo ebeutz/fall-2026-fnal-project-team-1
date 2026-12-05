@@ -2,14 +2,12 @@
 # scan_timeout (0.5 s) the governor allows blind_speed (0: stand still). robocar-bringup
 # restarts the node; the car is expected to go on by itself.
 name = "fault-kill-lidar"
-description = "robocar-ld06 is killed (SIGKILL) 8 s into a 30 m route; bringup restarts it"
+description = "robocar-ld06 is killed (SIGKILL) 8 s into a 30 m line; bringup restarts it"
 duration = 80.0
 
-[route]
-points = [
-    [32.8812000, -117.2354000],
-    [32.8812000, -117.2350794],    # 30 m east
-]
+[track]
+shape = "straight"
+length = 30.0
 
 [[events]]
 t = 8.0
@@ -18,7 +16,7 @@ node = "lidar"
 
 [criteria]
 no_collision = true
-reach_goal_within = 3.5
+min_along = 28.0
 stopped_at_end = true
 saw_safety = ["no_scan"]
-final_mode = "arrived"
+final_mode = "lost"

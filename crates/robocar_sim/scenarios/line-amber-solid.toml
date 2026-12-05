@@ -1,0 +1,28 @@
+# Matrix row 2 (the track): another track's paint: a deep amber yellow, a solid line
+# 4 cm wide, indoors under warm lamps (from cold, nothing calibrated). Nearer orange
+# than the default traffic yellow; the line finder must take it and still not take the
+# orange cone standing beside the line.
+name = "line-amber-solid"
+description = "two laps of the oval painted in a solid amber line 4 cm wide, under lamps, a cone beside it"
+duration = 110.0
+
+[world]
+cones = [[5.0, 0.6]]
+
+[[world.light]]
+t = 0.0
+preset = "lamp"
+
+[track]
+shape = "oval"
+length = 10.0
+radius = 3.0
+color = [235, 165, 25]
+width = 0.04
+gap = 0.0
+
+[criteria]
+no_collision = true
+min_laps = 2
+max_cross_track = 0.3
+max_rms_cross_track = 0.1

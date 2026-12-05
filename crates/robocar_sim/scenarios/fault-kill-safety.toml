@@ -1,15 +1,13 @@
 # Matrix row 7 (faults): the safety governor dies at cruise speed. Nothing publishes
 # `cmd_vel` until robocar-bringup has restarted it; robocar-vesc stops the motor after its
-# cmd_timeout (0.5 s). A wall stands 6 m past the place where it dies.
+# cmd_timeout (0.5 s).
 name = "fault-kill-safety"
-description = "robocar-safety is killed (SIGKILL) 8 s into a 30 m route; bringup restarts it"
+description = "robocar-safety is killed (SIGKILL) 8 s along a 30 m line; bringup restarts it"
 duration = 80.0
 
-[route]
-points = [
-    [32.8812000, -117.2354000],
-    [32.8812000, -117.2350794],    # 30 m east
-]
+[track]
+shape = "straight"
+length = 30.0
 
 [[events]]
 t = 8.0
@@ -18,8 +16,8 @@ node = "safety"
 
 [criteria]
 no_collision = true
-# cmd_timeout 0.5 s at 1.2 m/s, then the braking.
-max_stop_distance = 0.72
-reach_goal_within = 3.5
+# cmd_timeout 0.5 s at 1.0 m/s, then the braking at 1.0 m/s^2.
+max_stop_distance = 1.0
+min_along = 28.0
 stopped_at_end = true
-final_mode = "arrived"
+final_mode = "lost"

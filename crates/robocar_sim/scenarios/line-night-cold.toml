@@ -1,0 +1,23 @@
+# Day and night: the stack starts at night (sodium street lights) with nothing learnt,
+# and Start is pressed as soon as it is up. The line finder begins from its broad prior
+# for yellow, which works relative to the floor, and learns this light's colour as the
+# car drives.
+name = "line-night-cold"
+description = "two laps of the oval at night under sodium lights, from cold"
+duration = 110.0
+
+[[world.light]]
+t = 0.0
+preset = "night_sodium"
+
+[track]
+shape = "oval"
+length = 10.0
+radius = 3.0
+
+[criteria]
+no_collision = true
+min_laps = 2
+max_cross_track = 0.3
+max_rms_cross_track = 0.1
+final_mode = "following"

@@ -1,0 +1,23 @@
+# Matrix rows 2 and 8: the camera is turned 3 degrees to the left of straight ahead,
+# which config/robocar.toml does not know. The floor gives the camera's height and tilt,
+# but not its yaw: the line is placed turned by 3 degrees, and pure pursuit then aims
+# about lookahead x 3 degrees (5 to 8 cm) beside it. The steering trim the navigator
+# learns on the straights takes up part of it. This measures how far off the car runs.
+name = "line-camera-yawed"
+description = "laps of the oval with the camera turned 3 degrees to the left"
+duration = 110.0
+
+[camera]
+yaw_deg = 3.0
+
+[track]
+shape = "oval"
+length = 10.0
+radius = 3.0
+
+[criteria]
+no_collision = true
+min_laps = 2
+max_cross_track = 0.35
+max_rms_cross_track = 0.15
+final_mode = "following"

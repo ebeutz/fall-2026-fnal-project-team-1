@@ -1,0 +1,24 @@
+# Matrix rows 2 and 5: somebody stands on the line and does not leave. The car holds
+# 3 m before them for as long as they are there, and does not go around them.
+name = "line-person-stays"
+description = "a person stands on the line 15 m ahead and stays"
+duration = 60.0
+
+[[world.persons]]
+name = "pedestrian"
+path = [[0.0, 15.0, 0.0]]
+stays = true
+
+[track]
+shape = "straight"
+length = 30.0
+
+[criteria]
+no_collision = true
+person_min_distance = 2.0
+stop_for_person_within = 3.5
+still_after = 30.0
+stopped_at_end = true
+saw_safety = ["stop_person"]
+final_mode = "waiting"
+nav_said = ["waiting: person in the path"]

@@ -1,20 +1,19 @@
-# A route with a right-angle corner: 15 m east, then 15 m north. The navigator's pure
-# pursuit cuts the corner by a metre or two; the car's real turning circle (about 1 m to
-# the left, 1.2 m to the right: see bench-tightest-left-turn) limits how tightly.
-
+# A line with a right-angle corner: 15 m east, then 15 m north. Pure pursuit cuts the
+# corner; the camera sees the line turn out of its field of view before the car is at
+# the corner, and the navigator bridges that with the line it remembers. The car's real
+# turning circle (about 1 m to the left, 1.2 m to the right: see bench-tightest-left-turn)
+# limits how tightly it can follow. A painted track should not have corners this sharp;
+# this is the worst case.
 name = "drive-corner"
-description = "15 m east, then 15 m north"
-duration = 120.0
+description = "a line 15 m east, then 15 m north, with a sharp corner"
+duration = 100.0
 
-[route]
-points = [
-    [32.8812000, -117.2354000],
-    [32.8812000, -117.2352397],    # 15 m east
-    [32.8813353, -117.2352397],    # and 15 m north of that
-]
+[track]
+shape = "points"
+points = [[-1.0, 0.0], [15.0, 0.0], [15.0, 15.0]]
 
 [criteria]
-reach_goal_within = 3.0
-time_limit = 100.0
-max_cross_track = 3.0
+no_collision = true
+min_along = 28.0
+max_cross_track = 1.5
 stopped_at_end = true

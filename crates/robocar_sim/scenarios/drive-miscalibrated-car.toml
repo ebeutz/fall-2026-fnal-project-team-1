@@ -1,16 +1,15 @@
-# The corner route on a car that is not quite the one config/robocar.toml describes, as
+# Laps of the oval on a car that is not quite the one config/robocar.toml describes, as
 # a real car never is: it goes 10 % faster than the configured ERPM gain says, its
 # steering pulls to the left, the lidar is mounted 2 degrees askew, and the camera sits
-# higher and looks down a little.
+# higher and looks down a little. The detector finds the camera's height and tilt from
+# the floor, and the navigator learns the steering trim on the straights.
 #
-# [vehicle], [vesc], [lidar], [gnss] and [camera] set the TRUE properties of the hardware;
-# what is left out is as the configuration has it. The field names are those of
-# VehicleParams, VescConfig, Ld06Config, GnssConfig and CameraConfig in
-# crates/robocar_sim/src.
-
+# [vehicle], [vesc], [lidar] and [camera] set the TRUE properties of the hardware; what
+# is left out is as the configuration has it. The field names are those of
+# VehicleParams, VescConfig, Ld06Config and CameraConfig in crates/robocar_sim/src.
 name = "drive-miscalibrated-car"
-description = "the corner route with a car 10 % fast, pulling left, lidar and camera mounted off"
-duration = 120.0
+description = "laps of a 10 m oval with a car 10 % fast, pulling left, lidar and camera mounted off"
+duration = 150.0
 
 [vehicle]
 erpm_per_mps = 4195.0     # configured speed_to_erpm_gain: 4614
@@ -23,22 +22,13 @@ mount_yaw = 0.035         # rad; the configured angle_offset_deg does not know o
 z = 0.24                  # m; the detector starts from camera_height = 0.20
 pitch_deg = 4.0           # looking down; the detector starts from 0
 
-[[world.walls]]
-name = "north wall"
-from = [5.0, 19.0]
-to = [25.0, 19.0]
-
-[route]
-points = [
-    [32.8812000, -117.2354000],
-    [32.8812000, -117.2352397],    # 15 m east
-    [32.8813353, -117.2352397],    # and 15 m north of that
-]
+[track]
+shape = "oval"
+length = 10.0
+radius = 3.0
 
 [criteria]
 no_collision = true
-reach_goal_within = 3.0
-time_limit = 100.0
-max_cross_track = 3.0
+min_laps = 2
+max_cross_track = 0.35
 max_speed = 1.7
-stopped_at_end = true

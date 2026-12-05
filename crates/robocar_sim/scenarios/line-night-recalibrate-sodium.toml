@@ -1,0 +1,49 @@
+# Day and night (the owner: "we are going to run it in the day and night"). The car
+# stands on the track and learns the line's colour by daylight; then night falls in two
+# seconds: sodium street lights, dim, orange and noisy. The operator presses the
+# website's "recalibrate line colour" button with the car standing on the track: the
+# learnt colour is dropped and learnt again from the night's frames, without driving,
+# and the page shows it learning and then done. Then Start, and laps.
+name = "line-night-recalibrate-sodium"
+description = "calibrated by day; night under sodium lights; recalibrate pressed on the website; two laps"
+duration = 130.0
+
+[[world.light]]
+t = 0.0
+preset = "day"
+
+[[world.light]]
+t = 12.0
+preset = "day"
+
+[[world.light]]
+t = 14.0
+preset = "night_sodium"
+
+[track]
+shape = "oval"
+length = 10.0
+radius = 3.0
+
+[stack]
+autostart = false
+
+[[events]]
+t = 18.0
+action = "web"
+do = "recalibrate_line"
+
+[[events]]
+t = 30.0
+action = "web"
+do = "start"
+
+[criteria]
+no_collision = true
+still_between = [0.0, 30.0]
+recalibrated_within = 8.0
+recalibration_said = ["done"]
+min_laps = 2
+max_cross_track = 0.3
+max_rms_cross_track = 0.1
+final_mode = "following"

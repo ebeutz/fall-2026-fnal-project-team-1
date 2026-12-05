@@ -1,28 +1,20 @@
-# Matrix row 6 (website): Pause, Resume and Stop while a route is driven.
+# Matrix row 6 (website): Pause, Resume and Stop while the car follows the line, and a
+# speed change on the way.
 name = "web-pause-resume-stop"
-description = "the route is paused at 6 s, resumed at 11 s and stopped at 17 s"
+description = "following the line: paused at 6 s, resumed at 11 s, slowed at 13 s and stopped at 17 s"
 duration = 30.0
 
-[route]
-points = [
-    [32.8812000, -117.2354000],
-    [32.8812000, -117.2350794],    # 30 m east
-]
+[track]
+shape = "straight"
+length = 30.0
 
 [stack]
 autostart = false
 
 [[events]]
-t = 0.0
-action = "web"
-do = "upload"
-route = "pause_test"
-
-[[events]]
 t = 0.5
 action = "web"
 do = "start"
-route = "pause_test"
 
 [[events]]
 t = 6.0
@@ -35,20 +27,20 @@ action = "web"
 do = "resume"
 
 [[events]]
+t = 13.0
+action = "web"
+do = "speed"
+speed = 0.6
+
+[[events]]
 t = 17.0
 action = "web"
 do = "stop"
 
-[[events]]
-t = 20.0
-action = "web"
-do = "start"
-route = "no_such_route"
-expect = "no-route"
-
 [criteria]
-min_distance = 8.0
-max_distance = 22.0          # stopped well before the end of the 30 m
+min_distance = 6.0
+max_distance = 18.0          # stopped well before the end of the 30 m
+still_between = [7.5, 11.0]
 stopped_at_end = true
 saw_mode = ["following", "paused"]
 final_mode = "idle"

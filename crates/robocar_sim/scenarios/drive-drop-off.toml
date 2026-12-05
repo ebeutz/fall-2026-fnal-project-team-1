@@ -1,9 +1,9 @@
-# The ground ends: a loading dock's edge 14 m along the route, half a metre down. The
+# The ground ends: a loading dock's edge 14 m along the line, half a metre down. The
 # lidar sees nothing there (nothing is in its plane); the stereo depth sees the floor
-# farther away than it should be (the detector's detect_drops).
-
+# farther away than it should be (the detector's detect_drops). The painted line goes on
+# over the edge, on the lower floor: following it would mean driving off.
 name = "drive-drop-off"
-description = "a 0.5 m drop across the route 14 m from the start"
+description = "a 0.5 m drop across the line 14 m from the start"
 duration = 60.0
 
 [[world.drops]]
@@ -12,16 +12,14 @@ min = [14.0, -10.0]    # opposite corners of the lowered rectangle, metres
 max = [40.0, 10.0]
 depth = 0.5
 
-[route]
-points = [
-    [32.8812000, -117.2354000],
-    [32.8812000, -117.2350794],    # 30 m east
-]
+[track]
+shape = "straight"
+length = 30.0
 
 [criteria]
 # No wheel over the edge. The car turns to look for a way around (the navigator's
-# avoid_max_offset, 2 m) and gives up: the report says how near a wheel came to the edge.
+# avoid_max_offset, 1 m) and gives up: the report says how near a wheel came to the edge.
 no_drop = true
-max_distance = 19.0
+max_distance = 17.0
 stopped_at_end = true
-final_mode = "avoiding"    # "blocked: no way around near the route, waiting"
+still_after = 40.0

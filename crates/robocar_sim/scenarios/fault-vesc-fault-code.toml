@@ -2,14 +2,12 @@
 # FAULT_CODE_ABS_OVER_CURRENT: the firmware releases the motor and refuses commands for
 # its fault stop time, then takes them again).
 name = "fault-vesc-fault-code"
-description = "the VESC reports an over-current fault 8 s into a 30 m route"
+description = "the VESC reports an over-current fault 8 s along a 30 m line"
 duration = 80.0
 
-[route]
-points = [
-    [32.8812000, -117.2354000],
-    [32.8812000, -117.2350794],    # 30 m east
-]
+[track]
+shape = "straight"
+length = 30.0
 
 [[events]]
 t = 8.0
@@ -18,6 +16,6 @@ code = 4
 
 [criteria]
 no_collision = true
-reach_goal_within = 3.5
+min_along = 28.0
 stopped_at_end = true
-final_mode = "arrived"
+final_mode = "lost"

@@ -4,7 +4,6 @@
 //! the website's own page makes them, and `struct js_event` records as the kernel's
 //! joystick driver delivers them (<https://www.kernel.org/doc/html/latest/input/joydev/joystick-api.html>).
 
-use crate::scenario::RouteFormat;
 use std::ffi::CString;
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -57,24 +56,13 @@ impl Web {
         self.request("GET", "/api/status", "", b"")
     }
 
-    /// `POST /api/drive`: the page's driving buttons.
-    pub fn drive(&self, action: &str, route: Option<&str>, speed: Option<f64>, target: Option<&str>) -> io::Result<Reply> {
+    /// `POST /api/drive`: the page's driving and calibration buttons.
+    pub fn drive(&self, action: &str, speed: Option<f64>) -> io::Result<Reply> {
         let mut fields = vec![format!("\"action\":{}", crate::truth::json_string(action))];
-        if let Some(r) = route {
-            fields.push(format!("\"route\":{}", crate::truth::json_string(r)));
-        }
         if let Some(v) = speed {
             fields.push(format!("\"speed\":{v}"));
         }
-        if let Some(t) = target {
-            fields.push(format!("\"target\":{}", crate::truth::json_string(t)));
-        }
         self.request("POST", "/api/drive", "application/json", format!("{{{}}}", fields.join(",")).as_bytes())
-    }
-
-    /// `POST /api/route?name=...`: a route file or text.
-    pub fn upload(&self, name: &str, text: &str) -> io::Result<Reply> {
-        self.request("POST", &format!("/api/route?name={name}"), "text/plain", text.as_bytes())
     }
 }
 
@@ -108,16 +96,30 @@ pub fn result_text(code: &str) -> Option<&'static str> {
         "sent" => "Command sent to the car",
         "estop" => "EMERGENCY STOP engaged",
         "released" => "Emergency stop released",
-        "saved" => "Route saved",
-        "deleted" => "Route deleted",
-        "bad-route" => "Could not read a route",
-        "bad-name" => "Give the route a name",
-        "no-route" => "No such route",
+        "recalibrating" => "Camera calibration restarted",
+        "recalibrating-line" => "Line colour recalibration started",
+        "steering-reset" => "Steering trim forgotten",
         "bad-request" => "Invalid request",
         "failed" => "ROS 2 link failed",
         "wait" => "wait 3 seconds",
         _ => return None,
     })
+}
+
+/// What `/api/status` says about the last press of a recalibrate button: its phase
+/// ("sent", "learning", "no line", "done", "no answer") and the seconds since the press
+/// (to the end, once done). `which`: "line" (the line colour) or "camera".
+pub fn recalibration(body: &str, which: &str) -> Option<(String, f64)> {
+    let rest = match which {
+        "line" => &body[body.find("\"line\":{")?..],
+        _ => &body[body.find("\"camera_recalibration\":")?..],
+    };
+    let at = rest.find("recalibration\":")?;
+    let rest = &rest[at..];
+    if rest["recalibration\":".len()..].trim_start().starts_with("null") {
+        return None;
+    }
+    Some((json_field(rest, "phase")?, json_field(rest, "seconds")?.parse().ok()?))
 }
 
 /// A string field of a flat JSON object, as far as these replies need it: the value of
@@ -138,25 +140,6 @@ pub fn json_field(body: &str, key: &str) -> Option<String> {
         None
     } else {
         Some(rest.split([',', '}']).next().unwrap_or("").trim().to_string())
-    }
-}
-
-/// A route as a person would hand it to the website.
-pub fn route_text(points: &[(f64, f64)], format: RouteFormat, name: &str) -> String {
-    match format {
-        RouteFormat::Latlon => points.iter().map(|(lat, lon)| format!("{lat:.7},{lon:.7}\n")).collect(),
-        RouteFormat::Google => {
-            let stops: Vec<String> = points.iter().map(|(lat, lon)| format!("{lat:.7},{lon:.7}")).collect();
-            format!("https://www.google.com/maps/dir/{}/", stops.join("/"))
-        }
-        RouteFormat::Gpx => {
-            let pts: String = points.iter().map(|(lat, lon)| format!("    <rtept lat=\"{lat:.7}\" lon=\"{lon:.7}\"></rtept>\n")).collect();
-            format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<gpx version=\"1.1\" creator=\"robocar-sim\" xmlns=\"http://www.topografix.com/GPX/1/1\">\n  <rte>\n    <name>{name}</name>\n{pts}  </rte>\n</gpx>\n")
-        }
-        RouteFormat::Geojson => {
-            let pts: Vec<String> = points.iter().map(|(lat, lon)| format!("[{lon:.7},{lat:.7}]")).collect();
-            format!("{{\"type\":\"Feature\",\"properties\":{{\"name\":\"{name}\"}},\"geometry\":{{\"type\":\"LineString\",\"coordinates\":[{}]}}}}\n", pts.join(","))
-        }
     }
 }
 
@@ -359,7 +342,7 @@ mod tests {
     fn a_post_carries_the_header_the_site_demands() {
         let (addr, server) = serve_once("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 52\r\n\r\n{\"ok\":true,\"result\":\"Command sent to the car (...)\"}\n");
         let web = Web::new(&addr);
-        let reply = web.drive("start", Some("loop"), None, None).unwrap();
+        let reply = web.drive("speed", Some(1.5)).unwrap();
         assert_eq!(reply.status, 200);
         assert!(reply.body.contains(result_text("sent").unwrap()));
         assert_eq!(json_field(&reply.body, "result").as_deref(), Some("Command sent to the car (...)"));
@@ -367,7 +350,7 @@ mod tests {
         let sent = server.join().unwrap();
         assert!(sent.starts_with("POST /api/drive HTTP/1.1\r\n"), "{sent}");
         assert!(sent.contains("X-Car-Request: 1\r\n") && !sent.contains("Authorization"), "{sent}");
-        assert!(sent.ends_with("\r\n\r\n{\"action\":\"start\",\"route\":\"loop\"}"), "{sent}");
+        assert!(sent.ends_with("\r\n\r\n{\"action\":\"speed\",\"speed\":1.5}"), "{sent}");
 
         let (addr, server) = serve_once("HTTP/1.1 409 Conflict\r\nTransfer-Encoding: chunked\r\n\r\n8\r\n{\"error\"\r\n9\r\n:\"wait\"}\n\r\n0\r\n\r\n");
         let reply = Web::new(&addr).status().unwrap();
@@ -376,16 +359,21 @@ mod tests {
         assert!(sent.starts_with("GET /api/status HTTP/1.1\r\n") && !sent.contains("X-Car-Request"));
     }
 
+    /// The status as robocar-audio's website writes it (keys in alphabetical order, as
+    /// serde_json's map keeps them), cut down.
     #[test]
-    fn every_route_format_is_one_the_cars_own_parser_reads_back() {
-        let points = [(32.8812000, -117.2354000), (32.8812000, -117.2350794), (32.8813353, -117.2350794)];
-        for format in [RouteFormat::Latlon, RouteFormat::Google, RouteFormat::Gpx, RouteFormat::Geojson] {
-            let text = route_text(&points, format, "test");
-            let route = robocar_autonomy::route::parse(&text, "test").unwrap_or_else(|e| panic!("{format:?}: {e:?}\n{text}"));
-            assert_eq!(route.waypoints.len(), 3, "{format:?}");
-            for (w, p) in route.waypoints.iter().zip(points) {
-                assert!((w.lat - p.0).abs() < 1e-6 && (w.lon - p.1).abs() < 1e-6, "{format:?}: {w:?} for {p:?}");
-            }
+    fn the_recalibrations_progress_is_read_from_the_status() {
+        let body = r#"{"drive":{"camera_recalibration":{"phase":"done","seconds":2.5},"line_seen":true,"mode":"idle"},"line":{"calibration":"x","colour_state":"learning","found":true,"points":[[0.5,0.0],[0.6,0.01]],"recalibration":{"phase":"learning","seconds":1.25}},"steering":{"state":"learnt"}}"#;
+        assert_eq!(recalibration(body, "line"), Some(("learning".into(), 1.25)));
+        assert_eq!(recalibration(body, "camera"), Some(("done".into(), 2.5)));
+        assert_eq!(json_field(body, "colour_state").as_deref(), Some("learning"));
+        let none = r#"{"drive":{"camera_recalibration":null,"mode":"idle"},"line":{"found":false,"recalibration":null}}"#;
+        assert_eq!((recalibration(none, "line"), recalibration(none, "camera")), (None, None));
+        let no_line = r#"{"line":{"recalibration":{"phase":"no line","seconds":3}}}"#;
+        assert_eq!(recalibration(no_line, "line"), Some(("no line".into(), 3.0)));
+        // Every result code the website gives has its text here.
+        for code in ["sent", "estop", "released", "recalibrating", "recalibrating-line", "steering-reset", "bad-request", "failed", "wait"] {
+            assert!(result_text(code).is_some(), "{code}");
         }
     }
 
@@ -439,7 +427,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         let me = std::process::id();
         assert_eq!(node_pid(me, "lidar"), Some(child.id()));
-        assert_eq!(node_pid(me, "gps"), None);
+        assert_eq!(node_pid(me, "navigator"), None);
         assert!(nodes_of(me).contains(&("lidar".to_string(), child.id())));
         signal(child.id(), libc::SIGKILL).unwrap();
         child.wait().unwrap();

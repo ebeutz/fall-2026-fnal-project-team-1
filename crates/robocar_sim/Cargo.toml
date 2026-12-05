@@ -1,6 +1,6 @@
 [package]
 name = "robocar_sim"
-description = "robocar-sim: hardware-in-the-loop style simulator. A simulated car in a simulated world behind emulated devices (VESC, LD06 and GNSS on ptys, the OAK-D as images), so the real, unmodified robocar nodes can be run against it."
+description = "robocar-sim: hardware-in-the-loop style simulator. A simulated car on a simulated track behind emulated devices (VESC and LD06 on ptys, the OAK-D as images with the yellow centre line painted in), so the real, unmodified robocar nodes can be run against it."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

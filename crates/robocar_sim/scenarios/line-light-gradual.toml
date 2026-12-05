@@ -1,0 +1,36 @@
+# Day and night, without a press: the light changes while the car drives laps, from
+# day through an overcast sky and dusk to LED street lights at night, over two minutes.
+# Nobody presses anything: the line colour follows the light by itself (it is measured
+# relative to the floor, and a slow running average follows what is left).
+name = "line-light-gradual"
+description = "laps of the oval while the light goes from day to night over two minutes; no recalibration"
+duration = 170.0
+
+[[world.light]]
+t = 0.0
+preset = "day"
+
+[[world.light]]
+t = 40.0
+preset = "overcast"
+
+[[world.light]]
+t = 80.0
+preset = "dusk"
+
+[[world.light]]
+t = 120.0
+preset = "night_led"
+
+[track]
+shape = "oval"
+length = 10.0
+radius = 3.0
+
+[criteria]
+no_collision = true
+min_laps = 3
+max_lap_time = 55.0
+max_cross_track = 0.3
+max_rms_cross_track = 0.1
+final_mode = "following"

@@ -2,16 +2,17 @@
 //! and judged against the scenario's criteria.
 //!
 //! Besides the plain trajectory this watches for the things a test must not miss between
-//! two log lines: the smallest gap to anything, contacts, wheels over an edge, the largest
-//! deviation from the route, and every stop with the distance it took. A stop is counted
-//! from the moment the motor controller is told to stop propelling the car, or stops by
-//! itself (released, braking, timed out, faulted: see [`MotorAction::is_stop`]), until the
-//! car stands, because that distance, not the commanded speed reaching zero, is what
-//! decides whether it hits something. [`Truth::stop_distance_after`] gives the same from
-//! any other moment, such as a person stepping out.
+//! two log lines: the smallest gap to anything, contacts, wheels over an edge, the distance
+//! from the track's line and the laps driven, and every stop with the distance it took. A
+//! stop is counted from the moment the motor controller is told to stop propelling the
+//! car, or stops by itself (released, braking, timed out, faulted: see
+//! [`MotorAction::is_stop`]), until the car stands, because that distance, not the
+//! commanded speed reaching zero, is what decides whether it hits something.
+//! [`Truth::stop_distance_after`] gives the same from any other moment, such as a person
+//! stepping out.
 
-use crate::geom::{point_segment_distance, Vec2};
 use crate::scenario::Criteria;
+use crate::track::{Progress, Track};
 use crate::vehicle::{Proximity, Vehicle};
 use crate::vesc::MotorAction;
 use crate::world::World;
@@ -43,14 +44,14 @@ pub struct Sample {
     /// Gap from the car's outline to the nearest wall or obstacle, and person, m.
     pub clearance: Option<f64>,
     pub person: Option<f64>,
-    /// Distance from the route's line and from its last point, m.
+    /// Distance of the rear axle from the track's line, m; how far along the line the car
+    /// is, m (from where it started); laps completed.
     pub cross_track: Option<f64>,
-    pub goal: Option<f64>,
-    /// How far the GNSS receiver's last reported position is from where its antenna was.
-    pub gnss_error: Option<f64>,
+    pub along: Option<f64>,
+    pub laps: Option<usize>,
 }
 
-pub const CSV_HEADER: &str = "t,x,y,yaw,speed,steer,servo,erpm,motor_current,duty,action,odometer,clearance,person,cross_track,goal,gnss_error";
+pub const CSV_HEADER: &str = "t,x,y,yaw,speed,steer,servo,erpm,motor_current,duty,action,odometer,clearance,person,cross_track,along,laps";
 
 impl Sample {
     pub fn csv(&self) -> String {
@@ -72,8 +73,8 @@ impl Sample {
             opt(self.clearance),
             opt(self.person),
             opt(self.cross_track),
-            opt(self.goal),
-            opt(self.gnss_error)
+            opt(self.along),
+            self.laps.map(|n| n.to_string()).unwrap_or_default()
         )
     }
 }
@@ -202,11 +203,13 @@ impl Verdict {
 
 #[derive(Debug, Clone)]
 pub struct Truth {
-    /// The route with the start pose in front, so that the approach to its first point
-    /// does not count as leaving it.
-    line: Vec<Vec2>,
-    goal: Option<Vec2>,
-    goal_tolerance: Option<f64>,
+    /// The track's line, and the car's way along it.
+    line: Option<Track>,
+    pub progress: Progress,
+    cross_sq: f64,
+    cross_n: u64,
+    /// When the car first moved (lap times count from there).
+    pub moved_at: Option<f64>,
     pub collisions: Vec<Collision>,
     touching_fixed: bool,
     touching_person: bool,
@@ -220,33 +223,25 @@ pub struct Truth {
     /// The nearest any wheel came to the edge of a drop-off.
     pub min_edge: Option<Extreme>,
     pub max_cross_track: Option<Extreme>,
-    pub min_goal_distance: Option<Extreme>,
-    /// When the car first came within the goal tolerance.
-    pub goal_reached_at: Option<f64>,
     pub max_speed: Extreme,
     pub stops: Vec<Stop>,
     open_stop: Option<(Stop, f64)>,
     was_stop_action: bool,
     pub notes: Vec<Note>,
     /// (time, path length) every 10 ms, to measure distances between any two moments.
-    track: Vec<(f64, f64)>,
+    odo: Vec<(f64, f64)>,
     pub last: Option<Sample>,
-    last_gnss_error: Option<f64>,
 }
 
 impl Truth {
-    /// `route` in world metres (may be empty), `start` the car's first position,
-    /// `goal_tolerance` the distance from the last route point that counts as arriving.
-    pub fn new(route: &[Vec2], start: Vec2, goal_tolerance: Option<f64>) -> Truth {
-        let mut line = Vec::new();
-        if !route.is_empty() {
-            line.push(start);
-            line.extend_from_slice(route);
-        }
+    /// `line`: the track's line the car is to follow, if there is one.
+    pub fn new(line: Option<Track>) -> Truth {
         Truth {
             line,
-            goal: route.last().copied(),
-            goal_tolerance,
+            progress: Progress::default(),
+            cross_sq: 0.0,
+            cross_n: 0,
+            moved_at: None,
             collisions: Vec::new(),
             touching_fixed: false,
             touching_person: false,
@@ -258,16 +253,13 @@ impl Truth {
             was_over_drop: false,
             min_edge: None,
             max_cross_track: None,
-            min_goal_distance: None,
-            goal_reached_at: None,
             max_speed: Extreme { value: 0.0, t: 0.0, what: String::new() },
             stops: Vec::new(),
             open_stop: None,
             was_stop_action: true,
             notes: Vec::new(),
-            track: Vec::new(),
+            odo: Vec::new(),
             last: None,
-            last_gnss_error: None,
         }
     }
 
@@ -280,13 +272,14 @@ impl Truth {
         &self.notes[from.min(self.notes.len())..]
     }
 
-    pub fn set_gnss_error(&mut self, error: Option<f64>) {
-        self.last_gnss_error = error;
+    /// Root mean square of the distance from the line, m.
+    pub fn rms_cross_track(&self) -> Option<f64> {
+        (self.cross_n > 0).then(|| (self.cross_sq / self.cross_n as f64).sqrt())
     }
 
-    /// Distance from the route's line, m.
-    fn cross_track(&self, p: Vec2) -> Option<f64> {
-        self.line.windows(2).map(|w| point_segment_distance(p, w[0], w[1])).min_by(f64::total_cmp)
+    /// How long each lap took, s (the first from when the car first moved).
+    pub fn lap_times(&self) -> Vec<f64> {
+        self.progress.lap_times(self.moved_at.unwrap_or(0.0))
     }
 
     /// Take in the state after one simulation step. `motor` is what the motor controller
@@ -349,19 +342,22 @@ impl Truth {
             }
             None => self.was_over_drop = false,
         }
-        let cross = self.cross_track(car.pos);
+        if self.moved_at.is_none() && speed.abs() > MOVING {
+            self.moved_at = Some(t);
+        }
+        let laps_before = self.progress.laps.len();
+        let cross = self.line.as_ref().map(|line| self.progress.update(line, car.pos, t));
         if let Some(c) = cross {
             if self.max_cross_track.as_ref().is_none_or(|e| c > e.value) {
                 self.max_cross_track = Some(Extreme { value: c, t, what: format!("at ({:.2}, {:.2})", car.pos.x, car.pos.y) });
             }
+            self.cross_sq += c * c;
+            self.cross_n += 1;
         }
-        let goal = self.goal.map(|g| g.dist(car.pos));
-        if let Some(g) = goal {
-            smaller(&mut self.min_goal_distance, g, &String::new);
-            if self.goal_reached_at.is_none() && self.goal_tolerance.is_some_and(|tol| g <= tol) {
-                self.goal_reached_at = Some(t);
-                self.note(t, "goal", format!("within {:.2} m of the last route point", self.goal_tolerance.unwrap_or(0.0)), vec![("distance", g)]);
-            }
+        if self.progress.laps.len() > laps_before {
+            let n = self.progress.laps.len();
+            let took = self.lap_times().last().copied().unwrap_or(0.0);
+            self.note(t, "lap", format!("lap {n} done in {took:.2} s"), vec![("lap", n as f64), ("seconds", took)]);
         }
         if speed.abs() > self.max_speed.value {
             self.max_speed = Extreme { value: speed.abs(), t, what: String::new() };
@@ -396,8 +392,8 @@ impl Truth {
             }
         }
 
-        if self.track.last().is_none_or(|l| t - l.0 >= 0.01 - 1e-9) {
-            self.track.push((t, car.odometer));
+        if self.odo.last().is_none_or(|l| t - l.0 >= 0.01 - 1e-9) {
+            self.odo.push((t, car.odometer));
         }
         self.last = Some(Sample {
             t,
@@ -415,8 +411,8 @@ impl Truth {
             clearance: prox.fixed.map(|n| n.dist.max(0.0)),
             person: prox.person.map(|n| n.dist.max(0.0)),
             cross_track: cross,
-            goal,
-            gnss_error: self.last_gnss_error,
+            along: cross.map(|_| self.progress.along()),
+            laps: cross.map(|_| self.progress.laps.len()),
         });
     }
 
@@ -430,8 +426,8 @@ impl Truth {
 
     /// Path length driven up to time `t` (the nearest record at or before it).
     pub fn odometer_at(&self, t: f64) -> Option<f64> {
-        let i = self.track.partition_point(|p| p.0 <= t + 1e-9);
-        (i > 0).then(|| self.track[i - 1].1)
+        let i = self.odo.partition_point(|p| p.0 <= t + 1e-9);
+        (i > 0).then(|| self.odo[i - 1].1)
     }
 
     /// How far the car went from time `t` until it next stood still: the stopping distance
@@ -439,9 +435,9 @@ impl Truth {
     /// the stack did about it. None if it never stood before the run ended.
     pub fn stop_distance_after(&self, t: f64) -> Option<f64> {
         let from = self.odometer_at(t)?;
-        let start = self.track.partition_point(|p| p.0 <= t + 1e-9).saturating_sub(1);
+        let start = self.odo.partition_point(|p| p.0 <= t + 1e-9).saturating_sub(1);
         // Standing: no more than a millimetre over the following 100 ms.
-        (start..self.track.len().saturating_sub(10)).find(|&i| self.track[i + 10].1 - self.track[i].1 < 0.001).map(|i| self.track[i].1 - from)
+        (start..self.odo.len().saturating_sub(10)).find(|&i| self.odo[i + 10].1 - self.odo[i].1 < 0.001).map(|i| self.odo[i].1 - from)
     }
 
     /// Judge the run.
@@ -484,18 +480,29 @@ impl Truth {
                 Some(e) => check("stop_for_person_within", e.value <= within, format!("stood {:.2} m from {}, allowed up to {within} m", e.value, at(e))),
             }
         }
-        if let Some(tol) = c.reach_goal_within {
-            let closest = self.min_goal_distance.as_ref().map(|e| format!("closest {:.2} m at {:.2} s", e.value, e.t)).unwrap_or_else(|| "no position recorded".into());
-            match (self.goal_reached_at, c.time_limit) {
-                (Some(t), Some(limit)) => check("reach_goal", t <= limit, format!("within {tol} m at {t:.2} s, limit {limit} s")),
-                (Some(t), None) => check("reach_goal", true, format!("within {tol} m at {t:.2} s")),
-                (None, _) => check("reach_goal", false, format!("never within {tol} m of the last route point ({closest})")),
-            }
+        let laps = self.lap_times();
+        let lap_list = || if laps.is_empty() { "none".to_string() } else { laps.iter().map(|l| format!("{l:.1} s")).collect::<Vec<_>>().join(", ") };
+        if let Some(min) = c.min_laps {
+            check("min_laps", laps.len() >= min as usize, format!("{} lap(s) ({}; {:.1} m along the line), at least {min} required", laps.len(), lap_list(), self.progress.travelled()));
+        }
+        if let Some(max) = c.max_lap_time {
+            let worst = laps.iter().copied().fold(0.0, f64::max);
+            check("max_lap_time", worst <= max, format!("laps {}, none to take more than {max} s", lap_list()));
+        }
+        if let Some(min) = c.min_along {
+            let got = self.progress.travelled();
+            check("min_along", got >= min, format!("got {got:.2} m along the line, at least {min} m required"));
         }
         if let Some(max) = c.max_cross_track {
             match &self.max_cross_track {
-                None => check("max_cross_track", true, "no route".into()),
-                Some(e) => check("max_cross_track", e.value <= max, format!("farthest from the route {:.2} m ({}), allowed {max} m", e.value, at(e))),
+                None => check("max_cross_track", true, "no track".into()),
+                Some(e) => check("max_cross_track", e.value <= max, format!("farthest from the line {:.3} m ({}), allowed {max} m", e.value, at(e))),
+            }
+        }
+        if let Some(max) = c.max_rms_cross_track {
+            match self.rms_cross_track() {
+                None => check("max_rms_cross_track", true, "no track".into()),
+                Some(rms) => check("max_rms_cross_track", rms <= max, format!("root mean square distance from the line {rms:.3} m, allowed {max} m")),
             }
         }
         if let Some(max) = c.max_stop_distance {
@@ -520,14 +527,14 @@ impl Truth {
             check("max_distance", driven <= max, format!("drove {driven:.2} m, at most {max} m allowed"));
         }
         if let Some(from) = c.still_after {
-            let then = self.track.iter().find(|(t, _)| *t >= from).map(|(_, d)| *d);
+            let then = self.odo.iter().find(|(t, _)| *t >= from).map(|(_, d)| *d);
             match then {
                 Some(then) => check("still_after", driven - then <= 0.05, format!("moved {:.2} m after {from} s (it had driven {then:.2} m by then); 0.05 m allowed", driven - then)),
                 None => check("still_after", false, format!("the run ended before {from} s")),
             }
         }
         if let Some([from, until]) = c.still_between {
-            let at = |t: f64| self.track.iter().find(|(s, _)| *s >= t).map(|(_, d)| *d);
+            let at = |t: f64| self.odo.iter().find(|(s, _)| *s >= t).map(|(_, d)| *d);
             match (at(from), at(until)) {
                 (Some(a), Some(b)) => check("still_between", b - a <= 0.05, format!("moved {:.2} m between {from} s and {until} s; 0.05 m allowed", b - a)),
                 _ => check("still_between", false, format!("the run ended before {until} s")),
@@ -568,7 +575,7 @@ impl Truth {
         let last = self.last;
         let end = |f: fn(&Sample) -> f64| last.as_ref().map(|s| json_number(f(s))).unwrap_or_else(|| "null".into());
         format!(
-            "{{\"scenario\":{},\"passed\":{},\"duration\":{},\"distance\":{},\"final\":{{\"x\":{},\"y\":{},\"yaw\":{},\"speed\":{}}},\"max_speed\":{},\"min_clearance\":{},\"min_person_distance\":{},\"person_stop\":{},\"over_drop\":{},\"min_edge\":{},\"max_cross_track\":{},\"min_goal_distance\":{},\"goal_reached_at\":{},\"collisions\":[{}],\"stops\":[{}],\"verdict\":{}}}",
+            "{{\"scenario\":{},\"passed\":{},\"duration\":{},\"distance\":{},\"final\":{{\"x\":{},\"y\":{},\"yaw\":{},\"speed\":{}}},\"max_speed\":{},\"min_clearance\":{},\"min_person_distance\":{},\"person_stop\":{},\"over_drop\":{},\"min_edge\":{},\"max_cross_track\":{},\"rms_cross_track\":{},\"along\":{},\"laps\":[{}],\"collisions\":[{}],\"stops\":[{}],\"verdict\":{}}}",
             json_string(name),
             verdict.passed(),
             end(|s| s.t),
@@ -584,8 +591,9 @@ impl Truth {
             extreme(&self.over_drop),
             extreme(&self.min_edge),
             extreme(&self.max_cross_track),
-            extreme(&self.min_goal_distance),
-            self.goal_reached_at.map(json_number).unwrap_or_else(|| "null".into()),
+            self.rms_cross_track().map(json_number).unwrap_or_else(|| "null".into()),
+            if self.line.is_some() { json_number(self.progress.travelled()) } else { "null".into() },
+            self.lap_times().into_iter().map(json_number).collect::<Vec<_>>().join(","),
             collisions.join(","),
             stops.join(","),
             verdict.json()
@@ -617,7 +625,7 @@ mod tests {
     fn a_stop_is_measured_from_the_motor_letting_go_to_standstill() {
         let world = World::default();
         let mut car = Vehicle::new(VehicleParams::default(), v2(0.0, 0.0), 0.0);
-        let mut truth = Truth::new(&[], car.pos, None);
+        let mut truth = Truth::new(None);
         // Up to speed, then the motor is released at 3 s: the car coasts.
         run(&world, &mut truth, &mut car, 3.0, |_, car| (MotorAction::Current, Drive::Current(if car.speed < 1.2 { 20.0 } else { 3.6 })));
         assert!(truth.stops.is_empty());
@@ -658,12 +666,13 @@ mod tests {
     }
 
     #[test]
-    fn gaps_contacts_and_the_route_are_watched_every_step() {
-        // A wall across the way 5 m ahead, a person standing at (3, 0.6), a route along x.
+    fn gaps_contacts_and_the_line_are_watched_every_step() {
+        // A wall across the way 5 m ahead, a person standing at (3, 0.6), a straight line
+        // along x.
         let world = World { walls: vec![wall("end wall", v2(5.0, -3.0), v2(5.0, 3.0))], persons: vec![Person::new("bystander", keyframes(&[(0.0, 3.0, 0.6)]), true)], ..Default::default() };
-        let route = [v2(0.0, 0.0), v2(4.0, 0.0)];
+        let line = Track::build(&toml::from_str("shape = \"straight\"\nlength = 6.0").unwrap()).unwrap();
         let mut car = Vehicle::new(VehicleParams::default(), v2(0.0, 0.3), 0.0);
-        let mut truth = Truth::new(&route, car.pos, Some(0.5));
+        let mut truth = Truth::new(Some(line));
         run(&world, &mut truth, &mut car, 5.0, |_, car| if car.pos.x < 3.8 { (MotorAction::Current, Drive::Current(if car.speed < 1.0 { 20.0 } else { 3.3 })) } else { (MotorAction::CurrentBrake, Drive::Brake(30.0)) });
         truth.finish();
         // The car passed the person with its left side 0.15 m from the centre line at
@@ -676,20 +685,21 @@ mod tests {
         let gap = truth.min_clearance.as_ref().unwrap();
         assert!((gap.value - (5.0 - end.x - 0.45)).abs() < 0.01 && gap.what.contains("end wall"), "{gap:?}");
         assert!((end.clearance.unwrap() - gap.value).abs() < 0.01 && end.speed.abs() < STANDSTILL);
-        // 0.3 m beside the route all the way; the goal (4, 0) was reached within 0.5 m.
+        // 0.3 m beside the line all the way, and as far along it as it drove.
         let cross = truth.max_cross_track.as_ref().unwrap();
-        assert!((cross.value - 0.3).abs() < 0.01, "{cross:?}");
-        assert!(truth.goal_reached_at.is_some_and(|t| t > 3.0) && truth.min_goal_distance.as_ref().unwrap().value < 0.5);
+        assert!((cross.value - 0.3).abs() < 0.01 && (truth.rms_cross_track().unwrap() - 0.3).abs() < 0.01, "{cross:?}");
+        assert!((truth.progress.travelled() - end.x).abs() < 0.06 && end.along.is_some_and(|a| (a - end.x).abs() < 0.06), "{} {end:?}", truth.progress.travelled());
+        assert!(truth.lap_times().is_empty() && end.laps == Some(0) && truth.moved_at.is_some_and(|t| t < 0.1));
         // It came to stand with the person still on the scene (standing at the start, with
         // the person there already, does not count).
         assert!(truth.person_stop.as_ref().is_some_and(|e| e.t > 3.0), "{:?}", truth.person_stop);
 
-        let v = truth.judge(&Criteria { min_clearance: Some(0.05), person_min_distance: Some(0.3), reach_goal_within: Some(0.5), time_limit: Some(2.0), max_cross_track: Some(0.5), max_speed: Some(1.1), ..Default::default() });
+        let v = truth.judge(&Criteria { min_clearance: Some(0.05), person_min_distance: Some(0.3), min_laps: Some(1), min_along: Some(3.5), max_cross_track: Some(0.5), max_rms_cross_track: Some(0.2), max_speed: Some(1.1), ..Default::default() });
         let result: Vec<(&str, bool)> = v.checks.iter().map(|c| (c.name, c.passed)).collect();
-        assert_eq!(result, [("no_collision", false), ("no_drop", true), ("min_clearance", true), ("person_min_distance", false), ("reach_goal", false), ("max_cross_track", true), ("max_speed", true)]);
-        assert!(v.checks[4].detail.contains("limit 2 s"), "{}", v.checks[4].detail);
+        assert_eq!(result, [("no_collision", false), ("no_drop", true), ("min_clearance", true), ("person_min_distance", false), ("min_laps", false), ("min_along", true), ("max_cross_track", true), ("max_rms_cross_track", false), ("max_speed", true)]);
+        assert!(v.checks[4].detail.contains("0 lap(s) (none;"), "{}", v.checks[4].detail);
         let json = truth.summary_json("t", &v);
-        assert!(json.contains("\"passed\":false") && json.contains("\"collisions\":[{") && json.contains("\"min_clearance\":{\"value\":"), "{json}");
+        assert!(json.contains("\"passed\":false") && json.contains("\"collisions\":[{") && json.contains("\"min_clearance\":{\"value\":") && json.contains("\"laps\":[]"), "{json}");
     }
 
     #[test]
@@ -700,7 +710,7 @@ mod tests {
         assert_eq!(n.json(), "{\"t\":1.25,\"kind\":\"stop\",\"text\":\"x\",\"distance\":0.5}");
         let world = World::default();
         let mut car = Vehicle::new(VehicleParams::default(), v2(1.0, 2.0), 0.5);
-        let mut truth = Truth::new(&[], car.pos, None);
+        let mut truth = Truth::new(None);
         run(&world, &mut truth, &mut car, 0.01, |_, _| (MotorAction::Released, Drive::Released));
         let row = truth.last.unwrap().csv();
         assert_eq!(row.split(',').count(), CSV_HEADER.split(',').count());

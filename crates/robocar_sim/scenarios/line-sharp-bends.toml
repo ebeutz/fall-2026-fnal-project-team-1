@@ -1,0 +1,24 @@
+# Matrix row 2 (the track): an open line of six right-angle bends of 2 m radius, left
+# and right in turn, 3 m of straight between them. 2 m is the tightest radius a track for
+# this car should have: the camera, 69 degrees wide and looking level, loses the line out
+# of the side of the image in such a bend, and the navigator bridges that with the line
+# it remembers; the servo turns the car on a circle of about 1.1 m at the most. The
+# navigator slows down in the bends (max_lateral_accel) and stops at the end of the line.
+name = "line-sharp-bends"
+description = "six 90 degree bends of 2 m radius, left and right in turn, then the end of the line"
+duration = 60.0
+
+[track]
+shape = "bends"
+count = 6
+radius = 2.0
+turn_deg = 90.0
+length = 3.0
+
+[criteria]
+no_collision = true
+min_along = 38.0
+max_cross_track = 0.35
+max_rms_cross_track = 0.12
+stopped_at_end = true
+final_mode = "lost"

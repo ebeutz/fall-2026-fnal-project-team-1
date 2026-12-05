@@ -1,14 +1,12 @@
 # Matrix row 7 (faults): the container is stopped (`podman stop`: SIGTERM to
-# robocar-bringup) while the car drives at cruise speed. How far does it roll?
+# robocar-bringup) while the car follows the line at cruise speed. How far does it roll?
 name = "fault-stop-stack"
-description = "robocar-bringup gets SIGTERM 8 s into a 30 m route, at 1.2 m/s"
+description = "robocar-bringup gets SIGTERM 8 s along a 30 m line, at 1.0 m/s"
 duration = 20.0
 
-[route]
-points = [
-    [32.8812000, -117.2354000],
-    [32.8812000, -117.2350794],    # 30 m east
-]
+[track]
+shape = "straight"
+length = 30.0
 
 [stack]
 seeds = [1, 2, 3]
@@ -20,5 +18,5 @@ action = "stop_stack"
 [criteria]
 no_collision = true
 stopped_at_end = true
-# What the governor plans with from 1.2 m/s: 0.5 s reaction and v^2 / 2a at 1.0 m/s^2.
-max_roll_after_stop = 1.32
+# What the governor plans with from 1.0 m/s: 0.5 s reaction and v^2 / 2a at 1.0 m/s^2.
+max_roll_after_stop = 1.0

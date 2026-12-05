@@ -1,0 +1,24 @@
+# Matrix rows 2 and 4: traffic cones standing on the oval's line, one on each straight.
+# Every lap the car goes around them, keeping avoid_margin (0.25 m) beside itself, and
+# comes back to the line. The orange cone on the yellow paint must not be taken for the
+# line, nor its stripes for dashes.
+name = "line-cone-on-line"
+description = "two laps of the 10 m x 3 m oval with a cone on the line of each straight"
+duration = 120.0
+
+[world]
+cones = [[5.0, 0.0], [5.0, 6.0]]
+
+[track]
+shape = "oval"
+length = 10.0
+radius = 3.0
+
+[criteria]
+no_collision = true
+min_clearance = 0.12
+min_laps = 2
+max_lap_time = 55.0
+max_cross_track = 1.2
+saw_mode = ["avoiding"]
+nav_said = ["going around", "back on the line"]

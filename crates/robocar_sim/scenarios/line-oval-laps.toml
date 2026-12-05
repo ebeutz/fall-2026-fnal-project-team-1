@@ -1,0 +1,27 @@
+# Matrix row 2 (the track): laps of an oval, by day, from cold. Nothing is calibrated
+# when the stack starts: robocar-detector begins with its broad yellow prior and learns
+# the paint's colour from the dashes it finds, and the camera's height and tilt from the
+# floor; the navigator learns the steering trim on the straights. The website's Start
+# is pressed as soon as the stack is up.
+#
+# An oval of two 10 m straights and two half circles of 3 m: 38.8 m a lap.
+name = "line-oval-laps"
+description = "three laps of a 10 m x 3 m oval, by day, from cold"
+duration = 150.0
+
+[track]
+shape = "oval"
+length = 10.0
+radius = 3.0
+
+[stack]
+seeds = [1, 2, 3]
+
+[criteria]
+no_collision = true
+min_laps = 3
+max_lap_time = 50.0
+max_cross_track = 0.25
+max_rms_cross_track = 0.08
+steering_learnt = true
+final_mode = "following"

@@ -8,13 +8,12 @@
 //! repo's nodes on the other end of the ptys, and the full-stack runs built on top.
 //!
 //! Two clocks: `clock` is the time since the devices were switched on and always runs (a
-//! lidar spins and a receiver talks whether or not anybody is testing anything); `t` is
+//! lidar spins whether or not anybody is testing anything); `t` is
 //! scenario time, which starts when the run is started and is what events, people's
 //! paths, criteria and the logs refer to.
 
 use crate::camera::{Camera, Frame};
 use crate::geom::v2;
-use crate::gnss::Gnss;
 use crate::ld06::Ld06;
 use crate::rng::Rng;
 use crate::scenario::{Action, Device, DriveCommand, NodeMapping, Scenario};
@@ -26,11 +25,6 @@ use crate::world::World;
 /// The simulation step, s. Small enough for the motor controller's loops and for the
 /// lidar's bytes to trickle out as on the wire (23 bytes a step at 230400 baud).
 pub const DT: f64 = 0.001;
-
-/// How long the GNSS receiver takes to report a fix again after its USB cable (which
-/// powers it) is plugged back in, s. A hot start with a clear sky; a receiver that lost
-/// its backup supply takes much longer.
-pub const GNSS_RESTART_S: f64 = 5.0;
 
 /// The scripted driver repeats its command this often, s (`robocar-vesc` forwards each
 /// `cmd_vel`, which the stack publishes at 20 to 50 Hz).
@@ -48,7 +42,6 @@ struct Script {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct StepOut {
     pub lidar: Vec<u8>,
-    pub gps: Vec<u8>,
     /// Scenario actions carried out in this step (the caller owns the cables: it must
     /// act on `Unplug` and `Plug`).
     pub actions: Vec<Action>,
@@ -60,7 +53,6 @@ pub struct Sim {
     pub car: Vehicle,
     pub vesc: Vesc,
     pub lidar: Ld06,
-    pub gnss: Gnss,
     pub camera: Camera,
     pub truth: Truth,
     /// How the scripted driver converts speeds and steering angles.
@@ -73,9 +65,7 @@ pub struct Sim {
     started_at: Option<u64>,
     timeline: Vec<(f64, Action)>,
     next_action: usize,
-    plugged: [bool; 3],
-    gnss_scripted_outage: bool,
-    gnss_boot_until: f64,
+    plugged: [bool; 2],
     script: Option<Script>,
     was_in_contact: bool,
 }
@@ -100,11 +90,10 @@ impl Sim {
         let world = scenario.build_world();
         let start = v2(scenario.start.x, scenario.start.y);
         let car = Vehicle::new(scenario.vehicle.clone(), start, scenario.start.yaw_deg.to_radians());
-        let truth = Truth::new(&scenario.route_local(), start, scenario.criteria.reach_goal_within);
+        let truth = Truth::new(world.track.clone());
         Sim {
             vesc: Vesc::new(scenario.vesc.clone()),
             lidar: Ld06::new(scenario.lidar.clone(), rng.fork("lidar")),
-            gnss: Gnss::new(scenario.gnss.clone(), world.anchor, rng.fork("gnss")),
             camera: Camera::new(scenario.camera.clone(), rng.fork("camera").next_u64()),
             timeline: scenario.timeline(),
             world,
@@ -116,9 +105,7 @@ impl Sim {
             ticks: 0,
             started_at: Some(0),
             next_action: 0,
-            plugged: [true; 3],
-            gnss_scripted_outage: false,
-            gnss_boot_until: 0.0,
+            plugged: [true; 2],
             script: None,
             was_in_contact: false,
             scenario,
@@ -164,16 +151,14 @@ impl Sim {
             Action::Plug(d) => {
                 if !self.plugged[d as usize] {
                     self.plugged[d as usize] = true;
-                    // The lidar and the receiver are powered through their cables: they
-                    // start again. The VESC runs from the battery and never noticed.
+                    // The lidar is powered through its cable: it starts again. The VESC
+                    // runs from the battery and never noticed.
                     match d {
                         Device::Lidar => self.lidar.power_cycle(),
-                        Device::Gps => self.gnss_boot_until = self.clock + GNSS_RESTART_S,
                         Device::Vesc => {}
                     }
                 }
             }
-            Action::GnssOutage(on) => self.gnss_scripted_outage = on,
             Action::VescFault(code) => self.vesc.inject_fault(code),
             Action::VescReboot => self.vesc.reboot(),
             Action::Drive { command, value, steering } => {
@@ -257,15 +242,8 @@ impl Sim {
         if self.plugged(Device::Lidar) {
             out.lidar = lidar;
         }
-        self.gnss.set_outage(self.gnss_scripted_outage || self.clock < self.gnss_boot_until || !self.plugged(Device::Gps));
-        let antenna = v2(self.scenario.gnss.antenna_x, self.scenario.gnss.antenna_y);
-        let gps = self.gnss.step(self.clock, self.car.to_world(antenna), self.car.point_velocity(antenna));
-        if self.plugged(Device::Gps) {
-            out.gps = gps;
-        }
 
         if self.started() {
-            self.truth.set_gnss_error(self.gnss.last_epoch().filter(|e| e.has_fix).map(|e| e.reported.dist(e.truth)));
             self.truth.observe(self.t, &self.car, &self.world, (self.vesc.action(), self.vesc.commanded()), &prox, collided);
         }
         out
@@ -374,53 +352,60 @@ mod tests {
     }
 
     #[test]
-    fn cables_and_sky_follow_the_scenarios_events() {
-        let text = "duration = 16.0\n\
+    fn cables_follow_the_scenarios_events() {
+        let text = "duration = 9.0\n\
             [[events]]\nt = 2.0\naction = \"unplug\"\ndevice = \"lidar\"\nuntil = 3.0\n\
-            [[events]]\nt = 4.0\naction = \"gnss_outage\"\nuntil = 5.0\n\
-            [[events]]\nt = 6.0\naction = \"unplug\"\ndevice = \"gps\"\nuntil = 7.0\n";
+            [[events]]\nt = 6.0\naction = \"unplug\"\ndevice = \"vesc\"\nuntil = 7.0\n";
         let mut sim = Sim::new(scenario(text));
-        // Per second: lidar packets, and GNSS sentences with and without a fix.
-        let mut lidar = vec![0usize; 16];
-        let mut fixes = vec![(0usize, 0usize); 16];
-        let mut framer = robocar_hw::nmea::Framer::default();
+        // Per second: lidar packets.
+        let mut lidar = vec![0usize; 9];
         let mut seen = Vec::new();
         while !sim.finished() {
-            let second = (sim.t as usize).min(15);
+            let second = (sim.t as usize).min(8);
             let out = sim.step();
             seen.extend(out.actions.iter().map(|a| (sim.t, a.clone())));
             lidar[second] += out.lidar.len();
-            for line in framer.push(&out.gps) {
-                if let Some(robocar_hw::nmea::Sentence::Gga(g)) = robocar_hw::nmea::parse(&line) {
-                    if g.quality > 0 {
-                        fixes[second].0 += 1;
-                    } else {
-                        fixes[second].1 += 1;
-                    }
-                }
+            if (6.5..6.6).contains(&sim.t) {
+                assert!(!sim.plugged(Device::Vesc));
             }
         }
         // The caller is told about each action when it is due.
         let times: Vec<f64> = seen.iter().map(|s| (s.0 * 1000.0).round() / 1000.0).collect();
-        assert_eq!(times, [2.001, 3.001, 4.001, 5.001, 6.001, 7.001]);
+        assert_eq!(times, [2.001, 3.001, 6.001, 7.001]);
         assert_eq!(seen[0].1, Action::Unplug(Device::Lidar));
         // Lidar: nothing while unplugged; after plugging in, it has to spin up first.
         let per_second = 4500 / 12 * PACKET_LEN;
         assert!(lidar[1].abs_diff(per_second) < 200, "{lidar:?}");
         assert_eq!(lidar[2], 0);
         assert!(lidar[3] > 0 && lidar[4].abs_diff(per_second) < 200);
-        // GNSS: no fix during the outage (the receiver goes on talking); silence while
-        // unplugged; no fix for some seconds after power returns.
-        // (An epoch's sentences leave the receiver 60 ms after it, so the one on a
-        // whole second is counted with the second it ends.)
-        assert_eq!(fixes[3], (10, 0));
-        assert_eq!(fixes[4], (1, 9), "{fixes:?}");
-        assert_eq!(fixes[5], (9, 1));
-        assert_eq!(fixes[6], (0, 0));
-        assert_eq!((fixes[8].0, fixes[13].1), (0, 0), "{fixes:?}");
-        assert!(fixes[8].1 >= 9 && fixes[13].0 >= 9);
-        assert!(sim.plugged(Device::Lidar) && sim.plugged(Device::Gps));
-        assert_eq!(sim.truth.notes.iter().filter(|n| n.kind == "scenario").count(), 6);
+        assert!(sim.plugged(Device::Lidar) && sim.plugged(Device::Vesc));
+        assert_eq!(sim.truth.notes.iter().filter(|n| n.kind == "scenario").count(), 4);
+    }
+
+    /// The camera sees the track's paint, in the light of the moment.
+    #[test]
+    fn the_camera_sees_the_line_by_day_and_by_night() {
+        let text = "duration = 30.0\n[track]\nshape = \"straight\"\nlength = 20.0\ndash = 20.0\n\
+            [[world.light]]\nt = 0.0\npreset = \"day\"\n[[world.light]]\nt = 10.0\npreset = \"day\"\n[[world.light]]\nt = 20.0\npreset = \"night_sodium\"\n";
+        let mut sim = Sim::new(scenario(text));
+        // The pixel in the middle of the bottom quarter of the image looks at the line
+        // ahead of the car (it stands on it, looking along it), one to the side at the floor.
+        let look = |sim: &mut Sim| {
+            let f = sim.render();
+            let (u, v) = (f.width / 2, f.height * 7 / 8);
+            let px = |u: usize| [0, 1, 2].map(|c| f.rgb[(v * f.width + u) * 3 + c] as f64);
+            let side = (0..f.width).map(px).min_by(|a, b| (a[0] - a[2]).total_cmp(&(b[0] - b[2]))).unwrap();
+            ((u.saturating_sub(3)..u + 4).map(px).max_by(|a, b| (a[0] - a[2]).total_cmp(&(b[0] - b[2]))).unwrap(), side)
+        };
+        let (line, floor) = look(&mut sim);
+        // Yellow on grey by day: much more red and green than blue.
+        assert!(line[0] > 150.0 && line[1] > 110.0 && line[2] < 70.0 && floor[0] - floor[2] < 15.0, "{line:?} {floor:?}");
+        while sim.t < 25.0 {
+            sim.step();
+        }
+        // Under sodium lamps: dark, orange, the floor orange too, and noisier.
+        let (night, night_floor) = look(&mut sim);
+        assert!(night[0] < line[0] * 0.6 && night[1] / night[0] < line[1] / line[0] && night_floor[0] > night_floor[2], "{night:?} {night_floor:?}");
     }
 
     /// With the VESC's cable out, the node's commands no longer arrive: the firmware
@@ -443,20 +428,19 @@ mod tests {
         let run = |seed: u64| {
             let text = format!("seed = {seed}\nduration = 3.0\ncones = []\n{}", drive(0.5, "cmd_vel", 1.0));
             let mut sim = Sim::new(scenario(&text.replace("cones = []\n", "")));
-            let (mut lidar, mut gps) = (Vec::new(), Vec::new());
+            let mut lidar = Vec::new();
             while !sim.finished() {
                 let out = sim.step();
                 lidar.extend(out.lidar);
-                gps.extend(out.gps);
             }
-            (lidar, gps, sim.truth.last.unwrap(), sim.render())
+            (lidar, sim.truth.last.unwrap(), sim.render())
         };
         let (a, b, c) = (run(5), run(5), run(6));
         assert!(a == b);
         // The car and the world are the same; the sensors' noise is not.
-        assert_eq!((a.2.x, a.2.speed), (c.2.x, c.2.speed));
-        assert!(a.0 != c.0 && a.1 != c.1 && a.3 != c.3);
-        assert!(a.2.x > 1.5 && a.2.gnss_error.is_some_and(|e| e > 0.0 && e < 5.0));
+        assert_eq!((a.1.x, a.1.speed), (c.1.x, c.1.speed));
+        assert!(a.0 != c.0 && a.2 != c.2);
+        assert!(a.1.x > 1.5);
     }
 
     #[test]
@@ -467,7 +451,7 @@ mod tests {
         let mut bytes = 0;
         for _ in 0..3000 {
             let out = sim.step();
-            bytes += out.lidar.len() + out.gps.len();
+            bytes += out.lidar.len();
             assert!(out.actions.is_empty());
         }
         // Three seconds of sensor data, no scenario time, nothing recorded, no driving.
@@ -532,23 +516,29 @@ mod tests {
         assert!(failed(enabled).0.is_empty());
 
         // The others are for the stack (`robocar-sim run`): no scripted driver, and a
-        // start pose that is clear of everything. Where there is a route the car starts
-        // at its first point (in `route-too-far-refused` it must not, by more than
-        // max_route_distance); the `teleop-` ones and `stack-idle` have none, the car is
+        // start pose that is clear of everything. Where there is a track the car stands
+        // on its line, looking along it (but for the few that start off it or turned
+        // away on purpose); the `teleop-` ones and `stack-idle` have none, the car is
         // driven by the controller or not at all.
         let stack: Vec<&String> = names.iter().filter(|n| !n.starts_with("bench-")).collect();
         assert!(stack.len() >= 40, "{names:?}");
+        let askew = ["line-recalibrate-no-line", "drive-start-facing-away", "cal-servo-output-disabled"];
         for name in stack {
             let s = load(name);
             assert_eq!(&s.name, name);
             assert!(!s.events.iter().any(|e| matches!(e, crate::scenario::Event::Drive { .. })), "{name}");
-            let route = s.route_local();
-            if name.starts_with("teleop-") || name == "stack-idle" {
-                assert!(route.is_empty(), "{name}: {route:?}");
-            } else if name == "route-too-far-refused" {
-                assert!(route.len() >= 2 && route[0].dist(v2(s.start.x, s.start.y)) > 500.0, "{name}: {route:?}");
-            } else {
-                assert!(route.len() >= 2 && route[0].dist(v2(s.start.x, s.start.y)) < 0.5, "{name}: {route:?}");
+            let world = s.build_world();
+            let off_track = name.starts_with("teleop-") || name == "stack-idle";
+            assert_eq!(world.track.is_none(), off_track, "{name}");
+            if let Some(track) = &world.track {
+                let start = v2(s.start.x, s.start.y);
+                let (d, at) = track.nearest(start);
+                let i = track.s.partition_point(|&x| x < at).min(track.points.len() - 2);
+                let along = (track.points[i + 1] - track.points[i]).angle();
+                let turned = crate::geom::wrap_pi(along - s.start.yaw_deg.to_radians()).abs();
+                if !askew.contains(&name.as_str()) {
+                    assert!(d < 0.1 && turned < 0.2, "{name}: {d} m from the line, {turned} rad off it");
+                }
             }
             let mut sim = Sim::new(s);
             for _ in 0..200 {

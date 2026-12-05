@@ -481,6 +481,7 @@ impl Camera {
         }
         candidates.retain(|(_, (u0, u1, v0, v1))| u0 < u1 && v0 < v1);
 
+        let light = world.light_at(t);
         let mut rgb = vec![0u8; w * h * 3];
         // True depth along the optical axis (infinite: sky) and whether stereo can match there.
         let mut depth = vec![f64::INFINITY; w * h];
@@ -510,17 +511,22 @@ impl Camera {
                     }
                 }
                 let i = v * w + u;
-                let grain = (hash2(i as i64, 1, frame_seed) - 0.5) * 5.0;
+                let grain = hash_gauss(i as i64, 1, frame_seed) * light.noise;
+                let (mut gain, mut add) = (1.0, 0.0);
                 let color = match best {
                     Some(hit) => {
                         depth[i] = hit.t;
                         textured[i] = hit.textured;
+                        if matches!(hit.target, Target::Ground | Target::Drop(_)) {
+                            (gain, add) = world.floor_light(hit.point.xy(), t);
+                        }
                         photo.unwrap_or_else(|| shade(&hit, self.seed))
                     }
                     None => sky(dir),
                 };
                 for c in 0..3 {
-                    rgb[i * 3 + c] = (color[c] + grain).clamp(0.0, 255.0) as u8;
+                    let lit = (color[c] * gain + add).min(255.0) * light.level * light.tint[c];
+                    rgb[i * 3 + c] = (lit + grain).clamp(0.0, 255.0) as u8;
                 }
             }
         }
@@ -854,7 +860,9 @@ mod tests {
         let again = cam.render(&world, 2.0, CAR, 0.0);
         assert_ne!(with.rgb, again.rgb);
         let max_diff = with.rgb.iter().zip(&again.rgb).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
-        assert!(max_diff <= 6, "{max_diff}");
+        // Gaussian grain of 1.5 grey levels a frame by day: the difference of two frames
+        // has 2.1, and the largest of 256 000 pixels' differences is about five times that.
+        assert!(max_diff <= 14, "{max_diff}");
         // The same seed and frame number give the same frame.
         let mut twin = Camera::new(CameraConfig { subpixel: true, ..Default::default() }, 7);
         assert_eq!(twin.render(&world, 0.0, CAR, 0.0), before);

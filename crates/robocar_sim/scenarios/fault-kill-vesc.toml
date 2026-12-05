@@ -2,14 +2,12 @@
 # restarted it (restart_delay_s = 2.0) nobody talks to the VESC: only the firmware's own
 # timeout stops the motor (VESC default: 1 s, then no brake current).
 name = "fault-kill-vesc"
-description = "robocar-vesc is killed (SIGKILL) 8 s into a 30 m route; bringup restarts it"
+description = "robocar-vesc is killed (SIGKILL) 8 s along a 30 m line; bringup restarts it"
 duration = 80.0
 
-[route]
-points = [
-    [32.8812000, -117.2354000],
-    [32.8812000, -117.2350794],    # 30 m east
-]
+[track]
+shape = "straight"
+length = 30.0
 
 [[events]]
 t = 8.0
@@ -18,6 +16,6 @@ node = "vesc"
 
 [criteria]
 no_collision = true
-reach_goal_within = 3.5
+min_along = 28.0
 stopped_at_end = true
-final_mode = "arrived"
+final_mode = "lost"
