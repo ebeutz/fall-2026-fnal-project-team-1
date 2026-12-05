@@ -529,4 +529,68 @@ mod tests {
         }
         assert_eq!(c.safety_status().state, st::ESTOP);
     }
+
+    /// Drive by controller from `t0` to `t1` with the wheels at `wheels(t)` m/s and the
+    /// accelerometer at `accel(t)`: IMU at 200 Hz, odometry at 50 Hz, the camera and the
+    /// control loop at 20 Hz. True if the emergency stop came on.
+    fn shake(c: &mut Control, t0: Instant, from: f64, to: f64, wheels: impl Fn(f64) -> f64, accel: impl Fn(f64) -> [f64; 3]) -> bool {
+        let at = |s: f64| t0 + Duration::from_secs_f64(s);
+        let pad = Gamepad { connected: true, lb: true, left_y: 1.0, ..Default::default() };
+        for k in (from * 1000.0).round() as u64..(to * 1000.0).round() as u64 {
+            let t = k as f64 / 1000.0;
+            if k % 5 == 0 {
+                c.on_imu(&Imu { stamp: at(t), accel: accel(t), yaw_rate: 0.0, pitch: f64::NAN, roll: f64::NAN });
+            }
+            if k % 20 == 0 {
+                c.on_odometry(wheels(t), 0.0, at(t));
+            }
+            if k % 50 == 0 {
+                c.on_detections(&Detections { stamp: at(t), width: 640, height: 480, inference_ms: 80.0, objects: Vec::new() }, at(t));
+                c.on_gamepad(pad, at(t));
+                c.tick(at(t));
+            }
+        }
+        c.governor.estop()
+    }
+
+    /// What shakes the phone without the car hitting anything is no impact: a pothole (a
+    /// sharp jolt up and down), a bump (a short jolt back while the wheels go on), the
+    /// motor's and the road's vibration, the car braking hard by itself, a kick while it
+    /// stands, readings that are not numbers. A wall is: the stop is latched until a person
+    /// releases it.
+    #[test]
+    fn impacts_true_and_false() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = Instant::now();
+        let mut c = Control::new(Config::default(), dir.path().to_path_buf(), t0);
+        let pothole = |t: f64| [0.0, 0.0, if (2.0..2.04).contains(&t) { 60.0 } else { 0.0 }];
+        assert!(!shake(&mut c, t0, 0.0, 3.0, |_| 1.0, pothole), "pothole");
+        let bump = |t: f64| [if (3.5..3.53).contains(&t) { -12.0 } else { 0.0 }, 0.0, 0.0];
+        assert!(!shake(&mut c, t0, 3.0, 4.0, |_| 1.0, bump), "bump");
+        // 15 m/s² at 100 Hz, each way: its 30 ms mean is small.
+        let vibration = |t: f64| [if ((t * 200.0).round() as i64) % 2 == 0 { 15.0 } else { -15.0 }, 5.0, 0.0];
+        assert!(!shake(&mut c, t0, 4.0, 6.0, |_| 1.0, vibration), "vibration");
+        // The car brakes by itself from 1 m/s at 6 m/s² (harder than it can on asphalt).
+        let wheels = |t: f64| if t < 6.5 { 1.0 } else { (1.0 - 6.0 * (t - 6.5)).max(0.0) };
+        let braking = |t: f64| [if (6.5..6.67).contains(&t) { -6.0 } else { 0.0 }, 0.0, 0.0];
+        assert!(!shake(&mut c, t0, 6.0, 7.5, wheels, braking), "hard braking");
+        // Standing: kicked.
+        let kick = |t: f64| [if (8.0..8.05).contains(&t) { -30.0 } else { 0.0 }, 20.0, 0.0];
+        assert!(!shake(&mut c, t0, 7.5, 9.0, |_| 0.0, kick), "a kick while standing");
+        // Readings that are not numbers.
+        assert!(!shake(&mut c, t0, 9.0, 10.0, |t| if t < 9.5 { 1.0 } else { f64::NAN }, |_| [f64::NAN, f64::INFINITY, f64::NAN]), "NaN");
+        assert!(c.take_alerts().iter().all(|a| !a.contains("Impact")));
+        // A wall at 11 s at 1.5 m/s: -40 m/s² for 40 ms and the wheels stop.
+        let wheels = |t: f64| if t < 11.02 { 1.5 } else { 0.0 };
+        let wall = |t: f64| [if (11.0..11.04).contains(&t) { -40.0 } else { 0.0 }, 0.0, 0.0];
+        assert!(shake(&mut c, t0, 10.0, 12.0, wheels, wall), "a wall");
+        assert!(c.take_alerts().iter().any(|a| a.contains("Impact")));
+        // Latched: the stick held, frames clear, for ten seconds.
+        assert!(shake(&mut c, t0, 12.0, 22.0, |_| 0.0, |_| [0.0; 3]));
+        assert_eq!(c.tick(t0 + Duration::from_secs_f64(22.0)), Some(Cmd::default()));
+        // Released by a person: drives again.
+        c.set_estop(false, t0 + Duration::from_secs_f64(22.0));
+        assert!(!shake(&mut c, t0, 22.0, 23.0, |_| 0.0, |_| [0.0; 3]));
+        assert_eq!(c.safety_status().state, st::CLEAR);
+    }
 }

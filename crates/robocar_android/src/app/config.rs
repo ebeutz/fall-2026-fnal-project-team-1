@@ -60,28 +60,18 @@ pub fn choose_text(user: std::io::Result<String>, path: &std::path::Path, asset:
     }
 }
 
-/// robocar_core's tables, each parsed on its own: an error in one (a typo in `[teleop]`)
-/// puts that table on its defaults and keeps the others. (`Config::from_toml` gives up on
-/// the whole file at the first error, which put a calibrated `[vesc]` back on the
-/// uncalibrated defaults because of a mistake in another table.) A syntax error in the
-/// file leaves every table on its defaults; `split` reports it.
+/// robocar_core's tables, each parsed on its own (`Config::from_toml_tables`): an error in
+/// one (a typo in `[teleop]`) puts that table on its defaults and keeps the others.
+/// (`Config::from_toml` gives up on the whole file at the first error, which put a
+/// calibrated `[vesc]` back on the uncalibrated defaults because of a mistake in another
+/// table.) A syntax error in the file leaves every table on its defaults and is not listed
+/// here: `split` reports it.
 pub fn core_config(text: &str, errors: &mut Vec<String>) -> robocar_core::Config {
-    let mut cfg = robocar_core::Config::default();
-    let Ok(doc) = text.parse::<Table>() else { return cfg };
-    for name in ["vesc", "teleop", "safety", "navigator"] {
-        let Some(value) = doc.get(name) else { continue };
-        let mut one = Table::new();
-        one.insert(name.to_string(), value.clone());
-        match robocar_core::Config::from_toml(&toml::to_string(&one).unwrap_or_default()) {
-            Ok(c) => match name {
-                "vesc" => cfg.vesc = c.vesc,
-                "teleop" => cfg.teleop = c.teleop,
-                "safety" => cfg.safety = c.safety,
-                _ => cfg.navigator = c.navigator,
-            },
-            Err(e) => errors.push(e),
-        }
+    if text.parse::<Table>().is_err() {
+        return robocar_core::Config::default();
     }
+    let (cfg, table_errors) = robocar_core::Config::from_toml_tables(text);
+    errors.extend(table_errors);
     cfg
 }
 
@@ -199,7 +189,7 @@ a = 1
         // the default.
         assert_eq!(cfg.vesc.speed_to_erpm_gain, 1234.5);
         assert_eq!(errors.len(), 1, "{errors:?}");
-        assert!(errors[0].contains("[teleop]"), "{errors:?}");
+        assert!(errors[0].contains("[teleop]") && errors[0].contains("max_sped"), "{errors:?}");
         let d = robocar_core::Config::default();
         assert_eq!(cfg.teleop.max_speed, d.teleop.max_speed);
         // A table that is not a table, a wrong type.
@@ -208,6 +198,13 @@ a = 1
         assert_eq!(errors.len(), 2, "{errors:?}");
         assert_eq!(cfg.vesc.speed_to_erpm_gain, d.vesc.speed_to_erpm_gain);
         assert_eq!(cfg.safety.blind_speed, 0.25);
+        // NaN is refused (it slips through every limit), and only its table is lost.
+        let mut errors = Vec::new();
+        let cfg = core_config("[vesc]\nspeed_to_erpm_gain = 1234.5\n[safety]\nblind_speed = nan\n", &mut errors);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("[safety]") && errors[0].contains("blind_speed"), "{errors:?}");
+        assert_eq!(cfg.vesc.speed_to_erpm_gain, 1234.5);
+        assert_eq!(cfg.safety.blind_speed, d.safety.blind_speed);
         // A syntax error: everything on its defaults, nothing reported twice (split says it).
         let mut errors = Vec::new();
         let cfg = core_config("[vesc\nspeed_to_erpm_gain = 1", &mut errors);

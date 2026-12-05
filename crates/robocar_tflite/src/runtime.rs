@@ -279,7 +279,7 @@ fn capture_stderr<T>(f: impl FnOnce() -> T) -> (T, String) {
     // would each save the other's pipe as "the old stderr" and put it back, so that one
     // pipe never closed and its reader (and the load) waited forever.
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
-    let _one = &ONE_AT_A_TIME;
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: plain fd juggling; every fd made here is closed or owned by a File.
     unsafe {
         let mut fds = [0 as c_int; 2];
