@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The robocar app's manifest. scripts/build-apk.sh compiles it with tools/apkpack, which
+  fills in ${versionCode} and ${versionName} (from the workspace version) and ${minSdk}
+  (MIN_SDK in the script, which also picks the NDK linker's API level).
+
+  There is no Java code (hasCode="false"): the activity is the framework's NativeActivity,
+  which loads lib/arm64-v8a/librobocar_android.so (lib_name below).
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="edu.ucsd.robocar"
+    android:versionCode="${versionCode}"
+    android:versionName="${versionName}">
+
+  <uses-sdk android:minSdkVersion="${minSdk}" android:targetSdkVersion="35"/>
+
+  <!-- The phone's back camera stands in for the OAK-D. -->
+  <uses-permission android:name="android.permission.CAMERA"/>
+  <!-- GNSS fixes for the navigator. -->
+  <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>
+  <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>
+  <!-- The phone website (port 8000). -->
+  <uses-permission android:name="android.permission.INTERNET"/>
+  <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+  <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>
+  <!-- Keep the CPU running while the car drives. -->
+  <uses-permission android:name="android.permission.WAKE_LOCK"/>
+
+  <!-- None is required to install: the app reports what is missing instead. -->
+  <uses-feature android:name="android.hardware.usb.host" android:required="false"/>
+  <uses-feature android:name="android.hardware.camera" android:required="false"/>
+  <uses-feature android:name="android.hardware.location.gps" android:required="false"/>
+
+  <!-- extractNativeLibs="false": the libraries are stored uncompressed and page-aligned in
+       the APK and load from there. -->
+  <application
+      android:label="Robocar"
+      android:icon="@mipmap/ic_launcher"
+      android:hasCode="false"
+      android:extractNativeLibs="false">
+
+    <!-- configChanges: a game controller connecting changes keyboard/navigation, and a
+         rotation or fold changes the screen; without these Android would restart the
+         activity (and the car's threads) each time. -->
+    <activity
+        android:name="android.app.NativeActivity"
+        android:exported="true"
+        android:screenOrientation="sensorLandscape"
+        android:configChanges="orientation|screenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|smallestScreenSize|density">
+      <meta-data android:name="android.app.lib_name" android:value="robocar_android"/>
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN"/>
+        <category android:name="android.intent.category.LAUNCHER"/>
+      </intent-filter>
+    </activity>
+  </application>
+</manifest>

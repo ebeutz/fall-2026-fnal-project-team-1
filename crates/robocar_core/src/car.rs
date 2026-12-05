@@ -1,0 +1,511 @@
+//! The car: [`Control`] behind a mutex, the 20 Hz control thread, the VESC link, the car's
+//! voice and music, and what the website and the phone's screen show.
+//!
+//! The app feeds it: GPS fixes, the gyroscope, the controller, the camera's detections,
+//! and a byte link to the VESC ([`Car::run_vesc`], on a thread of the app's, reconnecting
+//! when it returns). The website talks to it through [`Drive`].
+//!
+//! Changes from the Pi, where each part was a ROS node: the website's commands go straight
+//! to the navigator and its emergency stop straight to the governor (no topics, so nothing
+//! to repeat for a restarting node); the announcements and the music follow the statuses
+//! from the same process (was `robocar-audio`'s timer). Every status is always fresh while
+//! the control thread runs: `nav_online` and `safety_online` mean that.
+
+use crate::config::{Config, VescConfig};
+use crate::control::Control;
+use crate::drive::{Drive, DriveSnapshot, SeenObject};
+use crate::msgs::{Cmd, Detections, Fix, Gamepad};
+use crate::navigator::NavStatus;
+use crate::platform::{AudioSink, VescTransport};
+use crate::safety::SafetyStatus;
+use crate::vesc::{self, Reply};
+use robocar_autonomy::audio_policy::{self, Announcer, DriveState, MoodTracker, Seen};
+use robocar_autonomy::codes::{nav as nav_mode, safety as safety_state};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+/// Where the car keeps its files.
+#[derive(Clone, Debug)]
+pub struct Dirs {
+    /// Route files, and recordings (GPX).
+    pub routes: PathBuf,
+}
+
+const CYCLE: Duration = Duration::from_millis(50);
+
+/// What the website and the screen show, as last reported.
+#[derive(Default)]
+struct Reported {
+    safety: Option<(SafetyStatus, Instant)>,
+    nav: Option<(NavStatus, Instant)>,
+    seen: Option<(Vec<SeenObject>, Instant)>,
+    /// The camera's frame rate (smoothed) and whether its model saw the last frame.
+    camera_fps: f64,
+    model_ran: bool,
+    calibration: String,
+    fix: Option<(Fix, Instant)>,
+    pad: Option<(Gamepad, Instant)>,
+    vesc_volts: Option<(f64, Instant)>,
+    firmware: Option<String>,
+}
+
+/// The car's voice and music: what robocar-audio's timer did.
+#[derive(Default)]
+struct Policy {
+    announcer: Announcer,
+    moods: MoodTracker,
+}
+
+pub struct Car {
+    epoch: Instant,
+    control: Mutex<Control>,
+    reported: Mutex<Reported>,
+    policy: Mutex<Policy>,
+    audio: Arc<dyn AudioSink>,
+    vesc_cfg: VescConfig,
+    /// The newest command for the VESC not yet sent.
+    vesc_cmd: Mutex<Option<Cmd>>,
+    vesc_running: AtomicBool,
+    shutdown: AtomicBool,
+    recalibrate: AtomicBool,
+    announce_detections: AtomicBool,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    // A panic elsewhere must not take the brakes with it: the data is still usable.
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn fresh(t: Instant, now: Instant, secs: f64) -> bool {
+    now.saturating_duration_since(t).as_secs_f64() <= secs
+}
+
+impl Car {
+    /// Set the car up and start its control thread.
+    pub fn start(cfg: Config, dirs: Dirs, audio: Arc<dyn AudioSink>) -> Arc<Car> {
+        let epoch = Instant::now();
+        let car = Arc::new(Car {
+            epoch,
+            vesc_cfg: cfg.vesc.clone(),
+            control: Mutex::new(Control::new(cfg, dirs.routes, epoch)),
+            reported: Mutex::new(Reported::default()),
+            policy: Mutex::new(Policy::default()),
+            audio,
+            vesc_cmd: Mutex::new(None),
+            vesc_running: AtomicBool::new(false),
+            shutdown: AtomicBool::new(false),
+            recalibrate: AtomicBool::new(false),
+            announce_detections: AtomicBool::new(true),
+        });
+        let c = car.clone();
+        std::thread::Builder::new().name("robocar-control".into()).spawn(move || c.control_loop()).expect("cannot start the control thread");
+        car
+    }
+
+    fn control_loop(&self) {
+        let mut next = Instant::now();
+        let (mut last_status, mut last_nav, mut last_policy) = (None::<Instant>, None::<Instant>, None::<Instant>);
+        let due = |last: &mut Option<Instant>, now: Instant, ms: u64| {
+            let d = last.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(ms));
+            if d {
+                *last = Some(now);
+            }
+            d
+        };
+        while !self.shutdown.load(Ordering::SeqCst) {
+            let now = Instant::now();
+            let (cmd, safety, nav) = {
+                let mut c = lock(&self.control);
+                let cmd = c.tick(now);
+                let safety = due(&mut last_status, now, 100).then(|| c.safety_status().clone());
+                let nav = due(&mut last_nav, now, 200).then(|| c.nav_status(now));
+                (cmd, safety, nav)
+            };
+            if let Some(cmd) = cmd {
+                *lock(&self.vesc_cmd) = Some(cmd);
+            }
+            {
+                let mut r = lock(&self.reported);
+                if let Some(s) = safety {
+                    r.safety = Some((s, now));
+                }
+                if let Some(n) = nav {
+                    r.nav = Some((n, now));
+                }
+            }
+            if due(&mut last_policy, now, 200) {
+                self.audio_policy(now);
+            }
+            next += CYCLE;
+            let now = Instant::now();
+            if next < now {
+                next = now;
+            }
+            std::thread::sleep(next - now);
+        }
+    }
+
+    /// Announcements for changes of state, and the music for the situation.
+    fn audio_policy(&self, now: Instant) {
+        let (state, nav_mode, safety, commanded, route, unwatched) = {
+            let r = lock(&self.reported);
+            let nav = r.nav.as_ref().map(|(n, _)| n);
+            let safety = r.safety.as_ref().map(|(s, _)| s);
+            (
+                DriveState { nav_mode: nav.map_or(0, |n| n.mode), safety_state: safety.map_or(0, |s| s.state), manual: safety.is_some_and(|s| s.source == "teleop") },
+                nav.map(|n| n.mode),
+                safety.map(|s| s.state),
+                safety.is_some_and(|s| s.requested_speed != 0.0),
+                nav.map(|n| n.route.clone()).unwrap_or_default(),
+                nav.is_some_and(|n| robocar_autonomy::watch::nobody_looking(&n.message)),
+            )
+        };
+        let (lines, mood) = {
+            let mut p = lock(&self.policy);
+            p.announcer.unwatched = unwatched;
+            let lines = p.announcer.on_status(now, nav_mode, safety, commanded, &route);
+            (lines, p.moods.update(now, audio_policy::mood(&state)))
+        };
+        for line in lines {
+            self.audio.announce(&line);
+        }
+        if let Some(m) = mood {
+            self.audio.set_mood(m);
+        }
+        self.audio.tick();
+    }
+
+    /// A position from the phone's GNSS.
+    pub fn on_fix(&self, fix: Fix) {
+        let now = Instant::now();
+        lock(&self.control).on_fix(&fix, now);
+        lock(&self.reported).fix = Some((fix, now));
+    }
+
+    /// The phone's gyroscope about the vertical, rad/s counter-clockwise, measured at
+    /// `stamp`.
+    pub fn on_yaw_rate(&self, rad_per_s: f64, stamp: Instant) {
+        lock(&self.control).on_yaw_rate(rad_per_s, stamp);
+    }
+
+    /// The game controller's state. Android reports changes only: call this with the
+    /// current state at least every 100 ms while a controller is connected (as the Pi's
+    /// joystick node repeated it at 20 Hz), and with `connected: false` when it goes. The
+    /// controller counts as gone `joy_timeout` after the last call.
+    pub fn on_gamepad(&self, pad: Gamepad) {
+        let now = Instant::now();
+        lock(&self.control).on_gamepad(pad, now);
+        lock(&self.reported).pad = Some((pad, now));
+    }
+
+    /// A camera frame's detections.
+    pub fn on_detections(&self, d: &Detections) {
+        let now = Instant::now();
+        lock(&self.control).on_detections(d, now);
+        let seen: Vec<SeenObject> = d.objects.iter().map(|o| SeenObject { class: o.class_name.clone(), distance: o.distance, in_path: o.in_path }).collect();
+        {
+            let mut r = lock(&self.reported);
+            if let Some((_, last)) = &r.seen {
+                let dt = now.saturating_duration_since(*last).as_secs_f64();
+                if dt > 0.0 {
+                    let fps = 1.0 / dt;
+                    r.camera_fps = if r.camera_fps > 0.0 && dt < 2.0 { 0.9 * r.camera_fps + 0.1 * fps } else { fps };
+                }
+            }
+            r.model_ran = d.people_checked();
+            r.seen = Some((seen, now));
+        }
+        if self.announce_detections.load(Ordering::Relaxed) {
+            let objs: Vec<Seen> = d
+                .objects
+                .iter()
+                .filter(|o| o.score >= 0.5)
+                .map(|o| Seen { class: o.class_name.clone(), distance: o.distance.is_finite().then_some(o.distance as f64), in_path: o.in_path })
+                .collect();
+            let lines = lock(&self.policy).announcer.on_seen(now, &objs);
+            for line in lines {
+                self.audio.announce(&line);
+            }
+        }
+    }
+
+    /// Whether the car says what the camera sees (stop signs, cones, people; default on).
+    pub fn set_announce_detections(&self, on: bool) {
+        self.announce_detections.store(on, Ordering::Relaxed);
+    }
+
+    /// The camera's calibration, for the website.
+    pub fn set_camera_calibration(&self, summary: String) {
+        lock(&self.reported).calibration = summary;
+    }
+
+    /// True once after the website asked for the camera to be calibrated again.
+    pub fn take_recalibrate_request(&self) -> bool {
+        self.recalibrate.swap(false, Ordering::SeqCst)
+    }
+
+    /// Engage (true) or release (false) the emergency stop.
+    pub fn set_estop(&self, on: bool) {
+        lock(&self.control).set_estop(on, Instant::now());
+    }
+
+    /// Drive the VESC over `link` until it fails (Err: reconnect and call again) or
+    /// [`Car::shutdown`] (Ok, after the stop has been sent). Commands that queued up while
+    /// there was no link are old by now, however long that was: they are dropped rather
+    /// than replayed. Whoever still drives sends the next within 50 ms.
+    pub fn run_vesc(&self, link: &mut dyn VescTransport) -> std::io::Result<()> {
+        if self.vesc_running.swap(true, Ordering::SeqCst) {
+            return Err(std::io::Error::other("the VESC is already being driven"));
+        }
+        *lock(&self.vesc_cmd) = None;
+        log::info!("VESC connected");
+        let result = vesc::run(
+            link,
+            &self.vesc_cfg,
+            || Instant::now().saturating_duration_since(self.epoch).as_secs_f64(),
+            &self.shutdown,
+            || lock(&self.vesc_cmd).take(),
+            |reply| match reply {
+                Reply::Telemetry(t) => {
+                    let now = Instant::now();
+                    lock(&self.control).on_odometry(t.speed, t.steer, now);
+                    lock(&self.reported).vesc_volts = Some((t.values.voltage_input, now));
+                }
+                Reply::Firmware(fw) => lock(&self.reported).firmware = Some(format!("{}.{:02} {}", fw.major, fw.minor, fw.hw_name)),
+            },
+        );
+        match &result {
+            Ok(()) => log::info!("VESC: motor stopped"),
+            Err(e) => log::warn!("VESC connection lost ({e})"),
+        }
+        self.vesc_running.store(false, Ordering::SeqCst);
+        result
+    }
+
+    /// A `run_vesc` is driving the VESC (the link is open; it may still not answer).
+    pub fn vesc_connected(&self) -> bool {
+        self.vesc_running.load(Ordering::SeqCst)
+    }
+
+    /// Stop the motor (brake) and end `run_vesc` and the control thread. Waits up to
+    /// 300 ms for the stop to go out.
+    pub fn shutdown(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        let until = Instant::now() + Duration::from_millis(300);
+        while self.vesc_running.load(Ordering::SeqCst) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A few short lines for the phone's own screen.
+    pub fn screen_lines(&self) -> Vec<String> {
+        let now = Instant::now();
+        let r = lock(&self.reported);
+        let mut lines = Vec::new();
+        match &r.nav {
+            Some((n, _)) if n.message.is_empty() => lines.push(nav_mode::name(n.mode).to_string()),
+            Some((n, _)) => lines.push(format!("{}: {}", nav_mode::name(n.mode), n.message)),
+            None => lines.push("starting".into()),
+        }
+        if let Some((s, _)) = &r.safety {
+            let who = if s.source.is_empty() { String::new() } else { format!(" ({} {:.1} m/s)", s.source, s.speed) };
+            let why = if s.reason.is_empty() { String::new() } else { format!(": {}", s.reason) };
+            lines.push(format!("safety {}{who}{why}", safety_state::name(s.state)));
+        }
+        lines.push(match &r.fix {
+            Some((f, t)) if fresh(*t, now, 3.0) => {
+                let acc = if f.accuracy.is_finite() { format!(" ±{:.0} m", f.accuracy) } else { String::new() };
+                format!("GPS {:.6}, {:.6}{acc}", f.lat, f.lon)
+            }
+            _ => "GPS: no fix".into(),
+        });
+        lines.push(match (&r.seen, r.model_ran) {
+            (Some((_, t)), true) if fresh(*t, now, 1.0) => format!("camera {:.0} fps", r.camera_fps),
+            (Some((_, t)), false) if fresh(*t, now, 1.0) => format!("camera {:.0} fps, model not running: people are not seen", r.camera_fps),
+            _ => "camera: not running (no driving)".into(),
+        });
+        let vesc = if !self.vesc_connected() {
+            "VESC: not connected".to_string()
+        } else {
+            match &r.vesc_volts {
+                Some((v, t)) if fresh(*t, now, 1.0) => format!("VESC {v:.1} V{}", r.firmware.as_ref().map(|f| format!(", firmware {f}")).unwrap_or_default()),
+                _ => "VESC: connected, not answering (battery?)".into(),
+            }
+        };
+        lines.push(vesc);
+        lines.push(match &r.pad {
+            Some((p, t)) if p.connected && fresh(*t, now, 1.0) => "controller connected: hold LB to drive, B = emergency stop".into(),
+            _ => "controller: not connected".into(),
+        });
+        lines
+    }
+}
+
+impl Drive for Car {
+    fn snapshot(&self) -> DriveSnapshot {
+        let now = Instant::now();
+        let r = lock(&self.reported);
+        let mut d = DriveSnapshot::default();
+        if let Some((n, t)) = &r.nav {
+            d.nav_online = fresh(*t, now, 2.0);
+            d.mode = n.mode;
+            d.route = n.route.clone();
+            d.recording = n.recording;
+            d.recorded_points = n.recorded_points;
+            d.waypoint_index = n.waypoint_index;
+            d.waypoint_count = n.waypoint_count;
+            d.route_length = n.route_length;
+            d.distance_remaining = n.distance_remaining;
+            d.cross_track = n.cross_track;
+            d.latitude = n.latitude;
+            d.longitude = n.longitude;
+            d.heading = n.heading;
+            d.speed = n.speed;
+            d.fix = n.fix && d.nav_online;
+            d.message = n.message.clone();
+        }
+        if let Some((s, t)) = &r.safety {
+            d.safety_online = fresh(*t, now, 2.0);
+            d.safety_state = s.state;
+            d.safety_reason = s.reason.clone();
+            d.estop = s.estop;
+            if d.safety_online {
+                d.source = s.source.to_string();
+                d.speed = s.speed;
+            }
+        }
+        if !d.nav_online && !d.safety_online {
+            // Nobody reports a speed: do not show the last one heard as the current one.
+            d.speed = 0.0;
+        }
+        d.camera_calibration = r.calibration.clone();
+        if let Some((seen, t)) = &r.seen {
+            d.camera_online = fresh(*t, now, 2.0);
+            if d.camera_online {
+                d.seen = seen.clone();
+            }
+        }
+        drop(r);
+        // Engaged a moment ago: show it before the next status.
+        d.estop |= lock(&self.control).governor.estop();
+        d
+    }
+
+    /// The navigator's answer (or what is wrong with the command) becomes its status
+    /// message, as on the Pi; the command itself always arrives.
+    fn command(&self, cmd: &str) -> Result<(), String> {
+        let now = Instant::now();
+        let mut c = lock(&self.control);
+        let _ = c.command(cmd);
+        let status = c.nav_status(now);
+        drop(c);
+        lock(&self.reported).nav = Some((status, now));
+        Ok(())
+    }
+
+    fn set_estop(&self, on: bool) -> Result<(), String> {
+        Car::set_estop(self, on);
+        Ok(())
+    }
+
+    fn recalibrate_camera(&self) -> Result<(), String> {
+        self.recalibrate.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::Silent;
+    use robocar_hw::vesc::{self as proto, Command, Decoder, Values};
+    use std::io;
+
+    /// A VESC that answers every telemetry request, records what it was told, and is
+    /// unplugged when asked.
+    struct Emulated {
+        dec: Decoder,
+        inbox: Vec<u8>,
+        told: Arc<Mutex<Vec<Command>>>,
+        unplug: Arc<AtomicBool>,
+    }
+
+    impl VescTransport for Emulated {
+        fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
+            for p in self.dec.push(data) {
+                if let Some(c) = Command::parse(&p) {
+                    if c == Command::GetValues {
+                        self.inbox.extend(proto::encode(&Values { erpm: 0.0, voltage_input: 12.4, ..Default::default() }.payload()));
+                    }
+                    self.told.lock().unwrap().push(c);
+                }
+            }
+            Ok(())
+        }
+        fn read(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
+            if self.unplug.load(Ordering::SeqCst) {
+                return Err(io::Error::other("unplugged"));
+            }
+            if self.inbox.is_empty() {
+                std::thread::sleep(timeout);
+                return Ok(0);
+            }
+            let n = buf.len().min(self.inbox.len());
+            buf[..n].copy_from_slice(&self.inbox[..n]);
+            self.inbox.drain(..n);
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn the_car_drives_the_vesc_and_stops_it_at_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let car = Car::start(Config::default(), Dirs { routes: dir.path().to_path_buf() }, Arc::new(Silent));
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let unplug = Arc::new(AtomicBool::new(false));
+        let runner = {
+            let (car, told, unplug) = (car.clone(), told.clone(), unplug.clone());
+            std::thread::spawn(move || car.run_vesc(&mut Emulated { dec: Decoder::default(), inbox: Vec::new(), told, unplug }))
+        };
+        // The controller with frames from the camera.
+        for _ in 0..12 {
+            car.on_detections(&Detections { stamp: Instant::now(), width: 640, height: 480, inference_ms: 50.0, objects: Vec::new() });
+            car.on_gamepad(Gamepad { connected: true, lb: true, left_y: 0.5, ..Default::default() });
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(car.vesc_connected());
+        assert!(told.lock().unwrap().contains(&Command::SetRpm(2307.0)), "{:?}", told.lock().unwrap());
+        let s = car.snapshot();
+        assert!(s.safety_online && s.nav_online && s.camera_online);
+        assert_eq!(s.source, "teleop");
+        assert!(car.screen_lines().iter().any(|l| l.contains("12.4 V")), "{:?}", car.screen_lines());
+        car.command("start nowhere").unwrap();
+        assert!(car.snapshot().message.contains("no route 'nowhere'"));
+        car.recalibrate_camera().unwrap();
+        assert!(car.take_recalibrate_request() && !car.take_recalibrate_request());
+        car.shutdown();
+        runner.join().unwrap().unwrap();
+        assert_eq!(told.lock().unwrap().last(), Some(&proto::STOP));
+        assert!(!car.vesc_connected());
+    }
+
+    #[test]
+    fn a_lost_link_ends_run_vesc_and_old_commands_are_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let car = Car::start(Config::default(), Dirs { routes: dir.path().to_path_buf() }, Arc::new(Silent));
+        *lock(&car.vesc_cmd) = Some(Cmd { speed: 2.0, steer: 0.0 });
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let unplug = Arc::new(AtomicBool::new(false));
+        let runner = {
+            let (car, told, unplug) = (car.clone(), told.clone(), unplug.clone());
+            std::thread::spawn(move || car.run_vesc(&mut Emulated { dec: Decoder::default(), inbox: Vec::new(), told, unplug }))
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        unplug.store(true, Ordering::SeqCst);
+        assert!(runner.join().unwrap().is_err());
+        assert!(!told.lock().unwrap().contains(&Command::SetRpm(2.0 * 4614.0)), "a command from before the link was replayed");
+        car.shutdown();
+    }
+}

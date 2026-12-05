@@ -301,8 +301,8 @@ mod tests {
         // Then they stop for longer than scan_timeout.
         g.on_teleop(Cmd { speed: 1.0, steer: 0.1 }, 1.6);
         assert_eq!(g.tick(1.6).status.state, st::NO_SCAN);
-        // A cone 1 m ahead in a fresh frame.
-        g.on_frame(lidar::obstacle_points(1.5, 0.0, 0.2), None, true, 1.6, 1.7);
+        // A cone 0.35 m ahead of the bumper in a fresh frame.
+        g.on_frame(lidar::obstacle_points(1.0, 0.0, 0.2), None, true, 1.6, 1.7);
         let o = g.tick(1.7);
         assert_eq!(o.status.state, st::STOP_OBSTACLE, "{}", o.status.reason);
         // The next frame without it replaces it.

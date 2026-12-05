@@ -3,13 +3,29 @@
 //! On the Raspberry Pi every part was a ROS 2 node. On the phone they are threads of the
 //! app, and the topics they used are plain method calls and the types in [`msgs`]. The
 //! decisions themselves are still in `robocar_autonomy`; this crate holds what the nodes
-//! added around them (the command mux, freshness checks, the navigator's state machine,
-//! route files and recording, the VESC link) and wires it all together in [`car::Car`].
+//! added around them: the controller ([`teleop`]), the safety governor's command mux and
+//! freshness checks ([`safety`]), the navigator's state machine with its route files and
+//! recording ([`navigator`]), the VESC driver ([`vesc`]), and the obstacles the camera
+//! gives in place of the lidar ([`obstacles`]). [`control::Control`] ties them together
+//! without threads, on a clock given by the caller; [`car::Car`] runs it at 20 Hz and adds
+//! the VESC link, the voice and music, and the website's view ([`drive`]).
 //!
 //! Nothing here depends on Android: the app (`robocar_android`) supplies the sensors
 //! (camera detections, GPS fixes, the gyroscope, the gamepad) and a byte link to the VESC
-//! ([`platform::VescTransport`]), and everything is unit-tested on any machine.
+//! ([`platform::VescTransport`]), and everything is tested on any machine, including
+//! closed-loop drives on simulated time (`tests/drive`).
 
+pub mod car;
+pub mod config;
+pub mod control;
 pub mod drive;
 pub mod msgs;
+pub mod navigator;
+pub mod obstacles;
 pub mod platform;
+pub mod safety;
+pub mod teleop;
+pub mod vesc;
+
+pub use car::{Car, Dirs};
+pub use config::Config;

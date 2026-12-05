@@ -20,6 +20,8 @@ font8x8 = { version = "0.3", default-features = false }
 libc.workspace = true
 log.workspace = true
 toml.workspace = true
+# media: the [camera] table.
+serde.workspace = true
 
 # The app itself: only built for the phone.
 [target.'cfg(target_os = "android")'.dependencies]
@@ -32,4 +34,5 @@ image = { version = "0.25", default-features = false }
 jni = "0.22.4"
 ndk = { version = "0.9", default-features = false }
 ndk-context = "0.1.1"
-rodio = { version = "0.23", default-features = false, features = ["playback"] }
+# media: Camera2, AImageReader, ASensorManager, ALooper (camera2ndk is linked in media/camera.rs).
+ndk-sys = { version = "0.6", features = ["media"] }

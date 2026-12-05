@@ -102,8 +102,9 @@ mod tests {
 
     const G: f64 = 9.81;
 
+    /// The up vector of an accelerometer reading in any scale (unit vectors included).
     fn up(x: f64, y: f64, z: f64) -> [f64; 3] {
-        up_vector([x, y, z]).unwrap()
+        up_vector([x * G, y * G, z * G]).unwrap()
     }
 
     #[test]

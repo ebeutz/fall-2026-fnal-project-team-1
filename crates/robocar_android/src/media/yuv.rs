@@ -149,8 +149,9 @@ mod tests {
         let mut p = Vec::new();
         for y in 0..h {
             for x in 0..w {
-                let (bx, by) = ((x / 2) as u8, (y / 2) as u8);
-                p.push([40 + bx * 37 % 180, 30 + by * 53 % 200, 200 - (bx + by) * 23 % 150]);
+                let (bx, by) = (x / 2, y / 2);
+                let c = |v: usize| v as u8;
+                p.push([c(40 + bx * 37 % 180), c(30 + by * 53 % 200), c(200 - (bx + by) * 23 % 150)]);
             }
         }
         p

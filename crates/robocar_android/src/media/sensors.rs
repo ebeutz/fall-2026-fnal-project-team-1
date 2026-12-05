@@ -6,6 +6,9 @@
 //! which came from the steering angle only. The yaw rate is the gyro projected on the
 //! vertical, so it is right however the phone sits in its mount.
 
+// Off Android nothing feeds the fusion but the tests.
+#![cfg_attr(not(target_os = "android"), allow(dead_code))]
+
 use super::orientation;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -249,13 +252,13 @@ mod ndk {
                 set_status(shared, "sensors: no sensor manager".into());
                 return;
             }
-            let gravity = ASensorManager_getDefaultSensor(mgr, ASENSOR_TYPE_GRAVITY as i32);
+            let gravity = ASensorManager_getDefaultSensor(mgr, ASENSOR_TYPE_GRAVITY);
             let (accel, fused) = if gravity.is_null() {
-                (ASensorManager_getDefaultSensor(mgr, ASENSOR_TYPE_ACCELEROMETER as i32), false)
+                (ASensorManager_getDefaultSensor(mgr, ASENSOR_TYPE_ACCELEROMETER), false)
             } else {
                 (gravity, true)
             };
-            let gyro = ASensorManager_getDefaultSensor(mgr, ASENSOR_TYPE_GYROSCOPE as i32);
+            let gyro = ASensorManager_getDefaultSensor(mgr, ASENSOR_TYPE_GYROSCOPE);
             let queue = ASensorManager_createEventQueue(mgr, looper, LOOPER_ID, None, null_mut());
             if queue.is_null() {
                 set_status(shared, "sensors: cannot create an event queue".into());
@@ -307,7 +310,7 @@ mod ndk {
         let d = unsafe { ev.__bindgen_anon_1.__bindgen_anon_1.data };
         let v = [d[0] as f64, d[1] as f64, d[2] as f64];
         let at = stamp_from_ns(ev.timestamp, now_ns, now);
-        match ev.type_ as u32 {
+        match ev.type_ {
             ASENSOR_TYPE_GRAVITY | ASENSOR_TYPE_ACCELEROMETER => fusion.on_accel(v, ev.timestamp, at, fused),
             ASENSOR_TYPE_GYROSCOPE => fusion.on_gyro(v, ev.timestamp, at),
             _ => {}

@@ -8,6 +8,7 @@ members = [
     "crates/robocar_audio",
     "crates/robocar_tflite",
     "crates/robocar_android",
+    "tools/apkpack",
 ]
 # robocar_android is the app itself (a cdylib for aarch64-linux-android, built into the APK
 # by scripts/build-apk.sh). Everything else builds and tests on any machine.
@@ -18,6 +19,7 @@ default-members = [
     "crates/robocar_vision",
     "crates/robocar_audio",
     "crates/robocar_tflite",
+    "tools/apkpack",
 ]
 
 [workspace.package]

@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 /// The `Instant` of an Android event timestamp `event_ns`, given the same clock's reading
 /// `now_ns` taken together with `now`. Timestamps from the future or more than a second old
 /// (a clock mismatch rather than a late event) count as "now".
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) fn stamp_from_ns(event_ns: i64, now_ns: i64, now: Instant) -> Instant {
     let age = now_ns.saturating_sub(event_ns);
     if (0..1_000_000_000).contains(&age) {
@@ -35,7 +36,7 @@ pub(crate) fn clock_ns(clock: libc::clockid_t) -> i64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: clock_gettime only writes the timespec we pass.
     unsafe { libc::clock_gettime(clock, &mut ts) };
-    ts.tv_sec as i64 * 1_000_000_000 + ts.tv_nsec as i64
+    ts.tv_sec * 1_000_000_000 + ts.tv_nsec
 }
 
 #[cfg(test)]

@@ -7,10 +7,11 @@
 //!               [--lib PATH]...           lib/<abi>/<file name>, stored page-aligned
 //!               [--abi arm64-v8a]
 //!               [--asset NAME=PATH]...    assets/NAME
-//!               [--icon]                  a generated launcher icon (@mipmap/ic_launcher)
 //!               (--key KEY.pem --cert CERT.pem | --debug-key-dir DIR)
 //! apkpack verify app.apk                  checks the signatures and the alignment
 //! ```
+//!
+//! The APK always gets a launcher icon, drawn by this program (`@mipmap/ic_launcher`).
 //!
 //! Layout: AndroidManifest.xml and text assets are deflated. resources.arsc, the icon and
 //! binary assets (models, images, audio) are stored 4-byte aligned so Android can map them;
@@ -42,7 +43,6 @@ struct BuildArgs {
     libs: Vec<PathBuf>,
     abi: Option<String>,
     assets: Vec<(String, PathBuf)>,
-    icon: bool,
     key: Option<PathBuf>,
     cert: Option<PathBuf>,
     debug_key_dir: Option<PathBuf>,
@@ -59,10 +59,6 @@ fn parse_build(args: &[String]) -> Result<BuildArgs, String> {
     let mut b = BuildArgs::default();
     let mut it = args.iter();
     while let Some(flag) = it.next() {
-        if flag == "--icon" {
-            b.icon = true;
-            continue;
-        }
         let value = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
         let pair = || {
             value.split_once('=').ok_or_else(|| format!("{flag} takes NAME=VALUE, not `{value}`"))
@@ -140,25 +136,14 @@ fn build(args: BuildArgs) -> Result<(), String> {
         .to_string();
 
     let mut apk = zip::ZipWriter::new();
-    let mut own = HashMap::new();
-    let mut icon = None;
-    let table = if args.icon {
-        let file = "res/mipmap-xxxhdpi-v4/ic_launcher.png";
-        let (table, id) = res::app_table(&package, "ic_launcher", file);
-        own.insert("mipmap/ic_launcher".to_string(), id);
-        icon = Some((file, icon::png()));
-        table
-    } else {
-        // An empty table: some tools expect one, and it costs nothing.
-        res::app_table(&package, "unused", "").0
-    };
+    let icon_file = "res/mipmap-xxxhdpi-v4/ic_launcher.png";
+    let (table, icon_id) = res::app_table(&package, "ic_launcher", icon_file);
+    let own = HashMap::from([("mipmap/ic_launcher".to_string(), icon_id)]);
     let manifest = axml::compile(&xml, &framework, &own)
         .map_err(|e| format!("{}: {e}", manifest_path.display()))?;
     apk.add("AndroidManifest.xml", &manifest, Store::Compressed)?;
     apk.add("resources.arsc", &table, Store::Aligned(4))?;
-    if let Some((file, png)) = icon {
-        apk.add(file, &png, Store::Aligned(4))?;
-    }
+    apk.add(icon_file, &icon::png(), Store::Aligned(4))?;
     let abi = args.abi.as_deref().unwrap_or("arm64-v8a");
     for lib in &args.libs {
         let name = lib.file_name().and_then(|n| n.to_str()).ok_or("bad library path")?;
