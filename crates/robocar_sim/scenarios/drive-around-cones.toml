@@ -1,28 +1,29 @@
-# Traffic cones standing on the route. The navigator has to go around them and come back
-# to the route; the safety node must not let the car touch one.
+# Traffic cones standing on the line. The navigator has to go around them and come back
+# to the line; the safety node must not let the car touch one.
 #
 # A cone is 0.30 m tall and 0.15 m wide at its base. The lidar's plane (0.19 m above the
-# ground) crosses it where it is only 6 cm wide; the camera sees all of it.
+# ground) crosses it where it is only 6 cm wide; the camera sees all of it. An orange cone
+# on yellow paint must not be taken for the line either.
 
 name = "drive-around-cones"
-description = "30 m straight east with three cones on the route"
+description = "a 30 m straight line with three cones on it"
 duration = 120.0
 
 [world]
 cones = [[9.0, 0.05], [17.0, -0.15], [17.4, 0.25]]   # [x, y] in metres
 
-[route]
-points = [
-    [32.8812000, -117.2354000],
-    [32.8812000, -117.2350794],    # 30 m east
-]
+[track]
+shape = "straight"
+length = 30.0
 
 [criteria]
 no_collision = true
-# A cone the route passes by more than margin (0.15 m) is not gone around; one that is
-# gone around is passed with avoid_margin (0.30 m).
+# A cone the line passes by more than margin (0.15 m) is not gone around; one that is
+# gone around is passed with avoid_margin (0.25 m).
 min_clearance = 0.12
-reach_goal_within = 3.0
-time_limit = 110.0
-max_cross_track = 2.5      # avoid_min_free is 1 m either side
+min_along = 28.0
+max_cross_track = 1.5      # avoid_max_offset is 1 m
 stopped_at_end = true
+saw_mode = ["avoiding"]
+nav_said = ["going around", "back on the line"]
+final_mode = "lost"        # the end of the line: "stopped: the line is gone ..."

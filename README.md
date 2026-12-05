@@ -5,10 +5,11 @@ written in **Rust** against the ROS 2 Rust bindings (**rclrs 0.8**, ros2-rust pr
 The images used on the car contain **no Python**, and devices are found by USB identity, so
 **serial port numbers never need to be configured**.
 
-Hardware: see [HARDWARE.md](HARDWARE.md) (Raspberry Pi 5, VESC, LD06 lidar, CP2105 GNSS,
-OAK-D Lite, Xbox controller over Bluetooth).
+Hardware: see [HARDWARE.md](HARDWARE.md) (Raspberry Pi 5, VESC, LD06 lidar, OAK-D Lite,
+Xbox controller over Bluetooth; the GNSS receiver on the car is not used).
 
-The car drives a GPS route on its own (routes drawn in Google Maps or recorded by driving),
+The car follows the dashed yellow centre line of a track on its own (it learns the paint's
+colour and its own steering trim by itself, by day and by night),
 recognises people, vehicles, signs and traffic cones with the OAK-D Lite and YOLO on the Pi 5
 GPU, stops for people in its path and resumes when they leave, goes around cones, slows and
 stops for what the lidar and the camera's stereo depth see, plays music that fits the
@@ -23,17 +24,17 @@ each one is met.
 | `OBJECTIVES.md` | The project objectives, and how and how far each one is met |
 | `Containerfile` | Multi-stage podman build: ROS 2 Jazzy core from source → Python-free `dev` and `runtime` images |
 | `ros/jazzy-rust-core.repos` | Pinned ROS 2 sources (rcl, Fast DDS, common messages, Rust message generator) |
-| `interfaces/robocar_interfaces` | Custom messages (`VescState`, `Detection(s)`, `Clearance`, `SafetyStatus`, `NavStatus`), compiled into the image with Rust bindings |
-| `crates/robocar_hw` | Hardware library, no ROS: sysfs port discovery, VESC / LD06 / NMEA / joystick protocols |
-| `crates/robocar_autonomy` | Autonomy library, no ROS: GPS geometry, route import (Google Maps, KML, GPX, ...), pure pursuit, lidar clearance and gap finding, safety governor, camera geometry, cone colour detector, music and announcement policy |
+| `interfaces/robocar_interfaces` | Custom messages (`VescState`, `Detection(s)`, `Clearance`, `SafetyStatus`, `TrackLine`, `NavStatus`), compiled into the image with Rust bindings |
+| `crates/robocar_hw` | Hardware library, no ROS: sysfs port discovery, VESC / LD06 / joystick protocols |
+| `crates/robocar_autonomy` | Autonomy library, no ROS: the yellow line finder and its self-calibrating colour, the line follower (pure pursuit) and its steering trim calibration, lidar clearance and gap finding, safety governor, camera geometry and self-calibration, cone colour detector, music and announcement policy |
 | `crates/robocar_ports` | `robocar-ports`: list, resolve, probe devices; generate udev rules |
-| `crates/robocar_nodes` | rclrs nodes: `robocar-vesc`, `robocar-ld06`, `robocar-gps`, `robocar-joy`, `robocar-teleop`, `robocar-safety`, `robocar-navigator` |
-| `crates/robocar_vision` | `robocar-detector`: YOLO on the Pi 5 GPU + traffic-cone colour detector, with OAK-D stereo distances (AGPL-3.0, links yolo_vk) |
+| `crates/robocar_nodes` | rclrs nodes: `robocar-vesc`, `robocar-ld06`, `robocar-joy`, `robocar-teleop`, `robocar-safety`, `robocar-navigator` |
+| `crates/robocar_vision` | `robocar-detector`: the track's yellow line in every frame, YOLO on the Pi 5 GPU + traffic-cone colour detector, with OAK-D stereo distances (AGPL-3.0, links yolo_vk) |
 | `crates/yolo_vk` | The yolo_vk inference engine (WGSL kernels on wgpu/Vulkan), vendored from [ebeutz/yolo_vk](https://github.com/ebeutz/yolo_vk) (AGPL-3.0) |
 | `crates/robocar_audio` | `robocar-audio`: situation music, voice announcements and the phone website; grown from [Autonomous-Robocar-Sound](https://github.com/ebeutz/Autonomous-Robocar-Sound) |
 | `crates/robocar_oakd` | `robocar-oakd`: OAK-D Lite node on the experimental `depthai` Rust crate (optional image stage) |
 | `crates/robocar_bringup` | `robocar-bringup`: starts and supervises the nodes from `robocar.toml` (stands in for `ros2 launch`) |
-| `crates/robocar_sim` | `robocar-sim`: a simulated car for testing. It emulates the VESC, the lidar, the GNSS receiver, the camera and the controller, the real nodes drive it through the scenarios in `crates/robocar_sim/scenarios`, and it judges what the car did. Not in the images |
+| `crates/robocar_sim` | `robocar-sim`: a simulated car for testing. It emulates the VESC, the lidar, the camera (with a track's yellow line painted on the floor, by day and by night) and the controller, the real nodes drive it through the scenarios in `crates/robocar_sim/scenarios`, and it judges what the car did. Not in the images |
 | `config/robocar.toml` | Device rules and node parameters |
 | `config/fastdds.xml` | Fast DDS profile (UDP only, so other containers on the Pi can see the topics) |
 | `container/` | The image's entrypoint, and `sound/`: PipeWire and WirePlumber settings (sound through PipeWire, the Bluetooth speaker) |
@@ -137,7 +138,7 @@ scripts/run.sh
 
 **5. Open the website** on a phone on the same network: **http://\<pi-address\>:8000**.
 It asks for no password: anyone who can reach the Pi on that network can use it, the
-route controls and the E-STOP included. Use a network only the team is on. It listens on
+driving controls and the E-STOP included. Use a network only the team is on. It listens on
 IPv6 as well (`listen = "[::]:8000"`): **http://[\<pi-ipv6-address\>]:8000**. On a Pi
 without IPv6 it listens on IPv4 alone.
 
@@ -161,12 +162,18 @@ pair it once on the Pi and put its address in `bluetooth_speaker` (see
 [Bluetooth speaker](#bluetooth-speaker)).
 
 **7. Music.** Copy mp3, ogg, wav or flac files into `/var/lib/robocar/music/<situation>/`
-for `idle`, `manual`, `cruise`, `caution`, `stopped` and `arrived` (the folders belong to
+for `idle`, `manual`, `cruise`, `caution` and `stopped` (the folders belong to
 root: `sudo cp`). They are picked up without a restart.
 
 **8. Camera.** Nothing to measure: the camera calibrates itself while the car runs (see
 [Automatic camera calibration](#automatic-camera-calibration)). The website's Camera
 section shows its progress.
+
+**9. Track.** Nothing to set either: stand the car on the track with the yellow line
+ahead of it; the line's colour is learnt within seconds and the steering trim on the first
+straights (see [Following the track's yellow line](#following-the-tracks-yellow-line-robocar-navigator)).
+The website's Calibration section shows both, and *Recalibrate line colour* relearns the
+colour when the light has changed a lot (the same track at night).
 
 **Updating** after a new build on `main`. `install-host.sh` keeps your `robocar.toml` and the
 unit's image, and refreshes the udev rules, `fastdds.xml` and the unit:
@@ -291,10 +298,8 @@ skips `[nodes.oakd]` with a warning:
 sudo podman pull $IMAGE:no-oakd && sudo podman tag $IMAGE:no-oakd $IMAGE:latest
 ```
 
-Without a camera nobody looks for people, and a route waits ("waiting: the camera's model
-has not loaded yet, nobody is looking for people"). The controller drives as usual. To
-drive routes by lidar alone, set `require_people_check = false` under
-`[nodes.navigator.params]`: the car then steers around a person as it does around a cone.
+Without a camera there is no line to follow and nobody looks for people: the navigator
+waits ("waiting: no line data from the camera"). The controller drives as usual.
 
 **At boot.** `sudo IMAGE=$IMAGE scripts/install-host.sh` writes `Image=$IMAGE:latest`
 into the Quadlet unit. Without `IMAGE` the unit runs the locally built
@@ -333,8 +338,6 @@ Port numbers such as `ttyUSB0` change when devices are replugged (the lidar has 
    |---|---|---|
    | `vesc` | USB `0483:5740` | `ttyACM0` |
    | `lidar` | USB `10c4:ea60` (CP2102) | `ttyUSB0` |
-   | `gps` | USB `10c4:ea70` (CP2105), **interface 1** (NMEA only) | `ttyUSB2` |
-   | `gps_rtcm` | USB `10c4:ea70`, interface 0 (NMEA + RTCM3) | `ttyUSB1` |
    | `joystick` | `/dev/input/js*` whose name contains "Xbox" | not connected |
    | `oakd` | USB `03e7:2485` / `f63b` / `f63c` | `/dev/bus/usb/...` |
 
@@ -354,7 +357,7 @@ Port numbers such as `ttyUSB0` change when devices are replugged (the lidar has 
 robocar-ports                 # list roles, USB serial ports (with by-id), joysticks, OAK-D state
 robocar-ports resolve lidar   # print one path (exit 1 if missing), for scripts
 robocar-ports env             # ROBOCAR_PORT_VESC=/dev/ttyACM0 ...
-robocar-ports probe           # VESC firmware + voltage, LD06 packet rate, NMEA fix status, joystick
+robocar-ports probe           # VESC firmware + voltage, LD06 packet rate, joystick
 robocar-ports wait vesc lidar --timeout 30
 robocar-ports joy-test        # print joystick axis and button numbers
 robocar-ports udev-rules
@@ -369,7 +372,7 @@ Notes from HARDWARE.md that this handles:
   when depthai boots it.
 * **LD06 echo hang.** Ports are opened in raw mode with an exclusive lock as part of `open()`,
   so echo is never on. Do not run `stty` on the lidar port.
-* **Stale `ld06.yaml` (`/dev/ttyUSB1`, which is the GPS).** Not used here. Stop the
+* **Stale `ld06.yaml` (`/dev/ttyUSB1`, which is the GNSS receiver).** Not used here. Stop the
   `robocar_team1` container before this one starts. The port lock (`flock`) only keeps out
   programs that take it too (these nodes and `robocar-ports`, which report the port as busy
   and keep retrying). A driver that just opens the port gets it as well: the tty's exclusive
@@ -389,14 +392,13 @@ nodes on domain 1 while the car is on the ground.
 |---|---|---|
 | `vesc` (`robocar-vesc`) | `vesc/state` (robocar_interfaces/VescState), `battery` (BatteryState), `odom` (Odometry), `/tf` (optional) | `cmd_vel` (Twist: `linear.x` m/s, `angular.z` steering angle rad), `commands/motor/{duty_cycle,current,brake,speed}`, `commands/servo/position` (Float64) |
 | `lidar` (`robocar-ld06`) | `scan` (LaserScan, frame `laser`, ~10 Hz; one horizontal plane) | |
-| `gps` (`robocar-gps`) | `fix` (NavSatFix), `vel` (TwistStamped, ENU), `time_reference` | |
 | `joy` (`robocar-joy`) | `joy` (Joy) | |
 | `teleop` (`robocar-teleop`) | `cmd_vel/teleop` (remapped from `cmd_vel`) while the dead-man button (LB) is held | `joy` |
 | `oakd` (`robocar-oakd`) | `oakd/rgb/image_raw` (Image, `rgb8`), `oakd/stereo/depth` (Image, `16UC1` mm, aligned to rgb) | |
 | `safety` (`robocar-safety`) | `cmd_vel` (the only node that drives the VESC), `clearance` (Clearance), `safety/status` (SafetyStatus) | `cmd_vel/teleop`, `cmd_vel/nav`, `scan`, `scan/depth`, `detections`, `safety/estop` (Bool) |
-| `navigator` (`robocar-navigator`) | `cmd_vel/nav`, `nav/status` (NavStatus) | `fix`, `vel`, `odom`, `scan`, `scan/depth`, `detections`, `safety/status`, `nav/command` (String) |
-| `detector` (`robocar-detector`) | `detections` (Detections), `detections/image` (optional, annotated), `scan/depth` (LaserScan: obstacles from the stereo depth), `camera/calibration` (String) | `oakd/rgb/image_raw`, `oakd/stereo/depth`, `scan`, `odom`, `camera/calibration/reset` (String) |
-| `audio` (`robocar-audio`) | `nav/command`, `safety/estop`, `camera/calibration/reset` (from the website) | `nav/status`, `safety/status`, `detections`, `camera/calibration`, `announce`, `tts_request` (String) |
+| `navigator` (`robocar-navigator`) | `cmd_vel/nav`, `nav/status` (NavStatus) | `track/line`, `odom`, `scan`, `scan/depth`, `detections`, `safety/status`, `nav/command` (String) |
+| `detector` (`robocar-detector`) | `track/line` (TrackLine: the yellow line, every frame), `detections` (Detections), `detections/image` (optional, annotated), `scan/depth` (LaserScan: obstacles from the stereo depth), `camera/calibration` (String) | `oakd/rgb/image_raw`, `oakd/stereo/depth`, `scan`, `odom`, `camera/calibration/reset`, `track/line/reset` (String) |
+| `audio` (`robocar-audio`) | `nav/command`, `safety/estop`, `camera/calibration/reset`, `track/line/reset` (from the website) | `nav/status`, `safety/status`, `detections`, `track/line`, `camera/calibration`, `announce`, `tts_request` (String) |
 
 Safety: `robocar-vesc` turns a zero speed into a zero speed set-point, which makes the VESC
 brake (zero current would only release the motor and let the car coast). It sends the same
@@ -441,17 +443,17 @@ stopped) makes the topics visible to the laptop.
 ## Autonomy
 
 ```
- OAK-D ── robocar-oakd ── image, depth ──▶ robocar-detector (YOLO on GPU + cone colours)
-                                                   │ detections (class, distance, in_path)
- GNSS ─── robocar-gps ─── fix, vel ─┐              ▼
- VESC ─── robocar-vesc ── odom ─────┼──▶ robocar-navigator ── cmd_vel/nav ──┐
- LD06 ─── robocar-ld06 ── scan ─────┘    (route, pure pursuit,               │
-                            │             go around cones)                   ▼
+ OAK-D ── robocar-oakd ── image, depth ──▶ robocar-detector (yellow line, YOLO on GPU, cone colours)
+                                                   │ track/line, detections (class, distance, in_path)
+                                                   ▼
+ VESC ─── robocar-vesc ── odom ─────┬──▶ robocar-navigator ── cmd_vel/nav ──┐
+ LD06 ─── robocar-ld06 ── scan ─────┘    (follow the line: pure pursuit,     │
+                            │             steering trim, go around cones)    ▼
                             └──────────────────────────────────────▶ robocar-safety ── cmd_vel ──▶ robocar-vesc
  Xbox ─── robocar-joy ─── robocar-teleop ── cmd_vel/teleop ─────────▶ (people, clearance, e-stop)
                                                                              │ safety/status
- phone ── http://<pi>:8000 ── robocar-audio ◀── nav/status, detections ──────┘
-           (routes, start/stop, E-STOP, music, volume, speech) ── nav/command, safety/estop
+ phone ── http://<pi>:8000 ── robocar-audio ◀── nav/status, track/line, detections
+           (start/stop, E-STOP, recalibrate, music, volume, speech) ── nav/command, safety/estop
 ```
 
 Everything that decides how the car drives is in `crates/robocar_autonomy` (plain Rust, no ROS,
@@ -480,9 +482,9 @@ while LB is held) or else the navigator's, and limits the speed:
 - **People**: the car slows down for a person the camera reports in the path so as to be
   standing `person_stop_distance` from them, and stays stopped until the camera has shown the
   path clear for `person_hold` s. If the camera stops while a person is in the path the car
-  stays stopped: engage and release the E-stop (then *Resume* a route) to go on.
+  stays stopped: engage and release the E-stop (then *Resume*) to go on.
 - **E-stop**: `safety/estop` (the website's red button) holds the car at zero until released.
-  It also pauses the route: after the release the car stays where it is (the controller
+  It also pauses the drive: after the release the car stays where it is (the controller
   works again) until *Resume*.
 - **No lidar**: if `scan` stops, speed is limited to `blind_speed` (0 by default: no driving).
 
@@ -521,71 +523,83 @@ Limits:
 - **Mounting:** mount the lidar low (about bumper height), so the plane it scans catches as
   much as possible.
 
-### Following a GPS route (`robocar-navigator`)
+### Following the track's yellow line (`robocar-navigator`)
 
-Routes live in `/var/lib/robocar/routes` (the website uploads there). Accepted formats:
+The car follows the dashed yellow centre line painted on a track, round and round, from
+*Follow the line* (*Start*) on the website until *Stop*. (It used to follow GPS routes; the
+GNSS receiver never got a fix where the car drives, so the owner replaced them
+with the line: see [OBJECTIVES.md](OBJECTIVES.md).) Nothing about the line, the light or
+the car's steering is set by hand; three things are learnt and kept in
+`/var/lib/robocar/calibration`, shown on the website, and can be learnt again with a button:
 
-- **Google My Maps**: draw a line along the path at <https://www.google.com/mymaps>, then
-  ⋮ → *Export to KML/KMZ* → *Export as KML* (tick "KML instead of KMZ"), and upload the file.
-  This is the easiest way to plot an exact path.
-- **Google Maps directions link** (`https://www.google.com/maps/dir/32.88,-117.23/32.881,-117.235`
-  or a link with dropped pins): the stops become waypoints. The car drives straight between
-  them, so add stops where the path bends. Short `maps.app.goo.gl` links cannot be read: open
-  them and copy the full URL.
-- GPX (tracks, routes, waypoints), KML, GeoJSON, or one `lat,lon` per line.
-- **Recording**: drive the car along the path (controller or by hand) with *Record* on the
-  website; a waypoint is stored every `record_spacing` m and saved as GPX.
+1. **The camera's height and tilt** from the floor in the stereo depth ([Automatic camera
+   calibration](#automatic-camera-calibration)). The line can only be placed on the floor
+   once the floor has been found; until then the navigator waits ("waiting: the camera has
+   not found the floor yet").
+2. **The line's colour** (`robocar-detector`, `line_colour_file`). Every colour frame is
+   searched for the line (`robocar_autonomy::track_line`). Colours are measured relative to
+   the floor around them, which takes out the colour and brightness of the light: sun,
+   shade, dusk, sodium or LED street lights, lamps, and the camera's own exposure and white
+   balance. A broad idea of yellow (the prior) finds the first dashes; marks count as line
+   only if they lie flat on the floor (stereo depth) and are shaped like a line, so cones,
+   shirts, bags and a yellowish patch of floor are not taken. From the line's own pixels the
+   finder learns this paint's colour in about a second, then follows slow changes of light
+   by itself. The prior keeps orange, white and grey out of the learnt colour however long
+   it runs. A big change (the same track at night after calibrating by day) is caught by
+   itself when the learnt colour no longer finds a line the prior still clearly sees, and by
+   hand with **Recalibrate line colour** on the website: with the car standing on the track,
+   the learnt colour is dropped and learnt again from the next frames that show the line; the
+   page shows "learning" and then "done" (about 1 to 2 s), or "No yellow line in view" when
+   there is none. One colour model, relative to the floor, rather than one per lighting
+   condition picked by image brightness: the floor-relative colour changes little between
+   lights, a choice between stored profiles would itself be a fragile threshold, and the
+   model relearns in a second.
+3. **The steering trim** (`robocar-navigator`, `steering_file`). A servo that is not centred
+   makes the car run beside the line on straights; on straight stretches (the line straight
+   for two metres, the car on it) the average steering is the servo's error and is added to
+   the trim, until it settles (website: "learnt"). It also lengthens the lookahead of a car
+   that weaves. *Relearn steering trim* on the website starts again from zero.
 
-*Start* drives the route from its nearest point; *Drive the route back* drives it in reverse
-order; *Go to* drives straight to one point. A route or a point more than
-`max_route_distance` (500 m) from the car is refused: it is the wrong file, or latitude and
-longitude the wrong way round. Steering is pure pursuit on a local metric frame,
-with a lookahead that grows with speed. The heading comes from the GPS course over ground,
-carried between fixes by the odometry yaw rate; at start the car drives straight at
-`acquire_speed` for a few metres to learn its heading (for 15 s at most: without a GPS course
-or without odometry it stops and says so). The position is carried by the odometry too, and
-each fix pulls it over with the time constant `position_filter` (1.5 s), so the scatter of
-single fixes does not swing the steering. The website shows the route on a map
-(with the car) and links it to Google Maps.
+**Driving.** The line is turned into points on the floor in the car frame (`track/line`),
+carried between frames by the odometry, and followed by pure pursuit with a lookahead that
+grows with speed (`lookahead_min`, `lookahead_gain`, `lookahead_max`). The speed is
+`cruise_speed` on straight line, lower in curves (`max_lateral_accel`: a 2 m bend at 1.5 m/s
+at most) and when little line is in view. 2 m is about the tightest bend a track for this car
+should have: the camera (69° wide) loses the line out of the side of the image in tighter
+ones, and the servo turns the car on a circle of about 1 m.
 
-A car that goes away from the route instead of along it is not steering: the VESC's servo
-output is switched off, or the linkage is loose. When the car has been `off_route_distance`
-(10 m) further from the route than the nearest it has been since *Start* or *Resume*, for
-2 s, the navigator pauses the route and says how far off the car is. *Resume* gives it the
-same distance again from where it stands. (The measure is relative because *Start* may begin
-far from the route, and a car that starts facing away swings 3.5 m out before it is round.)
+**Line out of sight.** Worn paint, glare, a gap between dashes: the car goes on along the
+line it remembers (SEARCHING, `search_speed` after `gap_time`). After `search_distance`
+(1.5 m) without seeing it the car stops (LOST) and says so: "stopped: the line is gone; going
+on when it is seen again", and goes on by itself once the line is seen in `found_frames`
+frames in a row. With no line in view at *Start*: "stopped: no line in view (put the car on
+the track with the line ahead of it)". At the end of an open line the car stops the same way.
 
-Obstacles: a traffic cone or any other lidar return in the path within `avoid_distance` makes
-the navigator leave the route (AVOIDING, at `avoid_speed`): it drives the steering circle that
-is free for longest and turns least from the route, goes no further than `avoid_max_offset`
-(2 m) from the route, and rejoins it once the way along it is clear. Something is in the way
-when it is within `margin` (0.15 m) of the car's side on the route; the detour keeps
-`avoid_margin` (0.30 m) beside the car, and the route counts as clear again with that much
-room. A detour that has gone
-that far is over: the car stands ("blocked: no way around near the route, waiting") until the
-scan shows the way along the route clear, or until *Stop*, *Pause* and *Resume*, or *Start*.
-The GPS position wanders by more than half a metre while the car stands, and that alone does
-not set it off again. A person in the path
-makes the safety node stop the car; the navigator reports WAITING and drives on by itself
-once the person has left.
+**Obstacles.** A traffic cone or any other lidar or depth return in the path within
+`avoid_distance` (1.2 m) makes the navigator leave the line (AVOIDING, at `avoid_speed`): it
+drives the steering circle that is free for longest and turns least from the line, goes no
+further than `avoid_max_offset` (1 m) from it, and comes back once the way along the line is
+clear. Something is in the way when it is within `margin` (0.15 m) of the car's side; the
+detour keeps `avoid_margin` (0.25 m) beside the car. With no way around the car stands
+("blocked: no way around, waiting") until the way along the line is clear, or until *Stop*,
+*Pause* and *Resume*, or *Start*: blocked stays blocked.
 
-A route waits while nobody looks for people. `robocar-detector` publishes its frames also
-while its model is still loading and after it has failed, with the cones only, and no frames
-at all while the camera is away; to the lidar a person is then an obstacle like a cone, which
-the navigator would steer around as closely as around one. So when no frame the model has
-seen has arrived for 1 s, a running route holds (WAITING, speed 0) with "waiting: the camera
-is not looking for people", or "waiting: the camera's model has not loaded yet, nobody is
-looking for people" before the first such frame, and goes on by itself when the model looks
-again. The car says "Waiting for the camera." *Start* is accepted meanwhile. Driving with the controller is not affected.
-`require_people_check = false` switches this off, for a car that is to drive routes without
-its camera: people are then obstacles and nothing more.
+**People.** A person in the path makes the safety node stop the car; the navigator reports
+WAITING ("waiting: person in the path") and drives on by itself once the person has left. It
+does not go around people. The car also waits while nobody looks for people:
+`robocar-detector` publishes its frames also while its model is still loading and after it
+has failed, and no frames at all while the camera is away; to the lidar a person is then an
+obstacle like a cone. So when no frame the model has seen has arrived for 1 s the car holds
+(WAITING, speed 0) with "waiting: the camera is not looking for people", or "waiting: the
+camera's model has not loaded yet, nobody is looking for people", and goes on by itself when
+the model looks again. `require_people_check = false` switches this off.
+
+**E-STOP** pauses the drive: after the release the car stays where it is until *Resume*.
 
 `nav/command` (std_msgs/String) is the text interface the website uses, and works from any
-Jazzy machine too: `start [route]`, `load <route>`, `goto <lat,lon>`, `reverse`, `pause`,
-`resume`, `stop`, `speed <m/s>`, `record <name>`, `mark`, `record stop`, `record cancel`.
-
-GPS accuracy limits what the car can follow: a plain GNSS receiver is good to 2-5 m, so use
-wide paths (a car park, a quad) and keep `goal_tolerance` above the receiver's error.
+Jazzy machine too: `start`, `pause`, `resume`, `stop`, `speed <m/s>`, `steering reset`. The
+line colour is learnt again on any String published on `track/line/reset`, the camera's
+calibration on `camera/calibration/reset`.
 
 ### The AI camera (`robocar-detector`)
 
@@ -601,9 +615,9 @@ whether it is in the car's path. The camera calibrates itself (below).
 
 The model (`yolo26n_384x640.onnx`, 10 MB) is downloaded at image build and checked by SHA-256.
 The first start compiles the shaders (cached in `/var/lib/robocar/cache`). If the GPU or the
-model is not available, the node keeps running with the cone detector only; routes then
-wait, as they do until the model has loaded (`require_people_check`, under
-[Following a GPS route](#following-a-gps-route-robocar-navigator)).
+model is not available, the node keeps running with the line finder and the cone detector
+only; the car then waits, as it does until the model has loaded (`require_people_check`,
+under [Following the track's yellow line](#following-the-tracks-yellow-line-robocar-navigator)).
 
 yolo_vk is AGPL-3.0, and is vendored in `crates/yolo_vk` (its repository uses SHA-256 git
 objects, which cargo cannot fetch). The `robocar-detector` binary is therefore AGPL-3.0;
@@ -647,8 +661,11 @@ published on `camera/calibration`.
 3. A minute is usually enough.
 
 After moving or remounting the camera, press **Recalibrate camera** on the website (or
-publish any String on `camera/calibration/reset`): the learnt values are deleted and
-learnt again. `hfov_deg`, `camera_x`, `camera_height` and `camera_pitch_deg` in
+publish any String on `camera/calibration/reset`) with the car standing on the floor: the
+learnt values are deleted and learnt again; height and tilt come back from the floor within
+a few seconds, and the page shows progress and the result. The floor is found in the
+stereo depth, which needs texture and light: recalibrate the camera by day, and at night
+only if the camera has been moved (the line colour's button is the one for the dark). `hfov_deg`, `camera_x`, `camera_height` and `camera_pitch_deg` in
 `robocar.toml` are only the starting values. `auto_calibrate = false` keeps those values
 fixed.
 
@@ -666,20 +683,25 @@ commands, so a web page from another site open on the phone cannot. The page has
 - a large **E-STOP** button (and release, which works 3 seconds after the last tap on either
   button: the release button appears where the E-STOP button was, and a double tap must not
   undo the stop)
-- route start / pause / resume / stop / reverse, cruise speed, go-to point, a route map and a
-  Google Maps link, route upload, recording and deleting
-- what the camera sees, with distances, and the camera calibration with a Recalibrate button
+- **Track**: *Follow the line* / pause / resume / stop, cruise speed, and what the car is
+  doing (following, searching, lost, going around, waiting, and why), whether the line is in
+  view and how far the car is from it
+- **Calibration**: the line colour (learning or learnt, with a swatch of the colour) with
+  *Recalibrate line colour*, and the steering trim (learning or learnt, in degrees) with
+  *Relearn steering trim*; a recalibration shows its progress and result on the page
+- what the camera sees, with distances, and the camera calibration with *Recalibrate camera*
 - typed messages to speak, quick phrases, and an on/off switch for announcements
 - music: situation music on/off, a track list, play/pause/stop, volume
 
 **Situation music**: put music files (mp3, ogg, wav, flac) in
 `/var/lib/robocar/music/<situation>/` for `idle`, `manual`, `cruise`, `caution` (slowing or
-going around something), `stopped` (person or obstacle) and `arrived`. The music changes when
+going around something, the line out of sight) and `stopped` (person, obstacle, line lost).
+A track has no destination, so there is no "arrived". The music changes when
 the situation has lasted a few seconds; files directly in `music/` are used when a folder is
-empty. **Announcements** ("Starting the route to campus loop.", "Person ahead. Stopping.", "Thank
-you. The path is clear. Resuming.", "Obstacle ahead. Going around it.", "Stop sign ahead.",
-"We have arrived at the destination.") are spoken between the music: it pauses while the car
-speaks. Other nodes can speak by publishing a String on `announce` or `tts_request`.
+empty. **Announcements** ("Following the track.", "Person ahead. Stopping.", "Thank
+you. The path is clear. Resuming.", "Obstacle ahead. Going around it.", "I have lost the line.
+Stopping.", "Found the line again.", "Stop sign ahead.") are spoken between the music: it
+pauses while the car speaks. Other nodes can speak by publishing a String on `announce` or `tts_request`.
 
 The Pi 5 has no headphone jack: use a USB speaker or DAC, or HDMI audio, and set `alsa_card`
 (`scripts/run.sh shell`, then `aplay -l`). The page says which speaker plays (under Music).
@@ -758,8 +780,10 @@ controller still answers at once with the speaker playing and with it switched o
 
 ### Data on the Pi
 
-`/var/lib/robocar` is mounted into the container: `routes/`, `music/<situation>/`,
-`calibration/` (the camera's) and `cache/`. Upgrading from an older install: run
+`/var/lib/robocar` is mounted into the container: `music/<situation>/`,
+`calibration/` (the camera's `camera.json`, the line colour's `line.json` and the steering
+trim's `steering.json`) and `cache/`. A `routes/` folder from an older install is no longer
+used. Upgrading from an older install: run
 `sudo scripts/install-host.sh --force` once to get the new `robocar.toml` (the old one is saved
 next to it with the date) and these folders, and copy your calibration
 values back into it.
@@ -898,7 +922,7 @@ The arm64 images are built and smoke-tested by CI on GitHub's arm64 runners (see
 
 * `podman build` of every stage, from scratch: ROS 2 Jazzy (94 packages, about 7 min on 4
   cores), the `dev` image, the `runtime` image.
-* Smoke test in the `runtime` image with emulated devices on ptys (an LD06 stream, NMEA with
+* Smoke test in the `runtime` image with emulated devices on ptys (an LD06 stream, a GNSS receiver's NMEA with
   RTCM bytes mixed in, a VESC that answers COMM_GET_VALUES and COMM_FW_VERSION):
   `robocar-bringup` started all five nodes there were then (nine now).
   * `/scan` at 10 Hz, `/fix` and `/odom` all correct.
@@ -923,17 +947,24 @@ The arm64 images are built and smoke-tested by CI on GitHub's arm64 runners (see
   loads its libraries, starts and waits for the camera. No real camera has been tried.
 
 * Autonomy (safety, navigator, detector, audio and website): built in the `dev` image and
-  unit-tested without hardware. The tests cover route import (Google Maps links, My Maps KML,
-  GPX, GeoJSON), simulated pure-pursuit drives along straight and curved routes, lidar
-  clearance along steering arcs, gap finding, stopping speeds, obstacles and drops in
-  synthetic depth images, cone detection on synthetic images, the camera self-calibration (floor fits on synthetic depth images, recovering a
-  7° field-of-view, 3° yaw and 7 cm position error from noisy camera/lidar matches with
-  outliers), music and announcement choices, the website's forms and route storage, and the
-  node command handling. The `runtime` image smoke test starts every node and PipeWire,
+  unit-tested without hardware. The tests cover the line finder on synthetic camera images
+  (dashed, solid, worn and curved lines; cones, a yellowish floor patch, a yellow box and a
+  crossing line beside or on it; day, shade, dusk, sodium and LED street lights, lamps,
+  glare, noise and exposure changes), learning the line's colour from the prior and
+  relearning it after a change of light, by hand and by itself, without drifting onto
+  distractors, the steering trim converging on straights and not on curves, the line
+  follower (pure pursuit, slower in curves, bridging gaps, stopping when the line is gone and
+  going on when it is back, going around cones, blocked stays blocked, waiting for people,
+  the E-STOP pausing), lidar clearance along steering arcs, gap finding, stopping speeds,
+  obstacles and drops in synthetic depth images, cone detection on synthetic images, the
+  camera self-calibration (floor fits on synthetic depth images, recovering a 7°
+  field-of-view, 3° yaw and 7 cm position error from noisy camera/lidar matches with
+  outliers), music and announcement choices, the choice of speaker, the website's forms, and
+  the node command handling. The `runtime` image smoke test starts every node and PipeWire,
   checks the YOLO model, espeak-ng and the Pi's Vulkan driver are installed, that speech
   reaches a PipeWire sink, and that the website answers and refuses a command posted from
-  another site's page. YOLO on the GPU, the speaker, GPS
-  route driving and the stop-for-people behaviour have not run on the car.
+  another site's page. YOLO on the GPU, the speaker, the line on a real track and the
+  stop-for-people behaviour have not run on the car.
 
 * Deployment: the published arm64 `:latest` and `:no-oakd` images were run under QEMU with
   rootful podman and the unit's options (`--privileged --network host -v /dev:/dev`).
@@ -959,21 +990,22 @@ The arm64 images are built and smoke-tested by CI on GitHub's arm64 runners (see
   not been tried (First drive, step 14).
 
 * Drivers against emulated devices: `crates/robocar_nodes/tests` start the real
-  `robocar-vesc`, `robocar-ld06`, `robocar-gps`, `robocar-joy` and `robocar-teleop` binaries
-  against a VESC, a lidar and a GNSS receiver on ptys and a controller on a FIFO, and check
+  `robocar-vesc`, `robocar-ld06`, `robocar-joy` and `robocar-teleop` binaries
+  against a VESC and a lidar on ptys and a controller on a FIFO, and check
   the bytes on the wire and the messages published: a stop is COMM_SET_RPM 0 (also after
   the command timeout and on SIGTERM), nothing is replayed when the VESC reconnects, only
-  complete lidar revolutions are published, dead reckoning is not a fix, a removed
-  controller gives a zero command. The protocol code was read against the VESC firmware
+  complete lidar revolutions are published, a removed controller gives a zero command. The protocol code was read against the VESC firmware
   (bldc 6.05), the LD06 vendor driver and the kernel's joystick interface, and the parsers
   were fuzzed.
-* Navigation and safety in a closed loop: `crates/robocar_autonomy/tests/drive` drives a
-  simulated car (actuator lag, steering trim, odometry error) with a 10 Hz lidar, a late and
-  noisy GNSS at 1 and 10 Hz and a camera, through copies of the decision code of
-  `robocar-safety`, `robocar-navigator` and `robocar-vesc`. 27 scenarios assert on what the
-  car did: four route shapes under five kinds of GPS, a wall and cones on the route, a
-  person stepping in and out, each sensor or node stopping mid-drive, driving at walls and
-  people by hand with cars that brake worse than assumed, reversing, the emergency stop.
+* Line following and safety in a closed loop: `crates/robocar_autonomy/tests/drive` drives
+  a simulated car (actuator lag, a mis-trimmed servo, odometry error) with a 10 Hz lidar and
+  a camera that reports the line as the line finder would (noise, dashes, worn paint,
+  glare), through the same `TrackFollower` and governor as `robocar-navigator` and
+  `robocar-safety`. 22 scenarios assert on what the car did: laps of ovals, a figure eight
+  and sharp bends; the line lost and found; no line at the start; a camera that has not
+  found the floor; a servo that pulls to one side; a cone and a wall on the line; a person
+  stepping onto the track; each sensor or process stopping mid-drive; the controller
+  taking over; the E-STOP, pause, resume and stop; driving at walls by hand.
 * YOLO: the real model ran on Mesa's software Vulkan driver (lavapipe), in the engine alone
   and through `robocar-detector` over ROS, on 18 photographs. f16 and f32 gave the same 88
   detections. What the engine needs from the GPU was compared with the Pi's driver (v3dv)
@@ -985,36 +1017,46 @@ The arm64 images are built and smoke-tested by CI on GitHub's arm64 runners (see
   requests, route formats), with a stub car behind the website and with the real
   `robocar-safety`, `robocar-navigator` and `robocar-audio`. On the loopback interface
   the E-STOP answered within 16 ms with 200 stalled connections open.
-* The whole stack on a simulated car: `robocar-sim` (`crates/robocar_sim`) puts a VESC, an
-  LD06 and a GNSS receiver on ptys, publishes the OAK-D's colour and depth images in
-  `robocar-oakd`'s place, and plays the operator (the website's HTTP API, a controller
-  behind `robocar-joy`). `robocar-bringup` starts the real nodes with the shipped
-  `robocar.toml`, and each run is judged on where the simulated car really was. The
-  emulated VESC does what firmware 6.05 does where it matters: speed 0 brakes, there is no
-  speed below `s_pid_min_erpm`, the motor is released 1 s after the last command, and
-  nothing steers while the servo output is off. 52 scenarios: routes from every source;
-  cones, a kerb, a drop, an overhang, a wall and a dead end on the route; people stepping
-  out, standing on the route and beside it; each node killed and each cable pulled while
-  driving; GNSS outages and a receiver that never reports a course; the controller lost;
-  the E-STOP, pause and resume. Three of them also ran with the real YOLO model (on
-  lavapipe) finding a photographed person. The last matrix, each scenario with three
-  seeds, was 165 runs: 163 passed, and the other 2 are the bystander under
-  [Known limits](#known-limits). Nothing was touched in any run: the nearest obstacle was
-  0.30 m away, the nearest person 0.55 m.
-  * Measured there: the stack is ready 4 to 7 s after `robocar-bringup` starts. The car
-    stops in 0.27 m from 1.2 m/s and in 0.87 m from 2.5 m/s. A tap on the website's E-STOP
-    is a motor command 6 to 47 ms later. With a node other than `robocar-vesc` killed at
-    1.2 m/s the car stands 0.9 m further on. It stands 1.8 to 2.3 m from a person who
-    steps out 3 m ahead, and 2.8 m from one standing on the route.
-  * Five faults showed only here, and were fixed before the last matrix: the governor
-    asked for speeds the VESC cannot hold, and the car stood for up to 26 s reporting
-    "slow" (`min_speed`); a car whose servo output was off drove 45 m away from its route
-    (`off_route_distance`); without the model a person was steered around like a cone,
-    0.16 m away (`require_people_check`); detours passed walls and kerbs at 0.15 m
-    (`avoid_margin`); and a blocked car set off again when its GPS position wandered.
-  * `scripts/sim-matrix.sh <dev image>` runs it again: an hour and forty minutes, three
-    and a half hours with `--seeds 1,2,3`. The emulated devices are as good as what is
-    known about the real ones, no better: the car's braking, the GNSS error and the
+* The whole stack on a simulated car: `robocar-sim` (`crates/robocar_sim`) puts a VESC and
+  an LD06 on ptys, renders the OAK-D's colour and depth images of a floor with the track's
+  dashed yellow centre line painted on it in `robocar-oakd`'s place, and plays the
+  operator (the website's HTTP API, a controller behind `robocar-joy`). `robocar-bringup`
+  starts the real nodes with the shipped `robocar.toml`; the real line finder in
+  `robocar-detector` finds the line in those images (`--line oracle` publishes the ideal
+  line instead), and each run is judged on where the simulated car really was against the
+  painted line. The emulated VESC does what firmware 6.05 does where it matters: speed 0
+  brakes, there is no speed below `s_pid_min_erpm`, the motor is released 1 s after the
+  last command, and nothing steers while the servo output is off. 60 scenarios (and 8 for
+  the VESC alone): laps of an oval, a figure eight, bends and an amber solid line; the
+  line worn away, hidden by glare, beside other yellow things, in shadows; daylight,
+  night under sodium and LED lamps, and a slow change from one to the other; the
+  website's recalibrations pressed with the car standing on the track by day and at
+  night, and with no line in view; a camera mounted off and a car that pulls to one side;
+  cones on the line, a kerb, a drop, an overhang, a wall and a dead end; people stepping
+  out, standing on the line and beside it; each node killed and each cable pulled while
+  driving; the controller lost; the E-STOP, pause and resume. The last matrix, with the
+  real line finder, got through 74 of its 80 runs before the test machine stopped: 72
+  passed; `line-lost-and-found` failed before its glare was made to hide the line (see
+  below), and `line-small-oval` is the bend under [Known limits](#known-limits). Still
+  to run again: `line-lost-and-found`, `line-night-recalibrate-led` (after the fix
+  below), `line-small-oval`, and `teleop-drive`, `teleop-turbo-estop`, `teleop-wall` and
+  `teleop-wall-turbo`.
+  * Measured there: the stack is ready 4.4 to 6.5 s after `robocar-bringup` starts, and
+    has learnt the line's colour about 1 s later. On the 40 m oval at 1 m/s a lap takes
+    40 s and the car keeps within 0.07 m of the line (0.02 m on average). Pressed at
+    night, *Recalibrate line colour* had learnt the colour 0.8 s later under sodium lamps
+    and 4.4 s later under LEDs with the camera recalibrated at the same time. A tap on the website's E-STOP stops the car within 0.20 m;
+    a pulled VESC cable lets it roll 0.68 m. It stands 2.75 m from a person who steps out
+    ahead or stands on the line, passes cones 0.22 m away and stops 0.67 m before a wall.
+  * A fault that showed only here and was fixed: with both recalibrate buttons pressed
+    at once, the website said "No yellow line in view" while the camera's recalibration
+    had not yet found the floor again. The line colour now says that it waits for the
+    floor, and counts the time without a line from when the floor is back. Also seen
+    here: glare that only brightens the floor does not hide the line, because its colour
+    is judged against the floor around it.
+  * `scripts/sim-matrix.sh <dev image>` runs it again: about two and a half hours, five
+    with `--seeds 1,2,3`. The emulated devices are as good as what is known about the
+    real ones, no better: the car's braking, the camera's colours at night and the
     lidar's returns outdoors are assumptions until measured.
 
 None of this ran on the car. What only the car can settle is listed, in order, in
@@ -1032,19 +1074,25 @@ drives the car.
   still sends nothing either, so it is off until tried with the real controller (step 9
   below).
 * **The website is not a dead-man's switch.** A phone that loses the Wi-Fi does not stop
-  a route. And it has no password: anyone on the same network can drive the car from it.
+  the car. And it has no password: anyone on the same network can drive the car from it.
 * **Anything on ROS domain 1 that publishes `cmd_vel` drives the motor** past the safety
   governor, the old `robocar_team1` container included.
 * **A person next to the path.** The car stops for people within 0.60 m of its path
-  (`half_width` + `person_margin`). The route is where the GPS says it is, 1 to 2 m off:
-  a person standing on the drawn line was passed at 0.55 and 0.87 m in two of three
-  runs, and a bystander 1.8 m beside the line held the car for as long as they stood
-  there in one of three. The car does not drive around people.
+  (`half_width` + `person_margin`) and passes those further out. The car does not drive
+  around people: somebody who stays on the line holds it for as long as they stay.
+* **Bends tighter than 2 m** take the line out of the side of the camera's view. In a
+  1.6 m bend only half a metre of line is in view, often a gap between dashes: the car
+  went on along the line it remembered, lost it, and stopped in the bend for good
+  (`line-small-oval`). Paint the track with bends of 2 m radius or more.
+* **The camera's aim (yaw) is not found from the floor.** A camera turned a few degrees
+  makes the car run beside the line by about the lookahead times that angle (for 3°,
+  5 cm on average and 12 cm at most), until the lidar alignment has seen objects to
+  align on.
 * **A VESC that hears nothing lets go.** If `robocar-vesc` dies or the USB cable comes
   off, the firmware keeps the last command for its timeout (1 s by default) and then
   releases the motor without braking: about 2 m at 1.2 m/s. A shorter timeout with a
   brake current is set in VESC Tool (step 5). The same release leaves the car free to
-  roll on a slope after it has arrived.
+  roll on a slope after it has stopped.
 * **The lidar and the depth camera see what reflects.** Glass, black surfaces and direct
   sunlight read as free space.
 * **Speeds above 2 m/s** rest on a braking distance nobody has measured (step 16), and the
@@ -1098,14 +1146,14 @@ it passed. Keep the wheels off the ground until stage 3.
     timeout, node back after 2 s); pull the VESC's USB cable (stop within a second, and
     nothing moves when it is plugged in again).
 11. **Website.** E-STOP stops the wheels; a second tap
-    does not release it; Release works 3 s later; a route goes on only after Resume.
+    does not release it; Release works 3 s later; the car goes on only after Resume.
 12. **Lidar direction.** Something 1 m ahead is at angle 0 in `scan`, something on the right
     at -90°; `clearance` agrees with hands held around the car. In open space
     `safety/status` is CLEAR: if not, a part of the car is outside the outline in
     `[nodes.safety.params]`.
 13. **Camera and YOLO.** The journal says `GPU model ready: V3D ... (Vulkan) f32` (not
-    llvmpipe) and, every 30 s, the model's time per frame (about 110 ms expected; routes
-    wait whenever it is more than a second, see `require_people_check`). Note how long
+    llvmpipe) and, every 30 s, the model's time per frame (about 110 ms expected; the car
+    waits whenever it is more than a second, see `require_people_check`). Note how long
     after boot the model is ready. `oakd` reports 15 fps for both streams after a minute.
     Stand 2 m ahead: `detections` has a person, `in_path`, at the right distance. Unplug
     and replug the camera: it comes back.
@@ -1153,24 +1201,66 @@ it passed. Keep the wheels off the ground until stage 3.
     unplugged while somebody stands there, it stays. Then walk beside the path, 1 m and
     2 m from it: note where the car stops for you and where it passes.
 
-### 4. Outdoors, on a route
+### 4. On the track, by day
 
-20. **GNSS.** Rate (1 or 10 Hz), fix quality, whether `vel` is published at 0.4 to 0.7 m/s.
-    At 1 Hz consider `fix_timeout = 3.0`.
-21. **Links.** Paste one real Google Maps directions link and one place link and check the
-    waypoints on the website's map before driving them.
-22. **First route** at 0.5 m/s in an open car park: the car first drives a few metres
-    straight to find its heading, then follows; it stops within `goal_tolerance` of the end.
-    Unplug the camera on the way: the car stands within 2 s ("waiting: the camera is not
-    looking for people") and goes on when it is back. If the steering does not answer,
-    the route is paused once the car is 10 m further from it than it has been.
-23. **E-STOP on the route**, then walk the phone out of Wi-Fi range while the car drives:
+20. **The track.** A dashed or solid yellow centre line, 4 to 10 cm wide, bends of 2 m
+    radius or more, and about a metre of free floor either side for going around cones.
+21. **The line's colour, standing.** Put the car on the line, looking along it. The
+    website's Calibration section goes from "learning" to "learnt" within a few seconds of
+    the camera finding the floor, with a swatch of the paint's colour. Press
+    *Recalibrate line colour*: "learning", then "done" within 2 s. Turn the car away from
+    the line and press it again: "No yellow line in view". Check the Camera section's
+    height and tilt against a tape measure.
+22. **Things that are not line.** With the line learnt, walk past in yellow or orange
+    clothes, put a cone beside the line and a yellow bag on it, and drive over any
+    yellowish patches of the floor: the line in `track/line` (and the line drawn on the
+    website) stays the painted one.
+23. **First laps** at `cruise_speed` 0.5 with someone at the controller: the car follows
+    the line round and round; the website shows how far it runs from the line (a few
+    centimetres) and the steering trim learning on the straights, then "learnt". Then
+    raise the speed to 1.0. Note the trim; *Relearn steering trim* and see it learnt again.
+24. **Line out of sight.** Cover a metre of the line (a towel): the car goes on over it.
+    Cover five metres: it stops within about 1.5 m of where the line ended, the website
+    says "the line is gone", and it goes on by itself when the cover is lifted. Unplug the
+    camera on the way: the car stands within a second ("waiting: no line data from the
+    camera") and goes on when it is back.
+25. **E-STOP on the track**, then walk the phone out of Wi-Fi range while the car drives:
     it keeps driving. The website is not a dead-man's switch; the controller's LB is.
-24. **Cone on the route, then a wall across it:** round the cone and back, about 0.3 m
-    from it; at the wall it turns along it, stops 2 to 3 m from the route, reports that it
-    is blocked, and stays there.
-25. **Sunlight, glass and black surfaces:** a lidar beam that does not come back reads as
-    free space. Watch `scan` there before trusting it.
+26. **Cone on the line, then a person:** round the cone and back, keeping about 0.25 m;
+    a person stepping onto the line ahead holds the car about 3 m away until they leave.
+    A box across the whole track: the car reports that it is blocked and stays there.
+27. **Sunlight, glass and black surfaces:** a lidar beam that does not come back reads as
+    free space. Watch `scan` there before trusting it. Strong sun on the paint or wet paint
+    can wash the line out: watch "Line seen" on the website on the brightest stretch.
+
+### 5. On the track, at night
+
+The simulator showed the line found and learnt again under dim, noisy, sodium and LED
+light (see [How this was tested](#how-this-was-tested)); what the real camera does in the
+dark it cannot show.
+
+28. **The camera at night.** `robocar-oakd` leaves the OAK-D's auto exposure and auto white
+    balance on (the `depthai` crate it uses has no camera controls yet): the right choice
+    for a car that drives from day into night, but nobody has looked at its images in the
+    dark. With the car on the track under the track's own lights, look at the website's
+    camera view: the paint must be visibly yellow, not white (overexposed) or black. Note the
+    frame rate in the journal (`oakd` reports it every minute): at night the camera may
+    lengthen its exposure and lower the rate, and the image may smear at speed.
+29. **Flicker.** Street lights and LED lamps flicker at 100 or 120 Hz: dark bands across
+    the image move from frame to frame. If they show, note it; the line finder copes with
+    some banding, a fixed anti-banding setting needs the camera controls above.
+30. **Stereo depth in the dark.** The floor (camera calibration), the line's place on it,
+    and `scan/depth` all come from the stereo depth, which needs light and texture: check
+    that the Camera section still shows the floor at night and that `scan/depth` is not full
+    of phantom obstacles. Do not press *Recalibrate camera* at night unless the camera has
+    been moved: the floor may not be found again until it is light.
+31. **Recalibrate at night.** Having learnt the line by day, park on the track at night and
+    watch the website: the line colour either keeps finding the line or relearns by itself
+    within a few seconds. Then press *Recalibrate line colour*: "done" within 2 s. Drive
+    slow laps (0.5 m/s), then at `cruise_speed`. Repeat under every kind of light on the
+    track (sodium, white LED, floodlights, lamp-lit corners, the darkest stretch).
+32. **Glare and shadows.** By day: hard shadows across the line, and the sun low ahead.
+    At night: headlights or a floodlight facing the camera. Note where the website says "Line not seen".
 
 ## Development
 
@@ -1180,7 +1270,7 @@ cargo test -p robocar_audio --no-default-features   # music, speech, website; ne
 ```
 
 The hardware protocols are unit-tested against fixtures: the CRC-checked sample packet from the
-LD06 manual, CRC-16/XMODEM check values for the VESC, NMEA with interleaved RTCM, and a fake
+LD06 manual, CRC-16/XMODEM check values for the VESC, and a fake
 sysfs laid out like the Pi's (including the lidar renumbering to `ttyUSB3`). The nodes need
 ROS to build; compile them inside `scripts/run.sh dev`.
 
@@ -1194,6 +1284,9 @@ scripts/sim-matrix.sh <dev image:tag> target/sim-runs/wall --only teleop-wall   
 
 One line per run says PASS, KNOWN (only what the scenario lists as a known failure) or FAIL.
 Each run's directory has the nodes' log, the statuses over time and the car's true track. A
-scenario is a TOML file in `crates/robocar_sim/scenarios`: the world, the route, what the
+scenario is a TOML file in `crates/robocar_sim/scenarios`: the world (the track, its paint
+and the light over time), what the
 operator does and when, faults, and the criteria. Run the matrix after changing
-`robocar-safety`, `robocar-navigator` or the defaults in `robocar.toml`.
+`robocar-safety`, `robocar-navigator`, the line finder in `robocar-detector` or the defaults
+in `robocar.toml`. `--line oracle` publishes the ideal line in the detector's place, to tell
+the finder's part from the follower's.

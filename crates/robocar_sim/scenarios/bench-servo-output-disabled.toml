@@ -12,9 +12,10 @@ duration = 4.0
 [vesc]
 servo_out_enable = false
 
-[route]
+[track]
+shape = "points"
 # A quarter circle of radius 1.0668 m (wheelbase / tan 0.3), to the left.
-local = [[0.0, 0.0], [0.5334, 0.1429], [0.9239, 0.5334], [1.0668, 1.0668]]
+points = [[0.0, 0.0], [0.5334, 0.1429], [0.9239, 0.5334], [1.0668, 1.0668]]
 
 [[events]]
 t = 0.0

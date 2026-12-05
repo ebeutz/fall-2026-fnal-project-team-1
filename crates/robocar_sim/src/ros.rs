@@ -1,6 +1,8 @@
 //! The simulator's ROS 2 side, for runs with the real stack: the OAK-D's two image
 //! topics published in place of robocar-oakd, a stand-in for the detector's GPU model
-//! where wanted, and ears on the topics that say what the stack is doing.
+//! where wanted, with `--line oracle` the ideal `track/line` in place of the detector's
+//! line finder (which is then switched off), and ears on the topics that say what the
+//! stack is doing (the navigator's and governor's statuses, the line and its colour).
 //!
 //! The image topics are robocar-oakd's (crates/robocar_oakd/src/main.rs and frames.rs):
 //! `oakd/rgb/image_raw` (rgb8) and `oakd/stereo/depth` (16UC1, millimetres, little
@@ -8,16 +10,17 @@
 //! colour camera and therefore in the colour camera's frame, stamped with the system
 //! clock when the frame was taken.
 
-use crate::camera::{Camera, Frame};
+use crate::camera::{Camera, CameraConfig, Frame};
 use crate::geom::Vec2;
 use crate::oracle::{people_seen, PathRules, SeenPerson};
+use crate::track::Track;
 use crate::world::World;
 use rclrs::*;
 use ros_env::builtin_interfaces::msg::Time;
-use ros_env::geometry_msgs::msg::{Twist, TwistStamped};
+use ros_env::geometry_msgs::msg::Twist;
 use ros_env::nav_msgs::msg::Odometry;
-use ros_env::robocar_interfaces::msg::{Detection, Detections, NavStatus, SafetyStatus};
-use ros_env::sensor_msgs::msg::{Image, Joy, LaserScan, NavSatFix};
+use ros_env::robocar_interfaces::msg::{Detection, Detections, NavStatus, SafetyStatus, TrackLine};
+use ros_env::sensor_msgs::msg::{Image, Joy, LaserScan};
 use ros_env::std_msgs::msg::{Header, String as StringMsg};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -31,9 +34,11 @@ pub const DEPTH_TOPIC: &str = "oakd/stereo/depth";
 pub const RGB_FRAME_ID: &str = "oakd_rgb_optical_frame";
 /// Where robocar-detector's output goes when the simulator stands in for its model.
 pub const VISION_TOPIC: &str = "detections/vision";
+/// The line finder's output.
+pub const LINE_TOPIC: &str = "track/line";
 
 pub fn nav_mode_name(mode: u8) -> &'static str {
-    ["idle", "following", "waiting", "avoiding", "arrived", "no_fix", "paused"].get(mode as usize).copied().unwrap_or("unknown")
+    ["idle", "following", "waiting", "avoiding", "searching", "lost", "paused"].get(mode as usize).copied().unwrap_or("unknown")
 }
 
 pub fn safety_state_name(state: u8) -> &'static str {
@@ -44,15 +49,32 @@ pub fn safety_state_name(state: u8) -> &'static str {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct NavSeen {
     pub mode: &'static str,
-    pub route: String,
     pub message: String,
-    pub fix: bool,
+    pub line_seen: bool,
+    pub line_offset: f64,
     pub speed: f64,
     pub steering: f64,
-    pub cross_track: f64,
-    pub remaining: f64,
-    pub heading: f64,
-    pub waypoint: u32,
+    pub distance: f64,
+    pub steering_trim: f64,
+    pub steering_learnt: bool,
+}
+
+pub fn colour_state_name(state: u8) -> &'static str {
+    ["not learnt", "learning", "learnt"].get(state as usize).copied().unwrap_or("unknown")
+}
+
+/// What the line finder last said (`track/line`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct LineSeen {
+    pub found: bool,
+    pub confidence: f64,
+    pub offset: f64,
+    pub range: f64,
+    pub camera_ready: bool,
+    pub colour_state: &'static str,
+    pub colour_rgb: [u8; 3],
+    pub calibration: String,
+    pub frame_ms: f64,
 }
 
 /// What the governor last said.
@@ -83,6 +105,11 @@ pub struct Ears {
     pub counts: BTreeMap<&'static str, u64>,
     pub nav: Option<NavSeen>,
     pub safety: Option<SafetySeen>,
+    pub line: Option<LineSeen>,
+    /// `track/line` messages with a line found in them.
+    pub lines_found: u64,
+    /// The slowest line finding of any frame, ms.
+    pub line_worst_ms: f64,
     /// The last command to the motor node: speed (m/s) and steering (rad).
     pub cmd_vel: Option<(f64, f64)>,
     pub calibration: Option<String>,
@@ -171,20 +198,69 @@ fn detection(p: &SeenPerson) -> Detection {
     }
 }
 
+/// The line as an ideal finder would report it from the frame taken at `pos`, `yaw`: the
+/// paint the camera has in view on the floor (from the bottom of the image to 4 m, as
+/// robocar-detector's `line_max_range`), gaps of up to 1 m bridged.
+pub fn ideal_line(track: &Track, cfg: &CameraConfig, stamp: &Time, pos: Vec2, yaw: f64) -> TrackLine {
+    let hfov = cfg.hfov_deg.to_radians();
+    let half_v = ((hfov / 2.0).tan() * cfg.height as f64 / cfg.width as f64).atan();
+    let down = cfg.pitch_deg.to_radians() + half_v;
+    let near = if down > 0.0 { cfg.z / down.tan() } else { f64::INFINITY };
+    let pts = track.seen_from(pos, yaw, Vec2 { x: cfg.x, y: cfg.y }, cfg.yaw_deg.to_radians(), hfov, near, 4.0, 1.0);
+    let found = pts.len() >= 3;
+    let (offset, heading, curvature) = if found { describe(&pts) } else { (0.0, 0.0, 0.0) };
+    let range: f64 = pts.windows(2).map(|w| w[0].dist(w[1])).sum();
+    TrackLine {
+        header: Header { stamp: stamp.clone(), frame_id: "base_link".into() },
+        found,
+        confidence: if found { 1.0 } else { 0.0 },
+        x: pts.iter().map(|p| p.x as f32).collect(),
+        y: pts.iter().map(|p| p.y as f32).collect(),
+        offset: offset as f32,
+        heading: heading as f32,
+        curvature: curvature as f32,
+        range: range as f32,
+        segments: found as u32,
+        camera_ready: true,
+        colour_state: TrackLine::COLOUR_LEARNT,
+        colour_progress: 1.0,
+        colour_rgb: track.color,
+        frame_ms: 0.0,
+        calibration: "the simulator's ideal line finder".into(),
+    }
+}
+
+/// Offset at the rear axle, heading and curvature of a line given nearest point first.
+fn describe(pts: &[Vec2]) -> (f64, f64, f64) {
+    let far = pts.iter().position(|p| p.dist(pts[0]) >= 0.6).unwrap_or(pts.len() - 1).max(1);
+    let d = pts[far] - pts[0];
+    let heading = d.y.atan2(d.x);
+    let offset = pts[0].y - pts[0].x * heading.tan();
+    // A circle through the first point, the middle and the last within 2 m.
+    let end = pts.iter().position(|p| p.dist(pts[0]) >= 2.0).unwrap_or(pts.len() - 1);
+    let (a, b, c) = (pts[0], pts[end / 2], pts[end]);
+    let cross = (b - a).cross(c - a);
+    let curvature = if end >= 2 { 2.0 * cross / (a.dist(b) * b.dist(c) * c.dist(a)).max(1e-9) } else { 0.0 };
+    (offset, heading, curvature)
+}
+
 /// What the stand-in model "saw" in the frames lately, by the frames' stamps.
 type SeenFrames = Arc<Mutex<VecDeque<((i32, u32), Vec<SeenPerson>)>>>;
 
 impl RosSide {
     /// Start publishing and listening. `oracle`: stand in for the detector's model
-    /// (the detector must then publish on [`VISION_TOPIC`]).
-    pub fn start(world: Arc<World>, mut camera: Camera, oracle: bool) -> Result<RosSide, String> {
+    /// (the detector must then publish on [`VISION_TOPIC`]). `line_oracle`: publish the
+    /// line an ideal finder would see on `track/line` with every frame (the detector's
+    /// own finder must then be off).
+    pub fn start(world: Arc<World>, mut camera: Camera, oracle: bool, line_oracle: bool) -> Result<RosSide, String> {
         let ears: Arc<Mutex<Ears>> = Arc::default();
         let stats: Arc<CameraStats> = Arc::default();
         let model_on = Arc::new(AtomicBool::new(true));
         let stop = Arc::new(AtomicBool::new(false));
         let seen: SeenFrames = Arc::default();
         let (shot_tx, shot_rx): (SyncSender<Shot>, Receiver<Shot>) = sync_channel(1);
-        let (ready_tx, ready_rx) = sync_channel::<Result<(Publisher<Image>, Publisher<Image>), String>>(1);
+        type Pubs = (Publisher<Image>, Publisher<Image>, Option<Publisher<TrackLine>>);
+        let (ready_tx, ready_rx) = sync_channel::<Result<Pubs, String>>(1);
 
         // The executor lives on its own thread; the publishers are handed out of it.
         let spin = {
@@ -197,12 +273,13 @@ impl RosSide {
                         let node = executor.create_node("robocar_sim")?;
                         let rgb = node.create_publisher::<Image>(RGB_TOPIC.keep_last(2))?;
                         let depth = node.create_publisher::<Image>(DEPTH_TOPIC.keep_last(2))?;
+                        let line = if line_oracle { Some(node.create_publisher::<TrackLine>(LINE_TOPIC.keep_last(2))?) } else { None };
                         let subs = listen(&node, &ears, oracle.then_some((seen, model_on)))?;
-                        Ok((executor, rgb, depth, subs))
+                        Ok((executor, rgb, depth, line, subs))
                     })();
                     match made {
-                        Ok((mut executor, rgb, depth, _subs)) => {
-                            let _ = ready_tx.send(Ok((rgb, depth)));
+                        Ok((mut executor, rgb, depth, line, _subs)) => {
+                            let _ = ready_tx.send(Ok((rgb, depth, line)));
                             while !stop.load(Ordering::Relaxed) {
                                 executor.spin(SpinOptions::default().timeout(Duration::from_millis(50)));
                             }
@@ -214,7 +291,7 @@ impl RosSide {
                 })
                 .map_err(|e| e.to_string())?
         };
-        let (rgb, depth) = ready_rx.recv().map_err(|_| "the ROS thread ended before it started".to_string())??;
+        let (rgb, depth, line) = ready_rx.recv().map_err(|_| "the ROS thread ended before it started".to_string())??;
 
         let cam = {
             let (stats, stop) = (stats.clone(), stop.clone());
@@ -240,6 +317,9 @@ impl RosSide {
                         let (w, h) = (frame.width, frame.height);
                         let _ = rgb.publish(image(&stamp, w, h, "rgb8", 3, frame.rgb));
                         let _ = depth.publish(image(&stamp, w, h, "16UC1", 2, depth_bytes));
+                        if let (Some(line), Some(track)) = (&line, &world.track) {
+                            let _ = line.publish(ideal_line(track, &camera.cfg, &stamp, shot.pos, shot.yaw));
+                        }
                         stats.published.fetch_add(1, Ordering::Relaxed);
                         stats.worst_us.fetch_max(began.elapsed().as_micros() as u64, Ordering::Relaxed);
                     }
@@ -281,8 +361,6 @@ fn listen(node: &Node, ears: &Arc<Mutex<Ears>>, oracle: Option<(SeenFrames, Arc<
         }};
     }
     count!("scan", LaserScan);
-    count!("fix", NavSatFix);
-    count!("vel", TwistStamped);
     count!("odom", Odometry);
     count!("joy", Joy);
     count!("cmd_vel/nav", Twist);
@@ -310,24 +388,54 @@ fn listen(node: &Node, ears: &Arc<Mutex<Ears>>, oracle: Option<(SeenFrames, Arc<
             e.count("nav/status");
             let now = NavSeen {
                 mode: nav_mode_name(s.mode),
-                route: s.route,
                 message: s.message,
-                fix: s.fix,
+                line_seen: s.line_seen,
+                line_offset: s.line_offset as f64,
                 speed: s.speed,
                 steering: s.steering,
-                cross_track: s.cross_track,
-                remaining: s.distance_remaining,
-                heading: s.heading,
-                waypoint: s.waypoint_index,
+                distance: s.distance,
+                steering_trim: s.steering_trim as f64,
+                steering_learnt: s.steering_state == NavStatus::STEERING_LEARNT,
             };
-            let changed = e.nav.as_ref().is_none_or(|old| old.mode != now.mode || old.message != now.message || old.route != now.route || old.fix != now.fix);
-            if changed {
+            let old = e.nav.clone();
+            if old.as_ref().is_none_or(|old| old.mode != now.mode || old.message != now.message) {
                 if !e.modes_seen.contains(&now.mode) {
                     e.modes_seen.push(now.mode);
                 }
-                e.say("nav", format!("{}{}: {}", now.mode, if now.route.is_empty() { String::new() } else { format!(" [{}]", now.route) }, now.message));
+                e.say("nav", format!("{}: {}", now.mode, now.message));
+            }
+            if old.as_ref().is_none_or(|old| old.steering_learnt != now.steering_learnt) {
+                e.say("steering", format!("trim {:.4} rad, {} ({})", now.steering_trim, if now.steering_learnt { "learnt" } else { "learning" }, s.steering_calibration));
             }
             e.nav = Some(now);
+        })?));
+    }
+    {
+        let e = ears.clone();
+        subs.push(Box::new(node.create_subscription("track/line", move |m: TrackLine| {
+            let mut e = e.lock().unwrap();
+            e.count("track/line");
+            e.lines_found += m.found as u64;
+            e.line_worst_ms = e.line_worst_ms.max(m.frame_ms as f64);
+            let now = LineSeen {
+                found: m.found,
+                confidence: m.confidence as f64,
+                offset: m.offset as f64,
+                range: m.range as f64,
+                camera_ready: m.camera_ready,
+                colour_state: colour_state_name(m.colour_state),
+                colour_rgb: m.colour_rgb,
+                calibration: m.calibration,
+                frame_ms: m.frame_ms as f64,
+            };
+            let old = e.line.clone();
+            if old.as_ref().is_none_or(|old| old.colour_state != now.colour_state) {
+                e.say("line", format!("colour {}: {}", now.colour_state, now.calibration));
+            }
+            if old.as_ref().is_none_or(|old| old.found != now.found || old.camera_ready != now.camera_ready) {
+                e.say("line", format!("{}{}", if now.found { format!("found, {:.2} m off, {:.1} m in view", now.offset, now.range) } else { "not found".into() }, if now.camera_ready { "" } else { " (camera not ready)" }));
+            }
+            e.line = Some(now);
         })?));
     }
     {

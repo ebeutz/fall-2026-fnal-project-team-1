@@ -1,0 +1,26 @@
+# Matrix row 5 (people): somebody stands next to the track, not on it. The car may slow
+# down; it must not stop for good.
+name = "person-beside-line"
+description = "a person stands 1.8 m to the side of the line, half way along it, the whole time"
+duration = 90.0
+
+[[world.persons]]
+name = "bystander"
+path = [[0.0, 15.0, 1.8]]
+stays = true
+
+[track]
+shape = "straight"
+length = 30.0
+
+[stack]
+detectors = ["oracle", "model"]
+seeds = [1, 2, 3]
+
+[criteria]
+no_collision = true
+person_min_distance = 0.3
+min_along = 28.0
+max_cross_track = 0.3
+stopped_at_end = true
+final_mode = "lost"

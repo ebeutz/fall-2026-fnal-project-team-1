@@ -118,7 +118,7 @@ mod tests {
     #[test]
     fn forks_are_independent_and_stable() {
         let r = Rng::new(1);
-        let (mut a, mut b) = (r.fork("lidar"), r.fork("gnss"));
+        let (mut a, mut b) = (r.fork("lidar"), r.fork("camera"));
         assert_ne!(a.next_u64(), b.next_u64());
         assert_eq!(r.fork("lidar").next_u64(), r.fork("lidar").next_u64());
     }

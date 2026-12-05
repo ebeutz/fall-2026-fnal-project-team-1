@@ -1,0 +1,42 @@
+# Matrix row 2 (the track): the line goes out of sight, briefly and for long.
+#
+# - A worn stretch of 1.2 m (with the dash gaps, up to 2 m without paint) and a spot of
+#   glare on the line: bridged with the line the navigator remembers, without stopping.
+# - Glare over 8 m of the line from the start of the run until 30 s (sun on wet paint, a
+#   floodlight): the line is gone. The car goes on along where it was for
+#   search_distance (1.5 m), stops and says so; when the glare is gone it finds the line
+#   again and goes on by itself.
+name = "line-lost-and-found"
+description = "a 40 m line: glare over 8 m of it until 30 s, a worn stretch and a glare spot"
+duration = 90.0
+
+[track]
+shape = "straight"
+length = 40.0
+worn = [[25.0, 26.2]]          # metres along the line from its start (1 m behind the car)
+
+# The long glare: the sensor saturated, paint and floor alike white. (Glare that leaves the
+# paint a little yellower than the floor around it does not hide the line: colour is
+# measured relative to the floor. With gain 2.5 and add 120 the line was followed through.)
+[[world.light_patches]]
+at = [14.0, 0.0]
+size = [8.0, 4.0]
+gain = 3.0
+add = 240.0
+until = 30.0
+
+# A spot of glare on the line, for good.
+[[world.light_patches]]
+at = [32.0, 0.0]
+size = [0.8, 1.5]
+gain = 3.0
+add = 240.0
+
+[criteria]
+no_collision = true
+min_along = 38.0
+max_cross_track = 0.3
+stopped_at_end = true
+saw_mode = ["lost"]
+nav_said = ["the line is gone", "found the line again"]
+final_mode = "lost"

@@ -7,7 +7,7 @@
 use crate::operator::{self, Joystick, Web};
 use crate::rig::{run_realtime_with, Companion, Ports, RunEnd, RunLog, RunOptions, RunReport};
 use crate::ros::{RosSide, Shot, VISION_TOPIC};
-use crate::scenario::{web_default_expect, Action, DetectorMode, Device, Scenario, WebCall};
+use crate::scenario::{web_default_expect, Action, DetectorMode, Device, LineMode, Scenario, WebCall};
 use crate::sim::Sim;
 use crate::stackconf::StackConfig;
 use crate::truth::{json_number, json_string, Check, Verdict};
@@ -37,6 +37,8 @@ pub struct StackOptions {
     /// The website's port on 127.0.0.1.
     pub web_port: u16,
     pub quiet: bool,
+    /// Instead of the scenario's `[stack] line`.
+    pub line: Option<LineMode>,
 }
 
 /// The shipped configuration, changed for a simulated car. Everything changed is listed
@@ -48,8 +50,16 @@ pub fn configure(shipped: &str, scenario: &Scenario, mode: DetectorMode, dir: &P
     c.disable("oakd", "the camera is simulated: robocar-sim publishes oakd/rgb/image_raw and oakd/stereo/depth in its place")?;
     c.set_param("joy", "device", &text(joystick.to_path_buf()), "the controller is emulated: a FIFO of js_event records")?;
     c.set_param("audio", "listen", &toml::Value::String(listen.to_string()), "a port of this run's own, on the loopback interface")?;
-    for (node, key, sub) in [("audio", "routes_dir", "routes"), ("audio", "music_dir", "music"), ("navigator", "routes_dir", "routes"), ("detector", "calibration_file", "calibration/camera.json")] {
+    for (node, key, sub) in [
+        ("audio", "music_dir", "music"),
+        ("detector", "calibration_file", "calibration/camera.json"),
+        ("detector", "line_colour_file", "calibration/line.json"),
+        ("navigator", "steering_file", "calibration/steering.json"),
+    ] {
         c.set_param(node, key, &text(dir.join(sub)), "kept in the run's directory")?;
+    }
+    if scenario.stack.line == LineMode::Oracle {
+        c.set_param("detector", "line", &toml::Value::Boolean(false), "line = \"oracle\": robocar-sim publishes what an ideal line finder sees on track/line")?;
     }
     match mode {
         DetectorMode::Oracle => {
@@ -119,7 +129,7 @@ impl Drop for Bringup {
 
 enum Job {
     Status,
-    Call { id: u64, call: WebCall, route_text: String },
+    Call { id: u64, call: WebCall },
 }
 
 struct Done {
@@ -133,13 +143,7 @@ fn operator_thread(web: Web, jobs: Receiver<Job>, done: Sender<Done>) {
         let began = Instant::now();
         let (id, result) = match job {
             Job::Status => (None, web.status()),
-            Job::Call { id, call, route_text } => {
-                let r = match call.what.as_str() {
-                    "upload" => web.upload(call.route.as_deref().unwrap_or("route"), &route_text),
-                    what => web.drive(what, call.route.as_deref(), call.speed, call.target.as_deref()),
-                };
-                (Some(id), r)
-            }
+            Job::Call { id, call } => (Some(id), web.drive(&call.what, call.speed)),
         };
         if done.send(Done { id, result, took: began.elapsed() }).is_err() {
             break;
@@ -169,8 +173,25 @@ pub struct NodeEvent {
 
 enum Phase {
     Waiting,
-    Uploading,
     Running,
+}
+
+/// A press of a recalibrate button, followed through the website's status.
+#[derive(Debug, Clone)]
+pub struct Recal {
+    /// "line" or "camera".
+    pub which: &'static str,
+    /// Scenario time of the press.
+    pub t: f64,
+    /// The website's last word: phase and seconds since the press (to the end, once done).
+    pub phase: String,
+    pub seconds: f64,
+    /// It said "no line" at some time.
+    pub no_line: bool,
+    /// Every phase the website showed, in order.
+    pub said: Vec<String>,
+    /// The website said done, at this scenario time.
+    pub done_at: Option<f64>,
 }
 
 struct Stack<'a> {
@@ -187,7 +208,12 @@ struct Stack<'a> {
     status_asked: bool,
     phase: Phase,
     autostart: bool,
-    route_name: String,
+    recals: Vec<Recal>,
+    next_status: f64,
+    /// When the line's colour was first learnt (s since robocar-bringup was started),
+    /// and the state it is in.
+    colour_learnt_at: Option<f64>,
+    colour_state: &'static str,
     camera_on: bool,
     shot_period: f64,
     next_shot: f64,
@@ -278,22 +304,15 @@ impl Stack<'_> {
     fn ask(&mut self, sim: &mut Sim, call: WebCall) {
         let id = self.next_id;
         self.next_id += 1;
-        let route_text = if call.what == "upload" { operator::route_text(&self.scenario.route_latlon(), call.format, call.route.as_deref().unwrap_or("route")) } else { String::new() };
         self.pending.insert(id, (sim.t, call.clone()));
-        if self.jobs.send(Job::Call { id, call, route_text }).is_err() {
+        if self.jobs.send(Job::Call { id, call }).is_err() {
             self.fatal = Some("the operator thread ended".into());
         }
     }
 
     fn act(&mut self, sim: &mut Sim, action: &Action) -> io::Result<()> {
         match action {
-            Action::Web(call) => {
-                let mut call = call.clone();
-                if call.what == "upload" && call.route.is_none() {
-                    call.route = Some(self.route_name.clone());
-                }
-                self.ask(sim, call);
-            }
+            Action::Web(call) => self.ask(sim, call.clone()),
             Action::Joy { throttle, steering, deadman, turbo, present } => {
                 match present {
                     Some(false) => {
@@ -334,6 +353,9 @@ impl Stack<'_> {
         let Some(id) = d.id else {
             self.status_asked = false;
             self.web_up = d.result.as_ref().is_ok_and(|r| r.status == 200);
+            if let Ok(r) = &d.result {
+                self.follow_recalibrations(sim, &r.body);
+            }
             return;
         };
         let Some((t, call)) = self.pending.remove(&id) else { return };
@@ -348,16 +370,48 @@ impl Stack<'_> {
         let ms = d.took.as_secs_f64() * 1000.0;
         sim.truth.note(sim.t, "web", format!("{text} -> {status} \"{answer}\" after {ms:.0} ms{}", if ok { "" } else { " (NOT what the scenario expects)" }), Vec::new());
         self.web.push(WebOutcome { t, call: text, expected, status, answer, ok, ms });
-        if matches!(self.phase, Phase::Uploading) && call.what == "upload" {
-            if ok {
-                // The stack is ready and has the route: the scenario's clock starts, and
-                // the operator presses Start.
-                self.begin(sim);
-                self.ask(sim, WebCall { what: "start".into(), route: Some(self.route_name.clone()), speed: None, target: None, format: call.format, expect: None });
-            } else {
-                self.fatal = Some("the website did not take the scenario's route".into());
-            }
+        let which = match call.what.as_str() {
+            "recalibrate_line" => Some("line"),
+            "recalibrate_camera" => Some("camera"),
+            _ => None,
+        };
+        if let (Some(which), true) = (which, ok) {
+            // From now on the page is watched, as a person would watch it, until it says
+            // how the recalibration ended.
+            self.recals.push(Recal { which, t, phase: "sent".into(), seconds: 0.0, no_line: false, said: Vec::new(), done_at: None });
         }
+    }
+
+    /// What the website's status says about the recalibrations asked for.
+    fn follow_recalibrations(&mut self, sim: &mut Sim, body: &str) {
+        for i in 0..self.recals.len() {
+            let r = &self.recals[i];
+            if r.done_at.is_some() {
+                continue;
+            }
+            // The status shows the last press of each button only.
+            if self.recals[i + 1..].iter().any(|later| later.which == r.which) {
+                continue;
+            }
+            let Some((phase, seconds)) = operator::recalibration(body, r.which) else { continue };
+            let r = &mut self.recals[i];
+            if phase != r.phase {
+                sim.truth.note(sim.t, "recalibration", format!("{} recalibration pressed at {:.2} s: the website says \"{phase}\" after {seconds:.2} s", r.which, r.t), vec![("seconds", seconds)]);
+            }
+            r.no_line |= phase == "no line";
+            if !r.said.contains(&phase) {
+                r.said.push(phase.clone());
+            }
+            if phase == "done" {
+                r.done_at = Some(sim.t);
+            }
+            (r.phase, r.seconds) = (phase, seconds);
+        }
+    }
+
+    /// Whether a recalibration is being watched (the status is then asked for often).
+    fn watching_recalibration(&self, sim: &Sim) -> bool {
+        self.recals.iter().any(|r| r.done_at.is_none() && r.phase != "no answer" && sim.t - r.t < 60.0)
     }
 
     fn begin(&mut self, sim: &mut Sim) {
@@ -438,13 +492,10 @@ impl Stack<'_> {
         {
             let e = self.ros.ears.lock().unwrap();
             let heard = |topic: &str| e.counts.get(topic).copied().unwrap_or(0) > 0;
-            for topic in ["scan", "odom", "fix", "detections", "safety/status", "nav/status"] {
+            for topic in ["scan", "odom", "detections", "safety/status", "nav/status", "track/line"] {
                 if !heard(topic) {
                     missing.push(format!("nothing on {topic}"));
                 }
-            }
-            if e.nav.as_ref().is_some_and(|n| !n.fix) {
-                missing.push("the navigator has no fix".into());
             }
             if !self.scenario.stack.skip_camera_ready && !e.calibration.as_deref().is_some_and(|c| c.contains("(from the floor)")) {
                 missing.push("the camera has not found the floor".into());
@@ -466,12 +517,24 @@ impl Stack<'_> {
         if !missing.is_empty() {
             return;
         }
+        self.begin(sim);
         if self.autostart {
-            self.phase = Phase::Uploading;
-            let format = self.scenario.stack.route_format;
-            self.ask(sim, WebCall { what: "upload".into(), route: Some(self.route_name.clone()), speed: None, target: None, format, expect: None });
-        } else {
-            self.begin(sim);
+            // The operator presses Start as the scenario's clock starts.
+            self.ask(sim, WebCall { what: "start".into(), speed: None, expect: None });
+        }
+    }
+
+    /// The line finder's colour calibration: when it was first learnt, in seconds since
+    /// robocar-bringup was started (the stack starts cold: nothing learnt is kept from
+    /// an earlier run).
+    fn watch_colour(&mut self, sim: &mut Sim) {
+        let state = self.ros.ears.lock().unwrap().line.as_ref().map(|l| l.colour_state).unwrap_or("");
+        if state == "learnt" && self.colour_learnt_at.is_none() {
+            self.colour_learnt_at = Some(sim.clock);
+            sim.truth.note(sim.t, "line", format!("the line colour is learnt, {:.2} s after the stack was started from cold", sim.clock), vec![("learnt_after", sim.clock)]);
+        }
+        if !state.is_empty() {
+            self.colour_state = state;
         }
     }
 
@@ -479,11 +542,12 @@ impl Stack<'_> {
         let e = self.ros.ears.lock().unwrap();
         let nav = e.nav.clone().unwrap_or_default();
         let s = e.safety.clone().unwrap_or_default();
+        let line = e.line.clone().unwrap_or_default();
         let (cmd_v, cmd_steer) = e.cmd_vel.unwrap_or((f64::NAN, f64::NAN));
         let num = |v: f64| if v.is_finite() { format!("{v:.3}") } else { String::new() };
         writeln!(
             self.csv,
-            "{:.2},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            "{:.2},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             sim.t,
             nav.mode,
             s.state,
@@ -499,7 +563,11 @@ impl Stack<'_> {
             e.detections.2,
             (e.detections.3 > 0.0) as u8,
             e.depth_nearest.map(|d| format!("{d:.2}")).unwrap_or_default(),
-            num(nav.cross_track),
+            line.found as u8,
+            num(nav.line_offset),
+            line.colour_state,
+            num(nav.steering_trim),
+            nav.steering_learnt as u8,
         )
     }
 
@@ -530,8 +598,26 @@ impl Stack<'_> {
         let list = |v: &[&'static str]| v.iter().map(|s| json_string(s)).collect::<Vec<_>>().join(",");
         let over: Vec<String> = overrides.overrides.iter().map(|o| json_string(&o.what)).collect();
         let cam = &self.ros.camera;
+        let recals: Vec<String> = self
+            .recals
+            .iter()
+            .map(|r| format!("{{\"which\":{},\"t\":{},\"phase\":{},\"seconds\":{},\"no_line\":{},\"done_at\":{}}}", json_string(r.which), json_number(r.t), json_string(&r.phase), json_number(r.seconds), r.no_line, r.done_at.map(json_number).unwrap_or_else(|| "null".into())))
+            .collect();
+        let line_frames = e.counts.get("track/line").copied().unwrap_or(0);
+        let nav = e.nav.clone().unwrap_or_default();
+        let line = format!(
+            "{{\"mode\":\"{}\",\"frames\":{line_frames},\"found\":{},\"worst_ms\":{},\"colour_learnt_after\":{},\"colour_state\":{},\"recalibrations\":[{}],\"steering_trim\":{},\"steering_learnt\":{}}}",
+            self.scenario.stack.line.name(),
+            e.lines_found,
+            json_number(e.line_worst_ms),
+            self.colour_learnt_at.map(json_number).unwrap_or_else(|| "null".into()),
+            json_string(self.colour_state),
+            recals.join(","),
+            json_number(nav.steering_trim),
+            nav.steering_learnt,
+        );
         format!(
-            "{{\"detector\":\"{}\",\"stall\":{{\"total\":{},\"longest\":{},\"from\":{},\"erpm\":{},\"at_end\":{}}},\"ready_after\":{},\"waiting_for\":{},\"rates\":{{{}}},\"modes_seen\":[{}],\"safety_seen\":[{}],\"final_mode\":{},\"final_safety\":{},\"web\":[{}],\"node_events\":[{}],\"rolled_after\":[{}],\"camera\":{{\"published\":{},\"skipped\":{},\"worst_ms\":{}}},\"overrides\":[{}]}}",
+            "{{\"detector\":\"{}\",\"line\":{line},\"stall\":{{\"total\":{},\"longest\":{},\"from\":{},\"erpm\":{},\"at_end\":{}}},\"ready_after\":{},\"waiting_for\":{},\"rates\":{{{}}},\"modes_seen\":[{}],\"safety_seen\":[{}],\"final_mode\":{},\"final_safety\":{},\"web\":[{}],\"node_events\":[{}],\"rolled_after\":[{}],\"camera\":{{\"published\":{},\"skipped\":{},\"worst_ms\":{}}},\"overrides\":[{}]}}",
             mode.name(),
             json_number((self.stall.total * 100.0).round() / 100.0),
             json_number((self.stall.longest * 100.0).round() / 100.0),
@@ -588,8 +674,16 @@ impl Companion for Stack<'_> {
             self.next_slow += 0.1;
             self.drain_heard(sim);
             self.watch_processes(sim);
+            self.watch_colour(sim);
             if sim.started() {
                 self.sample(sim)?;
+                // A person watching a recalibration on the page: it reloads every second;
+                // the status is read four times a second to time it more finely.
+                if self.watching_recalibration(sim) && sim.clock >= self.next_status && !self.status_asked {
+                    self.next_status = sim.clock + 0.25;
+                    self.status_asked = true;
+                    let _ = self.jobs.send(Job::Status);
+                }
             } else {
                 self.readiness(sim, ports);
             }
@@ -622,6 +716,10 @@ impl Companion for Stack<'_> {
                 if c.nav_said.get(said).is_some_and(|want| h.text.contains(want.as_str())) {
                     said += 1;
                 }
+            }
+            if c.steering_learnt {
+                let (learnt, trim) = e.nav.as_ref().map(|n| (n.steering_learnt, n.steering_trim)).unwrap_or((false, 0.0));
+                check("steering_learnt", learnt, format!("the navigator's steering trim is {:.2} degrees, {}", trim.to_degrees(), if learnt { "learnt" } else { "still being learnt" }));
             }
             (e.nav.as_ref().map(|n| n.mode).unwrap_or("unknown"), e.safety.as_ref().map(|s| s.state).unwrap_or("unknown"), e.modes_seen.clone(), e.states_seen.clone(), said)
         };
@@ -665,6 +763,23 @@ impl Companion for Stack<'_> {
                 check("max_roll_after_stop", rolled <= limit && m.rolled.is_some(), format!("after '{}' at {:.2} s {outcome}; limit {limit} m", m.what, m.t));
             }
         }
+        if let Some(limit) = c.recalibrated_within {
+            for r in &self.recals {
+                let detail = match r.done_at {
+                    Some(_) => format!("{} pressed at {:.2} s: the website said done after {:.2} s{}; allowed {limit} s", r.which, r.t, r.seconds, if r.no_line { " (it said \"no line\" on the way)" } else { "" }),
+                    None => format!("{} pressed at {:.2} s: the website's last word was \"{}\" after {:.2} s; allowed {limit} s", r.which, r.t, r.phase, r.seconds),
+                };
+                check("recalibrated_within", r.done_at.is_some() && r.seconds <= limit, detail);
+            }
+            if self.recals.is_empty() {
+                check("recalibrated_within", false, "the website never took a press of a recalibrate button".into());
+            }
+        }
+        for want in &c.recalibration_said {
+            let by = self.recals.iter().find(|r| r.said.contains(want));
+            let all: Vec<String> = self.recals.iter().map(|r| format!("{}: {}", r.which, r.said.join(", "))).collect();
+            check("recalibration_said", by.is_some(), format!("wanted \"{want}\"; the website showed {}", if all.is_empty() { "no recalibration".into() } else { all.join("; ") }));
+        }
         let s = &self.stall;
         if s.total > 0.0 {
             sim.truth.note(
@@ -701,6 +816,10 @@ pub struct StackRun {
     /// The farthest the car went on after something that should have stopped it (a node
     /// killed, the controller gone, the stack stopped), m.
     pub rolled: Option<f64>,
+    /// The presses of recalibrate buttons and how they ended.
+    pub recals: Vec<Recal>,
+    /// Seconds from starting robocar-bringup (cold) to the line colour being learnt.
+    pub colour_learnt_after: Option<f64>,
 }
 
 /// Run `scenario` against the real stack. Everything started is stopped before this
@@ -708,8 +827,12 @@ pub struct StackRun {
 pub fn run_stack(scenario: Scenario, opts: &StackOptions, stop: &AtomicBool) -> Result<StackRun, String> {
     let io_err = |what: &str, e: io::Error| format!("{what}: {e}");
     let dir = &opts.run_dir;
-    for sub in ["dev", "routes", "calibration", "music"] {
+    for sub in ["dev", "calibration", "music"] {
         std::fs::create_dir_all(dir.join(sub)).map_err(|e| io_err(&dir.join(sub).display().to_string(), e))?;
+    }
+    let mut scenario = scenario;
+    if let Some(line) = opts.line {
+        scenario.stack.line = line;
     }
     let mode = opts.detector.unwrap_or(scenario.stack.detector);
     let mut ports = Ports::create(&dir.join("dev")).map_err(|e| io_err("creating the serial ports", e))?;
@@ -741,7 +864,7 @@ pub fn run_stack(scenario: Scenario, opts: &StackOptions, stop: &AtomicBool) -> 
     if mode == DetectorMode::Model && !photo && !scenario.world.persons.is_empty() {
         return Err("detector = \"model\" and people in the scenario: the model only recognises people it gets a photograph of (--person-photo, or person_photo under [camera])".into());
     }
-    let ros = RosSide::start(Arc::new(sim.world.clone()), sim.camera.clone(), mode == DetectorMode::Oracle)?;
+    let ros = RosSide::start(Arc::new(sim.world.clone()), sim.camera.clone(), mode == DetectorMode::Oracle, scenario.stack.line == LineMode::Oracle)?;
     ros.model_on.store(scenario.stack.model_at_start, Ordering::Relaxed);
 
     let log_file = File::create(dir.join("bringup.log")).map_err(|e| io_err("bringup.log", e))?;
@@ -766,9 +889,8 @@ pub fn run_stack(scenario: Scenario, opts: &StackOptions, stop: &AtomicBool) -> 
     std::thread::Builder::new().name("operator".into()).spawn(move || operator_thread(web, job_rx, done_tx)).map_err(|e| e.to_string())?;
 
     let mut csv = BufWriter::new(File::create(dir.join("stack.csv")).map_err(|e| io_err("stack.csv", e))?);
-    writeln!(csv, "t,nav_mode,safety_state,driver,requested,cmd_speed,limit,cmd_steering,person_distance,estop,people,people_in_path,cones,model_looked,depth_nearest,nav_cross_track").map_err(|e| io_err("stack.csv", e))?;
+    writeln!(csv, "t,nav_mode,safety_state,driver,requested,cmd_speed,limit,cmd_steering,person_distance,estop,people,people_in_path,cones,model_looked,depth_nearest,line_found,line_offset,colour_state,steering_trim,steering_learnt").map_err(|e| io_err("stack.csv", e))?;
     let has_web_events = scenario.timeline().iter().any(|(_, a)| matches!(a, Action::Web(_)));
-    let route_name: String = scenario.name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect();
     let mut stack = Stack {
         scenario: &scenario,
         quiet: opts.quiet,
@@ -782,8 +904,11 @@ pub fn run_stack(scenario: Scenario, opts: &StackOptions, stop: &AtomicBool) -> 
         web_up: false,
         status_asked: false,
         phase: Phase::Waiting,
-        autostart: scenario.stack.autostart.unwrap_or(!scenario.route_latlon().is_empty() && !has_web_events),
-        route_name,
+        autostart: scenario.stack.autostart.unwrap_or(scenario.track.is_some() && !has_web_events),
+        recals: Vec::new(),
+        next_status: 0.0,
+        colour_learnt_at: None,
+        colour_state: "",
         camera_on: true,
         shot_period: 1.0 / scenario.camera.fps.max(0.1),
         next_shot: 0.0,
@@ -818,11 +943,12 @@ pub fn run_stack(scenario: Scenario, opts: &StackOptions, stop: &AtomicBool) -> 
     let ready_after = stack.ready_after;
     let stall = stack.stall;
     let rolled = stack.stop_marks.iter().map(|m| m.outcome(&sim).0).reduce(f64::max);
+    let (recals, colour_learnt_after) = (stack.recals.clone(), stack.colour_learnt_at);
     drop(stack);
     std::fs::write(dir.join("stack.json"), summary + "\n").map_err(|e| io_err("stack.json", e))?;
     let mut report = result.map_err(|e| io_err("running the scenario", e))?;
     if report.end == RunEnd::NobodyCame && waiting_for.is_empty() {
         report.end = RunEnd::Interrupted;
     }
-    Ok(StackRun { report, sim, mode, waiting_for, overrides, ready_after, stall, rolled })
+    Ok(StackRun { report, sim, mode, waiting_for, overrides, ready_after, stall, rolled, recals, colour_learnt_after })
 }

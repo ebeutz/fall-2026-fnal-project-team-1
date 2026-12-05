@@ -1,0 +1,21 @@
+# Matrix row 2 (the track): a figure eight, whose line crosses itself at the middle. At
+# the crossing the camera sees a second line across the one it follows: the line finder
+# must keep to the one that goes on ahead, not turn onto the other.
+#
+# A lemniscate whose tightest bends have a radius of 3 m: 47 m a lap, bending all the
+# way, left and right in turn.
+name = "line-figure-eight"
+description = "two laps of a figure eight with 3 m bends, crossing itself in the middle"
+duration = 130.0
+
+[track]
+shape = "figure_eight"
+radius = 3.0
+
+[criteria]
+no_collision = true
+min_laps = 2
+max_lap_time = 60.0
+max_cross_track = 0.3
+max_rms_cross_track = 0.1
+final_mode = "following"

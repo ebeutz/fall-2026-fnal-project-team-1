@@ -361,10 +361,10 @@ ENV PIPEWIRE_RUNTIME_DIR=/run/pipewire
 RUN mkdir -p /run/pipewire
 # Mesa caches the compiled GPU kernels here (about 20 s to compile on a cold start);
 # /var/lib/robocar is a host directory in scripts/run.sh and the Quadlet unit, so the
-# cache, the routes and the music survive container restarts.
+# cache, the calibrations and the music survive container restarts.
 ENV MESA_SHADER_CACHE_DIR=/var/lib/robocar/cache/mesa
-RUN mkdir -p /var/lib/robocar/routes /var/lib/robocar/cache /var/lib/robocar/calibration \
- && for m in idle manual cruise caution stopped arrived; do mkdir -p /var/lib/robocar/music/$m; done
+RUN mkdir -p /var/lib/robocar/cache /var/lib/robocar/calibration \
+ && for m in idle manual cruise caution stopped; do mkdir -p /var/lib/robocar/music/$m; done
 COPY --from=models /opt/robocar/models/ /opt/robocar/models/
 COPY --from=ros /opt/ros-runtime /opt/ros/${ROS_DISTRO}
 COPY --from=nodes-build /opt/robocar/bin/ /opt/robocar/bin/

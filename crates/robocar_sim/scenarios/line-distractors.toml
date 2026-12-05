@@ -1,0 +1,38 @@
+# Matrix row 2 (the track): things on the floor that are yellowish but not the line: a
+# patch of ochre floor beside the line, a sand-coloured mat on it, a short yellow stripe
+# painted across the line (a stop line), and a worn stretch just before it. The line
+# finder keeps to the line it was following; the colour model must not drift onto the
+# patches however long they are in view.
+name = "line-distractors"
+description = "a 40 m line past an ochre floor patch, a sand-coloured mat, a yellow stripe across it and a worn stretch"
+duration = 70.0
+
+[[world.patches]]
+name = "ochre floor"
+at = [8.0, 0.9]
+size = [3.0, 1.2]
+color = [190, 160, 80]
+
+[[world.patches]]
+name = "sand mat"
+at = [16.0, -0.3]
+size = [1.5, 1.0]
+color = [205, 185, 120]
+
+[[world.patches]]
+name = "stop line"
+at = [26.0, 0.0]
+size = [0.1, 2.0]
+color = [232, 186, 26]
+
+[track]
+shape = "straight"
+length = 40.0
+worn = [[22.0, 23.0]]
+
+[criteria]
+no_collision = true
+min_along = 38.0
+max_cross_track = 0.3
+stopped_at_end = true
+final_mode = "lost"

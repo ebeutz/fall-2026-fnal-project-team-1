@@ -23,6 +23,16 @@ pub fn header(frame_id: &str) -> std_msgs::msg::Header {
     }
 }
 
+/// Seconds from a stamp (`now_stamp`, on this machine) to now; negative if it is in the
+/// future, None for no stamp at all.
+pub fn stamp_age(stamp: &builtin_interfaces::msg::Time) -> Option<f64> {
+    if stamp.sec == 0 && stamp.nanosec == 0 {
+        return None;
+    }
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+    Some(now - (stamp.sec as f64 + stamp.nanosec as f64 * 1e-9))
+}
+
 /// Send the hardware library's `log` output to stderr (default level: info).
 pub fn init_logging() {
     let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))

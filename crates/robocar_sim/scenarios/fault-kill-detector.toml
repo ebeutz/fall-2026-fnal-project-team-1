@@ -1,6 +1,6 @@
 # Matrix row 7 (faults): the detector dies while the car is held for a person in its
-# path. No detections arrive until robocar-bringup has restarted it: the person must stay
-# "there" for the governor, and the navigator says that nobody is looking for people.
+# path. No detections and no line arrive until robocar-bringup has restarted it: the
+# person must stay "there" for the governor, and the navigator waits for line data.
 # Afterwards the person leaves and the car goes on by itself.
 name = "fault-kill-detector"
 description = "robocar-detector is killed (SIGKILL) while the car is held for a person; bringup restarts it"
@@ -10,16 +10,9 @@ duration = 120.0
 name = "pedestrian"
 path = [[12.0, 20.0, 3.0], [15.0, 20.0, 0.0], [40.0, 20.0, 0.0], [44.0, 20.0, -4.0]]
 
-# Accurate fixes (as with RTK), so that the person on the route is in the car's path.
-[gnss]
-bias_m = 0.05
-noise_m = 0.03
-
-[route]
-points = [
-    [32.8812000, -117.2354000],
-    [32.8812000, -117.2350794],    # 30 m east
-]
+[track]
+shape = "straight"
+length = 30.0
 
 [[events]]
 t = 24.0
@@ -33,8 +26,8 @@ detector = "oracle"
 no_collision = true
 person_min_distance = 1.0
 stop_for_person_within = 4.0
-reach_goal_within = 3.5
+min_along = 28.0
 stopped_at_end = true
 saw_safety = ["stop_person"]
-nav_said = ["waiting: person in the path", "waiting: the camera is not looking for people"]
-final_mode = "arrived"
+nav_said = ["waiting: person in the path", "waiting: no line data from the camera"]
+final_mode = "lost"

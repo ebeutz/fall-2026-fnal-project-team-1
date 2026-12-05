@@ -317,8 +317,8 @@ mod tests {
             [nodes.lidar.remap]
             scan = "/scan"
 
-            [nodes.gps]
-            executable = "robocar-gps"
+            [nodes.camera]
+            executable = "robocar-oakd"
             enabled = false
             "#,
         )
@@ -333,8 +333,8 @@ mod tests {
             ]
         );
         // --only can start a disabled node.
-        let only = node_specs(&cfg, &["gps".into()]).unwrap();
-        assert_eq!(only[0].name, "gps");
+        let only = node_specs(&cfg, &["camera".into()]).unwrap();
+        assert_eq!(only[0].name, "camera");
         assert!(node_specs(&cfg, &["nope".into()]).is_err());
     }
 
@@ -351,7 +351,7 @@ mod tests {
         let cfg = RobocarConfig::parse(BUILTIN_CONFIG).unwrap();
         let specs = node_specs(&cfg, &[]).unwrap();
         let names: Vec<_> = specs.iter().map(|s| s.name.as_str()).collect();
-        for n in ["vesc", "lidar", "gps", "joy", "teleop", "oakd", "safety", "navigator", "detector", "audio", "pipewire", "wireplumber"] {
+        for n in ["vesc", "lidar", "joy", "teleop", "oakd", "safety", "navigator", "detector", "audio", "pipewire", "wireplumber"] {
             assert!(names.contains(&n), "{n} missing from {names:?}");
         }
     }
@@ -375,7 +375,7 @@ mod tests {
             r#"
             [nodes.navigator]
             executable = "robocar-navigator"
-            params = { cruise_speed = 1, route = "" }
+            params = { cruise_speed = 1, steering_file = "" }
 
             [nodes.audio]
             executable = "robocar-audio"
@@ -402,7 +402,7 @@ mod tests {
             let argv = &specs.iter().find(|s| s.name == name).unwrap().argv;
             argv[argv.iter().position(|a| a == "-p").unwrap()..].join(" ")
         };
-        assert_eq!(params("navigator"), "-p cruise_speed:=1.0 -p route:=''");
+        assert_eq!(params("navigator"), "-p cruise_speed:=1.0 -p steering_file:=''");
         assert_eq!(params("audio"), "-p alsa_card:='1' -p speech_rate:=165 -p volume:=1.0");
         assert_eq!(params("front_lidar"), "-p beams:=450 -p range_max:=8.0");
         assert_eq!(params("vesc"), "-p max_erpm:=3000");
@@ -448,7 +448,7 @@ mod tests {
             remap = { cmd_vel = "cmd_vel/teleop", joy = "/pad/joy" }
 
             [nodes.off]
-            executable = "robocar-gps"
+            executable = "robocar-oakd"
             enabled = false
             "#,
         )
@@ -557,7 +557,6 @@ mod tests {
         let sources = [
             ("robocar-vesc", "robocar_nodes/src/bin/vesc.rs"),
             ("robocar-ld06", "robocar_nodes/src/bin/ld06.rs"),
-            ("robocar-gps", "robocar_nodes/src/bin/gps.rs"),
             ("robocar-joy", "robocar_nodes/src/bin/joy.rs"),
             ("robocar-teleop", "robocar_nodes/src/bin/teleop.rs"),
             ("robocar-safety", "robocar_nodes/src/bin/safety.rs"),

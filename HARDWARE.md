@@ -43,11 +43,16 @@ devices by their `/dev/serial/by-id/` path.
   (currently `/dev/ttyUSB0`; it has also come up as `ttyUSB3`).
 - Driver output verified: `/scan` at 10 Hz, frame `laser`.
   Helper script: `/home/pi/robocar_tools/lidar/show_lidar.sh`.
-- `ld06.yaml` sets `serial_port: /dev/ttyUSB1`. That is wrong: `ttyUSB1` is the GPS.
+- `ld06.yaml` sets `serial_port: /dev/ttyUSB1`. That is wrong: `ttyUSB1` is the GNSS receiver.
 - Don't run `stty` on this port unless `-echo` has already taken effect: echo sends
   the lidar data back out and can hang the port. Let the driver open it.
 
-## 5. GPS: GNSS receiver behind a Silicon Labs CP2105 dual UART
+## 5. GPS: GNSS receiver behind a Silicon Labs CP2105 dual UART (not used)
+
+**Not used by the software.** The receiver never got a fix where the car drives, so the
+owner replaced GPS route following with following the track's yellow centre line (see
+OBJECTIVES.md). It can stay plugged in: nothing opens its ports, and no udev rule or device
+role names it any more. The notes below are kept for the hardware record.
 
 - USB ID `10c4:ea70`, serial number `0129F02A`, on the Genesys USB hub. 460800 baud.
 - Port 0: `/dev/serial/by-id/usb-Silicon_Labs_CP2105_Dual_USB_to_UART_Bridge_Controller_0129F02A-if00-port0`
@@ -69,5 +74,5 @@ devices by their `/dev/serial/by-id/` path.
 
 - Pi USB 2 port: OAK-D Lite (directly).
 - Pi USB port through the Genesys Logic hubs (`05e3:0610` USB 2 / `05e3:0626` USB 3):
-  CP2102 (lidar) and CP2105 (GPS).
+  CP2102 (lidar) and CP2105 (GNSS receiver, not used).
 - Separate root bus: VESC (`ttyACM0`).

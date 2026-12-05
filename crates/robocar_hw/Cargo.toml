@@ -1,6 +1,6 @@
 [package]
 name = "robocar_hw"
-description = "Robocar hardware support without ROS: port discovery and device protocols (VESC, LD06, NMEA, Linux joystick)."
+description = "Robocar hardware support without ROS: port discovery and device protocols (VESC, LD06, Linux joystick)."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

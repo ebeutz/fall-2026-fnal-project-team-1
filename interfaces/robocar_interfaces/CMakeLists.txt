@@ -12,6 +12,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/Clearance.msg"
   "msg/SafetyStatus.msg"
   "msg/NavStatus.msg"
+  "msg/TrackLine.msg"
   DEPENDENCIES std_msgs
 )
 

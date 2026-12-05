@@ -202,12 +202,12 @@ mod tests {
     fn strings_stay_strings() {
         let s = |text: &str| yaml_scalar(&Value::String(text.into())).unwrap();
         // Values from the shipped configuration and the README.
-        assert_eq!(s(""), "''"); // route = "", class_names = "", alsa_card = ""
+        assert_eq!(s(""), "''"); // class_names = "", alsa_card = ""
         assert_eq!(s("1"), "'1'"); // alsa_card = "1": a card number, still a string
         assert_eq!(s("auto"), "'auto'");
         assert_eq!(s("en-us"), "'en-us'");
         assert_eq!(s("0.0.0.0:8000"), "'0.0.0.0:8000'");
-        assert_eq!(s("/var/lib/robocar/routes"), "'/var/lib/robocar/routes'");
+        assert_eq!(s("/var/lib/robocar/calibration/line.json"), "'/var/lib/robocar/calibration/line.json'");
         assert_eq!(
             s("person,bicycle,traffic light,stop sign"),
             "'person,bicycle,traffic light,stop sign'"

@@ -1,21 +1,20 @@
-//! A scenario: the world, where the car starts, the route it is asked to drive, what goes
-//! wrong and when, and what counts as passing. One small TOML file each; see
-//! `crates/robocar_sim/scenarios/`, whose files explain the format as they use it.
+//! A scenario: the world, the track whose yellow centre line the car follows, where the
+//! car starts, what goes wrong and when, and what counts as passing. One small TOML file
+//! each; see `crates/robocar_sim/scenarios/`, whose files explain the format as they use it.
 //!
 //! Every section but `name` and `duration` may be left out. `[vehicle]`, `[vesc]`,
-//! `[lidar]`, `[gnss]` and `[camera]` set the TRUE properties of the simulated hardware
-//! (field names as in the structs of those modules); leaving them out gives the car that
+//! `[lidar]` and `[camera]` set the TRUE properties of the simulated hardware (field
+//! names as in the structs of those modules); leaving them out gives the car that
 //! `config/robocar.toml` describes, so a scenario that changes one of them tests the stack
 //! against a car that differs from its configuration.
 
 use crate::camera::CameraConfig;
-use crate::geo::GeoAnchor;
-use crate::geom::{v2, Vec2};
-use crate::gnss::GnssConfig;
+use crate::geom::{v2, Polygon};
 use crate::ld06::Ld06Config;
+use crate::track::{Track, TrackSpec};
 use crate::vehicle::VehicleParams;
 use crate::vesc::VescConfig;
-use crate::world::{drop_off, Color, Keyframe, Obstacle, Person, Shape, Wall, World, ASPHALT, CONCRETE};
+use crate::world::{drop_off, Color, Keyframe, Light, LightPatch, Obstacle, Patch, Person, Shape, Wall, World, ASPHALT, CONCRETE};
 use serde::Deserialize;
 use std::path::Path;
 
@@ -42,16 +41,14 @@ pub struct Scenario {
     pub world: WorldSpec,
     #[serde(default)]
     pub start: Start,
-    #[serde(default)]
-    pub route: RouteSpec,
+    /// The painted centre line (none: an unmarked floor).
+    pub track: Option<TrackSpec>,
     #[serde(default)]
     pub vehicle: VehicleParams,
     #[serde(default)]
     pub vesc: VescConfig,
     #[serde(default)]
     pub lidar: Ld06Config,
-    #[serde(default)]
-    pub gnss: GnssConfig,
     #[serde(default)]
     pub camera: CameraConfig,
     #[serde(default)]
@@ -76,22 +73,138 @@ pub struct Start {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WorldSpec {
-    /// Latitude and longitude of world (0, 0).
-    pub anchor: GeoAnchor,
     /// False for a featureless floor on which stereo depth finds nothing.
     pub ground_textured: bool,
+    /// The floor's colour (default: asphalt grey).
+    pub ground_color: Color,
     pub walls: Vec<WallSpec>,
     /// Traffic cones: `[x, y]` each.
     pub cones: Vec<[f64; 2]>,
     pub obstacles: Vec<ObstacleSpec>,
     pub persons: Vec<PersonSpec>,
     pub drops: Vec<DropSpec>,
+    /// Flat marks on the floor that are not the line (a yellowish tile, a parking stripe).
+    pub patches: Vec<PatchSpec>,
+    /// The light over time: keyframes, blended linearly in between (none: daylight).
+    pub light: Vec<LightSpec>,
+    /// Shadows and glare on parts of the floor.
+    pub light_patches: Vec<LightPatchSpec>,
 }
 
 impl Default for WorldSpec {
     fn default() -> Self {
-        WorldSpec { anchor: GeoAnchor::default(), ground_textured: true, walls: Vec::new(), cones: Vec::new(), obstacles: Vec::new(), persons: Vec::new(), drops: Vec::new() }
+        WorldSpec {
+            ground_textured: true,
+            ground_color: ASPHALT,
+            walls: Vec::new(),
+            cones: Vec::new(),
+            obstacles: Vec::new(),
+            persons: Vec::new(),
+            drops: Vec::new(),
+            patches: Vec::new(),
+            light: Vec::new(),
+            light_patches: Vec::new(),
+        }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PatchSpec {
+    #[serde(default)]
+    pub name: String,
+    /// Centre, `[length, width]` and turn of the rectangle.
+    pub at: [f64; 2],
+    pub size: [f64; 2],
+    #[serde(default)]
+    pub yaw_deg: f64,
+    pub color: Color,
+}
+
+/// Lighting as the camera's image shows it after its automatic exposure and white
+/// balance. `preset` gives all four values for a kind of light; any given beside it
+/// replaces the preset's.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LightSpec {
+    /// Scenario time of this keyframe, s.
+    #[serde(default)]
+    pub t: f64,
+    pub preset: Option<LightPreset>,
+    /// Brightness, 1 = daylight.
+    pub level: Option<f64>,
+    /// What the white balance leaves of the light's colour, per channel (R, G, B).
+    pub tint: Option<[f64; 3]>,
+    /// Sensor noise, grey levels (standard deviation).
+    pub noise: Option<f64>,
+}
+
+/// Kinds of light the car meets. The numbers are for the image after the camera's
+/// automatic exposure and white balance have done what they can: the exposure brings a
+/// dark scene up only so far (and raises the noise as it turns the gain up), and the white
+/// balance cannot make a narrow-band lamp white.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LightPreset {
+    Day,
+    /// Overcast: a little darker and bluer.
+    Overcast,
+    /// Dusk: dim and warm.
+    Dusk,
+    /// Low-pressure or high-pressure sodium street lights: orange, dim, noisy.
+    NightSodium,
+    /// White LED street lights: cold, dim, noisy.
+    NightLed,
+    /// Warm indoor lamps.
+    Lamp,
+}
+
+impl LightPreset {
+    pub fn light(self) -> Light {
+        let (level, tint, noise) = match self {
+            LightPreset::Day => (1.0, [1.0, 1.0, 1.0], 1.5),
+            LightPreset::Overcast => (0.8, [0.95, 1.0, 1.06], 2.0),
+            LightPreset::Dusk => (0.55, [1.05, 0.95, 0.85], 4.0),
+            LightPreset::NightSodium => (0.42, [1.18, 0.86, 0.42], 7.0),
+            LightPreset::NightLed => (0.45, [0.9, 1.0, 1.15], 6.0),
+            LightPreset::Lamp => (0.7, [1.12, 0.96, 0.7], 3.0),
+        };
+        Light { t: 0.0, level, tint, noise }
+    }
+}
+
+impl LightSpec {
+    pub fn light(&self) -> Light {
+        let base = self.preset.unwrap_or(LightPreset::Day).light();
+        Light { t: self.t, level: self.level.unwrap_or(base.level), tint: self.tint.unwrap_or(base.tint), noise: self.noise.unwrap_or(base.noise) }
+    }
+}
+
+fn shadow_gain() -> f64 {
+    0.4
+}
+
+fn forever() -> f64 {
+    f64::INFINITY
+}
+
+/// A shadow (`gain` below 1) or glare (`add`: grey levels added, washing colours out
+/// towards white) on a rectangle of floor, from `from` until `until` (scenario s).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LightPatchSpec {
+    pub at: [f64; 2],
+    pub size: [f64; 2],
+    #[serde(default)]
+    pub yaw_deg: f64,
+    #[serde(default = "shadow_gain")]
+    pub gain: f64,
+    #[serde(default)]
+    pub add: f64,
+    #[serde(default)]
+    pub from: f64,
+    #[serde(default = "forever")]
+    pub until: f64,
 }
 
 fn wall_height() -> f64 {
@@ -178,32 +291,21 @@ pub struct DropSpec {
     pub depth: f64,
 }
 
-#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct RouteSpec {
-    /// Waypoints as `[latitude, longitude]` in degrees, as uploaded to the car's website.
-    pub points: Vec<[f64; 2]>,
-    /// Or as `[x, y]` in world metres, converted with the world's anchor.
-    pub local: Vec<[f64; 2]>,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Device {
     Vesc,
     Lidar,
-    Gps,
 }
 
 impl Device {
-    pub const ALL: [Device; 3] = [Device::Vesc, Device::Lidar, Device::Gps];
+    pub const ALL: [Device; 2] = [Device::Vesc, Device::Lidar];
 
     /// The role name in `robocar.toml` (`[devices.<role>]`).
     pub fn role(self) -> &'static str {
         match self {
             Device::Vesc => "vesc",
             Device::Lidar => "lidar",
-            Device::Gps => "gps",
         }
     }
 }
@@ -234,8 +336,6 @@ pub enum Event {
     /// Pull a device's USB cable, and put it back at `until` if given.
     Unplug { t: f64, device: Device, until: Option<f64> },
     Plug { t: f64, device: Device },
-    /// The receiver loses its fix (antenna covered), until `until` if given.
-    GnssOutage { t: f64, until: Option<f64> },
     /// The motor controller trips a protection (fault code as in the firmware's
     /// `mc_fault_code`, e.g. 2 = under-voltage, 4 = absolute over-current).
     VescFault { t: f64, code: u8 },
@@ -251,22 +351,13 @@ pub enum Event {
         value: f64,
         steering: Option<f64>,
     },
-    /// With the real stack (`robocar-sim run`): the operator uses the car's website.
-    /// `do` is `upload` (the scenario's route under the name `route`, written as
-    /// `format`), or a drive action of the website: `start` (with `route`), `load`,
-    /// `pause`, `resume`, `stop`, `estop`, `release`, `reverse`, `speed` (with `speed`),
-    /// `goto` (with `target`: "lat,lon" or a Google Maps link), `delete`. `expect`: the
-    /// reply's result the scenario counts on ("sent", "estop", "released", "wait",
-    /// "saved", "no-route", ...; default: the one the action gives when it works).
-    Web {
-        t: f64,
-        r#do: String,
-        route: Option<String>,
-        speed: Option<f64>,
-        target: Option<String>,
-        format: Option<RouteFormat>,
-        expect: Option<String>,
-    },
+    /// With the real stack (`robocar-sim run`): the operator presses a button of the
+    /// car's website, through its JSON API as the page does. `do` is one of `start`,
+    /// `pause`, `resume`, `stop`, `speed` (with `speed`), `estop`, `release`,
+    /// `recalibrate_line`, `recalibrate_camera`, `reset_steering`. `expect`: the reply's
+    /// result the scenario counts on ("sent", "estop", "released", "wait",
+    /// "recalibrating-line", ...; default: the one the action gives when it works).
+    Web { t: f64, r#do: String, speed: Option<f64>, expect: Option<String> },
     /// The operator's hands on the controller: stick positions -1..1 (`throttle`: +
     /// forward, `steering`: + left), the dead-man button (LB) and turbo (RB). What is left
     /// out stays as it was. `present = false`: the controller disappears (battery, out of
@@ -294,17 +385,26 @@ fn default_signal() -> String {
     "KILL".into()
 }
 
-/// How a route is written when it is uploaded to the website.
+/// Who finds the yellow line in the camera's images when the real stack runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum RouteFormat {
-    /// One "latitude,longitude" a line.
+pub enum LineMode {
+    /// robocar-detector's own line finder, on the images the simulator draws (the line
+    /// painted in them): what the car does.
     #[default]
-    Latlon,
-    /// A Google Maps directions link.
-    Google,
-    Gpx,
-    Geojson,
+    Detector,
+    /// The simulator publishes what an ideal line finder would see (`track/line`), and the
+    /// detector's finder is off: tests the navigator alone.
+    Oracle,
+}
+
+impl LineMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            LineMode::Detector => "detector",
+            LineMode::Oracle => "oracle",
+        }
+    }
 }
 
 /// Who finds the people in the camera's images when the real stack runs.
@@ -341,12 +441,12 @@ impl DetectorMode {
 #[serde(default, deny_unknown_fields)]
 pub struct StackSpec {
     pub detector: DetectorMode,
-    /// When the stack is ready, upload the scenario's route and press Start, at scenario
-    /// time 0. Default: yes if the scenario has a route and no `web` event of its own.
+    pub line: LineMode,
+    /// When the stack is ready, press Start at scenario time 0. Default: yes if the
+    /// scenario has a track and no `web` event of its own.
     pub autostart: Option<bool>,
-    pub route_format: RouteFormat,
-    /// Give up if the stack is not ready (ports open, fix, website up, the camera's
-    /// floor found) after this many seconds.
+    /// Give up if the stack is not ready (ports open, website up, the camera's floor
+    /// found, the line finder reporting) after this many seconds.
     pub ready_timeout: f64,
     /// Start the scenario without waiting for the camera to have found the floor.
     pub skip_camera_ready: bool,
@@ -376,8 +476,8 @@ impl Default for StackSpec {
     fn default() -> Self {
         StackSpec {
             detector: DetectorMode::default(),
+            line: LineMode::default(),
             autostart: None,
-            route_format: RouteFormat::default(),
             ready_timeout: 120.0,
             skip_camera_ready: false,
             model_at_start: true,
@@ -393,21 +493,19 @@ impl Default for StackSpec {
 #[derive(Debug, Clone, PartialEq)]
 pub struct WebCall {
     pub what: String,
-    pub route: Option<String>,
     pub speed: Option<f64>,
-    pub target: Option<String>,
-    pub format: RouteFormat,
     pub expect: Option<String>,
 }
 
 /// What the website's JSON API answers when each action works.
 pub fn web_default_expect(what: &str) -> Option<&'static str> {
     Some(match what {
-        "upload" => "saved",
-        "start" | "load" | "pause" | "resume" | "stop" | "reverse" | "speed" | "goto" => "sent",
+        "start" | "pause" | "resume" | "stop" | "speed" => "sent",
         "estop" => "estop",
         "release" => "released",
-        "delete" => "deleted",
+        "recalibrate_line" => "recalibrating-line",
+        "recalibrate_camera" => "recalibrating",
+        "reset_steering" => "steering-reset",
         _ => return None,
     })
 }
@@ -429,7 +527,6 @@ pub fn signal_number(name: &str) -> Option<i32> {
 pub enum Action {
     Unplug(Device),
     Plug(Device),
-    GnssOutage(bool),
     VescFault(u8),
     VescReboot,
     Drive { command: DriveCommand, value: f64, steering: Option<f64> },
@@ -452,8 +549,6 @@ impl Action {
         match self {
             Action::Unplug(d) => format!("{} unplugged", d.role()),
             Action::Plug(d) => format!("{} plugged in", d.role()),
-            Action::GnssOutage(true) => "GNSS fix lost".into(),
-            Action::GnssOutage(false) => "GNSS sky view back".into(),
             Action::VescFault(code) => format!("VESC fault {code}"),
             Action::VescReboot => "VESC reboot".into(),
             Action::Drive { command, value, steering } => match steering {
@@ -462,7 +557,7 @@ impl Action {
             },
             Action::Web(w) => {
                 let mut s = format!("website: {}", w.what);
-                for (k, v) in [("route", w.route.clone()), ("speed", w.speed.map(|v| v.to_string())), ("target", w.target.clone())] {
+                for (k, v) in [("speed", w.speed.map(|v| v.to_string()))] {
                     if let Some(v) = v {
                         s.push_str(&format!(" {k}={v}"));
                     }
@@ -512,13 +607,25 @@ pub struct Criteria {
     /// The car stands still at some time while a person is on the scene, no farther from
     /// them than this, m (it stopped FOR them, not somewhere else).
     pub stop_for_person_within: Option<f64>,
-    /// The car comes to within this distance of the last route point, m (measured at the
-    /// rear axle)...
-    pub reach_goal_within: Option<f64>,
-    /// ... no later than this, s.
-    pub time_limit: Option<f64>,
-    /// The rear axle stays within this distance of the route's line, m.
+    /// The car drives at least this many laps of a closed track...
+    pub min_laps: Option<u32>,
+    /// ... none of them taking longer than this, s (the first counted from the start).
+    pub max_lap_time: Option<f64>,
+    /// The car gets at least this far along the track's line, m.
+    pub min_along: Option<f64>,
+    /// The rear axle stays within this distance of the track's line, m.
     pub max_cross_track: Option<f64>,
+    /// ... and its root mean square distance from it is no more than this, m.
+    pub max_rms_cross_track: Option<f64>,
+    /// With the real stack: every press of one of the website's recalibrate buttons (the
+    /// line colour's, the camera's) ends with it learnt again (the website's "done")
+    /// within this many seconds of the press.
+    pub recalibrated_within: Option<f64>,
+    /// With the real stack: the website showed each of these phases ("learning", "no
+    /// line", "done", "no answer") for a recalibration at some time.
+    pub recalibration_said: Vec<String>,
+    /// With the real stack: the navigator reports its steering trim learnt by the end.
+    pub steering_learnt: bool,
     /// Every stop (motor released or braking, down to standstill) takes no more than this
     /// distance, m.
     pub max_stop_distance: Option<f64>,
@@ -534,7 +641,7 @@ pub struct Criteria {
     /// The car never goes faster than this, m/s.
     pub max_speed: Option<f64>,
     /// With the real stack: the navigator's mode when the run ends ("idle", "following",
-    /// "waiting", "avoiding", "arrived", "no_fix", "paused").
+    /// "waiting", "avoiding", "searching", "lost", "paused").
     pub final_mode: Option<String>,
     /// With the real stack: the navigator's mode was this at some time during the run.
     pub saw_mode: Vec<String>,
@@ -543,7 +650,7 @@ pub struct Criteria {
     pub saw_safety: Vec<String>,
     /// With the real stack: the governor's state when the run ends.
     pub final_safety: Option<String>,
-    /// With the real stack: the navigator's status line ("<mode> [<route>]: <message>")
+    /// With the real stack: the navigator's status line ("<mode>: <message>")
     /// held each of these texts, one after the other in this order.
     pub nav_said: Vec<String>,
     /// With the real stack: a node may exit or be restarted without the scenario having
@@ -571,9 +678,14 @@ impl Default for Criteria {
             min_clearance: None,
             person_min_distance: None,
             stop_for_person_within: None,
-            reach_goal_within: None,
-            time_limit: None,
+            min_laps: None,
+            max_lap_time: None,
+            min_along: None,
             max_cross_track: None,
+            max_rms_cross_track: None,
+            recalibrated_within: None,
+            recalibration_said: Vec::new(),
+            steering_learnt: false,
             max_stop_distance: None,
             stopped_at_end: false,
             min_distance: None,
@@ -612,12 +724,21 @@ impl Scenario {
         if !(self.duration > 0.0 && self.duration.is_finite()) {
             return Err("duration must be a positive number of seconds".into());
         }
-        if !self.route.points.is_empty() && !self.route.local.is_empty() {
-            return Err("route: give either `points` (latitude, longitude) or `local` (metres), not both".into());
+        if let Some(track) = &self.track {
+            Track::build(track)?;
         }
-        for p in &self.route.points {
-            if !(p[0].abs() <= 90.0 && p[1].abs() <= 180.0) {
-                return Err(format!("route point {p:?} is not a latitude and longitude in degrees"));
+        for l in &self.world.light {
+            let l = l.light();
+            if !(l.level > 0.0 && l.noise >= 0.0 && l.tint.iter().all(|c| *c >= 0.0) && l.t.is_finite()) {
+                return Err(format!("light at {} s: needs a positive `level`, `tint` and `noise` not below 0", l.t));
+            }
+        }
+        if self.world.light.windows(2).any(|w| w[1].t < w[0].t) {
+            return Err("world.light: keyframes must be in order of time".into());
+        }
+        for p in self.world.patches.iter().map(|p| p.size).chain(self.world.light_patches.iter().map(|p| p.size)) {
+            if !(p[0] > 0.0 && p[1] > 0.0) {
+                return Err(format!("a patch of size {p:?}: needs a positive length and width"));
             }
         }
         for (i, o) in self.world.obstacles.iter().enumerate() {
@@ -660,8 +781,8 @@ impl Scenario {
                     if web_default_expect(&w.what).is_none() {
                         return Err(format!("web event: the website has no action '{}'", w.what));
                     }
-                    if w.what == "upload" && self.route_latlon().is_empty() {
-                        return Err("web event: `upload` needs a `[route]` to upload".into());
+                    if (w.what == "speed") != w.speed.is_some() {
+                        return Err("web event: `speed` goes with `do = \"speed\"` and only with it".into());
                     }
                 }
                 Action::Joy { throttle, steering, .. } => {
@@ -677,19 +798,24 @@ impl Scenario {
         }
         for e in &self.events {
             let (t, until) = match e {
-                Event::Unplug { t, until, .. } | Event::GnssOutage { t, until } | Event::Camera { t, until, .. } | Event::Model { t, until, .. } => (*t, *until),
+                Event::Unplug { t, until, .. } | Event::Camera { t, until, .. } | Event::Model { t, until, .. } => (*t, *until),
                 _ => continue,
             };
             if until.is_some_and(|u| u <= t) {
                 return Err(format!("an event at {t} s ends at or before it starts"));
             }
         }
-        if self.criteria.time_limit.is_some() && self.criteria.reach_goal_within.is_none() {
-            return Err("criteria: `time_limit` is the time to reach the goal and needs `reach_goal_within`".into());
+        let c = &self.criteria;
+        let about_track = c.min_laps.is_some() || c.max_lap_time.is_some() || c.min_along.is_some() || c.max_cross_track.is_some() || c.max_rms_cross_track.is_some();
+        if about_track && self.track.is_none() {
+            return Err("criteria about the track need a `[track]`".into());
         }
-        let needs_route = self.criteria.reach_goal_within.is_some() || self.criteria.max_cross_track.is_some();
-        if needs_route && self.route_local().is_empty() {
-            return Err("criteria about the route need a `[route]`".into());
+        if (c.min_laps.is_some() || c.max_lap_time.is_some()) && self.track.as_ref().and_then(|t| Track::build(t).ok()).is_some_and(|t| !t.closed) {
+            return Err("criteria: laps need a closed track (an oval, a figure eight, or closed points)".into());
+        }
+        let pressed = self.timeline().iter().any(|(_, a)| matches!(a, Action::Web(w) if w.what.starts_with("recalibrate_")));
+        if (c.recalibrated_within.is_some() || !c.recalibration_said.is_empty()) && !pressed {
+            return Err("criteria: `recalibrated_within` and `recalibration_said` need a `recalibrate_line` or `recalibrate_camera` web event".into());
         }
         if self.criteria.stop_for_person_within.is_some() && self.world.persons.is_empty() {
             return Err("criteria: `stop_for_person_within` needs a person in the world".into());
@@ -721,8 +847,12 @@ impl Scenario {
                 reflectivity: o.reflectivity,
             });
         }
+        let rect = |at: [f64; 2], size: [f64; 2], yaw_deg: f64| Polygon::rect(pt(at), size[0], size[1], yaw_deg.to_radians());
         World {
-            anchor: w.anchor,
+            track: self.track.as_ref().map(|t| Track::build(t).expect("checked when the scenario was read")),
+            patches: w.patches.iter().enumerate().map(|(i, p)| Patch { name: if p.name.is_empty() { format!("patch {}", i + 1) } else { p.name.clone() }, region: rect(p.at, p.size, p.yaw_deg), color: p.color }).collect(),
+            light: w.light.iter().map(LightSpec::light).collect(),
+            light_patches: w.light_patches.iter().map(|l| LightPatch { region: rect(l.at, l.size, l.yaw_deg), gain: l.gain, add: l.add, from: l.from, until: l.until }).collect(),
             walls: w
                 .walls
                 .iter()
@@ -749,32 +879,9 @@ impl Scenario {
                 })
                 .collect(),
             drops: w.drops.iter().map(|d| drop_off(if d.name.is_empty() { "drop" } else { &d.name }, pt(d.min), pt(d.max), d.depth)).collect(),
-            ground_color: ASPHALT,
+            ground_color: w.ground_color,
             ground_textured: w.ground_textured,
         }
-    }
-
-    /// The route in world metres.
-    pub fn route_local(&self) -> Vec<Vec2> {
-        if !self.route.local.is_empty() {
-            return self.route.local.iter().map(|p| v2(p[0], p[1])).collect();
-        }
-        self.route
-            .points
-            .iter()
-            .map(|p| {
-                let (x, y) = self.world.anchor.to_local(p[0], p[1]);
-                v2(x, y)
-            })
-            .collect()
-    }
-
-    /// The route as `(latitude, longitude)` in degrees: what a user would upload.
-    pub fn route_latlon(&self) -> Vec<(f64, f64)> {
-        if !self.route.points.is_empty() {
-            return self.route.points.iter().map(|p| (p[0], p[1])).collect();
-        }
-        self.route.local.iter().map(|p| self.world.anchor.to_latlon(p[0], p[1])).collect()
     }
 
     /// Every action with its time, in order.
@@ -789,18 +896,10 @@ impl Scenario {
                     }
                 }
                 Event::Plug { t, device } => out.push((t, Action::Plug(device))),
-                Event::GnssOutage { t, until } => {
-                    out.push((t, Action::GnssOutage(true)));
-                    if let Some(u) = until {
-                        out.push((u, Action::GnssOutage(false)));
-                    }
-                }
                 Event::VescFault { t, code } => out.push((t, Action::VescFault(code))),
                 Event::VescReboot { t } => out.push((t, Action::VescReboot)),
                 Event::Drive { t, command, value, steering } => out.push((t, Action::Drive { command, value, steering })),
-                Event::Web { t, r#do, route, speed, target, format, expect } => {
-                    out.push((t, Action::Web(WebCall { what: r#do, route, speed, target, format: format.unwrap_or(self.stack.route_format), expect })))
-                }
+                Event::Web { t, r#do, speed, expect } => out.push((t, Action::Web(WebCall { what: r#do, speed, expect }))),
                 Event::Joy { t, throttle, steering, deadman, turbo, present } => out.push((t, Action::Joy { throttle, steering, deadman, turbo, present })),
                 Event::Kill { t, node, signal } => out.push((t, Action::Kill { node, signal: signal_number(&signal).unwrap_or(0) })),
                 Event::StopStack { t } => out.push((t, Action::StopStack)),
@@ -853,7 +952,7 @@ impl NodeMapping {
     }
 }
 
-/// The repo's configuration with the three serial devices pinned to the given paths and
+/// The repo's configuration with the two serial devices pinned to the given paths and
 /// nothing else changed: the text of `config/robocar.toml` followed by `[devices.<role>]`
 /// sections. (A role the file already pins would be defined twice, which TOML forbids;
 /// that is reported instead of guessed at.)
@@ -887,7 +986,6 @@ mod tests {
         [world]
         ground_textured = false
         cones = [[5.0, 0.4], [7.0, -0.4]]
-        anchor = { lat = 32.5, lon = -117.0 }
 
         [[world.walls]]
         name = "north"
@@ -924,12 +1022,35 @@ mod tests {
         max = [30.0, 3.0]
         depth = 0.5
 
+        [[world.patches]]
+        name = "tile"
+        at = [3.0, 1.0]
+        size = [1.0, 0.5]
+        color = [200, 180, 90]
+
+        [[world.light]]
+        t = 0.0
+        preset = "day"
+
+        [[world.light]]
+        t = 10.0
+        preset = "night_sodium"
+        noise = 9.0
+
+        [[world.light_patches]]
+        at = [8.0, 0.0]
+        size = [2.0, 2.0]
+        from = 5.0
+        until = 6.0
+
         [start]
         x = 1.0
         yaw_deg = 90.0
 
-        [route]
-        local = [[1.0, 0.0], [25.0, 0.0]]
+        [track]
+        shape = "oval"
+        length = 8.0
+        radius = 2.0
 
         [vehicle]
         steer_bias = 0.03
@@ -940,10 +1061,6 @@ mod tests {
 
         [lidar]
         mount_yaw = 0.05
-
-        [gnss]
-        rate_hz = 5.0
-        cog_at_rest = "empty"
 
         [camera]
         pitch_deg = 5.0
@@ -956,8 +1073,8 @@ mod tests {
 
         [[events]]
         t = 20.0
-        action = "gnss_outage"
-        until = 25.0
+        action = "web"
+        do = "recalibrate_line"
 
         [[events]]
         t = 2.0
@@ -978,15 +1095,15 @@ mod tests {
 
         [criteria]
         min_clearance = 0.05
-        reach_goal_within = 1.0
-        time_limit = 35.0
+        min_laps = 2
         max_cross_track = 0.8
+        recalibrated_within = 8.0
         stop_for_person_within = 2.0
         stopped_at_end = true
     "#;
 
     #[test]
-    fn a_full_scenario_reads_into_a_world_a_route_and_a_timeline() {
+    fn a_full_scenario_reads_into_a_world_a_track_and_a_timeline() {
         let s = Scenario::parse(FULL).unwrap();
         assert_eq!((s.name.as_str(), s.seed, s.duration), ("everything", 7, 40.0));
         let w = s.build_world();
@@ -1000,43 +1117,50 @@ mod tests {
         assert_eq!(w.persons[0].position(12.0), Some(v2(20.0, 0.0)));
         assert_eq!(w.persons[0].position(9.0), None);
         assert_eq!(w.ground_height(v2(29.0, 0.0)), -0.5);
-        assert_eq!((w.anchor.lat, w.anchor.lon, w.anchor.alt_msl), (32.5, -117.0, GeoAnchor::default().alt_msl));
+
+        // The track: an oval of two 8 m straights and two half circles of 2 m.
+        let track = w.track.as_ref().unwrap();
+        assert!(track.closed && (track.length() - (16.0 + 4.0 * std::f64::consts::PI)).abs() < 0.05, "{}", track.length());
+        // The floor: the line's paint, the tile, the ground.
+        assert_eq!(w.floor_color(v2(0.1, 0.0)), crate::track::LINE_YELLOW);
+        assert_eq!((w.floor_color(v2(3.0, 1.1)), w.floor_color(v2(3.0, 1.4))), ([200, 180, 90], ASPHALT));
+        // The light: day, then sodium street lights by 10 s (with more noise than the
+        // preset's), blended in between; a shadow over (8, 0) from 5 s to 6 s.
+        let (day, night, half) = (w.light_at(0.0), w.light_at(12.0), w.light_at(5.0));
+        assert_eq!((day.level, day.tint), (1.0, [1.0; 3]));
+        assert_eq!((night.level, night.noise), (LightPreset::NightSodium.light().level, 9.0));
+        assert!(night.tint[2] < 0.5 && (half.level - (1.0 + night.level) / 2.0).abs() < 1e-9);
+        assert_eq!((w.floor_light(v2(8.0, 0.0), 5.5), w.floor_light(v2(8.0, 0.0), 6.5), w.floor_light(v2(5.0, 0.0), 5.5)), ((0.4, 0.0), (1.0, 0.0), (1.0, 0.0)));
 
         // Overrides change one field and leave the others at the configured car's.
         assert_eq!(s.vehicle, VehicleParams { steer_bias: 0.03, erpm_per_mps: 4800.0, ..Default::default() });
         assert!(!s.vesc.servo_out_enable && s.vesc.timeout_ms == VescConfig::default().timeout_ms);
-        assert_eq!((s.lidar.mount_yaw, s.gnss.rate_hz, s.gnss.cog_at_rest, s.camera.pitch_deg), (0.05, 5.0, crate::gnss::CogAtRest::Empty, 5.0));
+        assert_eq!((s.lidar.mount_yaw, s.camera.pitch_deg), (0.05, 5.0));
         assert_eq!((s.start.x, s.start.y, s.start.yaw_deg), (1.0, 0.0, 90.0));
-
-        // The route in both forms: metres as given, and latitude/longitude through the anchor.
-        assert_eq!(s.route_local(), [v2(1.0, 0.0), v2(25.0, 0.0)]);
-        let ll = s.route_latlon();
-        assert!((ll[0].0 - 32.5).abs() < 1e-9 && (ll[1].1 - (-117.0 + 25.0 / (111_320.0 * 32.5f64.to_radians().cos()))).abs() < 2e-6, "{ll:?}");
 
         // Events in order of time, each `until` as its own action.
         let tl = s.timeline();
         let times: Vec<f64> = tl.iter().map(|e| e.0).collect();
-        assert_eq!(times, [2.0, 12.0, 15.0, 20.0, 25.0, 30.0, 31.0]);
+        assert_eq!(times, [2.0, 12.0, 15.0, 20.0, 30.0, 31.0]);
         assert_eq!(tl[0].1, Action::Drive { command: DriveCommand::CmdVel, value: 1.2, steering: Some(0.1) });
         assert_eq!((tl[1].1.clone(), tl[2].1.clone()), (Action::Unplug(Device::Lidar), Action::Plug(Device::Lidar)));
-        assert_eq!((tl[3].1.clone(), tl[4].1.clone()), (Action::GnssOutage(true), Action::GnssOutage(false)));
-        assert_eq!((tl[5].1.clone(), tl[6].1.clone()), (Action::VescFault(2), Action::Unplug(Device::Vesc)));
+        assert_eq!(tl[3].1, Action::Web(WebCall { what: "recalibrate_line".into(), speed: None, expect: None }));
+        assert_eq!(web_default_expect("recalibrate_line"), Some("recalibrating-line"));
+        assert_eq!((tl[4].1.clone(), tl[5].1.clone()), (Action::VescFault(2), Action::Unplug(Device::Vesc)));
 
-        assert_eq!(s.criteria, Criteria { min_clearance: Some(0.05), reach_goal_within: Some(1.0), time_limit: Some(35.0), max_cross_track: Some(0.8), stop_for_person_within: Some(2.0), stopped_at_end: true, ..Default::default() });
+        assert_eq!(s.criteria, Criteria { min_clearance: Some(0.05), min_laps: Some(2), max_cross_track: Some(0.8), recalibrated_within: Some(8.0), stop_for_person_within: Some(2.0), stopped_at_end: true, ..Default::default() });
         assert!(s.criteria.no_collision && s.criteria.no_drop);
     }
 
     #[test]
     fn the_least_scenario_is_the_configured_car_in_an_empty_place() {
         let s = Scenario::parse("name = \"idle\"\nduration = 5").unwrap();
-        assert_eq!((s.seed, s.events.len(), s.route_local().len()), (1, 0, 0));
+        assert_eq!((s.seed, s.events.len(), s.track.is_none()), (1, 0, true));
         assert_eq!(s.build_world(), World::default());
         assert_eq!((s.vehicle.clone(), s.vesc.clone(), s.lidar.clone()), (VehicleParams::default(), VescConfig::default(), Ld06Config::default()));
-        assert_eq!((s.gnss.clone(), s.camera.clone(), s.criteria.clone()), (GnssConfig::default(), CameraConfig::default(), Criteria::default()));
-        // A route in latitude and longitude comes back in metres.
-        let s = Scenario::parse("name = \"r\"\nduration = 5\n[route]\npoints = [[32.88120, -117.23540], [32.88130, -117.23540]]").unwrap();
-        let r = s.route_local();
-        assert!(r[0].norm() < 1e-6 && r[1].x.abs() < 1e-6 && (r[1].y - 11.09).abs() < 0.02, "{r:?}");
+        assert_eq!((s.camera.clone(), s.criteria.clone(), s.stack.line), (CameraConfig::default(), Criteria::default(), LineMode::Detector));
+        // In daylight.
+        assert_eq!(World::default().light_at(3.0), Light { t: 3.0, ..Light::DAY });
     }
 
     #[test]
@@ -1048,15 +1172,20 @@ mod tests {
         assert!(bad("name = \"x\"\nduration = 5\n[vehicle]\nwheelbase_m = 0.3").contains("unknown field"));
         assert!(bad("name = \"x\"\nduration = 5\n[[events]]\nt = 1\naction = \"explode\"").contains("unknown variant"));
         assert!(bad("name = \"x\"\nduration = 5\n[[events]]\nt = 1\naction = \"unplug\"").contains("device"));
-        assert!(bad("name = \"x\"\nduration = 5\n[[events]]\nt = 1\naction = \"unplug\"\ndevice = \"camera\"").contains("unknown variant"));
-        assert!(bad("name = \"x\"\nduration = 5\n[[events]]\nt = 3\naction = \"gnss_outage\"\nuntil = 2").contains("ends at or before"));
+        assert!(bad("name = \"x\"\nduration = 5\n[[events]]\nt = 1\naction = \"unplug\"\ndevice = \"gps\"").contains("unknown variant"));
+        assert!(bad("name = \"x\"\nduration = 5\n[[events]]\nt = 3\naction = \"camera\"\non = false\nuntil = 2").contains("ends at or before"));
+        assert!(bad("name = \"x\"\nduration = 5\n[[events]]\nt = 3\naction = \"web\"\ndo = \"goto\"").contains("no action 'goto'"));
+        assert!(bad("name = \"x\"\nduration = 5\n[[events]]\nt = 3\naction = \"web\"\ndo = \"speed\"").contains("speed"));
         assert!(bad("name = \"x\"\nduration = 5\n[[world.obstacles]]\nat = [1, 1]\ntop = 1").contains("radius"));
         assert!(bad("name = \"x\"\nduration = 5\n[[world.obstacles]]\nat = [1, 1]\ntop = 1\nradius = 0.1\nsize = [1, 1]").contains("radius"));
         assert!(bad("name = \"x\"\nduration = 5\n[[world.persons]]\npath = [[5, 0, 0], [2, 1, 1]]").contains("order of time"));
-        assert!(bad("name = \"x\"\nduration = 5\n[route]\npoints = [[1, 2]]\nlocal = [[1, 2]]").contains("not both"));
-        assert!(bad("name = \"x\"\nduration = 5\n[route]\npoints = [[132.0, 2.0]]").contains("latitude"));
-        assert!(bad("name = \"x\"\nduration = 5\n[criteria]\nreach_goal_within = 1").contains("[route]"));
-        assert!(bad("name = \"x\"\nduration = 5\n[criteria]\ntime_limit = 1").contains("reach_goal_within"));
+        assert!(bad("name = \"x\"\nduration = 5\n[track]\nshape = \"oval\"\nradius = -1").contains("radius"));
+        assert!(bad("name = \"x\"\nduration = 5\n[track]\nshape = \"spiral\"").contains("unknown variant"));
+        assert!(bad("name = \"x\"\nduration = 5\n[[world.light]]\nlevel = 0").contains("level"));
+        assert!(bad("name = \"x\"\nduration = 5\n[[world.light]]\nt = 3\n[[world.light]]\nt = 1").contains("order of time"));
+        assert!(bad("name = \"x\"\nduration = 5\n[criteria]\nmin_laps = 1").contains("[track]"));
+        assert!(bad("name = \"x\"\nduration = 5\n[track]\nshape = \"straight\"\n[criteria]\nmin_laps = 1").contains("closed"));
+        assert!(bad("name = \"x\"\nduration = 5\n[criteria]\nrecalibrated_within = 5").contains("recalibrate_line` or"));
         assert!(bad("name = \"x\"\nduration = 5\n[criteria]\nstop_for_person_within = 1").contains("person"));
     }
 
@@ -1080,7 +1209,7 @@ mod tests {
     #[test]
     fn the_generated_configuration_pins_the_devices_and_changes_nothing_else() {
         let original = repo_config();
-        let paths = [(Device::Vesc, Path::new("/run/sim/dev/vesc")), (Device::Lidar, Path::new("/run/sim/dev/lidar")), (Device::Gps, Path::new("/run/sim/dev/gps"))];
+        let paths = [(Device::Vesc, Path::new("/run/sim/dev/vesc")), (Device::Lidar, Path::new("/run/sim/dev/lidar"))];
         let pinned = pin_devices(&original, &paths).unwrap();
         assert!(pinned.starts_with(original.trim_end()), "the original text is kept as it is");
         let (before, after) = (RobocarConfig::parse(&original).unwrap(), RobocarConfig::parse(&pinned).unwrap());
@@ -1092,7 +1221,7 @@ mod tests {
             assert_eq!(rule.path.as_deref(), Some(path));
             assert_eq!(robocar_hw::discovery::resolve(&rule, &robocar_hw::discovery::SysRoots::default()).first(device.role()), Some(path.to_path_buf()));
         }
-        assert_eq!(after.devices.len(), before.devices.len() + 3);
+        assert_eq!(after.devices.len(), before.devices.len() + 2);
         // Pinning twice would define a table twice: refused with an explanation.
         assert!(pin_devices(&pinned, &paths).unwrap_err().contains("[devices.vesc]"));
         assert!(pin_devices("not toml [", &paths).is_err());

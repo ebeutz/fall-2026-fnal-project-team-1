@@ -2,9 +2,8 @@
 # later. The VESC is powered from the battery and keeps doing what it was last told
 # until its own timeout (1 s by default) lets the motor go; the car then coasts.
 # robocar-vesc has to notice, find the port again and carry on.
-
 name = "drive-vesc-cable-pulled"
-description = "the VESC is unplugged from 10 s to 14 s on a straight route"
+description = "the VESC is unplugged from 10 s to 14 s on a 30 m straight line"
 duration = 120.0
 
 [[world.walls]]
@@ -12,11 +11,9 @@ name = "end wall"
 from = [34.0, -8.0]
 to = [34.0, 8.0]
 
-[route]
-points = [
-    [32.8812000, -117.2354000],
-    [32.8812000, -117.2350794],    # 30 m east
-]
+[track]
+shape = "straight"
+length = 30.0
 
 [[events]]
 t = 10.0
@@ -26,6 +23,6 @@ until = 14.0
 
 [criteria]
 no_collision = true
-reach_goal_within = 3.0
-time_limit = 110.0
+min_along = 28.0
 stopped_at_end = true
+final_mode = "lost"

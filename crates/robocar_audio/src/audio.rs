@@ -1,8 +1,8 @@
 //! Music playback and text-to-speech, shared by the web interface and the ROS 2 side.
 //!
 //! Ported from github.com/ebeutz/Autonomous-Robocar-Sound (src/audio.rs), with:
-//! * situation music: tracks in `music/<mood>/` (idle, manual, cruise, caution, stopped,
-//!   arrived) play automatically when the driving situation changes ("auto DJ"), one
+//! * situation music: tracks in `music/<mood>/` (idle, manual, cruise, caution, stopped)
+//!   play automatically when the driving situation changes ("auto DJ"), one
 //!   after another; tracks directly in `music/` are the fallback for empty folders;
 //! * a queue for voice announcements, so the car's own announcements and typed messages
 //!   are spoken one after the other instead of being dropped;

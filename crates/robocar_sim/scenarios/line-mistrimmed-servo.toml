@@ -1,0 +1,24 @@
+# Matrix rows 2 and 8: the steering servo is not centred: at the configured centre the
+# car turns 2.9 degrees to the left. Nobody trims it by hand: the navigator learns the
+# trim on the straights from how the line sits in the camera's view while it steers
+# straight, keeps it (the website shows it), and the laps after the first follow the
+# line as closely as with a centred servo.
+name = "line-mistrimmed-servo"
+description = "laps of the oval with a servo that pulls 2.9 degrees to the left"
+duration = 140.0
+
+[vehicle]
+steer_bias = 0.05         # rad to the left with the servo at its configured centre
+
+[track]
+shape = "oval"
+length = 10.0
+radius = 3.0
+
+[criteria]
+no_collision = true
+min_laps = 3
+max_cross_track = 0.3
+max_rms_cross_track = 0.1
+steering_learnt = true
+final_mode = "following"

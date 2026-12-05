@@ -7,23 +7,28 @@ pub mod nav {
     pub const FOLLOWING: u8 = 1;
     pub const WAITING: u8 = 2;
     pub const AVOIDING: u8 = 3;
-    pub const ARRIVED: u8 = 4;
-    pub const NO_FIX: u8 = 5;
+    pub const SEARCHING: u8 = 4;
+    pub const LOST: u8 = 5;
     pub const PAUSED: u8 = 6;
 
     pub fn name(mode: u8) -> &'static str {
         match mode {
             IDLE => "idle",
-            FOLLOWING => "following route",
-            // For a person in the path, or for somebody to look for people: the status
-            // message says which.
+            FOLLOWING => "following the line",
+            // For a person in the path, for somebody to look for people, or for the
+            // camera: the status message says which.
             WAITING => "waiting",
             AVOIDING => "going around an obstacle",
-            ARRIVED => "arrived",
-            NO_FIX => "waiting for GPS fix",
+            SEARCHING => "looking for the line",
+            LOST => "line lost",
             PAUSED => "paused",
             _ => "unknown",
         }
+    }
+
+    /// Started and not stopped or paused: the navigator is driving, or held on the track.
+    pub fn active(mode: u8) -> bool {
+        matches!(mode, FOLLOWING | WAITING | AVOIDING | SEARCHING | LOST)
     }
 }
 

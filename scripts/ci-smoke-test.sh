@@ -48,7 +48,7 @@ out=$(run 'timeout -s INT 20 robocar-bringup --config /etc/robocar/robocar.toml 
            cat /tmp/status.json; echo
            wait; cat /tmp/bringup.log; true')
 echo "$out"
-for n in vesc lidar gps joy teleop safety navigator detector audio pipewire wireplumber; do
+for n in vesc lidar joy teleop safety navigator detector audio pipewire wireplumber; do
     grep -q "started $n " <<<"$out" || fail "bringup did not start $n"
 done
 grep -q "WEBSITE OK" <<<"$out" || fail "the website did not answer /api/status"

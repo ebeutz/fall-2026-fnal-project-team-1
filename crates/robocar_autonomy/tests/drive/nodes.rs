@@ -1,26 +1,21 @@
-//! Mirrors of the ROS nodes' glue, so the library can be driven in a closed loop without
-//! ROS.
+//! What the ROS nodes do around the library, so the library can be driven in a closed
+//! loop without ROS.
 //!
-//! The decisions of `robocar-safety` and `robocar-navigator` are not all in
-//! `robocar_autonomy`: the command mux, the freshness checks and the person latch live in
-//! `crates/robocar_nodes/src/bin/safety.rs`, and the navigator's state machine (heading
-//! acquisition, avoiding, waiting, arriving) in `crates/robocar_nodes/src/bin/navigator.rs`.
-//! That code needs ROS to compile, so it cannot be called from here. The types below repeat
-//! it statement by statement, with wall-clock `Instant`s replaced by simulated seconds and
-//! ROS parameters by plain fields. Each method names the callback it mirrors. KEEP THEM IN
-//! STEP WITH THE NODES: a change to either file must be made in both.
-//!
-//! Not mirrored: route files and recording (file I/O), status messages for the website.
+//! robocar-navigator's decisions are all `robocar_autonomy::follow::TrackFollower`'s: the
+//! navigator below is only how the node feeds it (`NavNode`, from
+//! `crates/robocar_nodes/src/bin/navigator.rs`). robocar-safety's command mux, freshness
+//! checks and person latch, and robocar-vesc's command timeout, live in their nodes
+//! (`safety.rs`, `vesc.rs`), which need ROS to compile, so they are repeated here
+//! statement by statement, with wall-clock `Instant`s replaced by simulated seconds and
+//! ROS parameters by plain fields. KEEP THEM IN STEP WITH THE NODES: a change to either
+//! file must be made in both.
 
-use robocar_autonomy::codes::{nav as mode, safety as sst};
-use robocar_autonomy::commands::{self, NavCommand};
-use robocar_autonomy::geo::{LatLon, LocalFrame};
+use robocar_autonomy::commands;
+use robocar_autonomy::follow::{FollowParams, Inputs, LineObs, TrackFollower};
 use robocar_autonomy::lidar::{self, CarGeometry, Scan};
-use robocar_autonomy::pursuit::{filter_position, gain_over, HeadingEstimator, Path, PursuitParams, Tracker};
-use robocar_autonomy::route::Route;
-use robocar_autonomy::watch::{Leaving, PeopleWatch};
 use robocar_autonomy::safety::{govern, Decision, PersonLatch, SafetyParams, Situation};
-use std::collections::HashMap;
+use robocar_autonomy::steer_cal::SteerCal;
+use robocar_autonomy::watch::PeopleWatch;
 
 /// sensor_msgs/LaserScan, as far as the nodes read it.
 #[derive(Clone, Debug)]
@@ -85,11 +80,6 @@ impl Default for SafetyConfig {
         }
     }
 }
-
-/// A fix this far from the navigator's position estimate replaces it (m).
-const POSITION_JUMP: f64 = 10.0;
-/// Driving straight to find the heading is given up after this long (s).
-const ACQUIRE_TIMEOUT: f64 = 15.0;
 
 /// The camera counts as stopped after this long without a detections message (s).
 const CAMERA_QUIET: f64 = 1.0;
@@ -260,258 +250,87 @@ impl SafetyNode {
 }
 
 // ------------------------------------------------------------------------------------
-// robocar-navigator
+// robocar-navigator (crates/robocar_nodes/src/bin/navigator.rs): the decisions are the
+// library's `TrackFollower`; what is repeated here is only how the node feeds it.
 
 /// `[nodes.navigator.params]` of config/robocar.toml over the node's declared defaults.
-#[derive(Clone, Copy, Debug)]
-pub struct NavConfig {
-    pub cruise_speed: f64,
-    pub min_speed: f64,
-    pub wheelbase: f64,
-    pub max_steer: f64,
-    pub lookahead_min: f64,
-    pub lookahead_gain: f64,
-    pub lookahead_max: f64,
-    pub decel: f64,
-    pub lateral_accel: f64,
-    pub goal_tolerance: f64,
-    pub fix_timeout: f64,
-    pub heading_min_speed: f64,
-    pub heading_gain: f64,
-    pub position_filter: f64,
-    pub acquire_speed: f64,
-    pub max_route_distance: f64,
-    pub avoid_distance: f64,
-    pub avoid_speed: f64,
-    pub avoid_horizon: f64,
-    pub avoid_min_free: f64,
-    pub avoid_max_offset: f64,
-    pub avoid_margin: f64,
-    pub off_route_distance: f64,
-    pub require_people_check: bool,
-    pub cone_radius: f64,
-    pub geo: CarGeometry,
+pub fn nav_config() -> FollowParams {
+    FollowParams::default()
 }
 
-impl Default for NavConfig {
-    fn default() -> Self {
-        NavConfig {
-            cruise_speed: 1.2,
-            min_speed: 0.4,
-            wheelbase: 0.33,
-            max_steer: 0.26,
-            lookahead_min: 2.0,
-            lookahead_gain: 1.0,
-            lookahead_max: 6.0,
-            decel: 0.8,
-            lateral_accel: 1.5,
-            goal_tolerance: 2.0,
-            fix_timeout: 2.0,
-            heading_min_speed: 0.3,
-            heading_gain: 0.3,
-            position_filter: 1.5,
-            acquire_speed: 0.7,
-            max_route_distance: 500.0,
-            avoid_distance: 2.0,
-            avoid_speed: 0.6,
-            avoid_horizon: 4.0,
-            avoid_min_free: 1.0,
-            avoid_max_offset: 2.0,
-            avoid_margin: 0.30,
-            off_route_distance: 10.0,
-            require_people_check: true,
-            cone_radius: 0.2,
-            geo: CarGeometry { half_width: 0.15, margin: 0.15, lidar_x: 0.25, front_x: 0.45, rear_x: 0.10 },
-        }
-    }
-}
+/// The camera-detected cones are kept this long (s), as the node does.
+const CONE_KEEP: f64 = 0.6;
+/// Obstacle points older than this are not used (s).
+const FRESH: f64 = 0.5;
 
 pub struct NavNode {
-    pub cfg: NavConfig,
-    /// Stands in for the files in `routes_dir`.
-    pub routes: HashMap<String, Route>,
-    pub mode: u8,
-    pub route: Option<Route>,
-    frame: Option<LocalFrame>,
-    pub tracker: Option<Tracker>,
-    pub heading: HeadingEstimator,
-    fix: Option<(LatLon, f64)>,
-    pub pos: Option<(f64, f64)>,
-    odom_speed: f64,
+    pub follow: TrackFollower,
+    pub cone_radius: f64,
     odom_at: Option<f64>,
-    vel_at: Option<f64>,
-    /// How far the car has moved (by odometry) while the navigator was not driving.
-    idle_travel: f64,
-    /// Since when the car has been driving straight to find its heading.
-    acquire_since: Option<f64>,
-    check_distance: bool,
     points: Option<(Vec<(f64, f64)>, f64)>,
     depth_points: Option<(Vec<(f64, f64)>, f64)>,
     cones: Vec<(f64, f64, f64)>,
-    safety: Option<(u8, f64)>,
-    speed_override: Option<f64>,
-    avoid_clear_since: Option<f64>,
-    /// The steering angle chosen in the last cycle of going around.
-    avoid_steer: Option<f64>,
-    /// The detour has gone as far from the route as it may.
-    avoid_far: bool,
-    pub last_cmd: (f64, f64),
-    sent_stop: bool,
-    pub message: String,
-    pub remaining: f64,
-    pub cross_track: f64,
-    /// Whether the car is going away from the route instead of along it.
-    leaving: Leaving,
-    /// Whether the detector's model is looking for people in the camera's frames.
+    safety: Option<(SafetyStatusMsg, f64)>,
     people: PeopleWatch,
-    /// The route is held because it is not.
-    unwatched: bool,
+    sent_stop: bool,
+    last_cycle: Option<f64>,
+}
+
+/// robocar_interfaces/SafetyStatus, as far as the navigator reads it.
+#[derive(Clone, Copy, Debug)]
+pub struct SafetyStatusMsg {
+    pub state: u8,
+    pub estop: bool,
 }
 
 impl NavNode {
-    pub fn new(cfg: NavConfig) -> Self {
+    pub fn new(params: FollowParams, saved_steering: Option<(f64, f64)>) -> Self {
         NavNode {
-            cfg,
-            routes: HashMap::new(),
-            mode: mode::IDLE,
-            route: None,
-            frame: None,
-            tracker: None,
-            heading: HeadingEstimator::default(),
-            fix: None,
-            pos: None,
-            odom_speed: 0.0,
+            follow: TrackFollower::new(params, SteerCal::new(saved_steering)),
+            cone_radius: 0.2,
             odom_at: None,
-            vel_at: None,
-            idle_travel: 0.0,
-            acquire_since: None,
-            check_distance: false,
             points: None,
             depth_points: None,
             cones: Vec::new(),
             safety: None,
-            speed_override: None,
-            avoid_clear_since: None,
-            avoid_steer: None,
-            avoid_far: false,
-            last_cmd: (0.0, 0.0),
-            sent_stop: true,
-            message: String::new(),
-            remaining: f64::NAN,
-            cross_track: f64::NAN,
-            leaving: Leaving::default(),
             people: PeopleWatch::default(),
-            unwatched: false,
+            sent_stop: true,
+            last_cycle: None,
         }
     }
 
-    pub fn active(&self) -> bool {
-        matches!(self.mode, mode::FOLLOWING | mode::WAITING | mode::AVOIDING | mode::NO_FIX)
+    pub fn mode(&self) -> u8 {
+        self.follow.mode()
     }
 
-    /// The car's position as the navigator believes it, in its local frame.
-    pub fn frame(&self) -> Option<LocalFrame> {
-        self.frame
-    }
-
-    fn set_route(&mut self, r: Route) {
-        let frame = LocalFrame::new(r.waypoints[0]);
-        let pts = r.waypoints.iter().map(|p| frame.to_local(*p)).collect();
-        self.tracker = Some(Tracker::new(Path::new(pts)));
-        self.pos = self.fix.map(|(p, _)| frame.to_local(p));
-        self.frame = Some(frame);
-        self.message = format!("route '{}': {} waypoints, {:.0} m", r.name, r.waypoints.len(), r.length_m());
-        self.route = Some(r);
-    }
-
-    fn restart(&mut self) -> Result<(), String> {
-        let r = self.route.clone().ok_or("no route loaded")?;
-        // Not driving until now: the car may have been driven by hand, carried or turned
-        // round since its heading was last corrected. Find it again.
-        if !self.active() {
-            self.heading.reset();
-        }
-        self.idle_travel = 0.0;
-        self.acquire_since = None;
-        self.check_distance = true;
-        self.leaving.reset();
-        self.set_route(r);
-        self.mode = mode::FOLLOWING;
-        self.avoid_clear_since = None;
-        self.avoid_far = false;
-        Ok(())
-    }
-
-    fn load_route(&self, name: &str) -> Result<Route, String> {
-        self.routes.get(name).cloned().ok_or_else(|| format!("no route '{name}'"))
-    }
-
-    /// `fix` subscription. `has_fix` is `status.status >= STATUS_FIX`.
-    pub fn on_fix(&mut self, lat: f64, lon: f64, has_fix: bool, now: f64) {
-        let p = LatLon::new(lat, lon);
-        if !has_fix || !p.is_valid() {
-            return;
-        }
-        let since_last = self.fix.map(|(_, t)| now - t);
-        self.fix = Some((p, now));
-        if let Some(frame) = self.frame {
-            let local = frame.to_local(p);
-            // Between fixes the odometry carries the position, once there is a heading to
-            // carry it along: then a fix corrects the estimate instead of replacing it.
-            self.pos = Some(match (self.pos, since_last, self.heading.yaw()) {
-                (Some(est), Some(dt), Some(_)) => filter_position(est, local, dt, self.cfg.position_filter, POSITION_JUMP),
-                _ => local,
-            });
-            // Course from successive positions: only while driving forward, and only from
-            // a receiver that reports no velocity (they are much the worse measurement).
-            let has_vel = self.vel_at.is_some_and(|t| now - t < 2.0);
-            if self.odom_speed > self.cfg.heading_min_speed && self.last_cmd.0 > 0.0 && !has_vel {
-                self.heading.gps_position(local, 1.5, self.cfg.heading_gain);
-            } else {
-                self.heading.break_track();
-            }
-        }
-    }
-
-    /// `vel` subscription (ENU: east, north).
-    pub fn on_vel(&mut self, east: f64, north: f64, now: f64) {
-        let dt = self.vel_at.map_or(0.1, |t| (now - t).clamp(0.0, 2.0));
-        self.vel_at = Some(now);
-        if self.odom_speed > self.cfg.heading_min_speed && self.last_cmd.0 > 0.0 {
-            self.heading.gps_velocity(east, north, self.cfg.heading_min_speed, gain_over(self.cfg.heading_gain, dt));
-        }
+    /// `track/line` subscription.
+    pub fn on_line(&mut self, obs: LineObs, now: f64) {
+        self.follow.line(obs, now);
     }
 
     /// `odom` subscription.
-    pub fn on_odom(&mut self, speed: f64, yaw_rate: f64, now: f64) {
+    pub fn on_odom(&mut self, speed: f64, now: f64) {
         let dt = self.odom_at.map(|t| now - t).unwrap_or(0.0).min(0.5);
         self.odom_at = Some(now);
-        self.odom_speed = if speed.is_finite() { speed } else { 0.0 };
-        self.heading.predict(yaw_rate, dt);
-        if let (Some(yaw), Some(pos)) = (self.heading.yaw(), self.pos) {
-            self.pos = Some((pos.0 + self.odom_speed * yaw.cos() * dt, pos.1 + self.odom_speed * yaw.sin() * dt));
-        }
-        if !self.active() {
-            self.idle_travel += self.odom_speed.abs() * dt;
-        }
+        self.follow.odom(speed, dt);
     }
 
     /// `scan` subscription.
     pub fn on_scan(&mut self, s: &LaserScanMsg, now: f64) {
-        let pts = lidar::scan_points(&s.scan(), &self.cfg.geo);
+        let pts = lidar::scan_points(&s.scan(), &self.follow.params.geometry);
         self.points = Some((pts, now));
     }
 
     /// `scan/depth` subscription.
     pub fn on_depth_scan(&mut self, s: &LaserScanMsg, now: f64) {
-        let pts = lidar::scan_points(&s.scan(), &CarGeometry { lidar_x: 0.0, ..self.cfg.geo });
+        let pts = lidar::scan_points(&s.scan(), &CarGeometry { lidar_x: 0.0, ..self.follow.params.geometry });
         self.depth_points = Some((pts, now));
     }
 
     /// `detections` subscription. `inference_ms` is 0 on a frame the model did not see.
     pub fn on_detections(&mut self, d: &[DetectionMsg], inference_ms: f32, now: f64) {
         self.people.frame(inference_ms, now);
-        self.cones.retain(|c| now - c.2 < 0.6);
+        self.cones.retain(|c| now - c.2 < CONE_KEEP);
         for o in d {
             if (o.class_name == "traffic cone" || o.class_name == "cone") && o.x.is_finite() && o.y.is_finite() && o.distance < 8.0 {
                 self.cones.push((o.x as f64, o.y as f64, now));
@@ -520,299 +339,45 @@ impl NavNode {
     }
 
     /// `safety/status` subscription.
-    pub fn on_safety(&mut self, state: u8, now: f64) {
-        self.safety = Some((state, now));
+    pub fn on_safety(&mut self, s: SafetyStatusMsg, now: f64) {
+        self.safety = Some((s, now));
     }
 
     /// `nav/command` subscription.
     pub fn on_command(&mut self, text: &str) -> Result<String, String> {
-        let result = match commands::parse(text) {
-            Err(e) => Err(e),
-            Ok(c) => self.handle(c),
-        };
-        self.message = match &result {
-            Ok(m) => m.clone(),
-            Err(e) => e.clone(),
-        };
-        result
+        commands::parse(text).and_then(|c| self.follow.command(c))
     }
 
-    fn handle(&mut self, c: NavCommand) -> Result<String, String> {
-        match c {
-            NavCommand::Start(name) => {
-                if let Some(name) = name {
-                    let r = self.load_route(&name)?;
-                    self.set_route(r);
-                }
-                self.restart()?;
-                Ok(format!("following '{}'", self.route.as_ref().unwrap().name))
-            }
-            NavCommand::Load(name) => {
-                let r = self.load_route(&name)?;
-                self.set_route(r);
-                if self.active() {
-                    self.restart()?;
-                } else {
-                    self.mode = mode::IDLE;
-                }
-                Ok(self.message.clone())
-            }
-            NavCommand::Goto(p) => {
-                let mut pts = vec![p];
-                if let Some((here, _)) = self.fix {
-                    pts.insert(0, here);
-                } else {
-                    return Err("goto needs a GPS fix".into());
-                }
-                let far = robocar_autonomy::geo::distance_m(pts[0], p);
-                if !(far <= self.cfg.max_route_distance) {
-                    return Err(format!("goto: that is {far:.0} m away (latitude and longitude swapped?)"));
-                }
-                self.set_route(Route::new("goto", pts).cleaned(0.05));
-                self.restart()?;
-                Ok(format!("driving to {:.6}, {:.6}", p.lat, p.lon))
-            }
-            NavCommand::Reverse => {
-                let r = self.route.as_ref().ok_or("no route loaded")?.reversed();
-                let active = self.active();
-                self.set_route(r);
-                if active {
-                    self.restart()?;
-                }
-                Ok("route reversed".into())
-            }
-            NavCommand::Pause => {
-                if !self.active() {
-                    return Err("not driving".into());
-                }
-                self.mode = mode::PAUSED;
-                Ok("paused".into())
-            }
-            NavCommand::Resume => {
-                if self.mode != mode::PAUSED {
-                    return Err("not paused".into());
-                }
-                // Moved while paused (with the controller): the heading is no longer known.
-                if self.idle_travel > 0.3 {
-                    self.heading.reset();
-                }
-                self.idle_travel = 0.0;
-                self.acquire_since = None;
-                self.leaving.reset();
-                self.avoid_far = false;
-                self.mode = mode::FOLLOWING;
-                Ok("resumed".into())
-            }
-            NavCommand::Stop => {
-                self.mode = mode::IDLE;
-                Ok("stopped".into())
-            }
-            NavCommand::Speed(v) => {
-                self.speed_override = Some(v);
-                Ok(format!("cruise speed {v:.1} m/s"))
-            }
-            NavCommand::Record(_) | NavCommand::Mark | NavCommand::RecordStop | NavCommand::RecordCancel => Err("recording is not simulated".into()),
-        }
-    }
-
-    /// The 20 Hz timer. Returns the Twist published on `cmd_vel/nav` (speed, steering
-    /// angle), if one was.
+    /// The 20 Hz timer: the command for `cmd_vel/nav`, if any.
     pub fn timer(&mut self, now: f64) -> Option<(f64, f64)> {
-        let c = self.cfg;
-        let fix_ok = self.fix.is_some_and(|(_, t)| now - t <= c.fix_timeout);
-        let pp = PursuitParams {
-            wheelbase: c.wheelbase,
-            lookahead_min: c.lookahead_min,
-            lookahead_gain: c.lookahead_gain,
-            lookahead_max: c.lookahead_max,
-            max_steer: c.max_steer,
-            cruise_speed: self.speed_override.unwrap_or(c.cruise_speed),
-            min_speed: c.min_speed,
-            decel: c.decel,
-            max_lateral_accel: c.lateral_accel,
-            goal_tolerance: c.goal_tolerance,
-        };
-
-        // The emergency stop ends the drive: releasing it must not set the car off again.
-        let estop = self.safety.as_ref().filter(|(_, t)| now - *t < 0.5).is_some_and(|(s, _)| *s == sst::ESTOP);
-        if estop && self.active() {
-            self.mode = mode::PAUSED;
-            self.message = "emergency stop: paused ('resume' to go on once it is released)".into();
+        let dt = self.last_cycle.map_or(0.05, |t| now - t).clamp(0.01, 0.2);
+        self.last_cycle = Some(now);
+        let fresh = |t: f64| now - t < FRESH;
+        let mut points: Vec<(f64, f64)> = self.points.as_ref().filter(|(_, t)| fresh(*t)).map(|(p, _)| p.clone()).unwrap_or_default();
+        if let Some((d, _)) = self.depth_points.as_ref().filter(|(_, t)| fresh(*t)) {
+            points.extend_from_slice(d);
         }
-
-        // A route the car is nowhere near: the wrong file, or latitude and longitude swapped.
-        if self.active() && self.check_distance && fix_ok {
-            let far = match (self.pos, self.tracker.as_ref()) {
-                (Some(pos), Some(t)) => Some(t.path.project(pos, 0.0, f64::INFINITY).offset.abs()),
-                _ => None,
-            };
-            if let Some(far) = far {
-                self.check_distance = false;
-                if !(far <= c.max_route_distance) {
-                    self.mode = mode::IDLE;
-                    self.message = format!("not started: the car is {far:.0} m from the route (the wrong route, or latitude and longitude swapped?)");
-                }
-            }
+        for &(x, y, _) in self.cones.iter().filter(|c| now - c.2 < CONE_KEEP) {
+            points.extend(lidar::obstacle_points(x, y, self.cone_radius));
         }
-
-        let cmd = if !self.active() {
-            None
-        } else if !fix_ok || self.pos.is_none() {
-            self.mode = mode::NO_FIX;
-            Some((0.0, 0.0))
-        } else if c.require_people_check && !self.people.looking(now) {
-            // Nobody is looking for people: a route waits until somebody does.
-            self.mode = mode::WAITING;
-            self.unwatched = true;
-            self.message = self.people.why_not().into();
-            self.acquire_since = None;
-            // Keep the wheels where they are: the car may still be rolling.
-            Some((0.0, self.last_cmd.1))
-        } else {
-            let watched_again = std::mem::take(&mut self.unwatched);
-            if self.mode == mode::NO_FIX || (watched_again && self.mode == mode::WAITING) {
-                self.mode = mode::FOLLOWING;
-            }
-            let geo = c.geo;
-            let mut points: Vec<(f64, f64)> = self.points.as_ref().filter(|(_, t)| now - *t < 0.5).map(|(p, _)| p.clone()).unwrap_or_default();
-            if let Some((d, _)) = self.depth_points.as_ref().filter(|(_, t)| now - *t < 0.5) {
-                points.extend_from_slice(d);
-            }
-            for &(x, y, _) in self.cones.iter().filter(|c| now - c.2 < 0.6) {
-                points.extend(lidar::obstacle_points(x, y, c.cone_radius));
-            }
-            let governor = self.safety.as_ref().filter(|(_, t)| now - *t < 0.5).map(|(s, _)| *s);
-            let held = governor.is_some_and(|s| matches!(s, sst::STOP_PERSON | sst::ESTOP));
-            let stopped = governor.is_some_and(|s| !matches!(s, sst::CLEAR | sst::SLOW));
-            let pos = self.pos.unwrap();
-            match self.heading.yaw() {
-                None => {
-                    // Heading unknown: drive straight until GPS shows which way the car points.
-                    self.message = "finding the heading: driving straight ahead".into();
-                    let free = lidar::free_along_arc(&points, 0.0, &geo, 10.0);
-                    let speed = if free > c.avoid_distance { c.acquire_speed } else { 0.0 };
-                    if speed == 0.0 {
-                        self.message = "finding the heading: blocked ahead, waiting".into();
-                    }
-                    // Not for ever: without a GPS course or without odometry no heading
-                    // comes, and the car would drive straight on until something stops it.
-                    if speed == 0.0 || stopped {
-                        self.acquire_since = None;
-                        Some((speed, 0.0))
-                    } else if now - *self.acquire_since.get_or_insert(now) > ACQUIRE_TIMEOUT {
-                        self.acquire_since = None;
-                        self.mode = mode::IDLE;
-                        self.message = "stopped: no heading after driving straight for 15 s (does the GPS report speed and course, does the VESC report odometry?)".into();
-                        Some((0.0, 0.0))
-                    } else {
-                        Some((speed, 0.0))
-                    }
-                }
-                Some(yaw) => {
-                    self.acquire_since = None;
-                    let speed_now = self.odom_speed;
-                    let pc = self.tracker.as_mut().unwrap().update(pos, yaw, speed_now, &pp);
-                    self.remaining = pc.remaining;
-                    self.cross_track = pc.cross_track;
-                    // Going away from the route instead of along it: the steering does not
-                    // answer. Only while the navigator drives (not held for a person).
-                    let left = if matches!(self.mode, mode::FOLLOWING | mode::AVOIDING) { self.leaving.update(pc.cross_track, c.off_route_distance, now) } else { None };
-                    if pc.arrived {
-                        self.mode = mode::ARRIVED;
-                        self.message = "arrived".into();
-                        Some((0.0, 0.0))
-                    } else if let Some(off) = left {
-                        self.mode = mode::PAUSED;
-                        self.message = format!("paused: the car is {off:.0} m from the route and getting no nearer (does the steering work? 'resume' to go on)");
-                        Some((0.0, 0.0))
-                    } else {
-                        let k = pc.steer.tan() / pp.wheelbase.max(0.05);
-                        let free_path = lidar::free_along_arc(&points, k, &geo, 10.0);
-                        let blocked = free_path < c.avoid_distance;
-                        // A detour keeps `avoid_margin` beside the car, and is over when
-                        // the way along the route is clear by as much.
-                        let around = CarGeometry { margin: geo.margin.max(c.avoid_margin), ..geo };
-                        let clear_again = lidar::free_along_arc(&points, k, &around, 10.0) >= c.avoid_distance + 0.5;
-                        if self.mode == mode::AVOIDING {
-                            if clear_again {
-                                let since = *self.avoid_clear_since.get_or_insert(now);
-                                if now - since > 1.0 {
-                                    self.mode = mode::FOLLOWING;
-                                    self.message = "back on the route".into();
-                                    self.avoid_far = false;
-                                }
-                            } else {
-                                self.avoid_clear_since = None;
-                            }
-                        } else if blocked && !held && !points.is_empty() {
-                            self.mode = mode::AVOIDING;
-                            self.avoid_steer = None;
-                            self.avoid_clear_since = None;
-                            self.message = format!("obstacle {free_path:.1} m ahead: going around");
-                        }
-                        if held {
-                            self.mode = mode::WAITING;
-                            self.message = "waiting: person in the path".into();
-                            Some((pp.min_speed, pc.steer))
-                        } else if self.mode == mode::AVOIDING {
-                            // A detour stays near the route. This far from it the car waits
-                            // until the way back to the route is clear (which ends the
-                            // detour, above), and for nothing else. The position the GPS
-                            // gives wanders by more than half a metre while the car stands:
-                            // a car that set off again each time it seemed nearer to the
-                            // route would creep along a wall for good.
-                            if pc.cross_track.abs() > c.avoid_max_offset {
-                                self.avoid_far = true;
-                            }
-                            let choice = if self.avoid_far {
-                                None
-                            } else {
-                                lidar::best_steering(&points, &around, pp.wheelbase, pc.steer, self.avoid_steer, pp.max_steer, c.avoid_horizon, c.avoid_min_free)
-                            };
-                            match choice {
-                                Some(s) => {
-                                    self.avoid_steer = Some(s.angle);
-                                    Some((c.avoid_speed, s.angle))
-                                }
-                                None => {
-                                    self.avoid_steer = None;
-                                    self.message = "blocked: no way around near the route, waiting".into();
-                                    // Keep the wheels where they are: the car is still rolling.
-                                    Some((0.0, self.last_cmd.1))
-                                }
-                            }
-                        } else {
-                            if self.mode == mode::WAITING {
-                                self.mode = mode::FOLLOWING;
-                            }
-                            // The way along the route is clear: whatever blocked a detour
-                            // that was interrupted (by a person, a lost fix) has gone.
-                            if !blocked {
-                                self.avoid_far = false;
-                            }
-                            Some((pc.speed, pc.steer))
-                        }
-                    }
-                }
-            }
+        let safety = self.safety.as_ref().filter(|(_, t)| fresh(*t)).map(|(s, _)| *s);
+        let inputs = Inputs {
+            obstacles: &points,
+            governor: safety.map(|s| s.state),
+            estop: safety.is_some_and(|s| s.estop),
+            people_looking: self.people.looking(now),
+            people_why_not: self.people.why_not(),
         };
-
-        match cmd {
-            Some((speed, steer)) => {
-                self.last_cmd = (speed, steer);
+        match self.follow.step(&inputs, dt, now) {
+            Some(cmd) => {
                 self.sent_stop = false;
-                Some((speed, steer))
+                Some(cmd)
             }
-            None => {
-                let out = if !self.sent_stop {
-                    self.sent_stop = true;
-                    Some((0.0, 0.0))
-                } else {
-                    None
-                };
-                self.last_cmd = (0.0, 0.0);
-                out
+            None if !self.sent_stop => {
+                self.sent_stop = true;
+                Some((0.0, 0.0))
             }
+            None => None,
         }
     }
 }
