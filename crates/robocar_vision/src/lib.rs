@@ -492,7 +492,7 @@ fn check_model(e: &dyn engine::Engine, names: usize) -> Result<(), String> {
 /// height would put everyone behind the car.)
 fn usable(mut cfg: DetectorConfig) -> DetectorConfig {
     let d = DetectorConfig::default();
-    let mut fix64 = |name: &str, v: &mut f64, ok: fn(f64) -> bool, default: f64| {
+    let fix64 = |name: &str, v: &mut f64, ok: fn(f64) -> bool, default: f64| {
         if !ok(*v) {
             log::error!("[detector] {name} = {v} cannot be used: {default} instead");
             *v = default;
@@ -510,7 +510,7 @@ fn usable(mut cfg: DetectorConfig) -> DetectorConfig {
     fix64("person_margin", &mut cfg.person_margin, finite, d.person_margin);
     fix64("in_path_range", &mut cfg.in_path_range, |v| !v.is_nan(), d.in_path_range);
     fix64("cone_height", &mut cfg.cone_height, finite, d.cone_height);
-    let mut fix32 = |name: &str, v: &mut f32, default: f32| {
+    let fix32 = |name: &str, v: &mut f32, default: f32| {
         if v.is_nan() {
             log::error!("[detector] {name} = NaN cannot be used: {default} instead");
             *v = default;

@@ -142,7 +142,7 @@ impl Car {
         }
         let car = Arc::new(Car {
             epoch,
-            vesc_cfg: cfg.vesc.clone(),
+            vesc_cfg: cfg.vesc.checked(),
             control: Mutex::new(control),
             reported: Mutex::new(Reported::default()),
             policy: Mutex::new(Policy::default()),

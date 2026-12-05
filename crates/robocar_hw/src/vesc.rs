@@ -437,6 +437,37 @@ mod tests {
         assert_eq!((fw.major, fw.minor, fw.hw_name.as_str()), (6, 5, "60"));
     }
 
+    /// A frame with a bad CRC, one with the wrong end byte, one cut off by the next and one
+    /// claiming a payload longer than any: each is counted and skipped, and the good frames
+    /// between them come through. The fault code is read (the last field), and a reply one
+    /// byte short of it is no reply.
+    #[test]
+    fn damaged_frames_are_counted_and_skipped() {
+        let mut p = values_payload();
+        let fault = p.len() - 21;
+        p[fault] = 4; // FAULT_CODE_ABS_OVER_CURRENT
+        let good = encode(&p);
+        let mut bad_crc = good.clone();
+        let n = bad_crc.len();
+        bad_crc[n - 3] ^= 0x01;
+        let mut bad_end = good.clone();
+        bad_end[n - 1] = 0x04;
+        let cut = good[..n / 2].to_vec();
+        let too_long = vec![0x03, 0xFF, 0xFF, 0x00, 0x00];
+        let mut d = Decoder::default();
+        let mut got = Vec::new();
+        for part in [&bad_crc, &good, &bad_end, &good, &cut, &good, &too_long, &good] {
+            got.extend(d.push(part));
+        }
+        assert_eq!(got.len(), 4, "{got:?}");
+        for g in &got {
+            assert_eq!(Values::parse(g).unwrap().fault_code, 4);
+        }
+        assert!(d.crc_errors >= 3, "{}", d.crc_errors);
+        assert!(Values::parse(&p[..p.len() - 21]).is_none());
+        assert!(Values::parse(&p[..p.len() - 20]).is_some());
+    }
+
     #[test]
     fn long_frames_use_16_bit_length() {
         let payload = vec![0x2a; 300];

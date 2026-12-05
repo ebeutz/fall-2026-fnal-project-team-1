@@ -94,11 +94,12 @@ fn every_endpoint_answers_its_methods_and_nothing_else() {
 #[test]
 fn only_the_page_itself_or_a_script_with_the_header_may_post() {
     let s = site("origin");
-    let estop = |headers: &[(&str, &str)]| {
+    let post = |headers: &[(&str, &str)], body: &[u8]| {
         let mut h = vec![("Host", "192.168.1.23:8000"), ("Content-Type", "application/x-www-form-urlencoded")];
         h.extend_from_slice(headers);
-        raw(s.port, &request("POST", "/drive", &h, b"action=estop")).status
+        raw(s.port, &request("POST", "/drive", &h, body)).status
     };
+    let estop = |headers: &[(&str, &str)]| post(headers, b"action=estop");
     let allowed: &[&[(&str, &str)]] = &[
         &[("X-Car-Request", "1")],
         &[("x-car-request", "1")],
@@ -137,12 +138,42 @@ fn only_the_page_itself_or_a_script_with_the_header_may_post() {
         &[("Origin", "http://evil.example"), ("Referer", "http://192.168.1.23:8000/")],
     ];
     for h in refused {
-        assert_eq!(estop(h), 403, "{h:?}");
+        for body in [&b"action=release"[..], b"action=pause", b"action=start&route=loop", b"action=goto&target=1,2", b"action=delete&route=loop", b""] {
+            assert_eq!(post(h, body), 403, "{h:?} {}", String::from_utf8_lossy(body));
+        }
     }
     assert!(s.car.log().is_empty(), "a refused post reached the car: {:?}", s.car.log());
     // Without a Host header nothing is "this host": only the header lets a post through.
-    let no_host = b"POST /drive HTTP/1.0\r\nOrigin: http://192.168.1.23:8000\r\nContent-Length: 12\r\n\r\naction=estop";
+    let no_host = b"POST /drive HTTP/1.0\r\nOrigin: http://192.168.1.23:8000\r\nContent-Length: 14\r\n\r\naction=release";
     assert_eq!(raw(s.port, no_host).status, 403);
+    assert!(s.car.log().is_empty());
+
+    // Engaging the emergency stop is the exception: whoever asks, it stops the car. A
+    // browser that sends none of the headers used to get 403 on the page's own E-STOP.
+    for h in refused {
+        assert_eq!(estop(h), 303, "{h:?}");
+    }
+    assert_eq!(s.car.take_log(), vec!["estop true"; refused.len()]);
+    let no_host = b"POST /drive HTTP/1.0\r\nContent-Length: 12\r\n\r\naction=estop";
+    assert_eq!(raw(s.port, no_host).status, 303);
+    let api = |headers: &[(&str, &str)], body: &str| raw(s.port, &request("POST", "/api/drive", &[&[("Host", "192.168.1.23:8000")], headers].concat(), body.as_bytes())).status;
+    assert_eq!(api(&[], r#"{"action":"estop"}"#), 200);
+    assert_eq!(api(&[("Origin", "http://evil.example")], r#"{"action":"estop","route":"loop"}"#), 200);
+    assert_eq!(s.car.take_log(), vec!["estop true"; 3]);
+    // Only the stop itself: not a release, another action, or the stop's look-alikes.
+    for body in [r#"{"action":"release"}"#, r#"{"action":"ESTOP"}"#, r#"{"action":"estop "}"#, r#"{"action":["estop"]}"#, r#"{"estop":true}"#, "action=estop", "", "{"] {
+        assert_eq!(api(&[("Origin", "http://evil.example")], body), 403, "{body}");
+    }
+    for body in ["action=estop ", "action=ESTOP", "actions=estop", "action=release&action=estop"] {
+        assert_eq!(post(&[], body.as_bytes()), 403, "{body}");
+    }
+    // Other endpoints do not stop the car, so they stay closed.
+    for path in ["/record", "/route", "/music", "/speak", "/auto", "/api/route", "/api/music", "/api/speak"] {
+        assert_eq!(raw(s.port, &request("POST", path, &[("Host", "192.168.1.23:8000")], b"action=estop")).status, 403, "{path}");
+    }
+    assert!(s.car.log().is_empty(), "{:?}", s.car.log());
+    // A forged stop counts as a tap: the release waits 3 s after it, as after any tap.
+    assert_eq!(s.api("/api/drive", r#"{"action":"release"}"#).status, 409);
 }
 
 /// DNS rebinding: a web site whose name an attacker points at the phone's address shares
@@ -153,10 +184,15 @@ fn only_the_page_itself_or_a_script_with_the_header_may_post() {
 #[test]
 fn a_public_dns_name_pointed_at_the_phone_is_refused() {
     let s = site("rebinding");
-    for host in ["evil.example:8000", "evil.example", "car.attacker.com:8000", "192.168.1.23.nip.io:8000", "EVIL.EXAMPLE.:8000"] {
+    let public = ["evil.example:8000", "evil.example", "car.attacker.com:8000", "192.168.1.23.nip.io:8000", "EVIL.EXAMPLE.:8000"];
+    for host in public {
         let origin = format!("http://{host}");
-        let post = raw(s.port, &request("POST", "/api/drive", &[("Host", host), ("Origin", &origin), ("X-Car-Request", "1")], br#"{"action":"release"}"#));
-        assert_eq!(post.status, 403, "POST with Host {host}");
+        for body in [&br#"{"action":"release"}"#[..], br#"{"action":"pause"}"#, br#"{"action":"start","route":"loop"}"#] {
+            let post = raw(s.port, &request("POST", "/api/drive", &[("Host", host), ("Origin", &origin), ("X-Car-Request", "1")], body));
+            assert_eq!(post.status, 403, "POST with Host {host}");
+        }
+        let form = raw(s.port, &request("POST", "/drive", &[("Host", host), ("Origin", &origin)], b"action=release"));
+        assert_eq!(form.status, 403, "form post with Host {host}");
         let get = raw(s.port, &request("GET", "/api/status", &[("Host", host)], b""));
         assert_eq!(get.status, 403, "GET /api/status with Host {host}: the car's position would leak");
         assert_eq!(raw(s.port, &request("GET", "/", &[("Host", host)], b"")).status, 403, "GET / with Host {host}");
@@ -172,6 +208,14 @@ fn a_public_dns_name_pointed_at_the_phone_is_refused() {
     }
     // A client that sends no Host (HTTP/1.0, a script) may still read the status.
     assert_eq!(raw(s.port, b"GET /api/status HTTP/1.0\r\n\r\n").status, 200);
+    // Engaging the emergency stop works by any name: a forged stop only stops the car.
+    s.car.take_log();
+    for host in public {
+        let origin = format!("http://{host}");
+        assert_eq!(raw(s.port, &request("POST", "/api/drive", &[("Host", host), ("Origin", &origin)], br#"{"action":"estop"}"#)).status, 200, "{host}");
+        assert_eq!(raw(s.port, &request("POST", "/drive", &[("Host", host)], b"action=estop")).status, 303, "{host}");
+    }
+    assert_eq!(s.car.log(), vec!["estop true"; 2 * public.len()]);
 }
 
 // ---------------------------------------------------------------------------------------

@@ -13,11 +13,26 @@ use std::time::{Duration, Instant};
 pub const RELEASE_HOLD: Duration = Duration::from_secs(3);
 
 /// The last tap on any emergency stop button, kept by whoever shares it.
+///
+/// The check and the effect happen under the memory's one lock (as robocar_audio's
+/// `EstopTaps::engage_with` / `release_with`): with the check and the release apart, a
+/// stop tapped on the website between them was undone by the screen's release.
 pub trait TapMemory {
-    /// The stop was engaged (a tap) at `now`.
-    fn engaged(&self, now: Instant);
-    /// Whether a release at `now` may go through; a refused one counts as a tap.
-    fn may_release(&self, now: Instant) -> bool;
+    /// A tap that engages at `now`: noted, and `engage` run under the lock.
+    fn engage_with(&self, now: Instant, engage: &mut dyn FnMut());
+    /// A tap that releases at `now`: `release` runs under the lock only if allowed;
+    /// false (a refused one, which counts as a tap) if not.
+    fn release_with(&self, now: Instant, release: &mut dyn FnMut()) -> bool;
+
+    /// The stop was engaged (a tap) at `now`, with nothing else to do.
+    fn engaged(&self, now: Instant) {
+        self.engage_with(now, &mut || {});
+    }
+
+    /// Whether a release at `now` may go through (with nothing to do under the lock).
+    fn may_release(&self, now: Instant) -> bool {
+        self.release_with(now, &mut || {})
+    }
 }
 
 /// The rule on its own, as robocar_audio::web::EstopTaps applies it (for the tests, and
@@ -26,16 +41,19 @@ pub trait TapMemory {
 pub struct LocalTaps(Mutex<Option<Instant>>);
 
 impl TapMemory for LocalTaps {
-    fn engaged(&self, now: Instant) {
-        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(now);
+    fn engage_with(&self, now: Instant, engage: &mut dyn FnMut()) {
+        let mut last = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        *last = Some(now);
+        engage();
     }
 
-    fn may_release(&self, now: Instant) -> bool {
+    fn release_with(&self, now: Instant, release: &mut dyn FnMut()) -> bool {
         let mut last = self.0.lock().unwrap_or_else(|p| p.into_inner());
         if last.is_some_and(|t| now.saturating_duration_since(t) < RELEASE_HOLD) {
             *last = Some(now);
             return false;
         }
+        release();
         true
     }
 }
@@ -55,13 +73,16 @@ pub struct ScreenEstop {
 }
 
 impl ScreenEstop {
-    /// A tap on the bar while the stop is `engaged` (or not).
-    pub fn tap(&mut self, taps: &dyn TapMemory, engaged: bool, now: Instant) -> Tap {
+    /// A tap on the bar while the stop is `engaged` (or not): `engage` or `release` is
+    /// run, under the tap memory's lock, when the tap does that.
+    pub fn tap(&mut self, taps: &dyn TapMemory, engaged: bool, now: Instant, engage: impl FnOnce(), release: impl FnOnce()) -> Tap {
         if !engaged {
-            taps.engaged(now);
+            let mut engage = Some(engage);
+            taps.engage_with(now, &mut || engage.take().into_iter().for_each(|f| f()));
             return Tap::Engage;
         }
-        if taps.may_release(now) {
+        let mut release = Some(release);
+        if taps.release_with(now, &mut || release.take().into_iter().for_each(|f| f())) {
             return Tap::Release;
         }
         self.refused = Some(now);
@@ -82,6 +103,57 @@ pub fn bar_height(height: i32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    /// A tap with nothing to run.
+    fn tap(e: &mut ScreenEstop, taps: &dyn TapMemory, engaged: bool, now: Instant) -> Tap {
+        e.tap(taps, engaged, now, || {}, || {})
+    }
+
+    #[test]
+    fn a_stop_elsewhere_during_the_release_stays_engaged() {
+        // Regression: the screen checked the 3 s rule, then released in a second step, so
+        // a stop tapped on the website between the two was undone. Now the release runs
+        // under the tap memory's lock: the website's engage waits for it and lands after.
+        let t0 = Instant::now();
+        let taps = Arc::new(LocalTaps::default());
+        let car = Arc::new(AtomicBool::new(true)); // engaged, nobody tapped for 3 s
+        let mut e = ScreenEstop::default();
+        let mut website = None;
+        let tap = e.tap(&*taps, true, t0 + RELEASE_HOLD, || panic!("not an engage"), || {
+            // The website's stop arrives right after the check, before the release.
+            let (web_taps, web_car) = (taps.clone(), car.clone());
+            website = Some(std::thread::spawn(move || {
+                web_taps.engage_with(t0 + RELEASE_HOLD, &mut || web_car.store(true, Ordering::SeqCst));
+            }));
+            std::thread::sleep(Duration::from_millis(50));
+            car.store(false, Ordering::SeqCst);
+        });
+        assert_eq!(tap, Tap::Release);
+        website.expect("released").join().unwrap();
+        assert!(car.load(Ordering::SeqCst), "the website's stop was undone by the screen's release");
+        // And the website's tap holds back the next release.
+        assert_eq!(tap_released(&mut e, &taps, t0 + RELEASE_HOLD + Duration::from_secs(1)), Tap::TooSoon);
+    }
+
+    fn tap_released(e: &mut ScreenEstop, taps: &LocalTaps, now: Instant) -> Tap {
+        e.tap(taps, true, now, || {}, || panic!("released too soon"))
+    }
+
+    #[test]
+    fn the_closures_run_only_for_their_tap() {
+        let t0 = Instant::now();
+        let taps = LocalTaps::default();
+        let mut e = ScreenEstop::default();
+        let (mut engaged, mut released) = (0, 0);
+        assert_eq!(e.tap(&taps, false, t0, || engaged += 1, || released += 1), Tap::Engage);
+        assert_eq!((engaged, released), (1, 0));
+        assert_eq!(e.tap(&taps, true, t0 + Duration::from_secs(1), || engaged += 1, || released += 1), Tap::TooSoon);
+        assert_eq!((engaged, released), (1, 0), "a refused release runs nothing");
+        assert_eq!(e.tap(&taps, true, t0 + Duration::from_secs(5), || engaged += 1, || released += 1), Tap::Release);
+        assert_eq!((engaged, released), (1, 1));
+    }
 
     #[test]
     fn release_needs_three_quiet_seconds() {
@@ -89,12 +161,12 @@ mod tests {
         let ms = |m| t0 + Duration::from_millis(m);
         let taps = LocalTaps::default();
         let mut e = ScreenEstop::default();
-        assert_eq!(e.tap(&taps, false, ms(0)), Tap::Engage);
-        assert_eq!(e.tap(&taps, true, ms(500)), Tap::TooSoon);
+        assert_eq!(tap(&mut e, &taps, false, ms(0)), Tap::Engage);
+        assert_eq!(tap(&mut e, &taps, true, ms(500)), Tap::TooSoon);
         assert!(e.show_hint(ms(600)));
         // The refused release counted as a tap: 3 s from 500 ms.
-        assert_eq!(e.tap(&taps, true, ms(3200)), Tap::TooSoon);
-        assert_eq!(e.tap(&taps, true, ms(6300)), Tap::Release);
+        assert_eq!(tap(&mut e, &taps, true, ms(3200)), Tap::TooSoon);
+        assert_eq!(tap(&mut e, &taps, true, ms(6300)), Tap::Release);
         assert!(!e.show_hint(ms(9300)));
     }
 
@@ -107,16 +179,16 @@ mod tests {
         let taps = LocalTaps::default();
         let mut e = ScreenEstop::default();
         taps.engaged(ms(0));
-        assert_eq!(e.tap(&taps, true, ms(1000)), Tap::TooSoon);
+        assert_eq!(tap(&mut e, &taps, true, ms(1000)), Tap::TooSoon);
         assert!(!taps.may_release(ms(2000)), "the screen's refused release held back the website");
-        assert_eq!(e.tap(&taps, true, ms(5100)), Tap::Release);
+        assert_eq!(tap(&mut e, &taps, true, ms(5100)), Tap::Release);
     }
 
     #[test]
     fn engaged_without_a_tap_releases_at_first_tap() {
         // Engaged by the app going to the background: nobody tapped, the first tap releases.
         let mut e = ScreenEstop::default();
-        assert_eq!(e.tap(&LocalTaps::default(), true, Instant::now()), Tap::Release);
+        assert_eq!(tap(&mut e, &LocalTaps::default(), true, Instant::now()), Tap::Release);
     }
 
     #[test]
@@ -130,11 +202,11 @@ mod tests {
         let t0 = Instant::now();
         let taps = LocalTaps::default();
         let mut e = ScreenEstop::default();
-        assert_eq!(e.tap(&taps, false, t0), Tap::Engage);
-        assert_eq!(e.tap(&taps, true, t0 + RELEASE_HOLD - Duration::from_millis(1)), Tap::TooSoon);
+        assert_eq!(tap(&mut e, &taps, false, t0), Tap::Engage);
+        assert_eq!(tap(&mut e, &taps, true, t0 + RELEASE_HOLD - Duration::from_millis(1)), Tap::TooSoon);
         // The refused one counted: exactly 3 s after it goes through.
         let t1 = t0 + RELEASE_HOLD - Duration::from_millis(1);
-        assert_eq!(e.tap(&taps, true, t1 + RELEASE_HOLD), Tap::Release);
+        assert_eq!(tap(&mut e, &taps, true, t1 + RELEASE_HOLD), Tap::Release);
         // The hint shows for 3 s after the refusal, not longer.
         assert!(e.show_hint(t1 + RELEASE_HOLD - Duration::from_millis(1)));
         assert!(!e.show_hint(t1 + RELEASE_HOLD));
@@ -146,9 +218,9 @@ mod tests {
         let t0 = Instant::now();
         let taps = LocalTaps::default();
         let mut e = ScreenEstop::default();
-        assert_eq!(e.tap(&taps, false, t0), Tap::Engage);
+        assert_eq!(tap(&mut e, &taps, false, t0), Tap::Engage);
         for i in 1..120 {
-            assert_eq!(e.tap(&taps, true, t0 + Duration::from_millis(500 * i)), Tap::TooSoon, "tap {i}");
+            assert_eq!(tap(&mut e, &taps, true, t0 + Duration::from_millis(500 * i)), Tap::TooSoon, "tap {i}");
         }
     }
 
@@ -159,7 +231,7 @@ mod tests {
         let taps = LocalTaps::default();
         let mut e = ScreenEstop::default();
         for i in 0..10 {
-            assert_eq!(e.tap(&taps, false, t0 + Duration::from_millis(i)), Tap::Engage);
+            assert_eq!(tap(&mut e, &taps, false, t0 + Duration::from_millis(i)), Tap::Engage);
         }
         // A clock reading older than the last tap (two threads) counts as "just now".
         taps.engaged(t0 + Duration::from_secs(10));

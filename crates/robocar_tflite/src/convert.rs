@@ -859,7 +859,7 @@ impl Converter<'_> {
                 // from r + 1 as norm_axis(_, r + 1) would.
                 let r = x.len() as i64;
                 let a = n.int("axis", 1);
-                let a = if a < 0 { a + r } else { a };
+                let a = if a < 0 { a + r + 1 } else { a };
                 if !(0..=r).contains(&a) {
                     return Err(format!("Flatten axis {} out of range for rank {r}", n.int("axis", 1)));
                 }

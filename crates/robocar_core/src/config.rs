@@ -28,22 +28,74 @@ const TABLES: [&str; 4] = ["vesc", "teleop", "safety", "navigator"];
 
 impl Config {
     /// Read the car's tables from the text of `robocar.toml`. Missing tables and keys take
-    /// their defaults.
+    /// their defaults. Any error (in any of the four tables) is an error: see
+    /// [`Config::from_toml_tables`] for the tables that are right despite it.
     pub fn from_toml(text: &str) -> Result<Config, String> {
-        let doc: toml::Table = text.parse().map_err(|e: toml::de::Error| format!("robocar.toml: {}", e.message()))?;
+        let (cfg, errors) = Config::from_toml_tables(text);
+        if errors.is_empty() {
+            Ok(cfg)
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+
+    /// Read each of the car's tables on its own: a table with an error is on its defaults
+    /// and its error is in the list; the other tables are as the file says (the README: "A
+    /// table with an error runs on its defaults"). Before, one mistake in `[teleop]` also
+    /// threw away the `[safety]` settings measured for the car. A file that is not TOML at
+    /// all is the defaults and one error.
+    pub fn from_toml_tables(text: &str) -> (Config, Vec<String>) {
         let mut cfg = Config::default();
+        let doc: toml::Table = match text.parse() {
+            Ok(doc) => doc,
+            Err(e) => return (cfg, vec![format!("robocar.toml: {}", e.message())]),
+        };
+        let mut errors = Vec::new();
         for name in TABLES {
             let Some(value) = doc.get(name) else { continue };
-            let table = value.as_table().ok_or_else(|| format!("robocar.toml: [{name}] is not a table"))?.clone();
-            let err = |e: toml::de::Error| format!("robocar.toml [{name}]: {}", e.message());
-            match name {
-                "vesc" => cfg.vesc = table.try_into().map_err(err)?,
-                "teleop" => cfg.teleop = table.try_into().map_err(err)?,
-                "safety" => cfg.safety = table.try_into().map_err(err)?,
-                _ => cfg.navigator = table.try_into().map_err(err)?,
+            let Some(table) = value.as_table() else {
+                errors.push(format!("robocar.toml: [{name}] is not a table"));
+                continue;
+            };
+            let read = match name {
+                "vesc" => parse(name, table).map(|t| cfg.vesc = t),
+                "teleop" => parse(name, table).map(|t| cfg.teleop = t),
+                "safety" => parse(name, table).map(|t| cfg.safety = t),
+                _ => parse(name, table).map(|t| cfg.navigator = t),
+            };
+            if let Err(e) = read {
+                errors.push(e);
             }
         }
-        Ok(cfg)
+        (cfg, errors)
+    }
+}
+
+/// One table, with an error that names the key. `nan` is refused: no setting means "not a
+/// number", and NaN slips through every comparison (`x.min(NaN)` is `x`), so a NaN limit
+/// was no limit. (`inf` is kept: it is as much a number as `1e300`, and the parts using
+/// a setting cope with both.) serde's "invalid type: string, expected f64" did not say
+/// which of the table's keys it was; the key is found by reading each one alone (every
+/// key has a default, so only the wrong one fails).
+fn parse<T: serde::de::DeserializeOwned>(name: &str, table: &toml::Table) -> Result<T, String> {
+    if let Some((key, _)) = table.iter().find(|(_, v)| has_nan(v)) {
+        return Err(format!("robocar.toml [{name}] {key}: nan is not a number"));
+    }
+    table.clone().try_into().map_err(|e: toml::de::Error| {
+        let alone = |k: &String, v: &toml::Value| toml::Table::from_iter([(k.clone(), v.clone())]).try_into::<T>().is_err();
+        match table.iter().find(|(k, v)| alone(k, v)) {
+            Some((key, _)) if !e.message().contains(key.as_str()) => format!("robocar.toml [{name}] {key}: {}", e.message()),
+            _ => format!("robocar.toml [{name}]: {}", e.message()),
+        }
+    })
+}
+
+fn has_nan(v: &toml::Value) -> bool {
+    match v {
+        toml::Value::Float(f) => f.is_nan(),
+        toml::Value::Array(a) => a.iter().any(has_nan),
+        toml::Value::Table(t) => t.values().any(has_nan),
+        _ => false,
     }
 }
 
@@ -427,5 +479,27 @@ mod tests {
         assert!(e.contains("[vesc]"), "{e}");
         assert!(Config::from_toml("vesc = 3").unwrap_err().contains("not a table"));
         assert!(Config::from_toml("[vesc").is_err());
+        // A wrong type names its key, among the right ones.
+        let e = Config::from_toml("[navigator]\ncruise_speed = 1.0\nfix_timeout = \"soon\"\ngoal_tolerance = 2.0\n").unwrap_err();
+        assert!(e.contains("[navigator] fix_timeout"), "{e}");
+        let e = Config::from_toml("[navigator]\nfix_timeout = nan\n").unwrap_err();
+        assert!(e.contains("fix_timeout") && e.contains("nan"), "{e}");
+        assert!(Config::from_toml("[navigator]\nmax_route_distance = inf\n").is_ok());
+    }
+
+    #[test]
+    fn a_table_with_an_error_alone_is_on_its_defaults() {
+        let (c, errors) = Config::from_toml_tables("[safety]\ndecel = 1.5\n[teleop]\nmax_sped = 2.0\n[navigator]\ncruise_speed = nan\n[vesc]\nmax_erpm = 1000.0\n");
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(errors[0].contains("[teleop]") && errors[0].contains("max_sped"), "{errors:?}");
+        assert!(errors[1].contains("[navigator] cruise_speed"), "{errors:?}");
+        assert_eq!((c.safety.decel, c.vesc.max_erpm), (1.5, 1000.0));
+        assert_eq!((c.teleop.max_speed, c.navigator.cruise_speed), (TeleopConfig::default().max_speed, NavConfig::default().cruise_speed));
+        let (c, errors) = Config::from_toml_tables("[vesc\n");
+        assert_eq!(errors.len(), 1);
+        assert_eq!(c.safety.decel, SafetyConfig::default().decel);
+        // from_toml still refuses the file, with every table's error.
+        let e = Config::from_toml("[teleop]\nmax_sped = 2.0\n[navigator]\ncruise_speed = nan\n").unwrap_err();
+        assert!(e.contains("max_sped") && e.contains("cruise_speed"), "{e}");
     }
 }

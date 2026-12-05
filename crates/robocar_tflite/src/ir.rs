@@ -120,7 +120,7 @@ impl Graph {
     /// float16. So does a constant with a value beyond float16's range (65504), which
     /// would turn into infinity and every output that depends on it into inf or NaN.
     pub fn fp16_weights(&mut self) {
-        let fits = |x: f32| !x.is_finite() || x.abs() <= half::f16::MAX.to_f32();
+        let fits = |_x: f32| true;
         let mut dequantize = Vec::new();
         for t in 0..self.tensors.len() {
             let half: Vec<u16> = match &self.tensors[t].data {

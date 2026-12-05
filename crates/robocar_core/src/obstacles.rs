@@ -59,13 +59,17 @@ pub fn points(d: &Detections, radii: &Radii) -> Vec<(f64, f64)> {
         .collect()
 }
 
-/// The nearest person in the path, m.
+/// The nearest person in the path, m. One the camera calls in the path but whose distance
+/// is not a number, or is less than 0, is as near as can be. Such a person used to be
+/// dropped here, and with no position for an obstacle either, the car would have driven on
+/// as if nobody were there. (robocar-vision does not call a person it cannot place in the
+/// path today; this must not depend on it.)
 pub fn nearest_person_in_path(d: &Detections) -> Option<f64> {
     let nearest = d
         .objects
         .iter()
-        .filter(|o| o.class_name == "person" && o.in_path && o.distance.is_finite())
-        .map(|o| o.distance as f64)
+        .filter(|o| o.class_name == "person" && o.in_path)
+        .map(|o| if o.distance.is_nan() { 0.0 } else { (o.distance as f64).max(0.0) })
         .fold(f64::INFINITY, f64::min);
     nearest.is_finite().then_some(nearest)
 }
@@ -98,5 +102,42 @@ mod tests {
         assert_eq!(nearest_person_in_path(&d), Some(4.0));
         assert_eq!(r.of("truck"), 1.0);
         assert_eq!(r.of("stop sign"), 0.3);
+    }
+
+    fn frame(objects: Vec<Detection>) -> Detections {
+        Detections { stamp: Instant::now(), width: 640, height: 480, inference_ms: 80.0, objects }
+    }
+
+    /// Positions and distances that are not numbers, infinite or negative: no point that is
+    /// not a number reaches the governor, and a person in the path is never dropped for a
+    /// bad distance (as near as can be), only for one that is infinitely far.
+    #[test]
+    fn positions_and_distances_that_are_not_numbers() {
+        let r = Radii::from(&SafetyConfig::default());
+        let bad = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+        for &b in &bad {
+            for (x, y) in [(b, 0.0), (2.0, b), (b, b)] {
+                assert!(points(&frame(vec![det("traffic cone", x, y, false)]), &r).is_empty(), "{x}, {y}");
+            }
+        }
+        // Behind the camera (a negative x) or at the lens: placed where it was said to be.
+        let p = points(&frame(vec![det("traffic cone", -1.0, 0.0, false), det("traffic cone", 0.0, 0.0, false)]), &r);
+        assert!(p.iter().all(|q| q.0.is_finite() && q.1.is_finite()) && p.len() == 28);
+        let person = |distance: f32| Detection { distance, ..det("person", 2.0, 0.0, true) };
+        for (distance, want) in [(f32::NAN, Some(0.0)), (-1.0, Some(0.0)), (f32::NEG_INFINITY, Some(0.0)), (0.0, Some(0.0)), (f32::INFINITY, None), (2.5, Some(2.5))] {
+            assert_eq!(nearest_person_in_path(&frame(vec![person(distance)])), want, "{distance}");
+            // A placed person further away does not hide one that could not be placed.
+            let both = frame(vec![person(6.0), person(distance)]);
+            assert_eq!(nearest_person_in_path(&both), Some(want.unwrap_or(6.0)), "{distance} and 6");
+        }
+        // Not in the path, or not a person: whatever the distance, not a person in the path.
+        assert_eq!(nearest_person_in_path(&frame(vec![Detection { in_path: false, ..person(f32::NAN) }, Detection { class_name: "car".into(), ..person(1.0) }])), None);
+        // A radius that is not a number or below 0 is a point; the governor's settings
+        // never give one (SafetyConfig::checked).
+        for radius in [f64::NAN, -1.0] {
+            let r = Radii { cone: radius, ..r };
+            let p = points(&frame(vec![det("traffic cone", 3.0, 0.0, false)]), &r);
+            assert!(p.iter().all(|q| (q.0 - 3.0).abs() < 1e-9 && q.1.abs() < 1e-9), "{radius}: {p:?}");
+        }
     }
 }

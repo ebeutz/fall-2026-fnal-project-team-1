@@ -112,7 +112,6 @@ fn every_key_refuses_a_value_of_the_wrong_type() {
 /// The error says which key has the wrong type: "invalid type: string, expected f64" on
 /// the phone's screen does not say which of the 90 keys to fix.
 #[test]
-#[ignore = "bug in robocar_core/src/config.rs (not this tester's file): a wrong type is reported without the key's name"]
 fn a_wrong_type_names_the_key() {
     for (t, key, value) in shipped_keys() {
         let w = if value.is_str() { "1" } else { "\"x\"" };
@@ -157,9 +156,10 @@ fn unknown_keys_and_misshapen_tables_are_named() {
     assert_eq!(c.teleop.max_speed, 1.0);
 }
 
-/// How each number takes NaN, negative, zero and huge values. The parser checks types, not
-/// ranges: these all parse, and the parts using them must cope (the governor's own test
-/// covers `[safety]`). Pinned here so that a change is a decision.
+/// How each number takes negative, zero, huge and infinite values (NaN is refused, see
+/// `nan_is_reported`). The parser checks types, not ranges: these all parse, and the parts
+/// using them must cope (the governor's own test covers `[safety]`). Pinned here so that a
+/// change is a decision.
 #[test]
 fn numbers_parse_whatever_their_size() {
     for (t, key, value) in shipped_keys() {
@@ -179,7 +179,6 @@ fn numbers_parse_whatever_their_size() {
 /// No key of the car's tables has NaN as a meaning, and NaN slips through comparisons
 /// (`x.min(NaN)` is `x`): `nan` should be reported like a value of the wrong type.
 #[test]
-#[ignore = "bug in robocar_core/src/config.rs (not this tester's file): `nan` is accepted for every number of [vesc], [teleop], [safety] and [navigator]"]
 fn nan_is_reported() {
     for (t, key, value) in shipped_keys() {
         if value.is_float() {
@@ -190,18 +189,19 @@ fn nan_is_reported() {
 
 /// The README and the shipped file say "A table with an error runs on its defaults": one
 /// mistake in `[teleop]` should not also throw away the `[safety]` settings measured for
-/// this car. `Config::from_toml` gives one error for the whole file, and the app then runs
-/// all four tables on their defaults.
+/// this car. (Before `Config::from_toml_tables`, `Config::from_toml` gave one error for the
+/// whole file and the app ran all four tables on their defaults.)
 #[test]
-#[ignore = "bug in robocar_core/src/config.rs (not this tester's file): an error in one table puts all four car tables on their defaults"]
 fn an_error_in_one_table_keeps_the_others() {
     let text = "[safety]\ndecel = 1.5\nmax_speed = 1.0\n[teleop]\nmax_sped = 2.0\n";
     // The error is reported...
     let e = Config::from_toml(text).unwrap_err();
     assert!(e.contains("[teleop]") && e.contains("max_sped"));
-    // ...but the [safety] settings must survive it. There is no API that returns the good
-    // tables with the errors; this checks the one the app uses.
-    let c = Config::from_toml(text).unwrap_or_default();
+    // ...but the [safety] settings must survive it: `from_toml_tables` gives the tables
+    // that are right with the errors of the others (`from_toml` is one Result for the file).
+    let (c, errors) = Config::from_toml_tables(text);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("[teleop]") && errors[0].contains("max_sped"), "{errors:?}");
     assert_eq!((c.safety.decel, c.safety.max_speed), (1.5, 1.0), "the measured [safety] values were dropped");
 }
 

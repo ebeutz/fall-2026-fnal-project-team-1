@@ -1,7 +1,8 @@
 //! Phone website: a script-free HTML page plus a JSON API. It asks for no password:
 //! anyone who can reach port 8000 can use it, the emergency stop and the route controls
 //! included. Only the car's own page (or a client that sends `X-Car-Request: 1`) can
-//! post to it, so a web page from elsewhere open on the phone cannot.
+//! post to it, so a web page from elsewhere open on the phone cannot; the one exception
+//! is engaging the emergency stop, which anyone may do.
 //!
 //! Ported from github.com/ebeutz/Autonomous-Robocar-Sound (src/web.rs) and extended with
 //! driving: the emergency stop, starting / pausing / stopping a route, uploading routes
@@ -709,16 +710,29 @@ impl App {
     }
 
     fn route(&self, request: &mut Request) -> Reply {
-        if request_header(request, "Host").is_some_and(|h| !local_host(h)) {
-            return text(403, "Forbidden: open the car's page by the phone's address");
-        }
-        let is_post = *request.method() == Method::Post;
-        if is_post && request_header(request, "X-Car-Request") != Some("1") && !same_origin(request) {
-            return text(403, "Forbidden");
-        }
         let url = request.url().to_owned();
         let (path, query) = url.split_once('?').unwrap_or((&url, ""));
         let method = request.method().clone();
+        let host_ok = request_header(request, "Host").is_none_or(local_host);
+        let is_post = method == Method::Post;
+        // From the car's own page (or a script with the header), by the phone's address.
+        let trusted = host_ok && (!is_post || request_header(request, "X-Car-Request") == Some("1") || same_origin(request));
+        let forbidden = || {
+            if host_ok {
+                text(403, "Forbidden")
+            } else {
+                text(403, "Forbidden: open the car's page by the phone's address")
+            }
+        };
+        // Engaging the emergency stop is never refused, whoever asks and however: a
+        // browser that sends no Origin, Referer or Sec-Fetch-Site (an old one, or one
+        // with them turned off) used to get 403 on the page's own E-STOP button. The
+        // worst a forged stop can do is stop the car. Releasing it, and everything else,
+        // stays with the car's own page. So a post to the two drive endpoints is let
+        // through here, and refused below unless it is trusted or the action is "estop".
+        if !trusted && !(is_post && matches!(path, "/drive" | "/api/drive")) {
+            return forbidden();
+        }
         // The body of a post, or the reply that refuses it.
         macro_rules! body {
             () => {
@@ -757,7 +771,11 @@ impl App {
             ("/drive", Method::Post) => {
                 let body = body!();
                 let get = |k| form_field(&body, k);
-                let outcome = self.drive_action(&get("action").unwrap_or_default(), get("route").as_deref(), get("speed").as_deref(), get("target").as_deref());
+                let action = get("action").unwrap_or_default();
+                if !trusted && action != "estop" {
+                    return forbidden();
+                }
+                let outcome = self.drive_action(&action, get("route").as_deref(), get("speed").as_deref(), get("target").as_deref());
                 let anchor = match outcome {
                     DriveOutcome::EStopOn | DriveOutcome::EStopOff | DriveOutcome::ReleaseTooSoon => "top",
                     DriveOutcome::Recalibrating => "camera",
@@ -794,7 +812,11 @@ impl App {
                 let data: Value = serde_json::from_str(&body!()).unwrap_or(Value::Null);
                 // A value as text; null is no value (as a missing key), not the text "null".
                 let s = |k: &str| data.get(k).filter(|v| !v.is_null()).map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()));
-                drive_json(self.drive_action(&s("action").unwrap_or_default(), s("route").as_deref(), s("speed").as_deref(), s("target").as_deref()))
+                let action = s("action").unwrap_or_default();
+                if !trusted && action != "estop" {
+                    return forbidden();
+                }
+                drive_json(self.drive_action(&action, s("route").as_deref(), s("speed").as_deref(), s("target").as_deref()))
             }
             ("/api/route", Method::Post) => {
                 let name = form_field(query, "name");
@@ -1477,16 +1499,22 @@ mod tests {
         let wait = Duration::from_secs(5);
         assert_eq!(raw_request(port, "GET / HTTP/1.1\r\nHost: car:8000\r\nConnection: close\r\n\r\n", wait).unwrap(), "HTTP/1.1 200 OK");
         assert_eq!(raw_request(port, "GET /api/status HTTP/1.1\r\nHost: car:8000\r\nConnection: close\r\n\r\n", wait).unwrap(), "HTTP/1.1 200 OK");
-        let post = |headers: &str| {
-            let r = format!("POST /drive HTTP/1.1\r\nHost: car:8000\r\n{headers}Content-Type: application/x-www-form-urlencoded\r\nContent-Length: 12\r\nConnection: close\r\n\r\naction=estop");
+        let post = |headers: &str, action: &str| {
+            let r = format!("POST /drive HTTP/1.1\r\nHost: car:8000\r\n{headers}Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\naction={action}", 7 + action.len());
             raw_request(port, &r, wait).unwrap()
         };
-        for foreign in ["Origin: http://elsewhere.example\r\n", "Origin: http://car:8000.elsewhere.example\r\n", "Referer: http://elsewhere.example/car:8000/\r\n", "Sec-Fetch-Site: cross-site\r\n", ""] {
-            assert_eq!(post(foreign), "HTTP/1.1 403 Forbidden", "{foreign:?}");
+        let foreign = ["Origin: http://elsewhere.example\r\n", "Origin: http://car:8000.elsewhere.example\r\n", "Referer: http://elsewhere.example/car:8000/\r\n", "Sec-Fetch-Site: cross-site\r\n", ""];
+        for f in foreign {
+            assert_eq!(post(f, "release"), "HTTP/1.1 403 Forbidden", "{f:?}");
         }
         assert!(drive.0.lock().unwrap().is_empty());
-        assert_eq!(post("Origin: http://car:8000\r\n"), "HTTP/1.1 303 See Other");
-        assert_eq!(post("Referer: http://car:8000/?drive=sent\r\n"), "HTTP/1.1 303 See Other");
+        // Except the emergency stop: stopping the car is never refused.
+        for f in foreign {
+            assert_eq!(post(f, "estop"), "HTTP/1.1 303 See Other", "{f:?}");
+        }
+        drive.0.lock().unwrap().clear();
+        assert_eq!(post("Origin: http://car:8000\r\n", "estop"), "HTTP/1.1 303 See Other");
+        assert_eq!(post("Referer: http://car:8000/?drive=sent\r\n", "estop"), "HTTP/1.1 303 See Other");
         assert_eq!(*drive.0.lock().unwrap(), vec!["estop true", "estop true"]);
         let _ = std::fs::remove_dir_all(&dir);
     }

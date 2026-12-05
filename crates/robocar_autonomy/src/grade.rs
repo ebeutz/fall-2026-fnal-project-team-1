@@ -223,9 +223,10 @@ mod tests {
     // ---------------------------------------------------------------------------------
     // Edges (TEST-NAV's matrix).
 
-    /// Drive at `v` over ground of height `h(x)`, the barometer at 10 Hz with `noise` (hPa,
-    /// from a fixed sequence) and `drift` (hPa/s), the tilt at 20 Hz: the grade at the end.
-    fn drive_over(g: &mut Grade, t0: f64, secs: f64, v: f64, h: impl Fn(f64) -> f64, noise: f64, drift: f64, mount: f64) -> (f64, Option<f64>) {
+    /// Drive at `v` over ground of height `h(x)`, the barometer at 10 Hz with `baro`'s noise
+    /// (hPa, from a fixed sequence) and drift (hPa/s), the tilt at 20 Hz: the grade at the end.
+    fn drive_over(g: &mut Grade, t0: f64, secs: f64, v: f64, h: impl Fn(f64) -> f64, baro: (f64, f64), mount: f64) -> (f64, Option<f64>) {
+        let (noise, drift) = baro;
         let mut seed = 12345u64;
         let mut x = 0.0;
         let mut t = t0;
@@ -256,7 +257,7 @@ mod tests {
             let mut worst = 0f64;
             let mut t = 0.0;
             for _ in 0..12 {
-                let (t1, grade) = drive_over(&mut g, t, 10.0, 1.2, |_| 0.0, noise, drift, 0.1);
+                let (t1, grade) = drive_over(&mut g, t, 10.0, 1.2, |_| 0.0, (noise, drift), 0.1);
                 t = t1 + 0.05;
                 worst = worst.max(grade.unwrap_or(0.0).abs());
             }
@@ -268,7 +269,7 @@ mod tests {
     #[test]
     fn reversing_down_a_slope() {
         let mut g = Grade::new();
-        let (t, _) = drive_over(&mut g, 0.0, 20.0, -1.0, |x| 0.15 * x, 0.0, 0.0, 0.1);
+        let (t, _) = drive_over(&mut g, 0.0, 20.0, -1.0, |x| 0.15 * x, (0.0, 0.0), 0.1);
         let grade = g.grade(t).expect("known");
         assert!((grade - 0.15).abs() < 0.03, "{grade}");
     }
@@ -289,9 +290,9 @@ mod tests {
         assert_eq!(g.grade(0.0), None);
         // With a barometer, a single wild reading among good ones is no 40 % slope.
         let mut g = Grade::new();
-        let (t, _) = drive_over(&mut g, 0.0, 20.0, 1.2, |_| 0.0, 0.0, 0.0, 0.1);
+        let (t, _) = drive_over(&mut g, 0.0, 20.0, 1.2, |_| 0.0, (0.0, 0.0), 0.1);
         g.on_pressure(t + 0.05, f64::NAN);
-        let (t, grade) = drive_over(&mut g, t + 0.1, 2.0, 1.2, |_| 0.0, 0.0, 0.0, 0.1);
+        let (t, grade) = drive_over(&mut g, t + 0.1, 2.0, 1.2, |_| 0.0, (0.0, 0.0), 0.1);
         assert!(grade.unwrap_or(0.0).abs() < 0.03, "{grade:?} at {t}");
     }
 
@@ -300,7 +301,7 @@ mod tests {
     #[test]
     fn a_long_stop() {
         let mut g = Grade::new();
-        let (t, _) = drive_over(&mut g, 0.0, 15.0, 1.2, |_| 0.0, 0.0, 0.0, 0.1);
+        let (t, _) = drive_over(&mut g, 0.0, 15.0, 1.2, |_| 0.0, (0.0, 0.0), 0.1);
         // Five minutes standing, the pressure falling 0.5 hPa (4 m of "height").
         let mut t2 = t;
         for k in 0..3000 {
@@ -310,7 +311,7 @@ mod tests {
             g.on_travel(t2, 0.0, 0.0);
         }
         assert_eq!(g.grade(t2).filter(|g| g.abs() > 0.03), None, "{:?}", g.grade(t2));
-        let (_, grade) = drive_over(&mut g, t2 + 0.1, 3.0, 1.2, |_| 0.0, 0.0, 0.0, 0.1);
+        let (_, grade) = drive_over(&mut g, t2 + 0.1, 3.0, 1.2, |_| 0.0, (0.0, 0.0), 0.1);
         assert!(grade.unwrap_or(0.0).abs() < 0.03, "{grade:?}");
     }
 }

@@ -111,7 +111,9 @@ impl<M: 'static, T: Send + 'static> Model<M, T> {
             State::Running(w) => match w.status.load(Ordering::SeqCst) {
                 LOADING => Status::Loading,
                 READY => Status::Ready(w.about.lock().unwrap().clone()),
-                _ => Status::Retrying(w.about.lock().unwrap().clone(), Instant::now()),
+                // Failed, and retired at the next frame: it is loaded again after the wait
+                // `retire` will plan (it said "trying again in 0 s" until that frame).
+                _ => Status::Retrying(w.about.lock().unwrap().clone(), Instant::now() + self.next_wait()),
             },
             State::Idle(at) => match &self.why {
                 Some(why) => Status::Retrying(why.clone(), *at),
@@ -210,6 +212,12 @@ impl<M: 'static, T: Send + 'static> Model<M, T> {
         }
     }
 
+    /// The wait before the next load: twice as long after every load that did not lead to a
+    /// good frame.
+    fn next_wait(&self) -> Duration {
+        self.retry.0.saturating_mul(1 << self.reloads.min(16)).min(self.retry.1)
+    }
+
     /// Let go of the worker and plan the next load. Its thread ends and drops the model
     /// once its job queue is gone, unless it is `stuck` in the driver.
     fn retire(&mut self, stuck: bool, why: String) {
@@ -221,8 +229,7 @@ impl<M: 'static, T: Send + 'static> Model<M, T> {
             self.state = State::Off;
             return;
         }
-        // Twice as long after every load that did not lead to a good frame.
-        let wait = self.retry.0.saturating_mul(1 << self.reloads.min(16)).min(self.retry.1);
+        let wait = self.next_wait();
         self.reloads += 1;
         log::warn!("loading the model again in {:.0} s", wait.as_secs_f64());
         self.state = State::Idle(Instant::now() + wait);

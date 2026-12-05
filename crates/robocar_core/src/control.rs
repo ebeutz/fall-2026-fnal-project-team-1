@@ -109,6 +109,8 @@ impl Control {
         // take a limit away is the shipped one (the obstacles' radii, the impact and stall
         // watch, the night's limits).
         cfg.safety = cfg.safety.checked();
+        // The steering's reach comes from the servo's stops: as the VESC driver reads them.
+        cfg.vesc = cfg.vesc.checked();
         Control {
             epoch,
             teleop: Teleop::default(),

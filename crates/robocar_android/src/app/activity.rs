@@ -196,19 +196,23 @@ fn touch(y: f32, process: &Process, screen: &Screen, app: &AndroidApp) {
     let shared = process.shared();
     if screen.touch_in_bar(y) {
         let engaged = process.estop();
-        let tap = screen.estop.lock().unwrap_or_else(|p| p.into_inner()).tap(&*process.taps, engaged, Instant::now());
-        match (tap, shared) {
-            (Tap::Engage, _) => {
-                // Before the car exists this is latched and engaged when it does.
-                log::warn!("emergency stop: engaged on the screen");
-                process.engage_estop();
-            }
-            (Tap::Release, Some(s)) => {
+        // The engage or release runs under the shared tap memory's lock (as the website's
+        // does), so a stop tapped elsewhere between the 3 s check and the release is not undone.
+        let engage = || {
+            // Before the car exists this is latched and engaged when it does.
+            log::warn!("emergency stop: engaged on the screen");
+            process.engage_estop();
+        };
+        let release = || match &shared {
+            Some(s) => {
                 log::info!("emergency stop: released on the screen");
                 s.car.set_estop(false);
             }
-            (Tap::Release, None) => log::info!("emergency stop: no release before the car has started"),
-            (Tap::TooSoon, _) => log::info!("emergency stop: release refused (tapped within 3 s)"),
+            None => log::info!("emergency stop: no release before the car has started"),
+        };
+        let tap = screen.estop.lock().unwrap_or_else(|p| p.into_inner()).tap(&*process.taps, engaged, Instant::now(), engage, release);
+        if tap == Tap::TooSoon {
+            log::info!("emergency stop: release refused (tapped within 3 s)");
         }
     } else if shared.is_none_or(|s| !s.status().missing.is_empty()) {
         ask_permissions(app);

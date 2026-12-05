@@ -104,12 +104,12 @@ impl CarStop for Arc<Shared> {
 }
 
 impl TapMemory for EstopTaps {
-    fn engaged(&self, now: Instant) {
-        EstopTaps::engaged(self, now)
+    fn engage_with(&self, now: Instant, engage: &mut dyn FnMut()) {
+        EstopTaps::engage_with(self, now, engage)
     }
 
-    fn may_release(&self, now: Instant) -> bool {
-        EstopTaps::may_release(self, now)
+    fn release_with(&self, now: Instant, release: &mut dyn FnMut()) -> bool {
+        EstopTaps::release_with(self, now, release).is_some()
     }
 }
 
