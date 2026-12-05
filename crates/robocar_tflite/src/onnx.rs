@@ -1,7 +1,6 @@
 //! A minimal ONNX reader: the few protobuf messages and fields of onnx.proto
 //! (github.com/onnx/onnx, Apache-2.0) the converter needs, decoded with prost. Field numbers
-//! are those of onnx.proto; everything else in the file is skipped. Written for this crate
-//! (not taken from yolo_vk).
+//! are those of onnx.proto; everything else in the file is skipped.
 
 use prost::Message;
 use std::collections::HashMap;

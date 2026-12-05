@@ -123,25 +123,57 @@ struct Converter<'a> {
     relaid: HashMap<(usize, Layout), usize>,
 }
 
+/// Fixes the inputs' dynamic dimensions (0 in `onnx::Graph`): a dynamic batch is 1, and
+/// `size` ([H, W]) sets the height and width of every 4-D (NCHW) input, dynamic or not.
+/// The TFLite graph has static shapes, and a detector made of convolutions runs at any size
+/// its strides divide: exported square, it can run at the camera's aspect instead, with no
+/// pixels spent on letterbox padding.
+pub fn set_input_size(g: &mut onnx::Graph, size: Option<[usize; 2]>) -> Result<(), String> {
+    for (name, shape) in &mut g.inputs {
+        if shape.first() == Some(&0) {
+            shape[0] = 1;
+        }
+        if let (Some([h, w]), 4) = (size, shape.len()) {
+            if h == 0 || w == 0 {
+                return Err(format!("input size {h}x{w}"));
+            }
+            shape[2] = h;
+            shape[3] = w;
+        }
+        if shape.contains(&0) {
+            return Err(format!("input {name} has a dynamic shape {shape:?} (0 = dynamic): give its size"));
+        }
+    }
+    Ok(())
+}
+
 /// The ops that start the selection tail of an end-to-end (NMS-free) detector export.
 const SELECTION_OPS: [&str; 2] = ["TopK", "NonMaxSuppression"];
 
 /// Chooses the graph's output and drops the nodes it does not need. With `output`, that
-/// tensor is the output. Without, an end-to-end detector export (Ultralytics' YOLO26 has
-/// ReduceMax -> TopK -> GatherElements -> TopK -> Gather after its one-to-one head) is cut
-/// where its selection tail starts: at the last tensor that everything after it is
-/// computed from (for YOLO26 the head's [1, anchors, 4 + classes]: boxes x1 y1 x2 y2 in
-/// input pixels, then every class's score). The caller does the top-k selection itself.
+/// tensor is the output. Without, a detector export's post-processing tail is cut off where
+/// it starts, at the last tensor that everything after it is computed from (with
+/// constants). Two kinds of tail are recognised:
+/// - Box decoding with a distribution focal loss (DFL) head, as anchor-free YOLO exports
+///   (YOLOv8/v9/11; LibreYOLO9t) end: Split into box and class channels, a Softmax over
+///   each side's 16 bins, the expectation (Mul or 1x1 Conv by 0..15, ReduceSum), then
+///   anchor points and strides. The cut is at the head's raw [1, 4 * 16 + classes,
+///   anchors] (for LibreYOLO9t, `/head/Concat_23_output_0`); the caller decodes it.
+/// - The selection of an end-to-end detector (ReduceMax -> TopK -> Gather ...): the cut
+///   is at its [1, anchors, 4 + classes]; the caller does the top-k selection.
 ///
-/// Why cut rather than translate the tail: TOPK_V2 and GATHER exist in TFLite, but the GPU
-/// delegate has neither and NPUs rarely do, so the graph would end in a CPU partition, with
-/// a copy out of the accelerator in the middle of the frame anyway. The selection is a few
-/// microseconds of Rust over 8400 anchors. Returns the output chosen when it is not the
-/// graph's own.
+/// Why cut rather than translate the tail: the anchor points and strides are constants
+/// made for the export's input size, so the graph would only be right at that size; the
+/// Softmax runs over a middle axis (TFLite's only takes the last, so TRANSPOSEs around
+/// it); TOPK_V2 and GATHER exist in TFLite, but the GPU delegate has neither and NPUs
+/// rarely do, so the graph would end in a CPU partition, with a copy out of the
+/// accelerator in the middle of the frame anyway. Decoding in Rust costs next to nothing:
+/// the box of an anchor is only worked out once one of its class scores passes the
+/// threshold. Returns the output chosen when it is not the graph's own.
 pub fn select_output(g: &mut onnx::Graph, output: Option<&str>) -> Result<Option<String>, String> {
     let cut = match output {
         Some(o) => Some(o.to_string()),
-        None => selection_tail_input(g),
+        None => tail_input(g),
     };
     if let Some(o) = &cut {
         let known = g.inputs.iter().any(|(n, _)| n == o) || g.nodes.iter().any(|n| n.output.contains(o));
@@ -164,11 +196,19 @@ pub fn select_output(g: &mut onnx::Graph, output: Option<&str>) -> Result<Option
     Ok(cut)
 }
 
-/// The input of an end-to-end export's selection tail: the last single output of a node
-/// before the first selection op that the rest of the graph only reads (with constants
+/// Whether `n` is the Softmax of a DFL box decoder: its result is weighted by the bin
+/// numbers 0, 1, 2, ... (a Mul, or a Conv as in Ultralytics' exports).
+fn is_dfl_softmax(g: &onnx::Graph, n: &NodeProto) -> bool {
+    let arange = |name: &String| g.consts.get(name).is_some_and(|c| c.as_f32().len() >= 2 && c.as_f32().iter().enumerate().all(|(i, &v)| v == i as f32));
+    n.op_type == "Softmax"
+        && g.nodes.iter().any(|m| matches!(m.op_type.as_str(), "Mul" | "Conv") && m.input.contains(&n.output[0]) && m.input.iter().any(arange))
+}
+
+/// The input of a post-processing tail (see `select_output`): the last single output of a
+/// node before the tail's first op that the rest of the graph only reads (with constants
 /// and its own results).
-fn selection_tail_input(g: &onnx::Graph) -> Option<String> {
-    let first = g.nodes.iter().position(|n| SELECTION_OPS.contains(&n.op_type.as_str()))?;
+fn tail_input(g: &onnx::Graph) -> Option<String> {
+    let first = g.nodes.iter().position(|n| SELECTION_OPS.contains(&n.op_type.as_str()) || is_dfl_softmax(g, n))?;
     (0..first).rev().find_map(|j| {
         let [x] = &g.nodes[j].output[..] else { return None };
         let rest = &g.nodes[j + 1..];
@@ -178,9 +218,15 @@ fn selection_tail_input(g: &onnx::Graph) -> Option<String> {
     })
 }
 
-/// Converts a parsed ONNX graph. 4-D inputs become NHWC tensors of the TFLite graph (the
-/// runtime transposes the caller's NCHW input); outputs keep ONNX's shape and layout.
-pub fn convert(src: &onnx::Graph) -> Result<Graph, String> {
+/// Converts a parsed ONNX graph (static shapes: see `set_input_size`). 4-D inputs become
+/// NHWC tensors of the TFLite graph (the runtime transposes the caller's NCHW input).
+/// Outputs come out as the graph stores them, without a last TRANSPOSE to ONNX's order:
+/// an image NHWC, a detector head flattened from NHWC images anchors first ([1, anchors,
+/// channels] for ONNX's [1, channels, anchors]). Moving 1-2 MB once more per frame on
+/// the accelerator is a cost for nothing when the caller can read either order; the
+/// output's shape says which it is. Also returns each output's layout (stored axis i is
+/// ONNX axis `layout[i]`).
+pub fn convert(src: &onnx::Graph) -> Result<(Graph, Vec<Vec<usize>>), String> {
     let values = src.consts.iter().map(|(k, v)| (k.clone(), Value::Const(v.clone()))).collect();
     let mut c = Converter { src, g: Graph::default(), values, relaid: HashMap::new() };
     for (name, shape) in &src.inputs {
@@ -192,16 +238,18 @@ pub fn convert(src: &onnx::Graph) -> Result<Graph, String> {
     for n in &src.nodes {
         c.node(n).map_err(|e| format!("{} ({}): {e}", n.name, n.op_type))?;
     }
+    let mut layouts = Vec::new();
     for name in &src.outputs {
         let d = c.dyn_of(name).map_err(|e| format!("output {name}: {e}"))?;
-        let t = c.relayout(&d, &plain(d.shape.len()))?;
+        let t = d.t;
+        layouts.push(d.layout);
         if c.g.inputs.contains(&t) || c.g.outputs.contains(&t) {
             return Err(format!("output {name} is an input or another output"));
         }
         c.g.tensors[t].name = name.clone();
         c.g.outputs.push(t);
     }
-    Ok(prune(c.g))
+    Ok((prune(c.g), layouts))
 }
 
 /// Drops the nodes nothing needs and the tensors nothing uses.
@@ -334,7 +382,8 @@ impl Converter<'_> {
                 self.values.insert(out, Value::Dyn(d));
             }
             "Conv" => self.conv(n)?,
-            "MaxPool" => self.max_pool(n)?,
+            "MaxPool" => self.pool(n, false)?,
+            "AveragePool" => self.pool(n, true)?,
             "Sigmoid" => {
                 let x = self.dyn_of(&n.input[0])?;
                 let y = self.output(&out, x.shape.clone(), x.layout.clone());
@@ -486,6 +535,22 @@ impl Converter<'_> {
             // ONNX [C*m, 1, kh, kw] -> TFLite [1, kh, kw, C*m]
             let (v, s) = nd::transpose(&wv, &w.shape, &[1, 2, 3, 0]);
             (Op::DepthwiseConv2d { stride, padding, multiplier: o / c }, self.g.const_f32(name, s, v))
+        } else if group > 1 && c % group == 0 && ig == c / group && o % group == 0 {
+            // Grouped, not depthwise (LibreYOLO9t's box branch: 64 channels in 4 groups).
+            // TFLite's CONV_2D only takes groups in recent kernels, NNAPI's CONV_2D never
+            // (it has a separate GROUPED_CONV_2D) and the GPU delegate depends on its
+            // version. So the weights become one dense filter, zero between the groups: a
+            // plain convolution every delegate runs, at `group` times this layer's
+            // arithmetic, rather than SPLIT + `group` convolutions + CONCATENATION (more
+            // ops to launch, and more memory traffic).
+            let (og, k) = (o / group, kh * kw);
+            let mut dense = vec![0f32; o * c * k];
+            for oc in 0..o {
+                let first = oc / og * ig;
+                dense[(oc * c + first) * k..][..ig * k].copy_from_slice(&wv[oc * ig * k..][..ig * k]);
+            }
+            let (v, s) = nd::transpose(&dense, &[o, c, kh, kw], &[0, 2, 3, 1]);
+            (Op::Conv2d { stride, padding }, self.g.const_f32(name, s, v))
         } else {
             return Err(format!("group {group} with {c} input channels and weights {:?} is not supported", w.shape));
         };
@@ -509,7 +574,7 @@ impl Converter<'_> {
         Ok(y)
     }
 
-    fn max_pool(&mut self, n: &NodeProto) -> Result<(), String> {
+    fn pool(&mut self, n: &NodeProto, avg: bool) -> Result<(), String> {
         let x = self.dyn_of(&n.input[0])?;
         let k = n.ints("kernel_shape").ok_or("no kernel_shape")?;
         let [kh, kw] = k[..] else { return Err(format!("kernel {k:?} is not 2-D")) };
@@ -520,15 +585,20 @@ impl Converter<'_> {
         }
         let (padding, pads, out) = Self::padding(n, [x.shape[2], x.shape[3]], filter, stride)?;
         if pads != [0; 4] {
-            // Zero padding would change the maximum of negative values.
+            // Zero padding would change the maximum of negative values, and the mean.
             return Err(format!("pads {pads:?} are neither SAME nor VALID"));
+        }
+        if avg && padding == Padding::Same && n.int("count_include_pad", 0) != 0 {
+            // TFLite leaves the padding out of the mean.
+            return Err("count_include_pad with padding is not supported".into());
         }
         if n.int("ceil_mode", 0) != 0 {
             return Err("ceil_mode is not supported".into());
         }
         let xt = self.relayout(&x, &nhwc())?;
         let y = self.output(&n.output[0], vec![x.shape[0], x.shape[1], out[0], out[1]], nhwc());
-        self.g.node(Op::MaxPool2d { stride, filter, padding }, vec![xt], vec![y]);
+        let op = if avg { Op::AvgPool2d { stride, filter, padding } } else { Op::MaxPool2d { stride, filter, padding } };
+        self.g.node(op, vec![xt], vec![y]);
         Ok(())
     }
 

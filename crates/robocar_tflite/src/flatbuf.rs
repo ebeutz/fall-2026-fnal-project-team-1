@@ -19,6 +19,7 @@ const fn slot(i: u16) -> u16 {
 fn builtin_code(op: &Op) -> i32 {
     match op {
         Op::Add => 0,
+        Op::AvgPool2d { .. } => 1,
         Op::Concat { .. } => 2,
         Op::Conv2d { .. } => 3,
         Op::DepthwiseConv2d { .. } => 4,
@@ -110,7 +111,7 @@ fn options<'a>(b: &mut FlatBufferBuilder<'a>, op: &Op, new_shape: Option<&[i32]>
             b.push_slot(slot(3), *multiplier as i32, 0);
             2
         }
-        Op::MaxPool2d { stride, filter, padding } => {
+        Op::MaxPool2d { stride, filter, padding } | Op::AvgPool2d { stride, filter, padding } => {
             b.push_slot(slot(0), pad(padding), 0);
             b.push_slot(slot(1), stride[1] as i32, 0);
             b.push_slot(slot(2), stride[0] as i32, 0);

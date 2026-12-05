@@ -2,9 +2,9 @@
 //!
 //! The app hands every camera frame (upright RGB) to `Detector::process`, which returns
 //! the objects in it as `robocar_core::msgs::Detections`. Two detectors run on the frame:
-//! - YOLO26n (COCO: people, vehicles, stop signs, traffic lights, animals, ...), with
-//!   TensorFlow Lite on the phone and tract on any other machine (see `engine`). On the
-//!   Pi it ran on the GPU through yolo_vk, which only suited the Pi's GPU.
+//! - LibreYOLO9t, a YOLOv9-T (COCO: people, vehicles, stop signs, traffic lights, animals,
+//!   ...), with TensorFlow Lite on the phone and tract on any other machine (see `engine`
+//!   and `yolo`).
 //! - A colour detector for traffic cones, which COCO has no class for (unless the model is
 //!   one trained with a cone class: give its names in `class_names`).
 //!

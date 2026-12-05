@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! cargo run --release -p robocar_vision --example detect_pictures -- \
-//!     yolo26n_384x640.onnx photo.jpg [more.jpg ...] [--threads 4] [--frame 640x480] [--repeat 5] [--pitch 0]
+//!     LibreYOLO9t.onnx photo.jpg [more.jpg ...] [--threads 4] [--frame 640x480] [--repeat 5] [--pitch 0]
 //! ```
 //!
 //! Each picture is scaled and centre-cropped to the camera's frame size (`--frame`), then

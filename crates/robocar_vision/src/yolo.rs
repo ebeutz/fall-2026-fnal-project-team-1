@@ -1,10 +1,18 @@
-//! YOLO before and after the model, the same for every engine: the camera frame
-//! letterboxed into the model's input, and the model's output decoded into boxes in the
-//! frame's pixels. Ported from yolo_vk's `detect` (which did this around the Pi's GPU
-//! engine), so the boxes are those the Pi found in the same picture.
+//! The object model before and after it runs, the same for every engine: LibreYOLO9t
+//! (YOLOv9-T: LibreYOLO's port of MultimediaTechLab/YOLO's weights, COCO, MIT). The camera
+//! frame is letterboxed into the model's input as LibreYOLO prepares images for YOLOv9, and
+//! the model's raw head is decoded into boxes in the frame's pixels as LibreYOLO's
+//! post-processing does (multi-label, class-wise non-maximum suppression).
+//!
+//! The model ends at its head (robocar_tflite cuts the export's decoding tail off, see
+//! `robocar_tflite::network_output`): per anchor 4 x 16 box logits (DFL: each side of the
+//! box, left, top, right, bottom, as a distribution over 0..15 grid cells) and one logit
+//! per class. Anchors are the centres of the cells of the stride 8, 16 and 32 grids, in
+//! that order, each grid row by row; they follow from the input size, so the network can
+//! run at any multiple of 32 (on the phone 480x640: the camera's whole frame).
 
 use anyhow::{bail, Result};
-use image::{imageops::FilterType, RgbImage};
+use image::RgbImage;
 
 /// The 80 COCO class names, indexed by `Det::cls`.
 pub const COCO: [&str; 80] = [
@@ -17,7 +25,17 @@ pub const COCO: [&str; 80] = [
     "scissors", "teddy bear", "hair drier", "toothbrush",
 ];
 
-/// One output tensor of the model, as the ONNX model defines it.
+/// Bins per box side (DFL).
+pub const BINS: usize = 16;
+/// The strides of the head's grids, in the order of its anchors.
+pub const STRIDES: [usize; 3] = [8, 16, 32];
+/// Non-maximum suppression: a box overlapping a better one of its class by more is dropped
+/// (LibreYOLO's default).
+pub const IOU: f32 = 0.45;
+/// At most this many objects per frame (LibreYOLO's `max_det`).
+pub const MAX_DET: usize = 300;
+
+/// One output tensor of the model.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Output {
     pub name: String,
@@ -47,84 +65,162 @@ pub struct Letterbox {
     pub pad_y: u32,
 }
 
-/// Letterbox `img` into a `w` x `h` input (like Ultralytics): scaled to fit, centred, the
-/// rest grey (114).
+/// Letterbox `img` into a `w` x `h` input as LibreYOLO does for YOLOv9: scaled to fit
+/// (sizes rounded down), bilinear as OpenCV's INTER_LINEAR (pixel centres, no
+/// smoothing), centred (the geometry MultimediaTechLab trained the weights with), the rest
+/// grey (114), RGB / 255. A camera frame of the input's size goes in as it is.
 pub fn letterbox(img: &RgbImage, w: usize, h: usize) -> Letterbox {
-    let (w0, h0) = img.dimensions();
-    let r = (w as f32 / w0.max(1) as f32).min(h as f32 / h0.max(1) as f32);
-    let (nw, nh) = (((w0 as f32 * r).round() as u32).clamp(1, w as u32), ((h0 as f32 * r).round() as u32).clamp(1, h as u32));
-    let resized;
-    let src = if (nw, nh) == (w0, h0) {
-        img
-    } else {
-        resized = image::imageops::resize(img, nw, nh, FilterType::Triangle);
-        &resized
-    };
-    let (px, py) = ((w as u32 - nw) / 2, (h as u32 - nh) / 2);
-    let mut input = vec![114.0 / 255.0; 3 * w * h];
+    let (w0, h0) = (img.width() as usize, img.height() as usize);
+    let r = (w as f64 / w0.max(1) as f64).min(h as f64 / h0.max(1) as f64);
+    let (nw, nh) = (((w0 as f64 * r) as usize).clamp(1, w), ((h0 as f64 * r) as usize).clamp(1, h));
+    let (px, py) = ((w - nw) / 2, (h - nh) / 2);
     let plane = w * h;
-    for (x, y, p) in src.enumerate_pixels() {
-        let i = (y + py) as usize * w + (x + px) as usize;
-        for c in 0..3 {
-            input[c * plane + i] = p[c] as f32 / 255.0;
+    let mut input = vec![114.0 / 255.0; 3 * plane];
+    let src = img.as_raw();
+    if (nw, nh) == (w0, h0) {
+        for y in 0..nh {
+            for x in 0..nw {
+                let (s, d) = ((y * w0 + x) * 3, (y + py) * w + x + px);
+                for c in 0..3 {
+                    input[c * plane + d] = src[s + c] as f32 / 255.0;
+                }
+            }
+        }
+    } else {
+        // Source coordinate of a destination pixel centre, and the two neighbours' weights.
+        let taps = |n: usize, n0: usize| -> Vec<(usize, usize, f32)> {
+            let k = n0 as f32 / n as f32;
+            (0..n)
+                .map(|i| {
+                    let s = ((i as f32 + 0.5) * k - 0.5).max(0.0);
+                    let a = (s as usize).min(n0 - 1);
+                    (a, (a + 1).min(n0 - 1), s - a as f32)
+                })
+                .collect()
+        };
+        let (tx, ty) = (taps(nw, w0), taps(nh, h0));
+        for (y, &(y0, y1, fy)) in ty.iter().enumerate() {
+            for (x, &(x0, x1, fx)) in tx.iter().enumerate() {
+                let d = (y + py) * w + x + px;
+                for c in 0..3 {
+                    let p = |xx: usize, yy: usize| src[(yy * w0 + xx) * 3 + c] as f32;
+                    let top = p(x0, y0) + (p(x1, y0) - p(x0, y0)) * fx;
+                    let bottom = p(x0, y1) + (p(x1, y1) - p(x0, y1)) * fx;
+                    input[c * plane + d] = (top + (bottom - top) * fy) / 255.0;
+                }
+            }
         }
     }
-    Letterbox { input, scale: r, pad_x: px, pad_y: py }
+    Letterbox { input, scale: r as f32, pad_x: px as u32, pad_y: py as u32 }
 }
 
-/// The detections of at least `conf` in the model's outputs, in the pixels of the
-/// `w0` x `h0` frame that `lb` was made from. Two output layouts are understood:
-/// - [1, 4 + classes, N]: per anchor a box (cx, cy, w, h) and every class's score (0..1),
-///   as yolo_vk's YOLO26n export has it; overlapping boxes are then dropped per class
-///   (non-maximum suppression).
-/// - [1, N, 6]: boxes already chosen by the model (x1, y1, x2, y2, score, class), as an
-///   end-to-end (NMS-free) export has them.
-pub fn decode(outputs: &[Output], conf: f32, lb: &Letterbox, w0: u32, h0: u32) -> Result<Vec<Det>> {
+/// The anchors of an `h` x `w` input: (x, y, stride), x and y in grid cells (the cell's
+/// centre), in the head's order.
+pub fn anchors(h: usize, w: usize) -> Vec<(f32, f32, f32)> {
+    let mut a = Vec::new();
+    for s in STRIDES {
+        for y in 0..h / s {
+            for x in 0..w / s {
+                a.push((x as f32 + 0.5, y as f32 + 0.5, s as f32));
+            }
+        }
+    }
+    a
+}
+
+/// The model's head, either way round: [1, channels, anchors] (ONNX's, from tract) or
+/// [1, anchors, channels] (from TensorFlow Lite, which keeps the NHWC order).
+pub struct Head<'a> {
+    data: &'a [f32],
+    channels: usize,
+    anchors: usize,
+    anchors_first: bool,
+}
+
+impl<'a> Head<'a> {
+    /// The head in `o` of a model with `anchors` anchors.
+    pub fn new(o: &'a Output, anchors: usize) -> Result<Head<'a>> {
+        let (anchors_first, channels) = match o.shape[..] {
+            [1, a, c] if a == anchors => (true, c),
+            [1, c, a] if a == anchors => (false, c),
+            _ => bail!("output {} has shape {:?}: not a head of {anchors} anchors", o.name, o.shape),
+        };
+        if channels <= 4 * BINS {
+            bail!("output {} has shape {:?}: not 4 x {BINS} box channels and classes", o.name, o.shape);
+        }
+        if o.data.len() != channels * anchors {
+            bail!("output {} has {} values for shape {:?}", o.name, o.data.len(), o.shape);
+        }
+        Ok(Head { data: &o.data, channels, anchors, anchors_first })
+    }
+    pub fn classes(&self) -> usize {
+        self.channels - 4 * BINS
+    }
+    /// Channel `c` of anchor `i`.
+    fn at(&self, c: usize, i: usize) -> f32 {
+        if self.anchors_first {
+            self.data[i * self.channels + c]
+        } else {
+            self.data[c * self.anchors + i]
+        }
+    }
+    /// The logit of class `c` at anchor `i`.
+    pub fn logit(&self, c: usize, i: usize) -> f32 {
+        self.at(4 * BINS + c, i)
+    }
+    /// The box of anchor `i` at `anchor` (x, y, stride), x1 y1 x2 y2 in input pixels: each
+    /// side's distance from the anchor is the expectation of its bins' softmax.
+    pub fn bbox(&self, i: usize, anchor: (f32, f32, f32)) -> [f32; 4] {
+        let mut d = [0f32; 4];
+        for (k, d) in d.iter_mut().enumerate() {
+            let l: [f32; BINS] = std::array::from_fn(|j| self.at(k * BINS + j, i));
+            let m = l.iter().fold(f32::NEG_INFINITY, |m, &v| m.max(v));
+            let (mut sum, mut weighted) = (0f32, 0f32);
+            for (j, &v) in l.iter().enumerate() {
+                let e = (v - m).exp();
+                sum += e;
+                weighted += j as f32 * e;
+            }
+            *d = weighted / sum;
+        }
+        let (ax, ay, s) = anchor;
+        [(ax - d[0]) * s, (ay - d[1]) * s, (ax + d[2]) * s, (ay + d[3]) * s]
+    }
+}
+
+/// The detections of at least `conf` in the model's head, in the pixels of the `w0` x `h0`
+/// frame that `lb` was made from, for an `h` x `w` input. As LibreYOLO: every class of an
+/// anchor whose score passes gives a detection (multi-label); boxes are moved back out of
+/// the letterbox and clipped to the frame, empty ones dropped; then non-maximum
+/// suppression per class, at most `MAX_DET`. A box is only worked out for an anchor with a
+/// score that passes, and a score only for a logit that passes: the rest of the 6300
+/// anchors cost a comparison each.
+pub fn decode(outputs: &[Output], conf: f32, lb: &Letterbox, [h, w]: [usize; 2], w0: u32, h0: u32) -> Result<Vec<Det>> {
     let Some(o) = outputs.first() else { bail!("the model has no output") };
+    let anchors = anchors(h, w);
+    let head = Head::new(o, anchors.len())?;
+    // sigmoid(x) >= conf  <=>  x >= ln(conf / (1 - conf)).
+    let conf = conf.clamp(1e-6, 1.0);
+    let min_logit = if conf >= 1.0 { f32::INFINITY } else { (conf / (1.0 - conf)).ln() };
     let (r, px, py) = (lb.scale, lb.pad_x as f32, lb.pad_y as f32);
     let fx = |v: f32| ((v - px) / r).clamp(0.0, w0 as f32);
     let fy = |v: f32| ((v - py) / r).clamp(0.0, h0 as f32);
-    let shape: Vec<usize> = o.shape.iter().copied().skip_while(|&d| d == 1).collect();
-    let (rows, cols) = match shape[..] {
-        [a, b] => (a, b),
-        [a] => (1, a),
-        _ => bail!("output {} has shape {:?}: not a detector's", o.name, o.shape),
-    };
-    if o.data.len() < rows * cols {
-        bail!("output {} has {} values for shape {:?}", o.name, o.data.len(), o.shape);
-    }
-    let d = &o.data;
     let mut dets = Vec::new();
-    if cols == 6 && rows != 6 {
-        // End to end: the model has done the suppression.
-        for b in d.chunks_exact(6).take(rows) {
-            let score = b[4];
-            if score.is_nan() || score < conf || b[5].is_nan() || b[5] < 0.0 {
+    for (i, &anchor) in anchors.iter().enumerate() {
+        let mut bbox = None;
+        for c in 0..head.classes() {
+            let l = head.logit(c, i);
+            // NaN never passes.
+            if l.is_nan() || l < min_logit {
                 continue;
             }
-            dets.push(Det { x1: fx(b[0]), y1: fy(b[1]), x2: fx(b[2]), y2: fy(b[3]), score, cls: b[5] as usize });
-        }
-        dets.sort_by(|a, b| b.score.total_cmp(&a.score));
-        return Ok(dets);
-    }
-    if rows <= 4 {
-        bail!("output {} has shape {:?}: not a detector's", o.name, o.shape);
-    }
-    let (classes, n) = (rows - 4, cols);
-    for i in 0..n {
-        let (mut best, mut cls) = (0f32, 0usize);
-        for c in 0..classes {
-            let s = d[(4 + c) * n + i];
-            if s > best {
-                best = s;
-                cls = c;
+            let score = 1.0 / (1.0 + (-l).exp());
+            let b = *bbox.get_or_insert_with(|| head.bbox(i, anchor));
+            let d = Det { x1: fx(b[0]), y1: fy(b[1]), x2: fx(b[2]), y2: fy(b[3]), score, cls: c };
+            if d.x2 > d.x1 && d.y2 > d.y1 {
+                dets.push(d);
             }
         }
-        if best < conf {
-            continue;
-        }
-        let (cx, cy, bw, bh) = (d[i], d[n + i], d[2 * n + i], d[3 * n + i]);
-        dets.push(Det { x1: fx(cx - bw / 2.0), y1: fy(cy - bh / 2.0), x2: fx(cx + bw / 2.0), y2: fy(cy + bh / 2.0), score: best, cls });
     }
     Ok(nms(dets))
 }
@@ -136,12 +232,15 @@ fn iou(a: &Det, b: &Det) -> f32 {
     inter / ((a.x2 - a.x1) * (a.y2 - a.y1) + (b.x2 - b.x1) * (b.y2 - b.y1) - inter + 1e-6)
 }
 
-/// Class-wise non-maximum suppression (IoU 0.45), highest score first.
+/// Class-wise non-maximum suppression (`IOU`), highest score first, at most `MAX_DET`.
 pub fn nms(mut dets: Vec<Det>) -> Vec<Det> {
     dets.sort_by(|a, b| b.score.total_cmp(&a.score));
     let mut keep: Vec<Det> = Vec::new();
     for d in dets {
-        if keep.iter().all(|k| k.cls != d.cls || iou(k, &d) < 0.45) {
+        if keep.len() == MAX_DET {
+            break;
+        }
+        if keep.iter().all(|k| k.cls != d.cls || iou(k, &d) <= IOU) {
             keep.push(d);
         }
     }
@@ -153,7 +252,36 @@ pub fn detect(engine: &dyn crate::engine::Engine, img: &RgbImage, conf: f32) -> 
     let [_, _, h, w] = engine.input_shape();
     let lb = letterbox(img, w, h);
     let out = engine.run(&lb.input)?;
-    decode(&out, conf, &lb, img.width(), img.height())
+    decode(&out, conf, &lb, [h, w], img.width(), img.height())
+}
+
+/// A head of an `h` x `w` input ([1, channels, anchors]) that finds the given objects:
+/// (class, box x1 y1 x2 y2 in input pixels, score), each at the stride-16 anchor nearest
+/// its centre. Nothing else scores above 0.0001.
+#[cfg(test)]
+pub(crate) fn fake_head(h: usize, w: usize, classes: usize, objects: &[(usize, [f32; 4], f32)]) -> Output {
+    let anchors = anchors(h, w);
+    let (n, ch) = (anchors.len(), 4 * BINS + classes);
+    let mut data = vec![-10.0; ch * n];
+    for &(cls, b, score) in objects {
+        let (cx, cy) = ((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0);
+        let (gx, gy) = ((cx / 16.0) as usize, (cy / 16.0) as usize);
+        let i = (h / 8) * (w / 8) + gy * (w / 16) + gx;
+        let (ax, ay) = (gx as f32 + 0.5, gy as f32 + 0.5);
+        let sides = [ax - b[0] / 16.0, ay - b[1] / 16.0, b[2] / 16.0 - ax, b[3] / 16.0 - ay];
+        for (k, d) in sides.into_iter().enumerate() {
+            // Two neighbouring bins whose expectation is d.
+            let (lo, f) = (d.floor() as usize, d - d.floor());
+            for j in 0..BINS {
+                let p = if j == lo { 1.0 - f } else if j == lo + 1 { f } else { 0.0 };
+                data[(k * BINS + j) * n + i] = if p > 0.0 { p.ln() } else { -60.0 };
+            }
+        }
+        for c in 0..classes {
+            data[(4 * BINS + c) * n + i] = if c == cls { (score / (1.0 - score)).ln() } else { -10.0 };
+        }
+    }
+    Output { name: "head".into(), shape: vec![1, ch, n], data }
 }
 
 #[cfg(test)]
@@ -163,81 +291,84 @@ mod tests {
 
     #[test]
     fn letterboxes_a_camera_frame_into_the_model_input() {
-        // A 640x480 frame into 640x384: scaled to 512x384, 64 px of grey either side.
-        let mut img = RgbImage::from_pixel(640, 480, Rgb([255, 0, 0]));
-        img.put_pixel(0, 0, Rgb([0, 255, 0]));
-        let lb = letterbox(&img, 640, 384);
-        assert_eq!((lb.scale, lb.pad_x, lb.pad_y), (0.8, 64, 0));
-        assert_eq!(lb.input.len(), 3 * 640 * 384);
-        let at = |c: usize, x: usize, y: usize| lb.input[c * 640 * 384 + y * 640 + x];
-        assert!((at(0, 10, 100) - 114.0 / 255.0).abs() < 1e-6 && (at(0, 630, 300) - 114.0 / 255.0).abs() < 1e-6, "grey padding");
-        assert!((at(0, 320, 200) - 1.0).abs() < 1e-6 && at(1, 320, 200) == 0.0 && at(2, 320, 200) == 0.0, "red, scaled to 0..1, NCHW");
-        // A frame of the input's size goes in as it is.
-        let lb = letterbox(&RgbImage::from_pixel(640, 384, Rgb([0, 0, 51])), 640, 384);
+        // The camera's 640x480 frame into the phone's 480x640 input: as it is.
+        let mut img = RgbImage::from_pixel(640, 480, Rgb([0, 0, 51]));
+        img.put_pixel(3, 2, Rgb([255, 0, 0]));
+        let lb = letterbox(&img, 640, 480);
         assert_eq!((lb.scale, lb.pad_x, lb.pad_y), (1.0, 0, 0));
-        assert!((lb.input[2 * 640 * 384] - 0.2).abs() < 1e-6);
+        assert!((lb.input[2 * 640 * 480] - 0.2).abs() < 1e-6 && lb.input[2 * 640 + 3] == 1.0, "RGB / 255, NCHW");
+        // Into a square 640x640 input: 80 rows of grey above and below.
+        let lb = letterbox(&img, 640, 640);
+        assert_eq!((lb.scale, lb.pad_x, lb.pad_y), (1.0, 0, 80));
+        let at = |c: usize, x: usize, y: usize| lb.input[c * 640 * 640 + y * 640 + x];
+        assert!((at(0, 10, 50) - 114.0 / 255.0).abs() < 1e-6 && (at(0, 10, 600) - 114.0 / 255.0).abs() < 1e-6, "grey padding");
+        assert!(at(0, 3, 82) == 1.0 && (at(2, 300, 300) - 0.2).abs() < 1e-6);
+        // Scaled down by half: each pixel the mean of a 2x2 block, as OpenCV's bilinear.
+        let mut img = RgbImage::from_pixel(1280, 960, Rgb([0, 0, 0]));
+        img.put_pixel(0, 0, Rgb([200, 0, 0]));
+        img.put_pixel(1, 1, Rgb([100, 0, 0]));
+        let lb = letterbox(&img, 640, 480);
+        assert_eq!((lb.scale, lb.pad_x, lb.pad_y), (0.5, 0, 0));
+        assert!((lb.input[0] - 75.0 / 255.0).abs() < 1e-6, "{}", lb.input[0] * 255.0);
     }
 
-    /// A [1, 4 + classes, n] output with the given anchors (cx, cy, w, h, class, score).
-    fn raw(classes: usize, anchors: &[(f32, f32, f32, f32, usize, f32)]) -> Output {
-        let n = anchors.len();
-        let mut data = vec![0.0; (4 + classes) * n];
-        for (i, &(cx, cy, w, h, c, s)) in anchors.iter().enumerate() {
-            data[i] = cx;
-            data[n + i] = cy;
-            data[2 * n + i] = w;
-            data[3 * n + i] = h;
-            data[(4 + c) * n + i] = s;
-        }
-        Output { name: "output0".into(), shape: vec![1, 4 + classes, n], data }
+    #[test]
+    fn anchors_follow_the_input_size() {
+        assert_eq!(anchors(640, 640).len(), 8400);
+        let a = anchors(480, 640);
+        assert_eq!(a.len(), 60 * 80 + 30 * 40 + 15 * 20);
+        assert_eq!((a[0], a[81], a[4800], a[6299]), ((0.5, 0.5, 8.0), (1.5, 1.5, 8.0), (0.5, 0.5, 16.0), (19.5, 14.5, 32.0)));
     }
 
     #[test]
     fn decodes_boxes_into_frame_pixels_and_drops_overlaps() {
-        let lb = Letterbox { input: vec![], scale: 0.8, pad_x: 64, pad_y: 0 };
-        let out = raw(
+        // A 640x480 frame letterboxed into a 640x640 input: 80 rows above.
+        let lb = Letterbox { input: vec![], scale: 1.0, pad_x: 0, pad_y: 80 };
+        let out = fake_head(
+            640,
+            640,
             80,
             &[
                 // A person, and a weaker box over most of it: one person.
-                (320.0, 192.0, 80.0, 160.0, 0, 0.9),
-                (322.0, 194.0, 80.0, 160.0, 0, 0.6),
-                // A car where the person is: another class, kept.
-                (320.0, 192.0, 80.0, 160.0, 2, 0.5),
+                (0, [290.0, 180.0, 350.0, 380.0], 0.9),
+                (0, [294.0, 150.0, 354.0, 350.0], 0.6),
+                // A car elsewhere, kept.
+                (2, [500.0, 300.0, 600.0, 360.0], 0.5),
                 // Too weak.
-                (100.0, 100.0, 20.0, 20.0, 11, 0.2),
+                (11, [100.0, 100.0, 120.0, 120.0], 0.2),
             ],
         );
-        let dets = decode(&[out], 0.35, &lb, 640, 480).unwrap();
-        assert_eq!(dets.len(), 2, "{dets:?}");
+        let dets = decode(std::slice::from_ref(&out), 0.35, &lb, [640, 640], 640, 480).unwrap();
+        assert_eq!(dets.iter().map(|d| (d.cls, (d.score * 100.0).round())).collect::<Vec<_>>(), [(0, 90.0), (2, 50.0)], "{dets:?}");
         let p = &dets[0];
-        assert_eq!((p.cls, p.score), (0, 0.9));
-        // x: (280 - 64) / 0.8 = 270, y: 112 / 0.8 = 140.
-        assert!((p.x1 - 270.0).abs() < 1e-3 && (p.y1 - 140.0).abs() < 1e-3 && (p.x2 - 370.0).abs() < 1e-3 && (p.y2 - 340.0).abs() < 1e-3, "{p:?}");
-        assert_eq!(dets[1].cls, 2);
+        assert!((p.x1 - 290.0).abs() < 1e-3 && (p.y1 - 100.0).abs() < 1e-3 && (p.x2 - 350.0).abs() < 1e-3 && (p.y2 - 300.0).abs() < 1e-3, "{p:?}");
+        // The same anchors first, as TensorFlow Lite gives them.
+        let (ch, n) = (out.shape[1], out.shape[2]);
+        let data = (0..n * ch).map(|k| out.data[(k % ch) * n + k / ch]).collect();
+        let t = Output { name: "head".into(), shape: vec![1, n, ch], data };
+        assert_eq!(decode(&[t], 0.35, &lb, [640, 640], 640, 480).unwrap(), dets);
+        // Two classes of one anchor both pass: two detections (multi-label).
+        let out = fake_head(480, 640, 80, &[(0, [100.0, 100.0, 200.0, 300.0], 0.8)]);
+        let mut both = out.clone();
+        let i = 60 * 80 + (200 / 16) * 40 + 150 / 16;
+        both.data[(4 * BINS + 1) * out.shape[2] + i] = 0.0;
+        let dets = decode(&[both], 0.35, &Letterbox { input: vec![], scale: 1.0, pad_x: 0, pad_y: 0 }, [480, 640], 640, 480).unwrap();
+        assert_eq!(dets.iter().map(|d| d.cls).collect::<Vec<_>>(), [0, 1]);
         // Boxes reaching into the padding end at the frame's edge.
-        let out = raw(80, &[(40.0, 192.0, 60.0, 500.0, 0, 0.9)]);
-        let d = &decode(&[out], 0.35, &lb, 640, 480).unwrap()[0];
-        assert!(d.x1 == 0.0 && d.y1 == 0.0 && d.y2 == 480.0, "{d:?}");
-    }
-
-    #[test]
-    fn decodes_an_end_to_end_output() {
-        let lb = Letterbox { input: vec![], scale: 1.0, pad_x: 0, pad_y: 0 };
-        let data = vec![10.0, 20.0, 30.0, 60.0, 0.8, 0.0, 5.0, 5.0, 9.0, 9.0, 0.1, 3.0, 100.0, 50.0, 140.0, 90.0, 0.5, 11.0];
-        let dets = decode(&[Output { name: "output0".into(), shape: vec![1, 3, 6], data }], 0.35, &lb, 640, 384).unwrap();
-        assert_eq!(dets.iter().map(|d| (d.cls, d.score)).collect::<Vec<_>>(), [(0, 0.8), (11, 0.5)]);
-        assert_eq!((dets[1].x1, dets[1].y2), (100.0, 90.0));
+        let out = fake_head(640, 640, 80, &[(0, [10.0, 40.0, 70.0, 300.0], 0.9)]);
+        let d = &decode(&[out], 0.35, &lb, [640, 640], 640, 480).unwrap()[0];
+        assert!(d.y1 == 0.0 && (d.x1 - 10.0).abs() < 1e-3, "{d:?}");
     }
 
     #[test]
     fn odd_outputs_are_errors_not_panics() {
         let lb = Letterbox { input: vec![], scale: 1.0, pad_x: 0, pad_y: 0 };
         let out = |shape: Vec<usize>, len: usize| Output { name: "o".into(), shape, data: vec![0.5; len] };
-        assert!(decode(&[], 0.3, &lb, 64, 64).is_err());
-        assert!(decode(&[out(vec![1, 84, 10], 100)], 0.3, &lb, 64, 64).is_err(), "too few values");
-        assert!(decode(&[out(vec![1, 3, 10], 30)], 0.3, &lb, 64, 64).is_err(), "no classes");
-        assert!(decode(&[out(vec![2, 84, 10, 3], 84 * 60)], 0.3, &lb, 64, 64).is_err());
-        let nan = Output { name: "o".into(), shape: vec![1, 84, 4], data: vec![f32::NAN; 84 * 4] };
-        assert!(decode(&[nan], 0.3, &lb, 64, 64).unwrap().is_empty());
+        assert!(decode(&[], 0.3, &lb, [64, 64], 64, 64).is_err());
+        assert!(decode(&[out(vec![1, 144, 84], 100)], 0.3, &lb, [64, 64], 64, 64).is_err(), "too few values");
+        assert!(decode(&[out(vec![1, 144, 85], 144 * 85)], 0.3, &lb, [64, 64], 64, 64).is_err(), "not the anchors of the input");
+        assert!(decode(&[out(vec![1, 64, 84], 64 * 84)], 0.3, &lb, [64, 64], 64, 64).is_err(), "no classes");
+        let nan = Output { name: "o".into(), shape: vec![1, 144, 84], data: vec![f32::NAN; 144 * 84] };
+        assert!(decode(&[nan], 0.3, &lb, [64, 64], 64, 64).unwrap().is_empty());
     }
 }

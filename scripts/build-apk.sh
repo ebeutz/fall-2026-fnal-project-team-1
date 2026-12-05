@@ -51,6 +51,9 @@ ABI=arm64-v8a
 MODEL_URL=https://huggingface.co/LibreYOLO/LibreYOLO9t/resolve/d02ae13f7cbad3586413eac6ce158a7b24c6584d/LibreYOLO9t.onnx
 MODEL_SHA256=6956ca35e4429f92609b68e2599df2ebb2dd0ccecb526341b1268f84d96eb527
 MODEL_NAME=LibreYOLO9t
+# Its MIT licence, shipped next to it in the APK's assets.
+MODEL_LICENSE_URL=https://huggingface.co/LibreYOLO/LibreYOLO9t/resolve/d02ae13f7cbad3586413eac6ce158a7b24c6584d/LICENSE
+MODEL_LICENSE_SHA256=893e637f60c888d12804017b730ff3601a7ce777bd41cd41ad05f92f09abb637
 # Converts the ONNX model ($1) to TensorFlow Lite ($2).
 onnx2tflite() {
   cargo run $CARGO_FLAGS --release -q -p robocar_tflite --bin onnx2tflite -- "$1" "$2"
@@ -204,27 +207,35 @@ done
 
 # --- Assets ------------------------------------------------------------------------------
 assets=()
+# Downloads $1 to $3 unless $3 is already there with SHA-256 $2.
+fetch() {
+  local url=$1 want=$2 dest=$3 got
+  [ -f "$dest" ] && [ "$(sha256 "$dest")" = "$want" ] && return 0
+  say "downloading $url"
+  if command -v curl >/dev/null; then
+    curl -fL --retry 3 -o "$dest.part" "$url"
+  elif command -v wget >/dev/null; then
+    wget -O "$dest.part" "$url"
+  else
+    die "curl or wget is needed to download the model"
+  fi
+  got=$(sha256 "$dest.part")
+  [ "$got" = "$want" ] || { rm -f "$dest.part"; die "checksum mismatch for $url: got $got, want $want"; }
+  mv "$dest.part" "$dest"
+}
 if [ "$model" != none ]; then
   onnx=$cache/$MODEL_NAME.onnx
-  if [ ! -f "$onnx" ] || [ "$(sha256 "$onnx")" != "$MODEL_SHA256" ]; then
-    say "downloading $MODEL_URL"
-    if command -v curl >/dev/null; then
-      curl -fL --retry 3 -o "$onnx.part" "$MODEL_URL"
-    elif command -v wget >/dev/null; then
-      wget -O "$onnx.part" "$MODEL_URL"
-    else
-      die "curl or wget is needed to download the model"
-    fi
-    got=$(sha256 "$onnx.part")
-    [ "$got" = "$MODEL_SHA256" ] || { rm -f "$onnx.part"; die "model checksum mismatch: got $got, want $MODEL_SHA256"; }
-    mv "$onnx.part" "$onnx"
-  fi
-  # The phone runs only TensorFlow Lite (tract, which reads ONNX, is never in the APK).
+  fetch "$MODEL_URL" "$MODEL_SHA256" "$onnx"
+  fetch "$MODEL_LICENSE_URL" "$MODEL_LICENSE_SHA256" "$cache/$MODEL_NAME.LICENSE"
+  # The phone runs only TensorFlow Lite (tract, which reads ONNX, is never in the APK). The
+  # defaults suit the phone: 480x640 (the camera's landscape frame, so no padding) and
+  # float16 weights.
   say "converting the model to TensorFlow Lite"
   onnx2tflite "$onnx" "$stage/assets/$MODEL_NAME.tflite" \
     || die "converting $onnx failed (or pass --model none)"
   [ -s "$stage/assets/$MODEL_NAME.tflite" ] || die "onnx2tflite wrote no $MODEL_NAME.tflite"
   assets+=(--asset "$MODEL_NAME.tflite=$stage/assets/$MODEL_NAME.tflite")
+  assets+=(--asset "$MODEL_NAME.LICENSE=$cache/$MODEL_NAME.LICENSE")
 fi
 if [ "$with_config" = 1 ]; then
   config=${ROBOCAR_CONFIG:-$repo/config/robocar.toml}

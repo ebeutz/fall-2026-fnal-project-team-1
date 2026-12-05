@@ -112,7 +112,10 @@ What it does:
    2.x is not used: it has no C entry points for the NNAPI and GPU delegates.
 3. Downloads LibreYOLO's tiny detector, `LibreYOLO9t.onnx` (YOLOv9-T, COCO), from
    LibreYOLO's Hugging Face repository at a pinned revision, checks its SHA-256, and converts
-   it to `LibreYOLO9t.tflite` with `onnx2tflite` (`crates/robocar_tflite`): MODEL_DETAILS
+   it to `LibreYOLO9t.tflite` with `onnx2tflite` (`crates/robocar_tflite`): fixed at 480x640 (the camera's landscape
+   frame, so no pixels are spent on padding), float16 weights (4.4 MB), and without the export's
+   box-decoding tail, so every operation is one the GPU delegate and NNAPI run; the boxes are
+   decoded and filtered (NMS) in Rust. The model's MIT `LICENSE` is packed next to it.
 4. Packs `config/robocar.toml` as an asset.
 5. Checks that every bundled library needs only Android system libraries at the minimum API
    level, and warns about libraries not aligned for 16 KiB pages (Android 15+ devices may
@@ -486,7 +489,9 @@ aimed straight ahead (configured), 0.40 m ahead of the rear axle and 0.20 m high
 (configured), tilted 7.5° down (gravity)". Nothing else is learnt.
 
 The phone may sit portrait or landscape, either way up: the picture is turned upright in
-90° steps. A phone that leans sideways is not corrected: mount it level.
+90° steps. A phone that leans sideways is not corrected: mount it level. Landscape is best: the model's
+input is a landscape 640x480 picture, so a portrait picture is shrunk and padded at the sides
+and the detector sees less detail.
 
 ### Sound
 
@@ -565,7 +570,11 @@ No phone and no car were available. Everything ran on Linux (x86_64) without har
   model when `ROBOCAR_TEST_ONNX` names it. With `ROBOCAR_TFLITE_LIB` (a TensorFlow Lite
   library built for Linux by `scripts/build-tflite.sh linux-x86_64`) and
   `ROBOCAR_TEST_PHOTO`, the converted model also runs through TensorFlow Lite's C library on
-  a photo and is compared with tract. The NNAPI and GPU delegates have not run anywhere.
+  a photo and is compared with tract. On two street photos tract, the converter's own
+  interpreter and TensorFlow Lite (XNNPACK) found the same objects with the same boxes, with
+  float32 and float16 weights, at 480x640 and 640x640 (25.7 ms a frame for float16 at
+  480x640 on a 4-core x86 desktop, against 85–90 ms for tract). The NNAPI and GPU delegates
+  have not run anywhere.
 * **The APK**: built with `scripts/build-apk.sh` and checked with the SDK's `aapt2 dump
   badging`, `apksigner verify` (v2 and v3 signatures) and `zipalign -c -P 16`, also in CI.
   It has not been installed on a phone.
@@ -720,9 +729,13 @@ The model conversion against the real model and the real TensorFlow Lite library
 
 ```bash
 scripts/build-tflite.sh linux-x86_64 target/tflite-linux
-ROBOCAR_TFLITE_LIB=target/tflite-linux/lib/libtensorflowlite_c.so \
-ROBOCAR_TEST_ONNX=target/apk-cache/LibreYOLO9t.onnx ROBOCAR_TEST_PHOTO=photo.jpg \
-    cargo test --release -p robocar_tflite
+ROBOCAR_TFLITE_LIB=$PWD/target/tflite-linux/lib/libtensorflowlite_c.so \
+ROBOCAR_TEST_ONNX=$PWD/target/apk-cache/LibreYOLO9t.onnx ROBOCAR_TEST_PHOTO=$PWD/photo.jpg \
+ROBOCAR_TEST_SIZE=480x640,640x640 \
+    cargo test --release -p robocar_tflite real_model -- --nocapture
+ROBOCAR_TFLITE_LIB=$PWD/target/tflite-linux/lib/libtensorflowlite_c.so \
+ROBOCAR_TEST_ONNX=$PWD/target/apk-cache/LibreYOLO9t.onnx ROBOCAR_TEST_PHOTO=$PWD/a.jpg,$PWD/b.jpg \
+    cargo test --release -p robocar_vision the_engines_find -- --nocapture
 ```
 
 The Linux build of TensorFlow Lite compiles TensorFlow v2.22.0 from source with CMake

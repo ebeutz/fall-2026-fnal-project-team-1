@@ -92,25 +92,34 @@ pub fn run(g: &Graph, inputs: &[Vec<f32>]) -> Vec<Vec<f32>> {
                 }
                 vec![y]
             }
-            Op::MaxPool2d { stride, filter, padding } => {
+            Op::MaxPool2d { stride, filter, padding } | Op::AvgPool2d { stride, filter, padding } => {
+                let avg = matches!(n.op, Op::AvgPool2d { .. });
                 let (x, xs) = (inp(0), shape(0));
                 let (ih, iw, c) = (xs[1], xs[2], xs[3]);
                 let (pt, oh) = pad_out(*padding, ih, filter[0], stride[0]);
                 let (pl, ow) = pad_out(*padding, iw, filter[1], stride[1]);
-                let mut y = vec![f32::NEG_INFINITY; oshape.iter().product()];
+                let mut y = vec![if avg { 0.0 } else { f32::NEG_INFINITY }; oshape.iter().product()];
                 for bn in 0..xs[0] {
                     for oy in 0..oh {
                         for ox in 0..ow {
+                            let mut count = 0;
                             for ky in 0..filter[0] {
                                 for kx in 0..filter[1] {
                                     let (iy, ix) = ((oy * stride[0] + ky) as isize - pt as isize, (ox * stride[1] + kx) as isize - pl as isize);
                                     if iy < 0 || ix < 0 || iy >= ih as isize || ix >= iw as isize {
                                         continue;
                                     }
+                                    count += 1;
                                     for ch in 0..c {
                                         let o = &mut y[((bn * oh + oy) * ow + ox) * c + ch];
-                                        *o = o.max(x[((bn * ih + iy as usize) * iw + ix as usize) * c + ch]);
+                                        let v = x[((bn * ih + iy as usize) * iw + ix as usize) * c + ch];
+                                        *o = if avg { *o + v } else { o.max(v) };
                                     }
+                                }
+                            }
+                            if avg {
+                                for o in &mut y[((bn * oh + oy) * ow + ox) * c..][..c] {
+                                    *o /= count.max(1) as f32;
                                 }
                             }
                         }

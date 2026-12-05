@@ -1,12 +1,14 @@
 //! What runs the model: TensorFlow Lite on the phone, tract on any other machine.
 //!
-//! On the Raspberry Pi the model ran on the GPU through yolo_vk (WGSL kernels on Mesa's
-//! v3dv driver), which only the Pi's GPU could run well. On the phone it runs through
-//! TensorFlow Lite (`robocar_tflite`: the ONNX model translated into a .tflite file when
-//! the APK is built, run by the phone's NPU/TPU through NNAPI, its GPU delegate, or XNNPACK on its CPU). tract, a
-//! pure-Rust ONNX runtime, runs the ONNX file on the CPU of any other machine: the
-//! reference for the tests and for trying the detector on a desktop. It is never built
-//! into the APK.
+//! On the phone the model runs through TensorFlow Lite (`robocar_tflite`: LibreYOLO9t's
+//! ONNX export translated into a .tflite file when the APK is built, at the camera's
+//! 480x640, run by the phone's NPU/TPU through NNAPI, its GPU delegate, or XNNPACK on its
+//! CPU). tract, a pure-Rust ONNX runtime, runs the same ONNX file on the CPU of any other
+//! machine, at the same size and up to the same tensor (the head, before the export's
+//! decoding tail: see `robocar_tflite::network_output`): the reference for the tests and
+//! for trying the detector on a desktop. It is never built into the APK. (On a desktop the
+//! TensorFlow Lite library could run the .tflite file too, `robocar_tflite::Model` with
+//! ROBOCAR_TFLITE_LIB; the tests do, to check the two agree.)
 //!
 //! Both only run the model: the letterbox before it and the decoding after it are the
 //! same code for both (`yolo`).
@@ -18,8 +20,8 @@ use anyhow::Result;
 /// A model, loaded and ready to run. (Not `Send`: it is made and used on the model's
 /// own thread, see `model`.)
 pub trait Engine {
-    /// Run the model on one input (NCHW, 1 x 3 x H x W, 0..1) and return its outputs as
-    /// the ONNX model defines them.
+    /// Run the model on one input (NCHW, 1 x 3 x H x W, 0..1) and return its outputs (the
+    /// head, either way round: see `yolo::Head`).
     fn run(&self, input: &[f32]) -> Result<Vec<Output>>;
     /// [1, 3, H, W].
     fn input_shape(&self) -> [usize; 4];
@@ -28,8 +30,8 @@ pub trait Engine {
     fn name(&self) -> String;
 }
 
-/// Load the model at `path` (on Android the .tflite file, elsewhere the .onnx file) with
-/// the engine of this platform. `accel` picks TensorFlow Lite's delegate (tract has only
+/// Load the model at `path` (on Android the .tflite file, elsewhere the .onnx file, run at
+/// `tract::HOST_INPUT`) with the engine of this platform. `accel` picks TensorFlow Lite's delegate (tract has only
 /// the CPU); `threads` is the number of CPU threads for a model on the CPU.
 pub fn load(path: &std::path::Path, accel: Accelerator, threads: usize) -> Result<Box<dyn Engine>, String> {
     #[cfg(target_os = "android")]
@@ -87,20 +89,35 @@ pub mod tract {
         threads: usize,
     }
 
-    /// The input size when the model leaves it open (YOLO exports with dynamic axes).
-    const DEFAULT_INPUT: [usize; 4] = [1, 3, 384, 640];
+    /// The input size (height, width) tract runs the model at: the phone's (see
+    /// onnx2tflite), the camera's frame whole.
+    pub const HOST_INPUT: [usize; 2] = [480, 640];
 
     impl Tract {
-        /// Load and optimise the model once, for its fixed input size.
+        /// Load the model and optimise it once, at `HOST_INPUT`, up to its head.
         pub fn load(path: &std::path::Path, threads: usize) -> Result<Tract> {
-            let mut model = tract_onnx::onnx().model_for_path(path).with_context(|| format!("read {}", path.display()))?;
-            let fact = model.input_fact(0)?.clone();
-            let mut input = DEFAULT_INPUT;
-            if let Some(shape) = fact.shape.as_concrete_finite()? {
-                if shape.len() == 4 {
-                    input.copy_from_slice(&shape);
+            Tract::load_with(path, threads, HOST_INPUT, false)
+        }
+
+        /// Load the model at an input of `size` (height, width), up to its head, or whole
+        /// (with the export's own decoding: for tests, at the export's size).
+        pub fn load_with(path: &std::path::Path, threads: usize, size: [usize; 2], whole: bool) -> Result<Tract> {
+            let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+            let mut model = tract_onnx::onnx().model_for_read(&mut &bytes[..]).with_context(|| format!("read {}", path.display()))?;
+            if !whole {
+                if let Some(head) = robocar_tflite::network_output(&bytes).map_err(anyhow::Error::msg)? {
+                    // What comes after it goes, so that it is not analysed at this size.
+                    model = model.with_outputs_by_name([head])?.into_compact()?;
                 }
             }
+            // The shapes the export records for its values are for its own size: forgotten,
+            // and worked out again from the input.
+            for id in 0..model.nodes().len() {
+                for o in 0..model.node(id).outputs.len() {
+                    model.set_outlet_fact(OutletId::new(id, o), InferenceFact::default())?;
+                }
+            }
+            let input = [1, 3, size[0], size[1]];
             model.set_input_fact(0, f32::fact(input).into())?;
             let model = model.into_optimized()?;
             let outputs = model.output_outlets()?.iter().map(|o| model.outlet_label(*o).map(String::from).unwrap_or_else(|| model.node(o.node).name.clone())).collect();
@@ -110,7 +127,6 @@ pub mod tract {
             Ok(Tract { plan, input, outputs, pool, threads })
         }
     }
-
     impl Engine for Tract {
         fn run(&self, input: &[f32]) -> Result<Vec<Output>> {
             let x = Tensor::from_shape(&self.input, input)?;

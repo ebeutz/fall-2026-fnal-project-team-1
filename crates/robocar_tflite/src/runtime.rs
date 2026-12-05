@@ -27,7 +27,9 @@ use std::time::Instant;
 
 use libloading::Library;
 
-/// One output of the model, in the ONNX model's shape and layout.
+/// One output of the model, named after the ONNX tensor, in the layout the .tflite graph
+/// stores it in (`shape` says which: a detector head is anchors first, see
+/// `convert::convert`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Output {
     pub name: String,
@@ -667,7 +669,7 @@ impl Model {
     }
 
     /// Runs the model on `input`, NCHW (1x3xHxW, as the ONNX model takes it); returns the
-    /// outputs as the ONNX model defines them.
+    /// outputs (see `Output`).
     pub fn run(&self, input: &[f32]) -> Result<Vec<Output>, String> {
         let [n, c, h, w] = self.input_shape;
         if input.len() != n * c * h * w {

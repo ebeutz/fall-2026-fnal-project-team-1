@@ -1,6 +1,6 @@
 [package]
 name = "robocar_tflite"
-description = "Runs YOLO26n with TensorFlow Lite (LiteRT) on the phone: `onnx2tflite` translates the ONNX model into a .tflite file at build time, and `Model` runs that file through the TensorFlow Lite C library (NNAPI for an NPU/TPU, the GPU delegate, else XNNPACK on the CPU), loaded at run time."
+description = "Runs the object detector (LibreYOLO9t) with TensorFlow Lite (LiteRT) on the phone: `onnx2tflite` translates the ONNX model into a .tflite file at build time, and `Model` runs that file through the TensorFlow Lite C library (NNAPI for an NPU/TPU, the GPU delegate, else XNNPACK on the CPU), loaded at run time."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,6 +9,11 @@ rust-version.workspace = true
 [[bin]]
 name = "onnx2tflite"
 path = "src/bin/onnx2tflite.rs"
+
+[features]
+# `reference`: the converted graph run by this crate's own (slow, plain) interpreter of
+# TFLite's semantics, for other crates' tests.
+reference = []
 
 [dependencies]
 flatbuffers = "25"

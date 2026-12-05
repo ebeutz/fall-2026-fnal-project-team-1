@@ -8,24 +8,17 @@ const W: u32 = 640;
 const H: u32 = 480;
 
 /// A model that finds the given objects (class, box in model input pixels: cx, cy, w, h)
-/// in every frame, once `ready` is set.
+/// in every frame, once `ready` is set. Its input is the phone's, 480x640.
 struct Fake(Vec<(usize, [f32; 4])>);
 
 impl Engine for Fake {
     fn run(&self, input: &[f32]) -> anyhow::Result<Vec<Output>> {
-        assert_eq!(input.len(), 3 * 384 * 640);
-        let n = self.0.len().max(1);
-        let mut data = vec![0.0; 84 * n];
-        for (i, (cls, b)) in self.0.iter().enumerate() {
-            for k in 0..4 {
-                data[k * n + i] = b[k];
-            }
-            data[(4 + cls) * n + i] = 0.9;
-        }
-        Ok(vec![Output { name: "output0".into(), shape: vec![1, 84, n], data }])
+        assert_eq!(input.len(), 3 * 480 * 640);
+        let objects: Vec<_> = self.0.iter().map(|&(cls, [cx, cy, w, h])| (cls, [cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0], 0.9)).collect();
+        Ok(vec![yolo::fake_head(480, 640, 80, &objects)])
     }
     fn input_shape(&self) -> [usize; 4] {
-        [1, 3, 384, 640]
+        [1, 3, 480, 640]
     }
     fn name(&self) -> String {
         "fake".into()
@@ -196,7 +189,7 @@ fn cones_are_found_by_colour_and_must_stand_on_the_floor() {
 #[test]
 fn frames_the_model_did_not_see_have_no_inference_time() {
     let ready = Arc::new(AtomicBool::new(false));
-    // A person in the middle of the model input: 640x480 letterboxes to 512x384 at x 64.
+    // A person in the middle of the model input, which is the camera's frame.
     let mut d = detector(fast(), vec![(0, [320.0, 200.0, 60.0, 200.0])], ready.clone());
     let pose = CameraPose { hfov_deg: Some(66.0), pitch_deg: Some(0.0) };
     // While it loads: frames go on at once, with cones but nothing from the model.
@@ -211,22 +204,21 @@ fn frames_the_model_did_not_see_have_no_inference_time() {
     let out = until_seen(&mut d, &cone_frame(360), pose);
     assert!(out.inference_ms > 0.0, "{out:?}");
     let p = out.objects.iter().find(|o| o.class_name == "person").expect("person");
-    // Back in frame pixels: (320 - 64) / 0.8 = 320, rows (100..300) / 0.8.
-    assert!((p.x1 - 282.5).abs() < 0.1 && (p.y1 - 125.0).abs() < 0.1 && (p.y2 - 375.0).abs() < 0.1, "{p:?}");
+    assert!((p.x1 - 290.0).abs() < 0.1 && (p.y1 - 100.0).abs() < 0.1 && (p.y2 - 300.0).abs() < 0.1, "{p:?}");
     assert!(p.distance.is_finite() && p.in_path);
     assert!(d.model_status().starts_with("ready: fake, "), "{}", d.model_status());
 }
 
 #[test]
 fn a_model_that_cannot_load_says_why_and_the_cones_go_on() {
-    let mut d = Detector::new(fast(), Some(PathBuf::from("/nonexistent/yolo26n_384x640.onnx")));
+    let mut d = Detector::new(fast(), Some(PathBuf::from("/nonexistent/LibreYOLO9t.onnx")));
     let end = Instant::now() + Duration::from_secs(10);
     while !d.model_status().starts_with("failed") && Instant::now() < end {
         let out = d.process(&cone_frame(360), Instant::now(), CameraPose::default());
         assert!(out.inference_ms == 0.0 && out.objects.len() == 1);
     }
     let s = d.model_status();
-    assert!(s.starts_with("failed: load /nonexistent/yolo26n_384x640.onnx") && s.contains("trying again in"), "{s}");
+    assert!(s.starts_with("failed: load /nonexistent/LibreYOLO9t.onnx") && s.contains("trying again in"), "{s}");
     assert_eq!(Detector::new(fast(), None).model_status(), "off (no model)");
 }
 
@@ -306,4 +298,157 @@ fn the_tilt_follows_gravity_smoothly_and_can_be_forgotten() {
 fn the_detector_can_be_moved_to_the_apps_detector_thread() {
     fn send<T: Send>() {}
     send::<Detector>();
+}
+
+/// The real model's engines find the same objects in photos: tract on the ONNX file (the
+/// host's engine), robocar_tflite's own interpreter of the converted graph, and with
+/// ROBOCAR_TFLITE_LIB the TensorFlow Lite library on the .tflite file (as on the phone,
+/// with XNNPACK), float32 and float16 weights; at 640x640 the decoding here also matches
+/// the export's own. Prints the objects and the time per frame:
+/// ROBOCAR_TEST_ONNX=<LibreYOLO9t.onnx> ROBOCAR_TEST_PHOTO=<a.jpg>[,<b.jpg>...]
+/// [ROBOCAR_TFLITE_LIB=<libtensorflowlite_c.so>] [ROBOCAR_TEST_SIZE=480x640,640x640]
+/// cargo test --release -p robocar_vision the_engines_find -- --nocapture
+#[cfg(not(target_os = "android"))]
+#[test]
+fn the_engines_find_the_same_objects() {
+    use crate::engine::tract::Tract;
+    let (Some(onnx), Some(photos)) = (std::env::var_os("ROBOCAR_TEST_ONNX"), std::env::var("ROBOCAR_TEST_PHOTO").ok()) else {
+        eprintln!("ROBOCAR_TEST_ONNX or ROBOCAR_TEST_PHOTO not set: skipping the real model");
+        return;
+    };
+    let onnx = PathBuf::from(onnx);
+    let bytes = std::fs::read(&onnx).unwrap();
+    let sizes: Vec<[usize; 2]> = std::env::var("ROBOCAR_TEST_SIZE")
+        .unwrap_or_else(|_| "480x640,640x640".into())
+        .split(',')
+        .map(|s| {
+            let (h, w) = s.trim().split_once('x').unwrap();
+            [h.parse().unwrap(), w.parse().unwrap()]
+        })
+        .collect();
+    let lib = std::env::var_os("ROBOCAR_TFLITE_LIB").is_some();
+    // LibreYOLO's default threshold.
+    let conf = 0.25;
+    let show = |name: &str, d: &[yolo::Det]| {
+        let list: Vec<String> = d.iter().map(|d| format!("{}@{:.2}[{:.0} {:.0} {:.0} {:.0}]", yolo::COCO[d.cls], d.score, d.x1, d.y1, d.x2, d.y2)).collect();
+        eprintln!("    {name}: {} objects: {}", d.len(), list.join(" "));
+    };
+    // The same objects: same class, boxes overlapping by `iou` or more, scores within
+    // `ds`; an object scoring within 0.03 of the threshold may be on either side of it.
+    let same = |a: &[yolo::Det], b: &[yolo::Det], iou: f32, ds: f32| {
+        let overlap = |p: &yolo::Det, q: &yolo::Det| {
+            let i = (p.x2.min(q.x2) - p.x1.max(q.x1)).max(0.0) * (p.y2.min(q.y2) - p.y1.max(q.y1)).max(0.0);
+            i / ((p.x2 - p.x1) * (p.y2 - p.y1) + (q.x2 - q.x1) * (q.y2 - q.y1) - i)
+        };
+        for (x, y) in [(a, b), (b, a)] {
+            for p in x.iter().filter(|p| p.score >= conf + 0.03) {
+                assert!(y.iter().any(|q| q.cls == p.cls && overlap(p, q) >= iou && (p.score - q.score).abs() <= ds), "{p:?} not in {y:?}");
+            }
+        }
+    };
+    let timed = |e: &dyn Engine, img: &RgbImage, runs: usize| {
+        let mut d = yolo::detect(e, img, conf).unwrap();
+        let t = Instant::now();
+        for _ in 0..runs {
+            d = yolo::detect(e, img, conf).unwrap();
+        }
+        (d, t.elapsed().as_secs_f64() * 1e3 / runs.max(1) as f64)
+    };
+    for photo in photos.split(',') {
+        let img = image::open(photo).unwrap().to_rgb8();
+        eprintln!("{photo} ({}x{}):", img.width(), img.height());
+        for &[h, w] in &sizes {
+            let tract = Tract::load_with(&onnx, 4, [h, w], false).unwrap();
+            let (want, ms) = timed(&tract, &img, 3);
+            eprintln!("  {h}x{w}: tract, 4 threads: {ms:.0} ms/frame");
+            show("tract", &want);
+            if [h, w] == [640, 640] {
+                // The export's own decoding (DFL, anchors, strides, sigmoid) against ours.
+                let whole = Tract::load_with(&onnx, 4, [h, w], true).unwrap();
+                let lb = yolo::letterbox(&img, w, h);
+                let (full, raw) = (whole.run(&lb.input).unwrap(), tract.run(&lb.input).unwrap());
+                let anchors = yolo::anchors(h, w);
+                let head = yolo::Head::new(&raw[0], anchors.len()).unwrap();
+                let (n, f) = (anchors.len(), &full[0].data);
+                assert_eq!(full[0].shape, [1, 84, n]);
+                let (mut eb, mut es, mut seen) = (0f32, 0f32, 0);
+                for (i, &a) in anchors.iter().enumerate() {
+                    for c in 0..80 {
+                        es = es.max((f[(4 + c) * n + i] - 1.0 / (1.0 + (-head.logit(c, i)).exp())).abs());
+                    }
+                    if (0..80).any(|c| f[(4 + c) * n + i] >= 0.1) {
+                        seen += 1;
+                        let b = head.bbox(i, a);
+                        for k in 0..4 {
+                            eb = eb.max((f[k * n + i] - b[k]).abs());
+                        }
+                    }
+                }
+                eprintln!("    decoding here vs the export's: max abs error {eb} px (boxes of the {seen} anchors scoring 0.1+), {es} (scores)");
+                assert!(seen > 0 && eb < 0.01 && es < 1e-5);
+            }
+            for fp16 in [false, true] {
+                let options = robocar_tflite::Options { fp16, output: None, size: Some([h, w]) };
+                let weights = if fp16 { "float16" } else { "float32" };
+                let reference = Reference { bytes: bytes.clone(), options: options.clone(), input: [1, 3, h, w] };
+                let (got, _) = timed(&reference, &img, 0);
+                eprintln!("  {h}x{w}, {weights} weights: robocar_tflite's interpreter");
+                show("interpreter", &got);
+                let (iou, ds) = if fp16 { (0.9, 0.03) } else { (0.99, 0.001) };
+                same(&want, &got, iou, ds);
+                if lib {
+                    let file = std::env::temp_dir().join(format!("robocar_vision_test_{}_{h}x{w}_{fp16}.tflite", std::process::id()));
+                    robocar_tflite::convert_file(&onnx, &file, &options).unwrap();
+                    let size = std::fs::metadata(&file).unwrap().len();
+                    let m = robocar_tflite::Model::load(&file, robocar_tflite::Accelerator::Cpu, 4).unwrap();
+                    std::fs::remove_file(&file).unwrap();
+                    let e = Tflite(m);
+                    let (got, ms) = timed(&e, &img, 10);
+                    eprintln!("  {h}x{w}, {weights} weights, {size} bytes: {}: {ms:.1} ms/frame (letterbox, run, decode)", e.name());
+                    show("TensorFlow Lite", &got);
+                    same(&want, &got, iou, ds);
+                }
+            }
+        }
+    }
+}
+
+/// robocar_tflite's interpreter as an engine.
+#[cfg(not(target_os = "android"))]
+struct Reference {
+    bytes: Vec<u8>,
+    options: robocar_tflite::Options,
+    input: [usize; 4],
+}
+
+#[cfg(not(target_os = "android"))]
+impl Engine for Reference {
+    fn run(&self, input: &[f32]) -> anyhow::Result<Vec<Output>> {
+        let out = robocar_tflite::reference_run(&self.bytes, &self.options, input).map_err(anyhow::Error::msg)?;
+        Ok(out.into_iter().map(|o| Output { name: o.name, shape: o.shape, data: o.data }).collect())
+    }
+    fn input_shape(&self) -> [usize; 4] {
+        self.input
+    }
+    fn name(&self) -> String {
+        "robocar_tflite's interpreter".into()
+    }
+}
+
+/// The TensorFlow Lite library as an engine, as on the phone.
+#[cfg(not(target_os = "android"))]
+struct Tflite(robocar_tflite::Model);
+
+#[cfg(not(target_os = "android"))]
+impl Engine for Tflite {
+    fn run(&self, input: &[f32]) -> anyhow::Result<Vec<Output>> {
+        let out = self.0.run(input).map_err(anyhow::Error::msg)?;
+        Ok(out.into_iter().map(|o| Output { name: o.name, shape: o.shape, data: o.data }).collect())
+    }
+    fn input_shape(&self) -> [usize; 4] {
+        self.0.input_shape()
+    }
+    fn name(&self) -> String {
+        self.0.device()
+    }
 }

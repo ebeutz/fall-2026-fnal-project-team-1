@@ -1,8 +1,9 @@
 //! The conversion checked against tract on the host: small ONNX graphs built here, one per
-//! kind of op the model uses, and the real model when ROBOCAR_TEST_ONNX names it. Each is
-//! run by tract (the ONNX semantics) and by `interp` on the converted graph (TFLite's
-//! semantics); the outputs must agree. With ROBOCAR_TFLITE_LIB set the real model also
-//! runs through the TensorFlow Lite library.
+//! kind of op the detector uses, and the real model (LibreYOLO9t) when ROBOCAR_TEST_ONNX
+//! names it. Each is run by tract (the ONNX semantics) and by `interp` on the converted
+//! graph (TFLite's semantics); the outputs must agree. With ROBOCAR_TFLITE_LIB set the real
+//! model also runs through the TensorFlow Lite library. (The detections the engines give
+//! are compared in robocar_vision, which decodes them.)
 
 use crate::onnx::{AttributeProto, DimProto, GraphProto, ModelProto, NodeProto, OperatorSetId, ShapeProto, TensorProto, TensorTypeProto, TypeProto, ValueInfo};
 use crate::{convert, flatbuf, interp, nd, onnx};
@@ -71,23 +72,7 @@ fn model(nodes: Vec<NodeProto>, initializer: Vec<TensorProto>, input: (&str, &[u
 type Outs = Vec<(Vec<usize>, Vec<f32>)>;
 
 fn tract_run(bytes: &[u8], shape: &[usize], x: &[f32]) -> Outs {
-    tract_run_to(bytes, shape, x, None)
-}
-
-/// tract, up to the tensor `output` if given.
-fn tract_run_to(bytes: &[u8], shape: &[usize], x: &[f32], output: Option<&str>) -> Outs {
-    let mut m = tract_onnx::onnx().model_for_read(&mut &bytes[..]).unwrap();
-    if let Some(o) = output {
-        m = m.with_outputs_by_name([o]).unwrap();
-    }
-    let m = m.into_optimized().unwrap().into_runnable().unwrap();
-    let out = m.run(tvec!(Tensor::from_shape(shape, x).unwrap().into())).unwrap();
-    out.iter()
-        .map(|t| {
-            let t = t.cast_to::<f32>().unwrap();
-            (t.shape().to_vec(), t.try_as_plain_ram().unwrap().as_slice::<f32>().unwrap().to_vec())
-        })
-        .collect()
+    tract_at(bytes, shape, x, None)
 }
 
 /// Converted, written as a .tflite file, and run by the reference interpreter. The input
@@ -96,20 +81,32 @@ fn ours(bytes: &[u8], shape: &[usize], x: &[f32]) -> Outs {
     ours_with(bytes, shape, x, false).0
 }
 
-/// The same, with float16 weights if `fp16`; also returns the output chosen (an
-/// end-to-end detector's cut) and the TFLite graph.
+/// The same, at `shape` (the model's input may leave it open), with float16 weights if
+/// `fp16`; the outputs put back in ONNX's order. Also returns the output chosen (a
+/// detector's cut) and the TFLite graph.
 fn ours_with(bytes: &[u8], shape: &[usize], x: &[f32], fp16: bool) -> (Outs, Option<String>, crate::ir::Graph) {
     let mut src = onnx::parse(bytes).unwrap();
+    if shape.len() == 4 {
+        convert::set_input_size(&mut src, Some([shape[2], shape[3]])).unwrap();
+    }
     let cut = convert::select_output(&mut src, None).unwrap();
-    let mut g = convert::convert(&src).unwrap();
+    let (mut g, layouts) = convert::convert(&src).unwrap();
     if fp16 {
         g.fp16_weights();
     }
     let _ = flatbuf::write(&g, "test");
     let input = if shape.len() == 4 { nd::transpose(x, shape, &[0, 2, 3, 1]).0 } else { x.to_vec() };
     let outs = interp::run(&g, &[input]);
-    let outs = g.outputs.iter().zip(outs).map(|(&t, v)| (g.tensors[t].shape.clone(), v)).collect();
+    let outs = g.outputs.iter().zip(outs).zip(&layouts).map(|((&t, v), l)| onnx_order(&g.tensors[t].shape, v, l)).collect();
     (outs, cut, g)
+}
+
+/// An output as the TFLite graph stores it (stored axis i is ONNX axis `layout[i]`), put
+/// back in ONNX's order.
+fn onnx_order(stored: &[usize], v: Vec<f32>, layout: &[usize]) -> (Vec<usize>, Vec<f32>) {
+    let perm: Vec<usize> = (0..layout.len()).map(|a| layout.iter().position(|&l| l == a).unwrap()).collect();
+    let (v, shape) = nd::transpose(&v, stored, &perm);
+    (shape, v)
 }
 
 fn max_err(a: &Outs, b: &Outs) -> f32 {
@@ -174,8 +171,8 @@ fn pooling_resize_concat_split() {
     check(model(nodes, inits, ("x", &[1, 4, 6, 10]), &["r", "a", "e2"]), &[1, 4, 6, 10], 1e-6);
 }
 
-/// The attention block of YOLO26 (model.10): Reshape, Split on axis 2, Transpose, MatMul,
-/// Softmax, back to an image and added to a convolution of it.
+/// An attention block: Reshape, Split on axis 2, Transpose, MatMul, Softmax, back to an
+/// image and added to a convolution of it.
 #[test]
 fn attention() {
     let (c, h, w) = (8, 3, 5);
@@ -202,7 +199,7 @@ fn attention() {
         floats("pw", &[8, 1, 3, 3], noise(72, 3)),
         floats("pb", &[8], noise(8, 4)),
     ];
-    // The block's input is an image computed by the model (NHWC inside), as in YOLO26.
+    // The block's input is an image computed by the model (NHWC inside).
     let pre = node("Conv", &["x0", "w0"], &["x"], vec![ints_attr("kernel_shape", &[1, 1])]);
     let mut all = vec![pre];
     all.extend(nodes);
@@ -211,8 +208,8 @@ fn attention() {
     check(model(all, init, ("x0", &[1, c, h, w]), &["y"]), &[1, c, h, w], 1e-5);
 }
 
-/// The detection head (model.23): images flattened, joined, sliced, boxes decoded with
-/// constant anchors and strides.
+/// A detection head: images flattened, joined, sliced, boxes decoded with constant anchors
+/// and strides.
 #[test]
 fn head() {
     let n = 6 * 10;
@@ -265,13 +262,13 @@ fn folds_shape_chains() {
     let scalar = |name: &str, v: i64| TensorProto { name: name.into(), data_type: 7, int64_data: vec![v], ..Default::default() };
     let inits = vec![floats("w", &[4, 3, 1, 1], noise(12, 12)), scalar("i0", 0), scalar("i1", 1), int64s("ax0", &[0]), int64s("m1", &[-1])];
     let bytes = model(nodes, inits, ("x", &[1, 3, 4, 5]), &["z"]);
-    let g = convert::convert(&onnx::parse(&bytes).unwrap()).unwrap();
-    assert_eq!(g.nodes.len(), 3, "{:?}", g.nodes.iter().map(|n| &n.op).collect::<Vec<_>>());
+    let (g, _) = convert::convert(&onnx::parse(&bytes).unwrap()).unwrap();
+    assert_eq!(g.nodes.len(), 2, "{:?}", g.nodes.iter().map(|n| &n.op).collect::<Vec<_>>());
     check(bytes, &[1, 3, 4, 5], 1e-6);
 }
 
-/// The tail of an end-to-end detector (Ultralytics' YOLO26 export) is cut off at the head's
-/// [1, anchors, 4 + classes], which comes out of NHWC images without a single TRANSPOSE.
+/// The selection tail of an end-to-end detector is cut off at the head's [1, anchors, 4 +
+/// classes], which comes out of NHWC images without a single TRANSPOSE.
 #[test]
 fn cuts_an_end_to_end_tail() {
     let nodes = vec![
@@ -289,7 +286,7 @@ fn cuts_an_end_to_end_tail() {
     let (out, cut, g) = ours_with(&bytes, &[1, 3, 4, 5], &x, false);
     assert_eq!(cut.as_deref(), Some("t"));
     assert!(!g.nodes.iter().any(|n| n.op == crate::ir::Op::Transpose), "{:?}", g.nodes.iter().map(|n| &n.op).collect::<Vec<_>>());
-    let e = max_err(&tract_run_to(&bytes, &[1, 3, 4, 5], &x, Some("t")), &out);
+    let e = max_err(&tract_at(&bytes, &[1, 3, 4, 5], &x, Some("t")), &out);
     assert!(e < 1e-5, "max abs error {e}");
 }
 
@@ -303,13 +300,100 @@ fn float16_weights() {
     assert!(e > 0.0 && e < 1e-2, "max abs error {e}");
 }
 
-/// The model's input shape, NCHW.
-fn input_shape(bytes: &[u8]) -> Vec<usize> {
-    onnx::parse(bytes).unwrap().inputs[0].1.clone()
+/// LibreYOLO9t's ops that the other tests do not have: AveragePool 2x2 stride 1 (before
+/// each stride-2 convolution), and a grouped (not depthwise) convolution.
+#[test]
+fn average_pool_and_grouped_convolution() {
+    let nodes = vec![
+        node("AveragePool", &["x"], &["p"], vec![ints_attr("kernel_shape", &[2, 2]), ints_attr("strides", &[1, 1]), ints_attr("pads", &[0; 4]), int_attr("count_include_pad", 1)]),
+        node("Conv", &["p", "w"], &["y"], vec![ints_attr("kernel_shape", &[3, 3]), ints_attr("strides", &[2, 2]), ints_attr("pads", &[1; 4])]),
+        node("Conv", &["y", "gw", "gb"], &["z"], vec![ints_attr("kernel_shape", &[3, 3]), ints_attr("pads", &[1; 4]), int_attr("group", 4)]),
+    ];
+    let inits = vec![floats("w", &[8, 4, 3, 3], noise(288, 20)), floats("gw", &[12, 2, 3, 3], noise(216, 21)), floats("gb", &[12], noise(12, 22))];
+    check(model(nodes, inits, ("x", &[1, 4, 10, 12]), &["z"]), &[1, 4, 10, 12], 1e-5);
 }
 
-/// A photo if ROBOCAR_TEST_PHOTO names one, else a smooth picture with edges (so that not
-/// all scores are ~0), letterboxed into the model's input (gray 114 around it), NCHW 0..1.
+/// A DFL box decoder after the head (as LibreYOLO9t's export has it, with anchors made for
+/// the export's size) is cut off at the head's raw [1, 4 * bins + classes, anchors], which
+/// comes out anchors first and without a TRANSPOSE; the input size can then change.
+#[test]
+fn cuts_a_dfl_tail_and_runs_at_another_size() {
+    let (bins, classes) = (4, 3);
+    let ch = 4 * bins + classes;
+    let nodes = vec![
+        node("Conv", &["x", "w"], &["y"], vec![ints_attr("kernel_shape", &[1, 1])]),
+        node("Reshape", &["y", "s"], &["head"], vec![]),
+        node("Split", &["head", "parts"], &["box", "cls"], vec![int_attr("axis", 1)]),
+        node("Reshape", &["box", "s4"], &["bins"], vec![]),
+        node("Softmax", &["bins"], &["p"], vec![int_attr("axis", 2)]),
+        node("Mul", &["p", "arange"], &["pw"], vec![]),
+        node("ReduceSum", &["pw", "ax2"], &["dist"], vec![int_attr("keepdims", 0)]),
+        node("Mul", &["dist", "anchors"], &["boxes"], vec![]),
+        node("Sigmoid", &["cls"], &["scores"], vec![]),
+        node("Concat", &["boxes", "scores"], &["output"], vec![int_attr("axis", 1)]),
+    ];
+    let inits = vec![
+        floats("w", &[ch, 3, 1, 1], noise(ch * 3, 23)),
+        int64s("s", &[1, ch as i64, -1]),
+        int64s("parts", &[4 * bins as i64, classes as i64]),
+        int64s("s4", &[1, 4, bins as i64, -1]),
+        floats("arange", &[1, 1, bins, 1], (0..bins).map(|i| i as f32).collect()),
+        int64s("ax2", &[2]),
+        floats("anchors", &[1, 4, 20], noise(80, 24)),
+    ];
+    // Exported for 4x5 (20 anchors), with a dynamic batch.
+    let mut bytes = model(nodes, inits, ("x", &[1, 3, 4, 5]), &["output"]);
+    let mut m = ModelProto::decode(&bytes[..]).unwrap();
+    m.graph.as_mut().unwrap().input[0].r#type.as_mut().unwrap().tensor_type.as_mut().unwrap().shape.as_mut().unwrap().dim[0] = DimProto { dim_value: None, dim_param: Some("batch".into()) };
+    bytes = m.encode_to_vec();
+    assert_eq!(crate::network_output(&bytes).unwrap().as_deref(), Some("head"));
+    // Run at 8x6: 48 anchors.
+    let x = noise(3 * 8 * 6, 25);
+    let (out, cut, g) = ours_with(&bytes, &[1, 3, 8, 6], &x, false);
+    assert_eq!(cut.as_deref(), Some("head"));
+    assert_eq!(g.tensors[g.outputs[0]].shape, [1, 48, ch], "anchors first");
+    assert!(!g.nodes.iter().any(|n| n.op == crate::ir::Op::Transpose), "{:?}", g.nodes.iter().map(|n| &n.op).collect::<Vec<_>>());
+    let want = tract_at(&bytes, &[1, 3, 8, 6], &x, Some("head"));
+    let e = max_err(&want, &out);
+    assert!(e < 1e-5, "max abs error {e}");
+}
+
+/// tract at the input shape `shape` (the model's may differ), up to `output` if given.
+fn tract_at(bytes: &[u8], shape: &[usize], x: &[f32], output: Option<&str>) -> Outs {
+    let mut m = tract_onnx::onnx().model_for_read(&mut &bytes[..]).unwrap();
+    if let Some(o) = output {
+        // What comes after the output goes, so that it is not analysed at this size.
+        m = m.with_outputs_by_name([o]).unwrap().into_compact().unwrap();
+    }
+    // The export's shapes of its values are for its own size: forgotten, worked out again.
+    for id in 0..m.nodes().len() {
+        for o in 0..m.node(id).outputs.len() {
+            m.set_outlet_fact(OutletId::new(id, o), InferenceFact::default()).unwrap();
+        }
+    }
+    m.set_input_fact(0, f32::fact(shape).into()).unwrap();
+    let m = m.into_optimized().unwrap().into_runnable().unwrap();
+    let out = m.run(tvec!(Tensor::from_shape(shape, x).unwrap().into())).unwrap();
+    out.iter()
+        .map(|t| {
+            let t = t.cast_to::<f32>().unwrap();
+            (t.shape().to_vec(), t.try_as_plain_ram().unwrap().as_slice::<f32>().unwrap().to_vec())
+        })
+        .collect()
+}
+
+/// The input sizes of a real model's runs: ROBOCAR_TEST_SIZE=HxW[,HxW...], else the
+/// camera's 480x640.
+fn sizes() -> Vec<[usize; 2]> {
+    let parse = |s: &str| s.split_once('x').map(|(h, w)| [h.trim().parse().unwrap(), w.trim().parse().unwrap()]);
+    match std::env::var("ROBOCAR_TEST_SIZE") {
+        Ok(v) => v.split(',').filter_map(parse).collect(),
+        Err(_) => vec![[480, 640]],
+    }
+}
+
+/// A photo if ROBOCAR_TEST_PHOTO names one, else a smooth picture with edges, letterboxed
+/// into the model's input (gray 114 around it), NCHW 0..1.
 fn picture(shape: &[usize]) -> Vec<f32> {
     let (h, w) = (shape[2] as u32, shape[3] as u32);
     let Some(path) = std::env::var_os("ROBOCAR_TEST_PHOTO") else {
@@ -323,7 +407,7 @@ fn picture(shape: &[usize]) -> Vec<f32> {
     };
     let img = image::open(path).unwrap().to_rgb8();
     let r = (w as f32 / img.width() as f32).min(h as f32 / img.height() as f32);
-    let (nw, nh) = ((img.width() as f32 * r).round() as u32, (img.height() as f32 * r).round() as u32);
+    let (nw, nh) = ((img.width() as f32 * r) as u32, (img.height() as f32 * r) as u32);
     let small = image::imageops::resize(&img, nw, nh, image::imageops::FilterType::Triangle);
     let (px, py) = ((w - nw) / 2, (h - nh) / 2);
     let mut x = vec![114.0 / 255.0; (3 * w * h) as usize];
@@ -335,122 +419,109 @@ fn picture(shape: &[usize]) -> Vec<f32> {
     x
 }
 
-/// (box x1 y1 x2 y2, class, score) of the anchors of a [1, anchors, 4 + classes] head
-/// output whose best score is at least 0.25, best first, as the end-to-end tail selects.
-fn detections(o: &[f32], width: usize) -> Vec<([f32; 4], usize, f32)> {
-    let mut d: Vec<([f32; 4], usize, f32)> = o
-        .chunks_exact(width)
-        .filter_map(|a| {
-            let (cls, score) = a[4..].iter().copied().enumerate().fold((0, 0f32), |m, (c, s)| if s > m.1 { (c, s) } else { m });
-            (score >= 0.25).then(|| ([a[0], a[1], a[2], a[3]], cls, score))
-        })
-        .collect();
-    d.sort_by(|a, b| b.2.total_cmp(&a.2));
-    d
-}
-
-/// Checks two detection lists agree: same classes and boxes (to `px` pixels), except for
-/// detections whose score is so close to the threshold that a rounding difference can
-/// put them on either side.
-fn same_detections(a: &[([f32; 4], usize, f32)], b: &[([f32; 4], usize, f32)], px: f32) {
-    let firm = |d: &&([f32; 4], usize, f32)| d.2 >= 0.27;
-    let close = |p: &([f32; 4], usize, f32), q: &([f32; 4], usize, f32)| p.1 == q.1 && p.0.iter().zip(&q.0).all(|(u, v)| (u - v).abs() <= px);
-    for p in a.iter().filter(firm) {
-        assert!(b.iter().any(|q| close(p, q)), "{p:?} missing from {b:?}");
+/// The largest differences of two [1, 4 * 16 + classes, anchors] heads, as they matter:
+/// in the class scores (after the sigmoid; logits far below zero may differ more, and mean
+/// nothing), and in the box sides (each side's expected bin of its 16, in grid cells) of
+/// the anchors that see something (a score of 0.1 or more in `a`): an anchor on the
+/// background has flat bins, whose expectation any rounding moves.
+fn head_errors(a: &Outs, b: &Outs) -> (f32, f32) {
+    let (shape, va) = &a[0];
+    assert_eq!(shape, &b[0].0, "output shapes differ");
+    let vb = &b[0].1;
+    let (c, n) = (shape[1], shape[2]);
+    let side = |v: &[f32], i: usize, k: usize| {
+        let l: Vec<f32> = (0..16).map(|j| v[(k * 16 + j) * n + i]).collect();
+        let m = l.iter().fold(f32::MIN, |m, &x| m.max(x));
+        let e: Vec<f32> = l.iter().map(|x| (x - m).exp()).collect();
+        e.iter().enumerate().map(|(j, p)| j as f32 * p).sum::<f32>() / e.iter().sum::<f32>()
+    };
+    let sigmoid = |x: f32| 1.0 / (1.0 + (-x).exp());
+    let (mut boxes, mut scores) = (0f32, 0f32);
+    for i in 0..n {
+        let mut best = 0f32;
+        for ch in 64..c {
+            best = best.max(sigmoid(va[ch * n + i]));
+            scores = scores.max((sigmoid(va[ch * n + i]) - sigmoid(vb[ch * n + i])).abs());
+        }
+        if best >= 0.1 {
+            for k in 0..4 {
+                boxes = boxes.max((side(va, i, k) - side(vb, i, k)).abs());
+            }
+        }
     }
-    for q in b.iter().filter(firm) {
-        assert!(a.iter().any(|p| close(p, q)), "{q:?} missing from {a:?}");
-    }
+    (boxes, scores)
 }
 
-fn show(name: &str, d: &[([f32; 4], usize, f32)]) {
-    eprintln!("  {name}: {}", d.iter().map(|(b, c, s)| format!("{c}@{s:.3}[{:.0} {:.0} {:.0} {:.0}]", b[0], b[1], b[2], b[3])).collect::<Vec<_>>().join(" "));
-}
-
-/// The real model through the converter and the reference interpreter, float32 and
-/// float16 weights, against tract up to the same tensor:
-/// ROBOCAR_TEST_ONNX=<yolo26n.onnx> [ROBOCAR_TEST_PHOTO=<photo.jpg>] cargo test --release.
+/// The real model at its input sizes (see `sizes`), converted and run by the reference
+/// interpreter with float32 and float16 weights, against tract up to the same tensor:
+/// ROBOCAR_TEST_ONNX=<LibreYOLO9t.onnx> [ROBOCAR_TEST_PHOTO=<photo.jpg>]
+/// [ROBOCAR_TEST_SIZE=480x640,640x640] cargo test --release.
 #[test]
-fn yolo26n() {
+fn real_model() {
     let Some(path) = std::env::var_os("ROBOCAR_TEST_ONNX") else {
         eprintln!("ROBOCAR_TEST_ONNX not set: skipping the real model");
         return;
     };
     let bytes = std::fs::read(path).unwrap();
-    let shape = input_shape(&bytes);
-    let x = picture(&shape);
-    let (out32, cut, _) = ours_with(&bytes, &shape, &x, false);
-    let reference = tract_run_to(&bytes, &shape, &x, cut.as_deref());
-    let width = *reference[0].0.last().unwrap();
-    let want = detections(&reference[0].1, width);
-    show("tract", &want);
-    for (fp16, out) in [(false, out32), (true, ours_with(&bytes, &shape, &x, true).0)] {
-        let e = max_err(&reference, &out);
-        let score_err = reference[0].1.chunks_exact(width).zip(out[0].1.chunks_exact(width)).flat_map(|(p, q)| p[4..].iter().zip(&q[4..])).fold(0f32, |m, (p, q)| m.max((p - q).abs()));
-        let got = detections(&out[0].1, width);
-        eprintln!("yolo26n, {} weights: interpreter vs tract max abs error {e} (boxes, pixels), {score_err} (scores); {} vs {} detections", if fp16 { "float16" } else { "float32" }, want.len(), got.len());
-        show("interpreter", &got);
-        assert!(e < if fp16 { 2.0 } else { 1e-2 }, "max abs error {e}");
-        same_detections(&want, &got, if fp16 { 2.0 } else { 0.1 });
+    for [h, w] in sizes() {
+        let shape = [1, 3, h, w];
+        let x = picture(&shape);
+        let (out32, cut, _) = ours_with(&bytes, &shape, &x, false);
+        let reference = tract_at(&bytes, &shape, &x, cut.as_deref());
+        for (fp16, out) in [(false, out32), (true, ours_with(&bytes, &shape, &x, true).0)] {
+            let (eb, ec) = head_errors(&reference, &out);
+            eprintln!("{h}x{w}, {} weights: interpreter vs tract, max abs error {eb} (box sides, grid cells), {ec} (class scores)", if fp16 { "float16" } else { "float32" });
+            let (tb, ts) = if fp16 { (0.25, 0.03) } else { (1e-3, 1e-3) };
+            assert!(eb < tb && ec < ts, "max abs error {eb}, {ec}");
+        }
     }
 }
 
-/// The converted model run by the real TensorFlow Lite library (XNNPACK on the CPU), float32
-/// and float16 weights, against tract, on a photo: ROBOCAR_TFLITE_LIB=<libtensorflowlite_c.so>
-/// ROBOCAR_TEST_ONNX=<yolo26n.onnx> ROBOCAR_TEST_PHOTO=<photo.jpg> cargo test --release.
+/// The converted model run by the real TensorFlow Lite library (XNNPACK on the CPU), with
+/// float32 and float16 weights, against tract: ROBOCAR_TFLITE_LIB=<libtensorflowlite_c.so>
+/// ROBOCAR_TEST_ONNX=<LibreYOLO9t.onnx> [ROBOCAR_TEST_PHOTO=<photo.jpg>]
+/// [ROBOCAR_TEST_SIZE=480x640,640x640] cargo test --release.
 #[test]
-fn yolo26n_with_tflite() {
-    let (true, Some(onnx_path), Some(_)) = (std::env::var_os("ROBOCAR_TFLITE_LIB").is_some(), std::env::var_os("ROBOCAR_TEST_ONNX"), std::env::var_os("ROBOCAR_TEST_PHOTO")) else {
-        eprintln!("ROBOCAR_TFLITE_LIB, ROBOCAR_TEST_ONNX or ROBOCAR_TEST_PHOTO not set: skipping");
+fn real_model_with_tflite() {
+    let (true, Some(onnx_path)) = (std::env::var_os("ROBOCAR_TFLITE_LIB").is_some(), std::env::var_os("ROBOCAR_TEST_ONNX")) else {
+        eprintln!("ROBOCAR_TFLITE_LIB or ROBOCAR_TEST_ONNX not set: skipping");
         return;
     };
     let bytes = std::fs::read(&onnx_path).unwrap();
-    let shape = input_shape(&bytes);
-    let x = picture(&shape);
-    let mut src = onnx::parse(&bytes).unwrap();
-    let cut = convert::select_output(&mut src, None).unwrap();
-    let reference = tract_run_to(&bytes, &shape, &x, cut.as_deref());
-    let width = *reference[0].0.last().unwrap();
-    let want = detections(&reference[0].1, width);
-    show("tract", &want);
-    for fp16 in [false, true] {
-        let tfl = std::env::temp_dir().join(format!("robocar_tflite_test_{}_{fp16}.tflite", std::process::id()));
-        let summary = crate::convert_file(onnx_path.as_ref(), &tfl, &crate::Options { fp16, output: None }).unwrap();
-        eprintln!("{summary}; {} bytes", std::fs::metadata(&tfl).unwrap().len());
-        let m = crate::Model::load(&tfl, crate::Accelerator::Cpu, 4).unwrap();
-        if fp16 {
-            // The model loaded through the whole fallback chain (here no NPU, no GPU delegate).
-            let auto = crate::Model::load(&tfl, crate::Accelerator::Auto, 2).unwrap();
-            eprintln!("TensorFlow Lite, Auto: {}", auto.device());
+    for [h, w] in sizes() {
+        let shape = [1, 3, h, w];
+        let x = picture(&shape);
+        let mut src = onnx::parse(&bytes).unwrap();
+        convert::set_input_size(&mut src, Some([h, w])).unwrap();
+        let cut = convert::select_output(&mut src, None).unwrap();
+        let (_, layouts) = convert::convert(&src).unwrap();
+        let reference = tract_at(&bytes, &shape, &x, cut.as_deref());
+        for fp16 in [false, true] {
+            let tfl = std::env::temp_dir().join(format!("robocar_tflite_test_{}_{fp16}.tflite", std::process::id()));
+            let summary = crate::convert_file(onnx_path.as_ref(), &tfl, &crate::Options { fp16, output: None, size: Some([h, w]) }).unwrap();
+            eprintln!("{summary}; {} bytes", std::fs::metadata(&tfl).unwrap().len());
+            let m = crate::Model::load(&tfl, crate::Accelerator::Cpu, 4).unwrap();
+            if fp16 {
+                // The model loaded through the whole fallback chain (here no NPU, no GPU delegate).
+                let auto = crate::Model::load(&tfl, crate::Accelerator::Auto, 2).unwrap();
+                eprintln!("TensorFlow Lite, Auto: {}", auto.device());
+            }
+            std::fs::remove_file(&tfl).unwrap();
+            eprintln!("TensorFlow Lite: {}", m.device());
+            assert_eq!(m.input_shape(), shape);
+            let t = std::time::Instant::now();
+            let runs = 10;
+            let mut ours = Vec::new();
+            for _ in 0..runs {
+                ours = m.run(&x).unwrap();
+            }
+            eprintln!("TensorFlow Lite run: {:.1} ms", t.elapsed().as_secs_f64() * 1000.0 / runs as f64);
+            let o = ours.remove(0);
+            let out = vec![onnx_order(&o.shape, o.data, &layouts[0])];
+            let (eb, ec) = head_errors(&reference, &out);
+            eprintln!("{h}x{w}, {} weights: TensorFlow Lite vs tract, max abs error {eb} (box sides, grid cells), {ec} (class scores)", if fp16 { "float16" } else { "float32" });
+            let (tb, ts) = if fp16 { (0.25, 0.03) } else { (1e-3, 1e-3) };
+            assert!(eb < tb && ec < ts, "max abs error {eb}, {ec}");
         }
-        std::fs::remove_file(&tfl).unwrap();
-        eprintln!("TensorFlow Lite: {}", m.device());
-        assert_eq!(m.input_shape()[..], shape[..]);
-        let t = std::time::Instant::now();
-        let runs = 5;
-        let mut ours = Vec::new();
-        for _ in 0..runs {
-            ours = m.run(&x).unwrap();
-        }
-        eprintln!("TensorFlow Lite run: {:.1} ms", t.elapsed().as_secs_f64() * 1000.0 / runs as f64);
-        assert_eq!(ours.len(), 1);
-        let e = max_err(&reference, &vec![(ours[0].shape.clone(), ours[0].data.clone())]);
-        let got = detections(&ours[0].data, width);
-        eprintln!("{} weights: max abs error {e}; tract {} detections, TensorFlow Lite {}", if fp16 { "float16" } else { "float32" }, want.len(), got.len());
-        show("TensorFlow Lite", &got);
-        assert!(e < if fp16 { 2.0 } else { 1e-2 }, "max abs error {e}");
-        same_detections(&want, &got, if fp16 { 2.0 } else { 0.1 });
-    }
-}
-
-#[test]
-fn zz_dump() {
-    let Some(p) = std::env::var_os("DUMP_ONNX") else { return };
-    let g = onnx::parse(&std::fs::read(p).unwrap()).unwrap();
-    eprintln!("opset {} inputs {:?} outputs {:?}", g.opset, g.inputs, g.outputs);
-    for n in &g.nodes {
-        let attrs: Vec<String> = n.attribute.iter().map(|a| format!("{}={:?}{}{}", a.name, a.ints, if a.i != 0 { format!(" i{}", a.i) } else { String::new() }, if a.f != 0.0 { format!(" f{}", a.f) } else { String::new() })).collect();
-        let ins: Vec<String> = n.input.iter().map(|i| match g.consts.get(i) { Some(c) => format!("{i}{:?}", c.shape), None => i.clone() }).collect();
-        eprintln!("{} {} {:?} -> {:?} {}", n.op_type, n.name, ins, n.output, attrs.join(" "));
     }
 }

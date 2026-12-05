@@ -1,6 +1,6 @@
 [package]
 name = "robocar_vision"
-description = "What the phone's camera sees, and where it is: YOLO26n (TensorFlow Lite on the phone, tract elsewhere) and a traffic-cone colour detector, placed on the ground with the camera's height and the phone's gravity."
+description = "What the phone's camera sees, and where it is: LibreYOLO9t (TensorFlow Lite on the phone, tract elsewhere) and a traffic-cone colour detector, placed on the ground with the camera's height and the phone's gravity."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -15,8 +15,8 @@ log.workspace = true
 serde.workspace = true
 
 # The phone runs the model with TensorFlow Lite; tract is the reference on every other
-# machine (tests, desktop) and is never built into the APK.
-[target.'cfg(target_os = "android")'.dependencies]
+# machine (tests, desktop) and is never built into the APK. robocar_tflite also tells tract
+# where the network ends (`network_output`).
 robocar_tflite = { path = "../robocar_tflite" }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
@@ -25,6 +25,9 @@ tract-onnx = { version = "0.23", default-features = false }
 tract-linalg = { version = "0.23", features = ["multithread-mm"] }
 
 [dev-dependencies]
+# The converted model run by robocar_tflite's own interpreter, against tract and the
+# TensorFlow Lite library.
+robocar_tflite = { path = "../robocar_tflite", features = ["reference"] }
 # The example reads photos.
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 toml.workspace = true

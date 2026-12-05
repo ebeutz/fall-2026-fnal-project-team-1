@@ -45,6 +45,8 @@ pub enum Op {
     DepthwiseConv2d { stride: [usize; 2], padding: Padding, multiplier: usize },
     /// x [N,H,W,C]; SAME padding never takes the padded positions into the maximum.
     MaxPool2d { stride: [usize; 2], filter: [usize; 2], padding: Padding },
+    /// x [N,H,W,C]; SAME padding leaves the padded positions out of the mean.
+    AvgPool2d { stride: [usize; 2], filter: [usize; 2], padding: Padding },
     /// x, paddings int32 [rank, 2] (before, after); pads with zeros.
     Pad,
     Logistic,

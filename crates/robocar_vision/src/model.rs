@@ -7,8 +7,6 @@
 //! its own thread, and the frame loop only ever waits a bounded time for it. After a
 //! failure the model is loaded again, later and later (up to a minute apart). A thread
 //! stuck in the driver is left behind, a few times at most.
-//!
-//! (On the Raspberry Pi this was `GpuModel`, around the yolo_vk engine on the Pi's GPU.)
 
 use image::RgbImage;
 use std::any::Any;
