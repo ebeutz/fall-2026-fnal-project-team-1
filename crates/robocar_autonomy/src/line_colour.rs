@@ -127,6 +127,11 @@ pub struct LineColour {
     /// When the learning started (s), and when a line was last seen.
     started: f64,
     last_seen: f64,
+    /// The last frame in which the camera had not found the floor (s), and whether the
+    /// latest frame had it: without the floor no line can be placed, so that time does not
+    /// count as "no line in view" (the camera's own recalibration drops the floor).
+    blind_at: f64,
+    floor_ready: bool,
     mismatch: usize,
     /// Why the colour was last (re)learnt, for the website.
     pub reason: &'static str,
@@ -147,6 +152,8 @@ impl LineColour {
             learnt_frames: 0,
             started: f64::NAN,
             last_seen: f64::NAN,
+            blind_at: f64::NAN,
+            floor_ready: true,
             mismatch: 0,
             reason: "not learnt yet",
             floor: [128.0; 3],
@@ -196,7 +203,10 @@ impl LineColour {
         if fix.camera_ready {
             self.floor = fix.floor;
             self.too_dark = fix.floor.iter().sum::<f64>() < 12.0;
+        } else {
+            self.blind_at = now;
         }
+        self.floor_ready = fix.camera_ready;
         if self.started.is_nan() {
             self.started = now;
         }
@@ -288,6 +298,12 @@ impl LineColour {
     /// The calibration in words.
     pub fn describe(&self, now: f64) -> String {
         let dark = if self.too_dark { " It is too dark to see colours: the camera needs more light." } else { "" };
+        if self.state != ColourState::Learnt && !self.floor_ready {
+            return format!(
+                "{}: waiting for the camera to find the floor (the line cannot be placed without it).",
+                if self.state == ColourState::Learning { "Learning the line colour" } else { "Not learnt yet" }
+            );
+        }
         match self.state {
             ColourState::Learnt => {
                 let m = self.model.map(|m| m.mean).unwrap_or([0.0; 3]);
@@ -300,15 +316,14 @@ impl LineColour {
                 )
             }
             ColourState::Learning => {
-                let quiet = now - if self.last_seen.is_nan() || self.last_seen < self.started { self.started } else { self.last_seen };
-                if self.learnt_frames == 0 && quiet >= NO_LINE_AFTER {
+                if self.learnt_frames == 0 && self.quiet(now) >= NO_LINE_AFTER {
                     format!("{NO_LINE_TEXT}: stand the car on the track with the line ahead of it.{dark}")
                 } else {
                     format!("Learning the line colour ({} of {} frames).{dark}", self.learnt_frames, LEARN_FRAMES)
                 }
             }
             ColourState::Prior => {
-                if self.last_seen.is_nan() && now - self.started >= NO_LINE_AFTER {
+                if self.last_seen.is_nan() && self.quiet(now) >= NO_LINE_AFTER {
                     format!("{NO_LINE_TEXT} (the colour is not learnt yet): stand the car on the track with the line ahead of it.{dark}")
                 } else {
                     format!("Not learnt yet: looking for a yellow line.{dark}")
@@ -319,7 +334,19 @@ impl LineColour {
 
     /// True when the last reset found nothing to learn from for `NO_LINE_AFTER` seconds.
     pub fn no_line_in_view(&self, now: f64) -> bool {
-        self.state != ColourState::Learnt && self.learnt_frames == 0 && (self.last_seen.is_nan() || self.last_seen < self.started) && now - self.started >= NO_LINE_AFTER
+        self.state != ColourState::Learnt && self.learnt_frames == 0 && self.floor_ready && (self.last_seen.is_nan() || self.last_seen < self.started) && self.quiet(now) >= NO_LINE_AFTER
+    }
+
+    /// Seconds without a line since the learning started, the line was last seen, or the
+    /// camera last had no floor, whichever was latest.
+    fn quiet(&self, now: f64) -> f64 {
+        let mut from = self.started;
+        for t in [self.last_seen, self.blind_at] {
+            if t > from {
+                from = t;
+            }
+        }
+        now - from
     }
 
     pub fn to_json(&self) -> Option<Value> {
@@ -480,6 +507,34 @@ mod tests {
         let line = dashed(|_| 0.0, 0.05, 0.3, 0.3, YELLOW);
         let (_, secs) = learn(&mut t, &line, DAY, 7.0);
         assert!(secs < 1.5 && !t.colour.no_line_in_view(9.0));
+    }
+
+    #[test]
+    fn waiting_for_the_floor_is_not_no_line() {
+        // Both recalibrate buttons pressed at once: the camera's drops the floor for a few
+        // seconds, and the line colour must say it waits for the floor, not that there is
+        // no line, and then learn as soon as the floor is back.
+        let mut t = LineTracker::new(None, LineParams::default());
+        t.colour.reset(0.0);
+        let line = dashed(|_| 0.0, 0.05, 0.3, 0.3, YELLOW);
+        let blind = CameraCalibration { ground_fits: 0, ..camera() };
+        for i in 0..75 {
+            t.process(&frame(&line, DAY, i), W, H, None, &blind, i as f64 / 15.0);
+        }
+        assert!(!t.colour.no_line_in_view(5.0));
+        assert!(t.colour.describe(5.0).contains("waiting for the camera to find the floor"), "{}", t.colour.describe(5.0));
+        let (_, secs) = learn(&mut t, &line, DAY, 5.0);
+        assert!(secs < 1.5 && t.colour.state == ColourState::Learnt, "{secs}");
+        // With the floor found and no line, "no line" comes NO_LINE_AFTER s after the floor.
+        t.colour.reset(10.0);
+        for i in 0..30 {
+            t.process(&frame(&line, DAY, i), W, H, None, &blind, 10.0 + i as f64 / 15.0);
+        }
+        let empty = |_: f64, _: f64| None;
+        for i in 0..60 {
+            t.process(&frame(&empty, DAY, i), W, H, None, &camera(), 12.0 + i as f64 / 15.0);
+        }
+        assert!(!t.colour.no_line_in_view(14.5) && t.colour.no_line_in_view(15.9));
     }
 
     #[test]
