@@ -13,9 +13,11 @@ pub mod commands;
 pub mod depth_scan;
 pub mod geo;
 pub mod lidar;
+pub mod line_colour;
 pub mod pursuit;
 pub mod route;
 pub mod safety;
+pub mod track_line;
 pub mod vision;
 pub mod watch;
 
