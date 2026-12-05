@@ -11,13 +11,14 @@ fn f32s(d: &Data) -> Vec<f32> {
     match d {
         Data::F32(v) => v.clone(),
         Data::I32(v) => v.iter().map(|&x| x as f32).collect(),
+        Data::F16(v) => v.iter().map(|&x| half::f16::from_bits(x).to_f32()).collect(),
     }
 }
 
 fn ints(d: &Data) -> Vec<usize> {
     match d {
         Data::I32(v) => v.iter().map(|&x| x as usize).collect(),
-        Data::F32(_) => panic!("expected an int32 tensor"),
+        _ => panic!("expected an int32 tensor"),
     }
 }
 
@@ -127,6 +128,8 @@ pub fn run(g: &Graph, inputs: &[Vec<f32>]) -> Vec<Vec<f32>> {
                 }
                 vec![y]
             }
+            // The float16 values were widened when the constants were read.
+            Op::Dequantize => vec![inp(0).clone()],
             Op::Logistic => vec![inp(0).iter().map(|&v| 1.0 / (1.0 + (-v).exp())).collect()],
             Op::Add | Op::Sub | Op::Mul | Op::Div => {
                 let f = match n.op {

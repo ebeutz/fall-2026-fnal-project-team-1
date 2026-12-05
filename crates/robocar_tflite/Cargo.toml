@@ -12,6 +12,7 @@ path = "src/bin/onnx2tflite.rs"
 
 [dependencies]
 flatbuffers = "25"
+half = "2"
 libc.workspace = true
 libloading = "0.9"
 log.workspace = true

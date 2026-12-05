@@ -9,7 +9,7 @@ app is a NativeActivity in Rust: there is no Java, Kotlin or Python in it, and n
 the build.
 
 The car drives a GPS route on its own (routes drawn in Google Maps or recorded by driving),
-recognises people, vehicles, signs and traffic cones with YOLO on the phone's NPU, GPU or
+recognises people, vehicles, signs and traffic cones with RTMDet-tiny on the phone's NPU, GPU or
 CPU (TensorFlow Lite), stops for people in its path and goes on when they leave, goes around
 cones and parked cars, plays music that fits the situation, announces what it is doing, and
 is controlled from a website the phone serves. The phone's own screen shows what the camera
@@ -68,7 +68,7 @@ slowly, with someone holding the controller.
 | `crates/robocar_core` | The car as one process: the 20 Hz control thread, the controller, the safety governor, the navigator, the VESC driver, the obstacles from the camera. `tests/drive`: closed-loop drives on a simulated car |
 | `crates/robocar_autonomy` | The decisions as plain functions: GPS geometry, route import (Google Maps, KML, GPX, ...), pure pursuit, clearance along the steering arc, the safety rules, camera geometry, the cone colour detector, music and announcement policy |
 | `crates/robocar_hw` | The VESC's serial protocol (framing, commands, telemetry), without I/O |
-| `crates/robocar_vision` | The detector: YOLO26n (TensorFlow Lite on the phone, tract on any other machine) and the cone colour detector; distances from where an object meets the ground |
+| `crates/robocar_vision` | The detector: RTMDet-tiny (TensorFlow Lite) and the cone colour detector; distances from where an object meets the ground |
 | `crates/robocar_tflite` | TensorFlow Lite from Rust: loads `libtensorflowlite_c.so` at run time with the NPU (NNAPI), GPU or CPU (XNNPACK), and `onnx2tflite`, which converts the ONNX model at build time |
 | `crates/robocar_audio` | Situation music, voice announcements and the website; grown from [Autonomous-Robocar-Sound](https://github.com/ebeutz/Autonomous-Robocar-Sound) |
 | `tools/apkpack` | Builds and signs the APK in Rust (manifest, icon, zip alignment, APK Signature Scheme v2 and v3), in place of aapt2, zipalign and apksigner |
@@ -110,9 +110,9 @@ What it does:
    compiled; it takes seconds, and a rerun with the same inputs does nothing. The headers
    come from the TensorFlow v2.22.0 sources (fetched with git, at a pinned commit). LiteRT
    2.x is not used: it has no C entry points for the NNAPI and GPU delegates.
-3. Downloads the stock YOLO26n model, `yolo26n.onnx`, from Ultralytics' release
-   (`ultralytics/assets`, v8.4.0), checks its SHA-256, and converts it to `yolo26n.tflite`
-   with `onnx2tflite` (`crates/robocar_tflite`): MODEL_DETAILS
+3. Downloads OpenMMLab's official RTMDet-tiny checkpoint (COCO, from
+   `download.openmmlab.com`), checks its SHA-256, and writes the network as
+   `rtmdet_tiny.tflite` with `rtmdet2tflite` (`crates/robocar_tflite`): MODEL_DETAILS
 4. Packs `config/robocar.toml` as an asset.
 5. Checks that every bundled library needs only Android system libraries at the minimum API
    level, and warns about libraries not aligned for 16 KiB pages (Android 15+ devices may
@@ -299,7 +299,7 @@ the same browser cannot. It also has a JSON API (`/api/status`, `/api/drive`, `/
 ## Autonomy
 
 ```
- back camera ── Detector (YOLO26n on NPU/GPU/CPU + cone colours) ──┐ objects: class, distance,
+ back camera ── Detector (RTMDet on NPU/GPU/CPU + cone colours) ───┐ objects: class, distance,
  (NDK Camera2)   distances from the ground, tilt from gravity      │ position, in path
                                                                    ▼
  GNSS (LocationManager) ── fix ──┐                        ┌─▶ safety governor ── command ──▶ VESC
@@ -745,8 +745,7 @@ The APK also carries two things that are not this workspace's:
 * **TensorFlow Lite**: Google's LiteRT 1.4.2 libraries, as published on Google's Maven
   repository. TensorFlow is Apache-2.0; `scripts/build-tflite.sh` copies TensorFlow's
   `LICENSE` next to the headers it installs.
-* **The model**: Ultralytics' stock YOLO26n (`yolo26n.onnx` from the v8.4.0 release of
-  `ultralytics/assets`, its SHA-256 pinned in `scripts/build-apk.sh`), converted to
-  TensorFlow Lite. Ultralytics licenses its YOLO models under AGPL-3.0 (or an Ultralytics
-  Enterprise License): an APK that carries the model is under those terms. Check them before
-  handing the APK to anyone outside the team.
+* **The model**: RTMDet-tiny from OpenMMLab's MMDetection (the official COCO checkpoint
+  `rtmdet_tiny_8xb32-300e_coco_20220902_112414-78e30dcc.pth`, its SHA-256 pinned in
+  `scripts/build-apk.sh`), written as TensorFlow Lite. MMDetection and its model weights
+  are Apache-2.0.

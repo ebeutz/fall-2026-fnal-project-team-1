@@ -1427,6 +1427,7 @@ name = "robocar_tflite"
 version = "0.1.0"
 dependencies = [
  "flatbuffers",
+ "half",
  "image",
  "libc",
  "libloading",

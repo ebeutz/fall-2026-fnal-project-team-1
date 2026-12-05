@@ -35,6 +35,16 @@ fn builtin_code(op: &Op) -> i32 {
         Op::Split { .. } => 49,
         Op::ResizeNearest => 97,
         Op::BatchMatMul => 126,
+        Op::Dequantize => 6,
+    }
+}
+
+/// The op version: 1 (every op here in its first form), except DEQUANTIZE from float16,
+/// which TFLite numbers 3 (what its own converter writes, and what delegates expect).
+fn builtin_version(op: &Op) -> i32 {
+    match op {
+        Op::Dequantize => 3,
+        _ => 1,
     }
 }
 
@@ -59,6 +69,7 @@ fn bytes(d: &Data) -> Vec<u8> {
     match d {
         Data::F32(v) => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
         Data::I32(v) => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        Data::F16(v) => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
     }
 }
 
@@ -134,7 +145,7 @@ fn options<'a>(b: &mut FlatBufferBuilder<'a>, op: &Op, new_shape: Option<&[i32]>
         }
         Op::ResizeNearest => 74,
         Op::BatchMatMul => 101,
-        Op::Logistic => 0,
+        Op::Logistic | Op::Dequantize => 0,
     };
     let t = b.end_table(t);
     if kind == 0 {
@@ -170,17 +181,23 @@ pub fn write(g: &Graph, description: &str) -> Vec<u8> {
         let name = b.create_string(&t.name);
         let tt = b.start_table();
         b.push_slot_always(slot(0), shape);
-        // TensorType: FLOAT32 = 0, INT32 = 2.
-        b.push_slot(slot(1), if t.dtype == Dtype::I32 { 2i8 } else { 0 }, 0);
+        // TensorType: FLOAT32 = 0, FLOAT16 = 1, INT32 = 2.
+        let dtype: i8 = match t.dtype {
+            Dtype::F32 => 0,
+            Dtype::F16 => 1,
+            Dtype::I32 => 2,
+        };
+        b.push_slot(slot(1), dtype, 0);
         b.push_slot(slot(2), tensor_buffer[i], 0);
         b.push_slot_always(slot(3), name);
         tensors.push(b.end_table(tt));
     }
 
-    let mut codes: Vec<i32> = Vec::new();
+    // (builtin code, version) of each OperatorCode.
+    let mut codes: Vec<(i32, i32)> = Vec::new();
     let mut operators = Vec::new();
     for n in &g.nodes {
-        let code = builtin_code(&n.op);
+        let code = (builtin_code(&n.op), builtin_version(&n.op));
         let index = codes.iter().position(|&c| c == code).unwrap_or_else(|| {
             codes.push(code);
             codes.len() - 1
@@ -219,11 +236,12 @@ pub fn write(g: &Graph, description: &str) -> Vec<u8> {
 
     let codes: Vec<_> = codes
         .iter()
-        .map(|&c| {
+        .map(|&(c, version)| {
             let t = b.start_table();
             // deprecated_builtin_code is an int8 that every reader still looks at; codes
             // above 127 would go in builtin_code only (none here is).
             b.push_slot(slot(0), c.min(127) as i8, 0);
+            b.push_slot(slot(2), version, 1);
             b.push_slot(slot(3), c, 0);
             b.end_table(t)
         })
@@ -247,5 +265,6 @@ fn t_len(d: &Data) -> usize {
     match d {
         Data::F32(v) => v.len(),
         Data::I32(v) => v.len(),
+        Data::F16(v) => v.len(),
     }
 }

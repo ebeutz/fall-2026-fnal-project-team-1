@@ -8,7 +8,7 @@
 #                    (to test the packaging with another NativeActivity library)
 #   --no-config      leave assets/robocar.toml out (the app then uses its built-in defaults)
 #   --no-tflite      leave the TensorFlow Lite libraries out
-#   --model KIND     tflite (default: the ONNX model converted) or none (the cone detector only)
+#   --model KIND     tflite (default: RTMDet-tiny written as TensorFlow Lite) or none (the cone detector only)
 #
 # Needs: Rust (rustup; the aarch64-linux-android target is added if missing), the Android
 # NDK (r26 or newer) and a platform android.jar (API 28 or newer, for the manifest's
@@ -45,14 +45,15 @@ MIN_SDK=${ROBOCAR_MIN_SDK:-28}
 
 TARGET=aarch64-linux-android
 ABI=arm64-v8a
-# The stock YOLO26n (COCO classes) as Ultralytics publishes it, in its ONNX export; converted
-# to TensorFlow Lite for the phone below.
-MODEL_URL=https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo26n.onnx
-MODEL_SHA256=2e947b787d9e787b93a16772a5f55b1d4d8c4d86f53146149c5d6a642442d6f7
-MODEL_NAME=yolo26n
-# Converts the ONNX model ($1) to TensorFlow Lite ($2).
-onnx2tflite() {
-  cargo run $CARGO_FLAGS --release -q -p robocar_tflite --bin onnx2tflite -- "$1" "$2"
+# RTMDet-tiny (COCO classes): OpenMMLab's official checkpoint (Apache-2.0). OpenMMLab
+# publishes only the PyTorch checkpoint; rtmdet2tflite reads it and writes the network as a
+# TensorFlow Lite model for the phone (no Python, no PyTorch).
+MODEL_URL=https://download.openmmlab.com/mmdetection/v3.0/rtmdet/rtmdet_tiny_8xb32-300e_coco/rtmdet_tiny_8xb32-300e_coco_20220902_112414-78e30dcc.pth
+MODEL_SHA256=78e30dcce0c6f594eaff0d6977b84b4103688b4aff0ad1aa16008a8cc854a7fb
+MODEL_NAME=rtmdet_tiny
+# Writes the checkpoint ($1) as TensorFlow Lite ($2).
+rtmdet2tflite() {
+  cargo run $CARGO_FLAGS --release -q -p robocar_tflite --bin rtmdet2tflite -- "$1" "$2"
 }
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -204,25 +205,24 @@ done
 # --- Assets ------------------------------------------------------------------------------
 assets=()
 if [ "$model" != none ]; then
-  onnx=$cache/$MODEL_NAME.onnx
-  if [ ! -f "$onnx" ] || [ "$(sha256 "$onnx")" != "$MODEL_SHA256" ]; then
+  checkpoint=$cache/$MODEL_NAME.pth
+  if [ ! -f "$checkpoint" ] || [ "$(sha256 "$checkpoint")" != "$MODEL_SHA256" ]; then
     say "downloading $MODEL_URL"
     if command -v curl >/dev/null; then
-      curl -fL --retry 3 -o "$onnx.part" "$MODEL_URL"
+      curl -fL --retry 3 -o "$checkpoint.part" "$MODEL_URL"
     elif command -v wget >/dev/null; then
-      wget -O "$onnx.part" "$MODEL_URL"
+      wget -O "$checkpoint.part" "$MODEL_URL"
     else
       die "curl or wget is needed to download the model"
     fi
-    got=$(sha256 "$onnx.part")
-    [ "$got" = "$MODEL_SHA256" ] || { rm -f "$onnx.part"; die "model checksum mismatch: got $got, want $MODEL_SHA256"; }
-    mv "$onnx.part" "$onnx"
+    got=$(sha256 "$checkpoint.part")
+    [ "$got" = "$MODEL_SHA256" ] || { rm -f "$checkpoint.part"; die "model checksum mismatch: got $got, want $MODEL_SHA256"; }
+    mv "$checkpoint.part" "$checkpoint"
   fi
-  # The phone runs only TensorFlow Lite (tract, which reads ONNX, is never in the APK).
-  say "converting the model to TensorFlow Lite"
-  onnx2tflite "$onnx" "$stage/assets/$MODEL_NAME.tflite" \
-    || die "converting $onnx failed (or pass --model none)"
-  [ -s "$stage/assets/$MODEL_NAME.tflite" ] || die "onnx2tflite wrote no $MODEL_NAME.tflite"
+  say "writing the model as TensorFlow Lite"
+  rtmdet2tflite "$checkpoint" "$stage/assets/$MODEL_NAME.tflite" \
+    || die "converting $checkpoint failed (or pass --model none)"
+  [ -s "$stage/assets/$MODEL_NAME.tflite" ] || die "rtmdet2tflite wrote no $MODEL_NAME.tflite"
   assets+=(--asset "$MODEL_NAME.tflite=$stage/assets/$MODEL_NAME.tflite")
 fi
 if [ "$with_config" = 1 ]; then

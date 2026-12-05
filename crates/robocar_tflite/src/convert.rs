@@ -5,29 +5,36 @@
 //! weight arithmetic), so the TFLite file only does the work that depends on the image.
 //!
 //! Layout: ONNX images are NCHW, TFLite's convolutions, pools and resizes are NHWC (and the
-//! GPU delegate works in NHWC). So every 4-D value computed by the model is kept as NHWC
-//! ("Nhwc" layout) and ops that only care about elements (Sigmoid, Add, Concat with its axis
-//! moved, ...) work on it as it is. Ops whose meaning depends on the memory order (Reshape,
-//! Transpose, MatMul) get the value in ONNX order ("Plain"), through one TRANSPOSE, made at
-//! most once per value. Constant operands are permuted here instead, at no run-time cost.
+//! GPU delegate works in NHWC). So each value remembers how its tensor is stored (`Layout`,
+//! a permutation of the ONNX axes): images come out of convolutions as NHWC, and ops that
+//! only care about elements (Sigmoid, Add, Concat/Split/Slice with their axes moved, ...)
+//! work on them as they are. An ONNX Transpose only changes the permutation (no op), and a
+//! Reshape that merges axes that are neighbours in memory is a plain RESHAPE (the detection
+//! head flattens NHWC images into [N, H*W, C] this way, with no TRANSPOSE at all). Other
+//! ops whose meaning depends on the memory order (Reshape, MatMul) get the value in ONNX
+//! order through one TRANSPOSE, made at most once per value. Constant operands are
+//! permuted here instead, at no run-time cost.
 
 use crate::ir::{Dtype, Graph, Op, Padding};
 use crate::nd;
 use crate::onnx::{self, Const, NodeProto};
 use std::collections::{HashMap, HashSet};
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-enum Layout {
-    /// Stored in ONNX's order.
-    Plain,
-    /// A 4-D NCHW value stored as NHWC.
-    Nhwc,
+/// How a value's tensor is stored: stored axis i is the ONNX axis `layout[i]`. The identity
+/// is ONNX's own order; [0, 2, 3, 1] is an NCHW image stored as NHWC.
+type Layout = Vec<usize>;
+
+fn plain(rank: usize) -> Layout {
+    (0..rank).collect()
 }
 
-/// Where each NCHW axis is in NHWC.
-const NHWC_AXIS: [usize; 4] = [0, 3, 1, 2];
-const TO_NCHW: [usize; 4] = [0, 3, 1, 2];
-const TO_NHWC: [usize; 4] = [0, 2, 3, 1];
+fn nhwc() -> Layout {
+    vec![0, 2, 3, 1]
+}
+
+fn is_plain(layout: &[usize]) -> bool {
+    layout.iter().enumerate().all(|(i, &a)| i == a)
+}
 
 /// A value computed by the TFLite graph: its tensor, how that tensor is laid out, and its
 /// shape in ONNX's terms.
@@ -43,18 +50,61 @@ enum Value {
     Dyn(Dyn),
 }
 
-fn stored_shape(shape: &[usize], layout: Layout) -> Vec<usize> {
-    match layout {
-        Layout::Plain => shape.to_vec(),
-        Layout::Nhwc => TO_NHWC.iter().map(|&a| shape[a]).collect(),
-    }
+fn stored_shape(shape: &[usize], layout: &[usize]) -> Vec<usize> {
+    layout.iter().map(|&a| shape[a]).collect()
 }
 
-fn stored_axis(axis: usize, layout: Layout) -> usize {
-    match layout {
-        Layout::Plain => axis,
-        Layout::Nhwc => NHWC_AXIS[axis],
+/// Where ONNX axis `axis` is in the stored tensor.
+fn stored_axis(axis: usize, layout: &[usize]) -> usize {
+    layout.iter().position(|&a| a == axis).expect("a layout is a permutation")
+}
+
+/// The layout of `to` when a value of shape `from`, stored as `layout`, is reshaped to it
+/// by a RESHAPE of the stored tensor: possible when every axis of `to` is a run of
+/// neighbouring axes of `from` (merged, or kept), and each run lies in memory in the same
+/// order. None otherwise (the reshape needs the value in ONNX order).
+fn merged_layout(from: &[usize], to: &[usize], layout: &[usize]) -> Option<Layout> {
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut i = 0;
+    for &d in to {
+        let mut g = Vec::new();
+        if d == 1 {
+            if from.get(i) == Some(&1) {
+                g.push(i);
+                i += 1;
+            }
+        } else {
+            let mut p = 1;
+            while p < d && i < from.len() {
+                p *= from[i];
+                g.push(i);
+                i += 1;
+            }
+            if p != d {
+                return None;
+            }
+        }
+        groups.push(g);
     }
+    if from[i..].iter().any(|&d| d != 1) {
+        return None;
+    }
+    // Axes of size 1 can be anywhere in memory; the others must be neighbours in order.
+    let mut key = Vec::new();
+    let mut last = 0;
+    for g in &groups {
+        let pos: Vec<usize> = g.iter().filter(|&&a| from[a] != 1).map(|&a| stored_axis(a, layout)).collect();
+        if pos.windows(2).any(|w| w[1] != w[0] + 1) {
+            return None;
+        }
+        if let Some(&p) = pos.first() {
+            last = 2 * p + 1;
+        }
+        key.push(last);
+    }
+    let mut order: Vec<usize> = (0..to.len()).collect();
+    order.sort_by_key(|&j| (key[j], j));
+    Some(order)
 }
 
 fn norm_axis(a: i64, rank: usize) -> Result<usize, String> {
@@ -73,14 +123,69 @@ struct Converter<'a> {
     relaid: HashMap<(usize, Layout), usize>,
 }
 
+/// The ops that start the selection tail of an end-to-end (NMS-free) detector export.
+const SELECTION_OPS: [&str; 2] = ["TopK", "NonMaxSuppression"];
+
+/// Chooses the graph's output and drops the nodes it does not need. With `output`, that
+/// tensor is the output. Without, an end-to-end detector export (Ultralytics' YOLO26 has
+/// ReduceMax -> TopK -> GatherElements -> TopK -> Gather after its one-to-one head) is cut
+/// where its selection tail starts: at the last tensor that everything after it is
+/// computed from (for YOLO26 the head's [1, anchors, 4 + classes]: boxes x1 y1 x2 y2 in
+/// input pixels, then every class's score). The caller does the top-k selection itself.
+///
+/// Why cut rather than translate the tail: TOPK_V2 and GATHER exist in TFLite, but the GPU
+/// delegate has neither and NPUs rarely do, so the graph would end in a CPU partition, with
+/// a copy out of the accelerator in the middle of the frame anyway. The selection is a few
+/// microseconds of Rust over 8400 anchors. Returns the output chosen when it is not the
+/// graph's own.
+pub fn select_output(g: &mut onnx::Graph, output: Option<&str>) -> Result<Option<String>, String> {
+    let cut = match output {
+        Some(o) => Some(o.to_string()),
+        None => selection_tail_input(g),
+    };
+    if let Some(o) = &cut {
+        let known = g.inputs.iter().any(|(n, _)| n == o) || g.nodes.iter().any(|n| n.output.contains(o));
+        if !known {
+            return Err(format!("the graph has no tensor {o}"));
+        }
+        g.outputs = vec![o.clone()];
+    }
+    // Only the nodes the outputs need.
+    let mut need: HashSet<String> = g.outputs.iter().cloned().collect();
+    let mut keep = vec![false; g.nodes.len()];
+    for (i, n) in g.nodes.iter().enumerate().rev() {
+        if n.output.iter().any(|o| need.contains(o)) {
+            keep[i] = true;
+            need.extend(n.input.iter().cloned());
+        }
+    }
+    let mut k = keep.into_iter();
+    g.nodes.retain(|_| k.next().unwrap_or(false));
+    Ok(cut)
+}
+
+/// The input of an end-to-end export's selection tail: the last single output of a node
+/// before the first selection op that the rest of the graph only reads (with constants
+/// and its own results).
+fn selection_tail_input(g: &onnx::Graph) -> Option<String> {
+    let first = g.nodes.iter().position(|n| SELECTION_OPS.contains(&n.op_type.as_str()))?;
+    (0..first).rev().find_map(|j| {
+        let [x] = &g.nodes[j].output[..] else { return None };
+        let rest = &g.nodes[j + 1..];
+        let later: HashSet<&str> = rest.iter().flat_map(|n| n.output.iter().map(String::as_str)).collect();
+        let only_x = rest.iter().all(|n| n.input.iter().all(|i| i.is_empty() || i == x || g.consts.contains_key(i) || later.contains(i.as_str())));
+        only_x.then(|| x.clone())
+    })
+}
+
 /// Converts a parsed ONNX graph. 4-D inputs become NHWC tensors of the TFLite graph (the
 /// runtime transposes the caller's NCHW input); outputs keep ONNX's shape and layout.
 pub fn convert(src: &onnx::Graph) -> Result<Graph, String> {
     let values = src.consts.iter().map(|(k, v)| (k.clone(), Value::Const(v.clone()))).collect();
     let mut c = Converter { src, g: Graph::default(), values, relaid: HashMap::new() };
     for (name, shape) in &src.inputs {
-        let layout = if shape.len() == 4 { Layout::Nhwc } else { Layout::Plain };
-        let t = c.g.add_tensor(name, stored_shape(shape, layout), Dtype::F32, None);
+        let layout = if shape.len() == 4 { nhwc() } else { plain(shape.len()) };
+        let t = c.g.add_tensor(name, stored_shape(shape, &layout), Dtype::F32, None);
         c.g.inputs.push(t);
         c.values.insert(name.clone(), Value::Dyn(Dyn { t, layout, shape: shape.clone() }));
     }
@@ -89,7 +194,7 @@ pub fn convert(src: &onnx::Graph) -> Result<Graph, String> {
     }
     for name in &src.outputs {
         let d = c.dyn_of(name).map_err(|e| format!("output {name}: {e}"))?;
-        let t = c.relayout(&d, Layout::Plain)?;
+        let t = c.relayout(&d, &plain(d.shape.len()))?;
         if c.g.inputs.contains(&t) || c.g.outputs.contains(&t) {
             return Err(format!("output {name} is an input or another output"));
         }
@@ -162,50 +267,50 @@ impl Converter<'_> {
     }
 
     /// The tensor of `d` in layout `want`, through a TRANSPOSE if it is stored otherwise.
-    fn relayout(&mut self, d: &Dyn, want: Layout) -> Result<usize, String> {
+    fn relayout(&mut self, d: &Dyn, want: &[usize]) -> Result<usize, String> {
         if d.layout == want {
             return Ok(d.t);
         }
-        if let Some(&t) = self.relaid.get(&(d.t, want)) {
+        if want.len() != d.shape.len() {
+            return Err(format!("a {}-D value cannot be stored as {want:?}", d.shape.len()));
+        }
+        if let Some(&t) = self.relaid.get(&(d.t, want.to_vec())) {
             return Ok(t);
         }
-        let (perm, suffix) = match want {
-            Layout::Plain => (TO_NCHW, "nchw"),
-            Layout::Nhwc => (TO_NHWC, "nhwc"),
-        };
-        if d.shape.len() != 4 {
-            return Err(format!("cannot store a {}-D value as NHWC", d.shape.len()));
-        }
+        // Stored axis i of the result is stored axis perm[i] of the value.
+        let perm: Vec<usize> = want.iter().map(|&a| stored_axis(a, &d.layout)).collect();
+        let suffix = if is_plain(want) { "onnx".to_string() } else { format!("{want:?}") };
         let name = format!("{}/{suffix}", self.g.tensors[d.t].name);
         let t = self.g.add_tensor(&name, stored_shape(&d.shape, want), Dtype::F32, None);
         let p = self.g.ints(&format!("{name}/perm"), &perm);
         self.g.node(Op::Transpose, vec![d.t, p], vec![t]);
-        self.relaid.insert((d.t, want), t);
+        self.relaid.insert((d.t, want.to_vec()), t);
         Ok(t)
     }
 
     /// A new value computed by the graph, named after the ONNX output.
     fn output(&mut self, name: &str, shape: Vec<usize>, layout: Layout) -> usize {
-        let t = self.g.add_tensor(name, stored_shape(&shape, layout), Dtype::F32, None);
+        let t = self.g.add_tensor(name, stored_shape(&shape, &layout), Dtype::F32, None);
         self.values.insert(name.to_string(), Value::Dyn(Dyn { t, layout, shape }));
         t
     }
 
-    /// A constant as a float tensor in `layout`. For NHWC it is first given rank 4
-    /// (leading 1s, as broadcasting does), then permuted. Leading 1s are dropped again
-    /// when `drop_ones` (broadcast operands), so a per-channel constant ends up as [C],
-    /// the form TFLite's (and the GPU delegate's) broadcasting handles best.
-    fn const_tensor(&mut self, name: &str, c: &Const, layout: Layout, drop_ones: bool) -> Result<usize, String> {
+    /// A constant as a float tensor in `layout`. Unless that is ONNX's order, it is first
+    /// given the layout's rank (leading 1s, as broadcasting does), then permuted. Leading
+    /// 1s are dropped again when `drop_ones` (broadcast operands), so a per-channel
+    /// constant ends up as [C], the form TFLite's (and the GPU delegate's) broadcasting
+    /// handles best.
+    fn const_tensor(&mut self, name: &str, c: &Const, layout: &[usize], drop_ones: bool) -> Result<usize, String> {
         let mut shape = c.shape.clone();
         let mut v = c.as_f32();
-        if layout == Layout::Nhwc {
-            if shape.len() > 4 {
-                return Err(format!("constant {name} {shape:?} cannot be broadcast to an image"));
+        if !is_plain(layout) {
+            if shape.len() > layout.len() {
+                return Err(format!("constant {name} {shape:?} cannot be broadcast to a {}-D value", layout.len()));
             }
-            while shape.len() < 4 {
+            while shape.len() < layout.len() {
                 shape.insert(0, 1);
             }
-            (v, shape) = nd::transpose(&v, &shape, &TO_NHWC);
+            (v, shape) = nd::transpose(&v, &shape, layout);
         }
         if drop_ones {
             while shape.first() == Some(&1) {
@@ -232,7 +337,7 @@ impl Converter<'_> {
             "MaxPool" => self.max_pool(n)?,
             "Sigmoid" => {
                 let x = self.dyn_of(&n.input[0])?;
-                let y = self.output(&out, x.shape.clone(), x.layout);
+                let y = self.output(&out, x.shape.clone(), x.layout.clone());
                 self.g.node(Op::Logistic, vec![x.t], vec![y]);
             }
             "Add" => self.binary(n, Op::Add)?,
@@ -253,27 +358,37 @@ impl Converter<'_> {
     }
 
     fn binary(&mut self, n: &NodeProto, op: Op) -> Result<(), String> {
-        let (a, b) = (self.value(&n.input[0])?, self.value(&n.input[1])?);
         let out_shape = nd::broadcast_shape(&self.shape_of(&n.input[0])?, &self.shape_of(&n.input[1])?)?;
-        // NHWC if the result is an image and an operand is one already.
-        let image = |v: &Value| matches!(v, Value::Dyn(d) if d.layout == Layout::Nhwc);
-        let layout = if out_shape.len() == 4 && (image(a) || image(b)) { Layout::Nhwc } else { Layout::Plain };
+        let r = out_shape.len();
+        // The layout of a computed operand of the result's rank, an image's if there is one
+        // (the next op is likely a convolution).
+        let layouts: Vec<Layout> = n.input[..2]
+            .iter()
+            .filter_map(|i| match self.values.get(i) {
+                Some(Value::Dyn(d)) if d.shape.len() == r => Some(d.layout.clone()),
+                _ => None,
+            })
+            .collect();
+        let layout = layouts.iter().find(|l| !is_plain(l)).or(layouts.first()).cloned().unwrap_or_else(|| plain(r));
         let mut ins = Vec::new();
         for (i, name) in n.input[..2].iter().enumerate() {
             let other_rank = self.shape_of(&n.input[1 - i])?.len();
             let t = match self.value(name)? {
                 Value::Dyn(d) => {
-                    if layout == Layout::Nhwc && d.shape.len() != 4 {
-                        return Err(format!("cannot broadcast {:?} against an image", d.shape));
-                    }
                     let d = d.clone();
-                    self.relayout(&d, layout)?
+                    if d.shape.len() == r {
+                        self.relayout(&d, &layout)?
+                    } else if is_plain(&layout) {
+                        self.relayout(&d, &plain(d.shape.len()))?
+                    } else {
+                        return Err(format!("cannot broadcast {:?} against a value stored as {layout:?}", d.shape));
+                    }
                 }
                 Value::Const(c) => {
                     // Dropping leading 1s keeps the result's shape only if the other operand
                     // has at least this rank.
                     let c = c.clone();
-                    self.const_tensor(name, &c, layout, other_rank >= c.shape.len())?
+                    self.const_tensor(name, &c, &layout, other_rank >= c.shape.len())?
                 }
             };
             ins.push(t);
@@ -375,11 +490,11 @@ impl Converter<'_> {
             return Err(format!("group {group} with {c} input channels and weights {:?} is not supported", w.shape));
         };
         let b = self.g.const_f32(&format!("{name}/bias"), vec![o], bias);
-        let mut xt = self.relayout(&x, Layout::Nhwc)?;
+        let mut xt = self.relayout(&x, &nhwc())?;
         if pads != [0; 4] {
             xt = self.pad(xt, &x.shape, pads)?;
         }
-        let y = self.output(&n.output[0], vec![x.shape[0], o, oh, ow], Layout::Nhwc);
+        let y = self.output(&n.output[0], vec![x.shape[0], o, oh, ow], nhwc());
         self.g.node(op, vec![xt, wt, b], vec![y]);
         Ok(())
     }
@@ -411,8 +526,8 @@ impl Converter<'_> {
         if n.int("ceil_mode", 0) != 0 {
             return Err("ceil_mode is not supported".into());
         }
-        let xt = self.relayout(&x, Layout::Nhwc)?;
-        let y = self.output(&n.output[0], vec![x.shape[0], x.shape[1], out[0], out[1]], Layout::Nhwc);
+        let xt = self.relayout(&x, &nhwc())?;
+        let y = self.output(&n.output[0], vec![x.shape[0], x.shape[1], out[0], out[1]], nhwc());
         self.g.node(Op::MaxPool2d { stride, filter, padding }, vec![xt], vec![y]);
         Ok(())
     }
@@ -421,8 +536,14 @@ impl Converter<'_> {
         let ins: Vec<&String> = n.input.iter().filter(|s| !s.is_empty()).collect();
         let rank = self.shape_of(ins[0])?.len();
         let axis = norm_axis(n.int("axis", 0), rank)?;
-        let image = ins.iter().any(|i| matches!(self.values.get(*i), Some(Value::Dyn(d)) if d.layout == Layout::Nhwc));
-        let layout = if image { Layout::Nhwc } else { Layout::Plain };
+        // The layout of the first computed input.
+        let layout = ins
+            .iter()
+            .find_map(|i| match self.values.get(*i) {
+                Some(Value::Dyn(d)) => Some(d.layout.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| plain(rank));
         let mut ts = Vec::new();
         let mut shape = self.shape_of(ins[0])?;
         shape[axis] = 0;
@@ -435,17 +556,18 @@ impl Converter<'_> {
             let t = match self.value(name)? {
                 Value::Dyn(d) => {
                     let d = d.clone();
-                    self.relayout(&d, layout)?
+                    self.relayout(&d, &layout)?
                 }
                 Value::Const(c) => {
                     let c = c.clone();
-                    self.const_tensor(name, &c, layout, false)?
+                    self.const_tensor(name, &c, &layout, false)?
                 }
             };
             ts.push(t);
         }
+        let axis = stored_axis(axis, &layout);
         let y = self.output(&n.output[0], shape, layout);
-        self.g.node(Op::Concat { axis: stored_axis(axis, layout) }, ts, vec![y]);
+        self.g.node(Op::Concat { axis }, ts, vec![y]);
         Ok(())
     }
 
@@ -463,8 +585,8 @@ impl Converter<'_> {
         if sizes.len() != parts || sizes.iter().sum::<usize>() != dim {
             return Err(format!("split sizes {sizes:?} do not fit {dim}"));
         }
-        let ax = stored_axis(axis, x.layout);
-        let stored = stored_shape(&x.shape, x.layout);
+        let ax = stored_axis(axis, &x.layout);
+        let stored = stored_shape(&x.shape, &x.layout);
         let equal = sizes.iter().all(|&s| s == sizes[0]);
         let at = self.g.const_i32(&format!("{}/axis", n.output[0]), vec![], vec![ax as i32]);
         let mut ys = Vec::new();
@@ -472,7 +594,7 @@ impl Converter<'_> {
         for (name, &s) in n.output.iter().zip(&sizes) {
             let mut shape = x.shape.clone();
             shape[axis] = s;
-            let y = self.output(name, shape, x.layout);
+            let y = self.output(name, shape, x.layout.clone());
             if !equal {
                 // Unequal parts as one STRIDED_SLICE each rather than SPLIT_V, which
                 // NNAPI (and so the NNAPI delegate) does not have.
@@ -523,15 +645,12 @@ impl Converter<'_> {
             shape[a] = count as usize;
         }
         // In the stored order.
-        let st = |v: &[i64]| -> Vec<i32> {
-            let s = stored_shape(&v.iter().map(|&x| x as usize).collect::<Vec<_>>(), x.layout);
-            s.iter().map(|&x| x as i32).collect()
-        };
+        let st = |v: &[i64]| -> Vec<i32> { x.layout.iter().map(|&a| v[a] as i32).collect() };
         let base = &n.output[0];
         let bt = self.g.const_i32(&format!("{base}/begin"), vec![r], st(&begin));
         let et = self.g.const_i32(&format!("{base}/end"), vec![r], st(&end));
         let ct = self.g.const_i32(&format!("{base}/strides"), vec![r], st(&stride));
-        let y = self.output(base, shape, x.layout);
+        let y = self.output(base, shape, x.layout.clone());
         self.g.node(Op::StridedSlice, vec![x.t, bt, et, ct], vec![y]);
         Ok(())
     }
@@ -567,9 +686,9 @@ impl Converter<'_> {
         if out.len() != 4 || out[0] != x.shape[0] || out[1] != x.shape[1] {
             return Err(format!("only H and W can be resized ({:?} -> {out:?})", x.shape));
         }
-        let xt = self.relayout(&x, Layout::Nhwc)?;
+        let xt = self.relayout(&x, &nhwc())?;
         let st = self.g.ints(&format!("{}/size", n.output[0]), &out[2..]);
-        let y = self.output(&n.output[0], out, Layout::Nhwc);
+        let y = self.output(&n.output[0], out, nhwc());
         self.g.node(Op::ResizeNearest, vec![xt, st], vec![y]);
         Ok(())
     }
@@ -581,9 +700,12 @@ impl Converter<'_> {
         if shape.iter().product::<usize>() != x.shape.iter().product::<usize>() {
             return Err(format!("cannot reshape {:?} to {shape:?}", x.shape));
         }
-        let xt = self.relayout(&x, Layout::Plain)?;
-        let st = self.g.ints(&format!("{}/shape", n.output[0]), &shape);
-        let y = self.output(&n.output[0], shape, Layout::Plain);
+        let (xt, layout) = match merged_layout(&x.shape, &shape, &x.layout) {
+            Some(layout) => (x.t, layout),
+            None => (self.relayout(&x, &plain(x.shape.len()))?, plain(shape.len())),
+        };
+        let st = self.g.ints(&format!("{}/shape", n.output[0]), &stored_shape(&shape, &layout));
+        let y = self.output(&n.output[0], shape, layout);
         self.g.node(Op::Reshape, vec![xt, st], vec![y]);
         Ok(())
     }
@@ -650,15 +772,14 @@ impl Converter<'_> {
             None => (0..r).rev().collect(),
         };
         let shape: Vec<usize> = perm.iter().map(|&p| x.shape[p]).collect();
-        // One TRANSPOSE straight from the stored layout.
-        let stored_perm: Vec<usize> = perm.iter().map(|&p| stored_axis(p, x.layout)).collect();
-        if stored_perm.iter().enumerate().all(|(i, &p)| i == p) {
-            self.values.insert(n.output[0].clone(), Value::Dyn(Dyn { t: x.t, layout: Layout::Plain, shape }));
-            return Ok(());
+        // No op: the same tensor, with ONNX axis a of the input being axis inverse[a] of
+        // the output. A TRANSPOSE is made where (if) an op needs another layout.
+        let mut inverse = vec![0; r];
+        for (i, &p) in perm.iter().enumerate() {
+            inverse[p] = i;
         }
-        let pt = self.g.ints(&format!("{}/perm", n.output[0]), &stored_perm);
-        let y = self.output(&n.output[0], shape, Layout::Plain);
-        self.g.node(Op::Transpose, vec![x.t, pt], vec![y]);
+        let layout = x.layout.iter().map(|&a| inverse[a]).collect();
+        self.values.insert(n.output[0].clone(), Value::Dyn(Dyn { t: x.t, layout, shape }));
         Ok(())
     }
 
@@ -675,15 +796,15 @@ impl Converter<'_> {
             ins.push(match self.value(name)? {
                 Value::Dyn(d) => {
                     let d = d.clone();
-                    self.relayout(&d, Layout::Plain)?
+                    self.relayout(&d, &plain(r))?
                 }
                 Value::Const(c) => {
                     let c = c.clone();
-                    self.const_tensor(name, &c, Layout::Plain, false)?
+                    self.const_tensor(name, &c, &plain(r), false)?
                 }
             });
         }
-        let y = self.output(&n.output[0], shape, Layout::Plain);
+        let y = self.output(&n.output[0], shape, plain(r));
         self.g.node(Op::BatchMatMul, ins, vec![y]);
         Ok(())
     }
@@ -698,14 +819,14 @@ impl Converter<'_> {
             return Err("Softmax (opset < 13) over more than the last axis".into());
         }
         // TFLite's SOFTMAX works on the last stored axis.
-        let layout = if stored_axis(axis, x.layout) == r - 1 {
-            x.layout
+        let layout = if stored_axis(axis, &x.layout) == r - 1 {
+            x.layout.clone()
         } else if axis == r - 1 {
-            Layout::Plain
+            plain(r)
         } else {
             return Err(format!("Softmax over axis {axis} of {:?} is not supported", x.shape));
         };
-        let xt = self.relayout(&x, layout)?;
+        let xt = self.relayout(&x, &layout)?;
         let y = self.output(&n.output[0], x.shape.clone(), layout);
         self.g.node(Op::Softmax, vec![xt], vec![y]);
         Ok(())

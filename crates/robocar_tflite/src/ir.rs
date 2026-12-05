@@ -7,12 +7,15 @@
 pub enum Data {
     F32(Vec<f32>),
     I32(Vec<i32>),
+    /// IEEE half floats, as bits.
+    F16(Vec<u16>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Dtype {
     F32,
     I32,
+    F16,
 }
 
 #[derive(Clone, Debug)]
@@ -66,6 +69,8 @@ pub enum Op {
     BatchMatMul,
     /// over the last axis, beta 1.
     Softmax,
+    /// float16 constant -> float32.
+    Dequantize,
 }
 
 #[derive(Clone, Debug)]
@@ -102,5 +107,28 @@ impl Graph {
     }
     pub fn node(&mut self, op: Op, inputs: Vec<usize>, outputs: Vec<usize>) {
         self.nodes.push(Node { op, inputs, outputs });
+    }
+
+    /// Stores the float constants (weights, biases, anchors) as float16, each turned back
+    /// into float32 by a DEQUANTIZE at the start of the graph: what TensorFlow's float16
+    /// quantization (and Ultralytics' TFLite export) writes. The file is half the size; the
+    /// GPU delegate and XNNPACK fold these DEQUANTIZEs and keep the weights in float16 or
+    /// float32 as they prefer; the arithmetic stays float32 (or the GPU's float16). Scalars
+    /// stay float32: they are no size, and some (the attention scale) are not exact in
+    /// float16.
+    pub fn fp16_weights(&mut self) {
+        let mut dequantize = Vec::new();
+        for t in 0..self.tensors.len() {
+            let half: Vec<u16> = match &self.tensors[t].data {
+                Some(Data::F32(v)) if v.len() > 1 => v.iter().map(|&x| half::f16::from_f32(x).to_bits()).collect(),
+                _ => continue,
+            };
+            let name = format!("{}/fp16", self.tensors[t].name);
+            let src = self.add_tensor(&name, self.tensors[t].shape.clone(), Dtype::F16, Some(Data::F16(half)));
+            self.tensors[t].data = None;
+            dequantize.push(Node { op: Op::Dequantize, inputs: vec![src], outputs: vec![t] });
+        }
+        dequantize.append(&mut self.nodes);
+        self.nodes = dequantize;
     }
 }
