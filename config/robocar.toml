@@ -210,6 +210,7 @@ conf = 0.35
 classes = ["person", "bicycle", "car", "motorcycle", "bus", "truck", "traffic light",
            "stop sign", "dog", "cat", "traffic cone", "cone"]
 # A file with one class name per line, for a model trained on other classes ("" = COCO).
+# It must have one name per class of the model, or the model is refused; an empty file means COCO.
 class_names = ""
 # Where the model runs: "auto" tries the phone's NPU/TPU (NNAPI), then the GPU, then the CPU;
 # "npu", "gpu" or "cpu" use only that one (falling back to the CPU if it cannot load).

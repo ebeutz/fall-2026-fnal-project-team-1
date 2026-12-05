@@ -332,6 +332,25 @@ mod tests {
         assert_eq!(loads.load(Ordering::SeqCst), 2);
     }
 
+    /// The model is loaded and run on one thread, its own: the GPU delegate's OpenGL
+    /// context belongs to the thread that loaded the model.
+    #[test]
+    fn the_model_is_loaded_and_run_on_its_own_thread() {
+        let mut m = quick(Model::start(
+            || Ok((std::thread::current().id(), "test".into())),
+            |loaded_on: &std::thread::ThreadId, _: &RgbImage, _| {
+                let here = std::thread::current();
+                anyhow::ensure!(here.id() == *loaded_on && here.name() == Some("model"), "run on {:?}, loaded on {loaded_on:?}", here.id());
+                Ok(7)
+            },
+        ));
+        for _ in 0..5 {
+            assert_eq!(wait(&mut m), Answer::Done(7));
+        }
+        // Not the caller's thread either (it is not named "model").
+        assert_ne!(std::thread::current().name(), Some("model"));
+    }
+
     #[test]
     fn a_call_that_never_returns_does_not_hold_the_frames() {
         let loads = Arc::new(AtomicU32::new(0));

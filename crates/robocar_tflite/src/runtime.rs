@@ -814,9 +814,10 @@ mod tests {
     fn a_missing_or_wrong_library_is_an_error() {
         let e = Api::load_from(Path::new("/nonexistent/libtensorflowlite_c.so")).err().unwrap();
         assert!(e.starts_with("cannot load /nonexistent/libtensorflowlite_c.so"), "{e}");
-        // A library that is not TensorFlow Lite: the first symbol it lacks is named.
+        // A library that is not TensorFlow Lite: the first symbol it lacks is named. (The C
+        // library by its glibc name; on a host without one there is nothing to check.)
         let e = Api::load_from(Path::new("libc.so.6")).err().unwrap();
-        assert!(e.starts_with("TfLiteModelCreateFromFile"), "{e}");
+        assert!(e.starts_with("TfLiteModelCreateFromFile") || e.starts_with("cannot load libc.so.6"), "{e}");
     }
 
     /// The fallback order: each choice is tried until one works (loading, checking and

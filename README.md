@@ -756,6 +756,13 @@ No phone and no car were available. Everything ran on Linux (x86_64) without har
   float32 and float16 weights, at 480x640 and 640x640 (25.7 ms a frame for float16 at
   480x640 on a 4-core x86 desktop, against 85–90 ms for tract). The NNAPI and GPU delegates
   have not run anywhere.
+* **Every situation, including nonsense**: each part also has tests that sweep its inputs
+  and settings rather than a few examples. Every `robocar.toml` key with the wrong type,
+  `nan`, `inf`, zero or negative; every way the emergency stop can be asked for; frames of
+  every size and odd camera poses; people, cars and cones at every distance and offset;
+  impacts, stalls and wheel slip; damaged VESC frames; malformed and oversized website
+  requests; malformed models; the model loading on one thread and running on another. Over
+  700 tests in all; about 50 bugs they found were fixed, each with the test that found it.
 * **The APK**: built with `scripts/build-apk.sh` and checked with the SDK's `aapt2 dump
   badging`, `apksigner verify` (v2 and v3 signatures) and `zipalign -c -P 16`, also in CI.
   It has not been installed on a phone.
@@ -809,6 +816,18 @@ What the software does not solve. Each is a decision for whoever drives the car.
 * **The phone runs on its own battery** while it is the USB host (see HARDWARE.md). A
   phone that dies or turns its screen off stops the car (emergency stop, then the VESC's
   timeout), possibly in the middle of a route.
+* **Turning hard is turning blind.** The camera sees about 65° ahead, so with more than
+  about 13° of steering none of the car's own path is in the picture, and the governor does
+  not slow down for it. Turn tightly only at a walking pace, by controller.
+* **Objects close below the lens are forgotten.** A car that has stopped closer to
+  something than the bottom of the picture reaches can drive on into it.
+* **VESC faults and a low battery are shown but not acted on.** Watch the voltage on the
+  screen.
+* **An emergency stop by the controller's B and a release on the screen or website at the
+  same moment** are not ordered: the release can win. Release only with the controller in
+  hand.
+* **A model that hangs three times is switched off** until the app restarts (the screen
+  says so); then only the cones found by their colour are obstacles and routes wait.
 * **Nothing has run on a real phone.** Everything Android-specific (USB, GNSS, the camera,
   the sensors' signs, text-to-speech, the controller, the accelerators) is untested
   hardware-side. The next section lists it.

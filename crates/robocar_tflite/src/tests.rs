@@ -392,11 +392,12 @@ fn sizes() -> Vec<[usize; 2]> {
     }
 }
 
-/// A photo if ROBOCAR_TEST_PHOTO names one, else a smooth picture with edges, letterboxed
-/// into the model's input (gray 114 around it), NCHW 0..1.
+/// A photo if ROBOCAR_TEST_PHOTO names one (the first, if it is a comma-separated list as
+/// robocar_vision's test takes), else a smooth picture with edges, letterboxed into the
+/// model's input (gray 114 around it), NCHW 0..1.
 fn picture(shape: &[usize]) -> Vec<f32> {
     let (h, w) = (shape[2] as u32, shape[3] as u32);
-    let Some(path) = std::env::var_os("ROBOCAR_TEST_PHOTO") else {
+    let Some(path) = std::env::var("ROBOCAR_TEST_PHOTO").ok().and_then(|p| p.split(',').next().map(String::from)) else {
         return (0..3 * h * w)
             .map(|i| {
                 let (c, y, x) = (i / (h * w), (i / w) % h, i % w);

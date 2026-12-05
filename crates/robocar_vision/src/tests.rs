@@ -1028,11 +1028,13 @@ fn model_status_lines() {
     for (load, why) in [(Err::<(), String>("no NPU".into()), "failed: no NPU; trying again in "), (Ok(()), "failed: loading panicked: driver fault; trying again in ")] {
         let mut d = Detector::new(fast(), None);
         let mut m: Yolo = Model::start(
-            move || match &load {
-                Err(e) => Err(e.clone()),
-                Ok(()) => panic!("driver fault"),
+            move || -> Result<(Box<dyn Engine>, String), String> {
+                match &load {
+                    Err(e) => Err(e.clone()),
+                    Ok(()) => panic!("driver fault"),
+                }
             },
-            |e: &Box<dyn Engine>, img: &RgbImage, conf| yolo::detect(&**e, img, conf),
+            |e, img, conf| yolo::detect(&**e, img, conf),
         );
         m.retry = (Duration::from_secs(30), Duration::from_secs(60));
         d.model = Some(m);
@@ -1156,8 +1158,8 @@ fn real_model_on_blank_noise_and_night_frames() {
         }
         eprintln!("detector, {}x{}: {}", img.width(), img.height(), summary(&out));
     }
-    if photo.is_some() {
-        let p = Arc::new(photo.unwrap());
+    if let Some(p) = photo {
+        let p = Arc::new(p);
         let out = until_seen(&mut d, &p, CameraPose { hfov_deg: Some(66.0), pitch_deg: Some(0.0) });
         assert!(out.objects.iter().any(|o| o.class_name == "person" && o.distance.is_finite()), "{}", summary(&out));
     }
