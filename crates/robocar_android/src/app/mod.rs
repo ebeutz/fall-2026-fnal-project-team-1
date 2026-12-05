@@ -1,0 +1,38 @@
+//! The app: `android_main`, the threads around the car, and the phone's screen.
+//!
+//! Threads (all started once per process, see [`start`]; an activity that Android
+//! re-creates in the same process, e.g. after a configuration change, finds them running):
+//! - `android_main` ([`activity`]): lifecycle and input events (gamepad, touches),
+//!   permissions; one per activity;
+//! - `screen` ([`render`]): draws the window ~12 times a second; one per activity;
+//! - `detector`: camera frame → `Detector::process` → `Car::on_detections`;
+//! - `yaw`: the gyroscope's yaw rate → `Car::on_yaw_rate` at 50 Hz;
+//! - `vesc`: finds the VESC on USB, runs `Car::run_vesc`, reconnects;
+//! - `gnss`: LocationManager → `Car::on_fix` at 10 Hz;
+//! - `web`: the website (robocar_audio::web) on port 8000;
+//! - `status`: permissions and addresses for the screen, once a second;
+//! - plus those of the car, the sensors, the camera and the sound.
+
+pub mod canvas;
+pub mod config;
+pub mod estop;
+pub mod gamepad;
+pub mod net;
+pub mod screen;
+
+#[cfg(target_os = "android")]
+mod activity;
+#[cfg(target_os = "android")]
+mod render;
+#[cfg(target_os = "android")]
+mod start;
+#[cfg(target_os = "android")]
+mod workers;
+
+/// The entry point android-activity calls on its own thread when the activity is created
+/// (again for every new activity in the same process).
+#[cfg(target_os = "android")]
+#[no_mangle]
+fn android_main(app: android_activity::AndroidApp) {
+    activity::run(app);
+}

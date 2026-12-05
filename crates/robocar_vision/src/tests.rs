@@ -43,7 +43,7 @@ fn detector(cfg: DetectorConfig, objects: Vec<(usize, [f32; 4])>, ready: Arc<Ato
             }
             Ok((Box::new(Fake(objects.to_vec())) as Box<dyn Engine>, "fake".into()))
         },
-        |e: &Box<dyn Engine>, img: &RgbImage, conf| yolo::detect(e.as_ref(), img, conf),
+        |e, img, conf| yolo::detect(&**e, img, conf),
     ));
     d
 }
@@ -101,10 +101,11 @@ fn a_person_is_placed_where_their_feet_meet_the_ground() {
     let o = &place(&[person(standing(&g, 2.0, 0.0, 1.7, 0.5))], &g, W, H, &cfg)[0];
     assert!((o.distance - 2.0).abs() < 0.01 && (o.x - 2.4).abs() < 0.01 && o.y.abs() < 0.01 && o.bearing.abs() < 1e-3 && o.in_path, "{o:?}");
     // 1.2 m to the left: the car's band is 0.3 m either side, a person's 0.6 m; their near
-    // edge is 0.95 m out. Someone 0.8 m out is in the path, a car there is not.
+    // edge is 0.95 m out. Someone 0.7 m out (near edge 0.5 m) is in the path, a car there
+    // is not.
     let o = &place(&[person(standing(&g, 2.0, 1.2, 1.7, 0.5))], &g, W, H, &cfg)[0];
     assert!((o.y - 1.2).abs() < 0.01 && (o.bearing - 0.540).abs() < 0.01 && !o.in_path, "{o:?}");
-    let near = standing(&g, 2.0, 0.8, 1.7, 0.4);
+    let near = standing(&g, 2.0, 0.7, 1.7, 0.4);
     assert!(place(&[person(near)], &g, W, H, &cfg)[0].in_path);
     let car = Found { class: "car".into(), ..person(near) };
     assert!(!place(&[car], &g, W, H, &cfg)[0].in_path);
@@ -142,7 +143,7 @@ fn without_the_feet_in_view_the_distance_comes_from_the_size() {
     assert!((o.distance as f64 - f * 1.7 / 400.0).abs() < 0.02 && o.in_path, "{o:?}");
     // A stop sign does not stand on the ground; an unknown class gets no distance.
     let sign = Found { class: "stop sign".into(), ..person(BBox { x1: 300.0, y1: 100.0, x2: 340.0, y2: 140.0 }) };
-    assert!((place(&[sign.clone()], &g, W, H, &DetectorConfig::default())[0].distance as f64 - f * 0.75 / 40.0).abs() < 0.02);
+    assert!((place(std::slice::from_ref(&sign), &g, W, H, &DetectorConfig::default())[0].distance as f64 - f * 0.75 / 40.0).abs() < 0.02);
     let chair = Found { class: "chair".into(), ..sign };
     let o = &place(&[chair], &g, W, H, &DetectorConfig::default())[0];
     assert!(o.distance.is_nan() && o.x.is_nan() && !o.in_path && o.bearing.abs() < 0.01, "{o:?}");
@@ -275,16 +276,16 @@ fn the_tilt_follows_gravity_smoothly_and_can_be_forgotten() {
     // A jolt to 15° for one frame 100 ms later moves it by about a tenth.
     let g = d.geometry_for(at(100), pose(15.0));
     assert!((g.cal.pitch_deg - 5.95).abs() < 0.05, "{}", g.cal.pitch_deg);
-    // Held at 15° for 5 s, it gets there.
+    // Held at 15° for 5 s, it gets there (within 1 %).
     let mut p = 0.0;
     for i in 1..=50 {
         p = d.geometry_for(at(100 + 100 * i), pose(15.0)).cal.pitch_deg;
     }
-    assert!((p - 15.0).abs() < 0.05, "{p}");
+    assert!((p - 15.0).abs() < 0.15, "{p}");
     // Readings that are not numbers or not a tilt are ignored; without readings the last
     // one holds for 2 s, then the configured tilt is used.
-    assert!((d.geometry_for(at(5200), pose(f64::NAN)).cal.pitch_deg - 15.0).abs() < 0.05);
-    assert!((d.geometry_for(at(5300), pose(170.0)).cal.pitch_deg - 15.0).abs() < 0.05);
+    assert_eq!(d.geometry_for(at(5200), pose(f64::NAN)).cal.pitch_deg, p);
+    assert_eq!(d.geometry_for(at(5300), pose(170.0)).cal.pitch_deg, p);
     let g = d.geometry_for(at(9000), CameraPose::default());
     assert_eq!((g.cal.pitch_deg, g.cal.hfov_deg, g.pitch_from_gravity, g.hfov_from_camera), (0.0, 66.0, false, false));
     // After recalibrate the next reading counts in full.

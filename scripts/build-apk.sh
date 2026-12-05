@@ -176,12 +176,12 @@ fi
 
 # Every library a bundled library needs must be an Android system library (an NDK stub for
 # MIN_SDK) or bundled itself; the C++ runtime is copied from the NDK if needed.
-for round in 1 2; do
+for _ in 1 2; do # twice: a copied library may need another
   for lib in "$stage"/lib/*.so; do
     for need in $("$llvm/llvm-readelf" -d "$lib" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'); do
       if [ -f "$stage/lib/$need" ] || [ -f "$sysroot_lib/$MIN_SDK/$need" ]; then continue; fi
       if [ "$need" = libc++_shared.so ]; then
-        cp "$sysroot_lib/libc++_shared.so" "$stage/lib/"
+        "$llvm/llvm-strip" --strip-unneeded -o "$stage/lib/$need" "$sysroot_lib/$need"
       else
         die "$(basename "$lib") needs $need, which is neither an Android system library at API $MIN_SDK nor bundled"
       fi
@@ -254,6 +254,6 @@ cargo build $CARGO_FLAGS --release -q -p apkpack
   --manifest crates/robocar_android/AndroidManifest.xml \
   --android-jar "$jar" \
   --var "versionCode=$version_code" --var "versionName=$version" --var "minSdk=$MIN_SDK" \
-  --abi "$ABI" "${libs[@]}" "${assets[@]}" "${signing[@]}" \
+  --abi "$ABI" "${libs[@]}" ${assets[@]+"${assets[@]}"} "${signing[@]}" \
   --out "$out"
 say "done: $out (version $version, code $version_code)"

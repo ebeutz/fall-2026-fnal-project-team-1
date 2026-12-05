@@ -9,6 +9,8 @@
 //!               [--asset NAME=PATH]...    assets/NAME
 //!               (--key KEY.pem --cert CERT.pem | --debug-key-dir DIR)
 //! apkpack verify app.apk                  checks the signatures and the alignment
+//! apkpack keygen DIR                      makes DIR/debug-key.pem and debug-cert.pem
+//!                                         (if missing) and prints the certificate's SHA-256
 //! ```
 //!
 //! The APK always gets a launcher icon, drawn by this program (`@mipmap/ic_launcher`).
@@ -243,6 +245,9 @@ fn main() -> ExitCode {
     let result = match args.first().map(String::as_str) {
         Some("build") => parse_build(&args[1..]).and_then(build),
         Some("verify") if args.len() == 2 => verify(Path::new(&args[1])),
+        Some("keygen") if args.len() == 2 => key::SigningKey::debug(Path::new(&args[1])).map(|k| {
+            println!("certificate SHA-256: {}", sign::sha256_hex(&k.cert));
+        }),
         _ => Err(format!("usage:\n{}", usage())),
     };
     match result {

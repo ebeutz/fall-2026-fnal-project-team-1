@@ -1,19 +1,25 @@
-//! The closed loop: a car with actuator lag, the sensors as the car will see them (late,
-//! noisy, sometimes missing), and the node mirrors of `nodes.rs` on their own timers.
+//! The closed loop: a car with actuator lag, the phone's sensors as the car will see them
+//! (late, noisy, sometimes missing), the real `Control` (controller, navigator, governor)
+//! at 20 Hz, and the real VESC driver talking the VESC protocol to an emulated VESC.
 //!
-//! Time advances in 5 ms ticks. Messages are delivered after a latency; every random
-//! number comes from one seeded generator, so a run is reproducible from its `Setup`.
+//! Time advances in 5 ms ticks; `Control` and the driver get it as Instants a fixed epoch
+//! plus the simulated time. Messages are delivered after a latency; every random number
+//! comes from one seeded generator, so a run is reproducible from its `Setup`.
 
-use crate::nodes::{DetectionMsg, LaserScanMsg, Motor, NavConfig, NavNode, SafetyConfig, SafetyNode, VescConfig, VescNode};
 use crate::rng::Rng;
-use crate::world::{ray_hit, Kind, Obstacle, Outline, Pose};
+use crate::world::{Kind, Obstacle, Outline, Pose};
 use robocar_autonomy::codes::nav as mode;
 use robocar_autonomy::geo::{LatLon, LocalFrame};
 use robocar_autonomy::pursuit::Path;
 use robocar_autonomy::route::Route;
 use robocar_autonomy::vision;
+use robocar_core::config::Config;
+use robocar_core::control::Control;
+use robocar_core::msgs::{Detection, Detections, Fix, Gamepad};
+use robocar_core::vesc::{Reply, VescDriver};
+use robocar_hw::vesc::{self as proto, Command, Decoder, Values};
 use std::collections::VecDeque;
-use std::f64::consts::{PI, TAU};
+use std::time::{Duration, Instant};
 
 pub const DT: f64 = 0.005;
 /// Where the simulated world's (0, 0) is: a car park on the UCSD campus.
@@ -24,7 +30,7 @@ pub const ORIGIN: LatLon = LatLon { lat: 32.8801, lon: -117.2340 };
 pub struct CarModel {
     pub outline: Outline,
     pub wheelbase: f64,
-    pub lidar_x: f64,
+    /// The phone's camera, ahead of the rear axle, m.
     pub camera_x: f64,
     /// Speed loop: first-order lag (s) with acceleration and braking limits (m/s^2).
     pub speed_tau: f64,
@@ -38,7 +44,7 @@ pub struct CarModel {
     pub steer_offset: f64,
     /// Odometry speed / true speed (wheel diameter, gear ratio, slip).
     pub odom_scale: f64,
-    /// Delay from `cmd_vel` to the VESC acting on it, ticks.
+    /// Delay from the driver writing to the VESC acting on it (USB, the loop), ticks.
     pub cmd_latency: u64,
 }
 
@@ -47,7 +53,6 @@ impl Default for CarModel {
         CarModel {
             outline: Outline { half_width: 0.15, front_x: 0.45, rear_x: 0.10 },
             wheelbase: 0.33,
-            lidar_x: 0.25,
             camera_x: 0.40,
             speed_tau: 0.2,
             accel_max: 3.0,
@@ -63,7 +68,7 @@ impl Default for CarModel {
 
 #[derive(Clone, Copy, Debug)]
 pub struct GnssModel {
-    /// Fix and velocity rate, Hz (1 or 10 on the car's receiver).
+    /// Fix rate, Hz (a phone gives 1, a good receiver 10).
     pub rate_hz: f64,
     /// White noise per axis, m.
     pub white_sigma: f64,
@@ -75,68 +80,77 @@ pub struct GnssModel {
     /// Velocity noise per axis, m/s: the course over ground is garbage when the car is
     /// slower than a few times this.
     pub vel_sigma: f64,
+    /// The fixes carry a velocity (Android: hasSpeed and hasBearing).
+    pub velocity: bool,
 }
 
 impl Default for GnssModel {
     fn default() -> Self {
-        GnssModel { rate_hz: 10.0, white_sigma: 0.5, bias_sigma: 1.0, bias_tau: 60.0, latency: 0.2, vel_sigma: 0.1 }
+        GnssModel { rate_hz: 10.0, white_sigma: 0.5, bias_sigma: 1.0, bias_tau: 60.0, latency: 0.2, vel_sigma: 0.1, velocity: true }
     }
 }
 
 impl GnssModel {
     pub fn perfect() -> Self {
-        GnssModel { rate_hz: 10.0, white_sigma: 0.0, bias_sigma: 0.0, bias_tau: 60.0, latency: 0.0, vel_sigma: 0.0 }
+        GnssModel { rate_hz: 10.0, white_sigma: 0.0, bias_sigma: 0.0, bias_tau: 60.0, latency: 0.0, vel_sigma: 0.0, velocity: true }
     }
 }
 
+/// The phone's gyroscope, about the vertical.
 #[derive(Clone, Copy, Debug)]
-pub struct LidarModel {
-    pub beams: usize,
-    pub range_max: f64,
-    pub range_sigma: f64,
-    /// Probability that a beam with a target returns nothing.
-    pub beam_dropout: f64,
-    /// Probability that a whole revolution is lost.
-    pub scan_dropout: f64,
-    /// Returns from the car itself, in the lidar frame (a mast, a wheel arch).
-    pub self_returns: &'static [(f64, f64)],
+pub struct GyroModel {
+    pub enabled: bool,
+    pub rate_hz: f64,
+    /// White noise (rad/s) and a constant bias (rad/s).
+    pub noise: f64,
+    pub bias: f64,
+    /// Measurement to the app, s.
+    pub latency: f64,
 }
 
-impl Default for LidarModel {
+impl Default for GyroModel {
     fn default() -> Self {
-        LidarModel { beams: 450, range_max: 12.0, range_sigma: 0.01, beam_dropout: 0.05, scan_dropout: 0.02, self_returns: &[] }
+        GyroModel { enabled: true, rate_hz: 50.0, noise: 0.01, bias: 0.004, latency: 0.02 }
     }
 }
 
+/// The phone's camera and the detector.
 #[derive(Clone, Copy, Debug)]
 pub struct CameraModel {
     pub enabled: bool,
     pub rate_hz: f64,
-    /// Capture to `detections` / `scan/depth`, s (exposure, USB, inference).
+    /// Capture to detections, s (exposure, the model).
     pub latency: f64,
     pub hfov_deg: f64,
-    pub depth_max: f64,
-    /// Relative error of the distances.
+    /// Objects further than this are not found, m.
+    pub range: f64,
+    /// Nearer than this to the lens the object's foot is below the image: no distance.
+    pub min_range: f64,
+    /// Relative error of the distances (from where the box meets the ground).
     pub range_noise: f64,
+    /// Error of the bearing, rad.
+    pub bearing_noise: f64,
     /// Probability that an object is missed in a frame.
     pub miss: f64,
 }
 
 impl Default for CameraModel {
     fn default() -> Self {
-        CameraModel { enabled: true, rate_hz: 14.3, latency: 0.15, hfov_deg: 69.0, depth_max: 4.0, range_noise: 0.03, miss: 0.1 }
+        CameraModel { enabled: true, rate_hz: 10.0, latency: 0.15, hfov_deg: 65.0, range: 15.0, min_range: 0.3, range_noise: 0.05, bearing_noise: 0.01, miss: 0.1 }
     }
 }
 
 /// Things that happen during a run.
 #[derive(Clone, Debug)]
 pub enum Event {
-    /// A string on `nav/command`.
+    /// A navigator command from the website.
     Command(&'static str),
+    /// The website's emergency stop.
     Estop(bool),
-    /// The navigator process dies (stops publishing) / the governor process dies.
-    KillNav,
-    KillSafety,
+    /// B pressed on the controller.
+    ButtonB,
+    /// The control thread stops (the app hangs): only the VESC driver goes on.
+    StopControl,
     /// The GNSS position jumps by this much (multipath), m.
     GnssJump(f64, f64),
 }
@@ -147,42 +161,40 @@ pub struct Setup {
     pub start: Pose,
     pub car: CarModel,
     pub gnss: GnssModel,
-    pub lidar: LidarModel,
+    pub gyro: GyroModel,
     pub camera: CameraModel,
-    pub nav: NavConfig,
-    pub safety: SafetyConfig,
-    pub vesc: VescConfig,
+    pub cfg: Config,
     pub obstacles: Vec<Obstacle>,
-    /// Routes the navigator can load, as polylines in world metres.
+    /// Routes the navigator can load, as polylines in world metres (written as GPX files).
     pub routes: Vec<(&'static str, Vec<(f64, f64)>)>,
     pub events: Vec<(f64, Event)>,
     /// Windows (from, until) in which a sensor delivers nothing.
-    pub lidar_off: Vec<(f64, f64)>,
     pub gnss_off: Vec<(f64, f64)>,
     pub camera_off: Vec<(f64, f64)>,
     /// Windows in which the detector's model does not see the frames (not loaded yet,
-    /// failed): the cones are still found, by their colour, and nobody looks for people.
+    /// failed): the cones are still found, by their colour, and nobody else.
     pub model_off: Vec<(f64, f64)>,
-    /// The joystick: Some((speed, steering)) while the dead-man button is held.
+    /// The controller: Some((speed, steering)) while LB is held, as stick positions times
+    /// `max_speed` (or `turbo_speed`, set to 3 m/s here, for more than 1 m/s) and
+    /// `max_steering`.
     pub teleop: Option<fn(f64) -> Option<(f64, f64)>>,
 }
 
 impl Default for Setup {
     fn default() -> Self {
+        let mut cfg = Config::default();
+        cfg.teleop.turbo_speed = 3.0;
         Setup {
             seed: 1,
             start: Pose::default(),
             car: CarModel::default(),
             gnss: GnssModel::default(),
-            lidar: LidarModel::default(),
+            gyro: GyroModel::default(),
             camera: CameraModel::default(),
-            nav: NavConfig::default(),
-            safety: SafetyConfig::default(),
-            vesc: VescConfig::default(),
+            cfg,
             obstacles: Vec::new(),
             routes: Vec::new(),
             events: Vec::new(),
-            lidar_off: Vec::new(),
             gnss_off: Vec::new(),
             camera_off: Vec::new(),
             model_off: Vec::new(),
@@ -200,7 +212,6 @@ pub struct Sample {
     pub steer: f64,
     pub nav_mode: u8,
     pub safety_state: u8,
-    pub cmd_speed: f64,
     pub gap: f64,
     pub yaw_err: f64,
 }
@@ -211,32 +222,46 @@ pub struct Outcome {
     /// Smallest gap between the car's outline and anything, m, and when.
     pub min_gap: f64,
     pub min_gap_t: f64,
-    /// Smallest gap while moving faster than 0.05 m/s.
-    pub min_gap_moving: f64,
     /// Speed at the moment of the first contact, m/s (None: never touched).
     pub contact_speed: Option<f64>,
     pub max_speed: f64,
     pub distance: f64,
-    /// Distance driven backwards, m.
-    pub reversed: f64,
     /// When the navigator reported ARRIVED.
     pub arrived_at: Option<f64>,
     pub trace: Vec<Sample>,
 }
 
 enum Msg {
-    Fix(f64, f64, bool),
-    Vel(f64, f64),
-    Odom(f64, f64),
-    Scan(LaserScanMsg),
-    DepthScan(LaserScanMsg),
-    /// The frame's detections, and whether the model saw the frame.
-    Detections(Vec<DetectionMsg>, bool),
-    NavCmd(f64, f64),
-    TeleopCmd(f64, f64),
-    CmdVel(f64, f64),
-    SafetyStatus(u8),
+    Fix(Fix),
+    /// Yaw rate and when it was measured.
+    Gyro(f64, f64),
+    Detections(Detections),
+    ToVesc(Vec<u8>),
+    FromVesc(Vec<u8>),
 }
+
+/// What the motor does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Motor {
+    /// Closed-loop speed, m/s. At 0 (and below the firmware's lowest ERPM) the VESC brakes
+    /// and holds the motor.
+    Speed(f64),
+    /// No current: the car rolls.
+    Coast,
+}
+
+/// The VESC: reads the driver's frames, runs the motor, answers telemetry requests.
+struct SimVesc {
+    dec: Decoder,
+    motor: Motor,
+    last_motor: Option<f64>,
+    servo: Option<f64>,
+}
+
+/// The firmware's lowest regulated speed (`s_pid_min_erpm`): asked for less, it brakes.
+const MIN_ERPM: f64 = 900.0;
+/// The firmware's own command timeout: the motor is released after this, s.
+const FIRMWARE_TIMEOUT: f64 = 1.0;
 
 pub struct Sim {
     pub setup: Setup,
@@ -244,23 +269,21 @@ pub struct Sim {
     pub pose: Pose,
     pub v: f64,
     pub steer: f64,
-    pub nav: NavNode,
-    pub safety: SafetyNode,
-    pub vesc: VescNode,
+    pub control: Control,
+    driver: VescDriver,
+    vesc: SimVesc,
     pub out: Outcome,
+    epoch: Instant,
+    _routes: tempfile::TempDir,
     rng: Rng,
     world: LocalFrame,
     queue: Vec<(u64, Msg)>,
     history: VecDeque<(Pose, f64)>,
     bias: (f64, f64),
     jump: (f64, f64),
-    scan_ranges: Vec<f32>,
-    teleop_active: bool,
-    nav_alive: bool,
-    safety_alive: bool,
+    control_alive: bool,
+    press_b: bool,
     events: Vec<(f64, Event)>,
-    last_safety_state: u8,
-    last_cmd_speed: f64,
 }
 
 fn within(windows: &[(f64, f64)], t: f64) -> bool {
@@ -271,52 +294,63 @@ impl Sim {
     pub fn new(setup: Setup) -> Self {
         let world = LocalFrame::new(ORIGIN);
         let mut rng = Rng::new(setup.seed);
-        let mut nav = NavNode::new(setup.nav);
+        let dir = tempfile::tempdir().unwrap();
         for (name, pts) in &setup.routes {
             let wps = pts.iter().map(|&(x, y)| world.to_global(x, y)).collect();
-            nav.routes.insert(name.to_string(), Route::new(name, wps).cleaned(0.05));
+            std::fs::write(dir.path().join(format!("{name}.gpx")), Route::new(name, wps).cleaned(0.05).to_gpx()).unwrap();
         }
+        let epoch = Instant::now();
+        let control = Control::new(setup.cfg.clone(), dir.path().to_path_buf(), epoch);
+        let driver = VescDriver::new(setup.cfg.vesc.clone(), 0.0);
         let bias = (setup.gnss.bias_sigma * rng.gauss(), setup.gnss.bias_sigma * rng.gauss());
         let mut events = setup.events.clone();
         events.sort_by(|a, b| a.0.total_cmp(&b.0));
-        Sim {
+        let mut sim = Sim {
             tick: 0,
             pose: setup.start,
             v: 0.0,
             steer: setup.car.steer_offset,
-            nav,
-            safety: SafetyNode::new(setup.safety),
-            vesc: VescNode::new(setup.vesc),
-            out: Outcome {
-                min_gap: f64::INFINITY,
-                min_gap_t: 0.0,
-                min_gap_moving: f64::INFINITY,
-                contact_speed: None,
-                max_speed: 0.0,
-                distance: 0.0,
-                reversed: 0.0,
-                arrived_at: None,
-                trace: Vec::new(),
-            },
+            control,
+            driver,
+            vesc: SimVesc { dec: Decoder::default(), motor: Motor::Coast, last_motor: None, servo: None },
+            out: Outcome { min_gap: f64::INFINITY, min_gap_t: 0.0, contact_speed: None, max_speed: 0.0, distance: 0.0, arrived_at: None, trace: Vec::new() },
+            epoch,
+            _routes: dir,
             rng,
             world,
             queue: Vec::new(),
             history: VecDeque::new(),
             bias,
             jump: (0.0, 0.0),
-            scan_ranges: vec![f32::INFINITY; setup.lidar.beams],
-            teleop_active: false,
-            nav_alive: true,
-            safety_alive: true,
+            control_alive: true,
+            press_b: false,
             events,
-            last_safety_state: 0,
-            last_cmd_speed: 0.0,
             setup,
-        }
+        };
+        let hello = sim.driver.hello();
+        sim.send(sim.setup.car.cmd_latency, Msg::ToVesc(hello));
+        sim
     }
 
     pub fn t(&self) -> f64 {
         self.tick as f64 * DT
+    }
+
+    fn at(&self, t: f64) -> Instant {
+        self.epoch + Duration::from_secs_f64(t.max(0.0))
+    }
+
+    pub fn nav_mode(&self) -> u8 {
+        self.control.navigator.mode
+    }
+
+    pub fn message(&self) -> String {
+        self.control.navigator.message().to_string()
+    }
+
+    /// A navigator command now.
+    pub fn command(&mut self, c: &str) -> Result<String, String> {
+        self.control.command(c)
     }
 
     /// A route polyline (world metres) as the navigator's `Path` would hold it, for
@@ -347,7 +381,7 @@ impl Sim {
     /// The gap between the car and the nearest obstacle present now.
     pub fn gap(&self) -> f64 {
         let t = self.t();
-        self.setup.obstacles.iter().filter(|o| o.active(t)).map(|o| self.setup.car.outline.gap(&self.pose, &o.shape)).fold(f64::INFINITY, f64::min)
+        self.setup.obstacles.iter().filter(|o| o.active(t)).map(|o| self.setup.car.outline.gap(&self.pose, o)).fold(f64::INFINITY, f64::min)
     }
 
     pub fn run_until(&mut self, t_end: f64) {
@@ -360,7 +394,7 @@ impl Sim {
     pub fn run_to_arrival(&mut self, t_end: f64) {
         while self.t() < t_end {
             self.step();
-            if self.nav.mode == mode::ARRIVED && self.v.abs() < 0.01 {
+            if self.nav_mode() == mode::ARRIVED && self.v.abs() < 0.01 {
                 break;
             }
         }
@@ -368,19 +402,18 @@ impl Sim {
 
     pub fn step(&mut self) {
         let now = self.t();
+        let at_now = self.at(now);
 
         // Scripted events.
         while self.events.first().is_some_and(|(t, _)| *t <= now) {
             let (_, e) = self.events.remove(0);
             match e {
                 Event::Command(c) => {
-                    if self.nav_alive {
-                        let _ = self.nav.on_command(c);
-                    }
+                    let _ = self.control.command(c);
                 }
-                Event::Estop(on) => self.safety.on_estop(on, now),
-                Event::KillNav => self.nav_alive = false,
-                Event::KillSafety => self.safety_alive = false,
+                Event::Estop(on) => self.control.set_estop(on, at_now),
+                Event::ButtonB => self.press_b = true,
+                Event::StopControl => self.control_alive = false,
                 Event::GnssJump(dx, dy) => self.jump = (self.jump.0 + dx, self.jump.1 + dy),
             }
         }
@@ -397,99 +430,99 @@ impl Sim {
         }
         for m in due {
             match m {
-                Msg::Fix(lat, lon, ok) => {
-                    if self.nav_alive {
-                        self.nav.on_fix(lat, lon, ok, now)
+                Msg::Fix(f) => self.control.on_fix(&f, at_now),
+                Msg::Gyro(rate, t) => {
+                    let stamp = self.at(t);
+                    self.control.on_yaw_rate(rate, stamp)
+                }
+                Msg::Detections(d) => self.control.on_detections(&d, at_now),
+                Msg::ToVesc(bytes) => {
+                    let reply = self.vesc_reads(&bytes, now);
+                    if !reply.is_empty() {
+                        self.send(1, Msg::FromVesc(reply));
                     }
                 }
-                Msg::Vel(e, n) => {
-                    if self.nav_alive {
-                        self.nav.on_vel(e, n, now)
-                    }
-                }
-                Msg::Odom(v, w) => {
-                    if self.nav_alive {
-                        self.nav.on_odom(v, w, now)
-                    }
-                }
-                Msg::Scan(s) => {
-                    self.nav.on_scan(&s, now);
-                    self.safety.on_scan(&s, now);
-                }
-                Msg::DepthScan(s) => {
-                    self.nav.on_depth_scan(&s, now);
-                    self.safety.on_depth_scan(&s, now);
-                }
-                Msg::Detections(d, seen) => {
-                    self.nav.on_detections(&d, if seen { 30.0 } else { 0.0 }, now);
-                    // As the node: a frame the model did not see is no frame for the person latch.
-                    if seen {
-                        self.safety.on_detections(&d, now);
-                    }
-                }
-                Msg::NavCmd(v, s) => self.safety.on_nav((v, s), now),
-                Msg::TeleopCmd(v, s) => self.safety.on_teleop((v, s), now),
-                Msg::CmdVel(v, s) => self.vesc.on_cmd_vel(v, s, now),
-                Msg::SafetyStatus(s) => {
-                    if self.nav_alive {
-                        self.nav.on_safety(s, now)
+                Msg::FromVesc(bytes) => {
+                    for r in self.driver.on_bytes(&bytes, now) {
+                        if let Reply::Telemetry(t) = r {
+                            self.control.on_odometry(t.speed, t.steer, at_now);
+                        }
                     }
                 }
             }
         }
 
-        // robocar-teleop: 20 Hz while the dead-man button is held, one zero on release.
-        if self.every(20.0, 1) {
-            match self.setup.teleop.and_then(|f| f(now)) {
-                Some((v, s)) => {
-                    self.teleop_active = true;
-                    self.send(1, Msg::TeleopCmd(v, s));
+        if self.control_alive {
+            // The app repeats the controller's state at 20 Hz.
+            if self.every(20.0, 1) && (self.setup.teleop.is_some() || self.press_b) {
+                let c = &self.setup.cfg.teleop;
+                let stick = self.setup.teleop.and_then(|f| f(now));
+                let mut pad = Gamepad { connected: true, b: std::mem::take(&mut self.press_b), stamp: Some(at_now), ..Default::default() };
+                if let Some((v, s)) = stick {
+                    pad.lb = true;
+                    pad.rb = v.abs() > c.max_speed + 1e-9;
+                    let full = if pad.rb { c.turbo_speed } else { c.max_speed };
+                    pad.left_y = (v / full).clamp(-1.0, 1.0) as f32;
+                    pad.right_x = (s / c.max_steering).clamp(-1.0, 1.0) as f32;
                 }
-                None if self.teleop_active => {
-                    self.teleop_active = false;
-                    self.send(1, Msg::TeleopCmd(0.0, 0.0));
+                self.control.on_gamepad(pad, at_now);
+            }
+            // The control thread, 20 Hz.
+            if self.every(20.0, 0) {
+                if let Some(cmd) = self.control.tick(at_now) {
+                    let bytes = self.driver.command(cmd, now);
+                    self.send(self.setup.car.cmd_latency, Msg::ToVesc(bytes));
                 }
-                None => {}
+                if self.nav_mode() == mode::ARRIVED && self.out.arrived_at.is_none() {
+                    self.out.arrived_at = Some(now);
+                }
             }
         }
-        // robocar-navigator, 20 Hz.
-        if self.nav_alive && self.every(20.0, 0) {
-            if let Some((v, s)) = self.nav.timer(now) {
-                self.send(1, Msg::NavCmd(v, s));
-            }
-            if self.nav.mode == mode::ARRIVED && self.out.arrived_at.is_none() {
-                self.out.arrived_at = Some(now);
-            }
-        }
-        // robocar-safety, 20 Hz, not in phase with the navigator.
-        if self.safety_alive && self.every(20.0, 7) {
-            let o = self.safety.timer(now);
-            if let Some((v, s)) = o.cmd_vel {
-                self.last_cmd_speed = v;
-                let lat = self.setup.car.cmd_latency;
-                self.send(lat, Msg::CmdVel(v, s));
-            }
-            if let Some(state) = o.status {
-                self.last_safety_state = state;
-                self.send(1, Msg::SafetyStatus(state));
-            }
-        }
-        // robocar-vesc: command timeout every loop, telemetry (odom) at 20 Hz.
-        self.vesc.tick(now);
-        if self.every(20.0, 4) {
-            let (v, w) = self.vesc.odom(self.v * self.setup.car.odom_scale);
-            self.send(1, Msg::Odom(v, w));
+        // The VESC loop: the command timeout and the telemetry requests.
+        let bytes = self.driver.poll(now);
+        if !bytes.is_empty() {
+            self.send(self.setup.car.cmd_latency, Msg::ToVesc(bytes));
         }
 
         self.sense(now);
-        self.drive();
+        self.drive(now);
         self.measure(now);
         self.tick += 1;
     }
 
+    /// The VESC reads bytes from the driver: the replies.
+    fn vesc_reads(&mut self, bytes: &[u8], now: f64) -> Vec<u8> {
+        let c = self.setup.cfg.vesc.clone();
+        let mut reply = Vec::new();
+        for p in self.vesc.dec.push(bytes) {
+            match Command::parse(&p) {
+                Some(Command::SetRpm(erpm)) => {
+                    self.vesc.motor = if erpm.abs() < MIN_ERPM { Motor::Speed(0.0) } else { Motor::Speed(c.speed_for_erpm(erpm)) };
+                    self.vesc.last_motor = Some(now);
+                }
+                Some(Command::SetCurrent(_)) => {
+                    self.vesc.motor = Motor::Coast;
+                    self.vesc.last_motor = Some(now);
+                }
+                Some(Command::SetServoPos(s)) => self.vesc.servo = Some(s),
+                Some(Command::GetValues) => {
+                    let erpm = self.v * self.setup.car.odom_scale * c.speed_to_erpm_gain + c.speed_to_erpm_offset;
+                    reply.extend(proto::encode(&Values { erpm: erpm.round(), voltage_input: 12.0, ..Default::default() }.payload()));
+                }
+                Some(Command::FwVersion) => reply.extend(proto::encode(&proto::FwVersion { major: 6, minor: 2, hw_name: "60".into() }.payload())),
+                _ => {}
+            }
+        }
+        reply
+    }
+
     /// The car moves for one tick.
-    fn drive(&mut self) {
+    fn drive(&mut self, now: f64) {
         let car = self.setup.car;
+        if self.vesc.last_motor.is_some_and(|t| now - t > FIRMWARE_TIMEOUT) {
+            self.vesc.motor = Motor::Coast;
+            self.vesc.last_motor = None;
+        }
         match self.vesc.motor {
             Motor::Speed(target) => {
                 // Speeding up is limited by the motor, slowing down by the brake.
@@ -506,7 +539,8 @@ impl Sim {
                 self.v = if self.v.abs() <= dv { 0.0 } else { self.v - dv * self.v.signum() };
             }
         }
-        let target = self.vesc.steer_angle() + car.steer_offset;
+        let wheels = self.vesc.servo.map_or(0.0, |s| self.setup.cfg.vesc.angle_for_servo(s));
+        let target = wheels + car.steer_offset;
         let step = car.steer_rate * DT;
         self.steer += (target - self.steer).clamp(-step, step);
         self.pose.x += self.v * self.pose.yaw.cos() * DT;
@@ -524,27 +558,20 @@ impl Sim {
             self.out.min_gap = gap;
             self.out.min_gap_t = now;
         }
-        if self.v.abs() > 0.05 {
-            self.out.min_gap_moving = self.out.min_gap_moving.min(gap);
-        }
         if gap <= 0.0 && self.out.contact_speed.is_none() {
             self.out.contact_speed = Some(self.v.abs());
         }
         self.out.max_speed = self.out.max_speed.max(self.v.abs());
         self.out.distance += self.v.abs() * DT;
-        if self.v < 0.0 {
-            self.out.reversed += -self.v * DT;
-        }
         if self.tick % 10 == 0 {
-            let yaw_err = self.nav.heading.yaw().map(|y| robocar_autonomy::wrap_pi(y - self.pose.yaw)).unwrap_or(f64::NAN);
+            let yaw_err = self.control.navigator.yaw().map(|y| robocar_autonomy::wrap_pi(y - self.pose.yaw)).unwrap_or(f64::NAN);
             self.out.trace.push(Sample {
                 t: now,
                 pose: self.pose,
                 v: self.v,
                 steer: self.steer,
-                nav_mode: self.nav.mode,
-                safety_state: self.last_safety_state,
-                cmd_speed: self.last_cmd_speed,
+                nav_mode: self.nav_mode(),
+                safety_state: self.control.safety_status().state,
                 gap,
                 yaw_err,
             });
@@ -553,7 +580,7 @@ impl Sim {
 
     fn sense(&mut self, now: f64) {
         self.sense_gnss(now);
-        self.sense_lidar(now);
+        self.sense_gyro(now);
         self.sense_camera(now);
     }
 
@@ -574,48 +601,19 @@ impl Sim {
         }
         let (pose, v) = self.pose_at(g.latency);
         let p = self.world.to_global(pose.x + self.bias.0 + self.jump.0 + wx, pose.y + self.bias.1 + self.jump.1 + wy);
-        self.send(0, Msg::Fix(p.lat, p.lon, true));
-        // RMC: speed and course over ground (the node turns them into ENU east/north).
-        self.send(0, Msg::Vel(v * pose.yaw.cos() + vx, v * pose.yaw.sin() + vy));
+        let velocity = g.velocity.then(|| (v * pose.yaw.cos() + vx, v * pose.yaw.sin() + vy));
+        let fix = Fix { stamp: self.at(now), lat: p.lat, lon: p.lon, accuracy: 2.0 * (g.white_sigma + g.bias_sigma), velocity };
+        self.send(0, Msg::Fix(fix));
     }
 
-    fn sense_lidar(&mut self, now: f64) {
-        let l = self.setup.lidar;
-        // One revolution takes 0.1 s = 20 ticks. The LD06 turns clockwise from its 0 mark
-        // (straight ahead), so the beams just right of ahead are the oldest of a scan.
-        let ticks_per_rev = 20u64;
-        let phase = self.tick % ticks_per_rev;
-        let t = self.t();
-        let lidar = self.pose.to_world((self.setup.car.lidar_x, 0.0));
-        let first = (phase as usize * l.beams) / ticks_per_rev as usize;
-        let last = ((phase as usize + 1) * l.beams) / ticks_per_rev as usize;
-        for k in first..last {
-            let device_angle = TAU * k as f64 / l.beams as f64; // clockwise
-            let a = -device_angle; // counter-clockwise, as robocar-ld06 publishes
-            let world_angle = self.pose.yaw + a;
-            let mut r = f64::INFINITY;
-            for o in self.setup.obstacles.iter().filter(|o| o.tall && o.active(t)) {
-                if let Some(d) = ray_hit(lidar, world_angle, &o.shape) {
-                    r = r.min(d);
-                }
-            }
-            let idx = (((a + PI).rem_euclid(TAU) / TAU) * l.beams as f64).round() as usize % l.beams;
-            let seen = r <= l.range_max && r >= 0.02 && self.rng.uniform() >= l.beam_dropout;
-            self.scan_ranges[idx] = if seen { (r + l.range_sigma * self.rng.gauss()).max(0.02) as f32 } else { f32::INFINITY };
+    fn sense_gyro(&mut self, now: f64) {
+        let g = self.setup.gyro;
+        if !g.enabled || !self.every(g.rate_hz, 3) {
+            return;
         }
-        if phase == ticks_per_rev - 1 {
-            let mut ranges = std::mem::replace(&mut self.scan_ranges, vec![f32::INFINITY; l.beams]);
-            for &(x, y) in l.self_returns {
-                let a = y.atan2(x);
-                let idx = (((a + PI).rem_euclid(TAU) / TAU) * l.beams as f64).round() as usize % l.beams;
-                ranges[idx] = ranges[idx].min(x.hypot(y) as f32);
-            }
-            let lost = self.rng.uniform() < l.scan_dropout || within(&self.setup.lidar_off, now);
-            if !lost {
-                let msg = LaserScanMsg { angle_min: -PI as f32, angle_increment: (TAU / l.beams as f64) as f32, scan_time: (ticks_per_rev as f64 * DT) as f32, range_min: 0.02, range_max: l.range_max as f32, ranges };
-                self.send(2, Msg::Scan(msg));
-            }
-        }
+        let rate = self.v * self.steer.tan() / self.setup.car.wheelbase + g.bias + g.noise * self.rng.gauss();
+        let delay = (g.latency / DT).round() as u64;
+        self.send(delay, Msg::Gyro(rate, now));
     }
 
     fn sense_camera(&mut self, now: f64) {
@@ -624,57 +622,47 @@ impl Sim {
             return;
         }
         let car = self.setup.car;
-        let t = self.t();
         let half_fov = c.hfov_deg.to_radians() / 2.0;
         let delay = (c.latency / DT).round() as u64;
         let pose = self.pose;
-
-        // robocar-detector: one Detection per person and cone in view. Without its model
-        // it finds the cones only.
-        let seen = !within(&self.setup.model_off, now);
-        let mut dets = Vec::new();
-        for o in self.setup.obstacles.iter().filter(|o| o.active(t) && o.kind != Kind::Wall && (seen || o.kind != Kind::Person)) {
-            let (cx, cy) = pose.to_car(o.centre());
-            let fwd = cx - car.camera_x;
-            if fwd < 0.3 || (cy.atan2(fwd)).abs() > half_fov || fwd.hypot(cy) > 8.0 || self.rng.uniform() < c.miss {
+        let model = !within(&self.setup.model_off, now);
+        let mut objects = Vec::new();
+        for o in self.setup.obstacles.clone().iter().filter(|o| o.active(now)) {
+            // Without its model the detector finds the cones only, by their colour.
+            if !model && o.kind != Kind::Cone {
                 continue;
             }
-            let scale = 1.0 + c.range_noise * self.rng.gauss();
-            // The detector reports the surface it sees, not the centre.
-            let (cx, cy) = (car.camera_x + (fwd - o.radius()).max(0.1) * scale, cy * scale);
+            let (cx, cy) = pose.to_car(o.c);
             let fwd = cx - car.camera_x;
-            let person = o.kind == Kind::Person;
-            // As robocar-detector: person_margin 0.45, path_margin 0.15, in_path_range 4.
-            let band = 0.15 + if person { 0.45 } else { 0.15 };
-            let in_path = vision::in_path(fwd, (cy.abs() - o.radius()).max(0.0), band, 4.0);
-            dets.push(DetectionMsg { class_name: if person { "person" } else { "traffic cone" }, distance: fwd.hypot(cy) as f32, x: cx as f32, y: cy as f32, in_path });
-        }
-        self.send(delay, Msg::Detections(dets, seen));
-
-        // scan/depth: 1 degree sectors from the rear axle, -90..90 degrees, for whatever
-        // the stereo depth sees (tall or low) inside its field of view and range.
-        let mut ranges = vec![f32::INFINITY; 180];
-        let origin = (pose.x, pose.y);
-        for (b, slot) in ranges.iter_mut().enumerate() {
-            let a = (b as f64 - 90.0 + 0.5).to_radians();
-            let mut r = f64::INFINITY;
-            for o in self.setup.obstacles.iter().filter(|o| o.active(t)) {
-                if let Some(d) = ray_hit(origin, pose.yaw + a, &o.shape) {
-                    r = r.min(d);
-                }
-            }
-            if !r.is_finite() {
+            let bearing = cy.atan2(fwd);
+            // The detector places the object where its box meets the ground: the near side.
+            let near = fwd.hypot(cy) - o.r;
+            if fwd <= 0.0 || bearing.abs() > half_fov || near > c.range || near < c.min_range || self.rng.uniform() < c.miss {
                 continue;
             }
-            let hit = (origin.0 + r * (pose.yaw + a).cos(), origin.1 + r * (pose.yaw + a).sin());
-            let (hx, hy) = pose.to_car(hit);
-            let fwd = hx - car.camera_x;
-            if fwd > 0.2 && fwd <= c.depth_max && (hy.atan2(fwd)).abs() <= half_fov {
-                *slot = (r * (1.0 + c.range_noise * self.rng.gauss())) as f32;
-            }
+            let near = near * (1.0 + c.range_noise * self.rng.gauss());
+            let b = bearing + c.bearing_noise * self.rng.gauss();
+            let (x, y) = (car.camera_x + near * b.cos(), near * b.sin());
+            // As robocar-vision: half_width 0.15, path_margin 0.15, person_margin 0.45,
+            // in_path_range 4.
+            let band = 0.15 + if o.kind == Kind::Person { 0.45 } else { 0.15 };
+            let in_path = vision::in_path(near * b.cos(), (y.abs() - o.r).max(0.0), band, 4.0);
+            objects.push(Detection {
+                class_name: o.kind.class().into(),
+                score: 0.8,
+                x1: 0.0,
+                y1: 0.0,
+                x2: 10.0,
+                y2: 10.0,
+                distance: near as f32,
+                bearing: b as f32,
+                x: x as f32,
+                y: y as f32,
+                in_path,
+            });
         }
-        let msg = LaserScanMsg { angle_min: (-90f64).to_radians() as f32, angle_increment: 1f64.to_radians() as f32, scan_time: 0.0, range_min: 0.05, range_max: (c.depth_max + car.camera_x + 0.5) as f32, ranges };
-        self.send(delay, Msg::DepthScan(msg));
+        let d = Detections { stamp: self.at(now), width: 640, height: 480, inference_ms: if model { 80.0 } else { 0.0 }, objects };
+        self.send(delay, Msg::Detections(d));
     }
 }
 
@@ -709,7 +697,7 @@ impl Sim {
             if s.t + 1e-9 >= next {
                 next += every;
                 println!(
-                    "t={:6.2} x={:7.2} y={:7.2} yaw={:6.1} v={:5.2} steer={:6.3} mode={} safety={} cmd={:5.2} gap={:6.2} yaw_err={:6.1}",
+                    "t={:6.2} x={:7.2} y={:7.2} yaw={:6.1} v={:5.2} steer={:6.3} mode={} safety={} gap={:6.2} yaw_err={:6.1}",
                     s.t,
                     s.pose.x,
                     s.pose.y,
@@ -718,7 +706,6 @@ impl Sim {
                     s.steer,
                     s.nav_mode,
                     s.safety_state,
-                    s.cmd_speed,
                     s.gap.min(99.0),
                     s.yaw_err.to_degrees()
                 );

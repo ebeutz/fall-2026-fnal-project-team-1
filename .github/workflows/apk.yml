@@ -7,8 +7,10 @@
 # Without them each run signs with a new debug key: a phone then refuses to update an
 # installed copy with the next build ("signatures do not match") and the old app must be
 # uninstalled first, which deletes its routes and settings. To make a key once:
-#   cargo run -p apkpack -- build ...  (or any build-apk.sh run) writes ~/.config/robocar/
-#   debug-key.pem and debug-cert.pem; paste their contents into the two secrets.
+#   cargo run -p apkpack -- keygen ~/.config/robocar
+# (the key local builds use too), then paste debug-key.pem into ROBOCAR_SIGNING_KEY and
+# debug-cert.pem into ROBOCAR_SIGNING_CERT. Builds from CI and from your machine are then
+# interchangeable on the phone.
 name: apk
 
 on:

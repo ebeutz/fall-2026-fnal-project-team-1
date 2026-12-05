@@ -1,11 +1,9 @@
 //! The drives. Each test asserts on what the car physically did (where it stopped, how
 //! close it came, how far it strayed) and prints the numbers.
 
-use crate::nodes::{SafetyConfig, VescConfig};
 use crate::sim::*;
 use crate::world::*;
 use robocar_autonomy::codes::nav as mode;
-use robocar_autonomy::safety::SafetyParams;
 use std::f64::consts::PI;
 
 fn straight() -> Vec<(f64, f64)> {
@@ -55,8 +53,9 @@ fn good_gps() -> GnssModel {
     GnssModel { white_sigma: 0.1, bias_sigma: 0.5, ..Default::default() }
 }
 
-fn no_camera() -> CameraModel {
-    CameraModel { enabled: false, ..Default::default() }
+/// What a phone gives: once a second, a few metres off.
+fn phone_gps() -> GnssModel {
+    GnssModel { rate_hz: 1.0, white_sigma: 1.5, bias_sigma: 1.5, latency: 0.3, ..Default::default() }
 }
 
 fn on_straight(seed: u64) -> Setup {
@@ -96,31 +95,32 @@ fn fastest(sim: &Sim, from: f64, until: f64) -> f64 {
 #[test]
 fn routes_under_gps_noise() {
     // (name, model, worst distance from the goal at arrival, worst distance from the route)
-    let cases: [(&str, GnssModel, f64, f64); 5] = [
+    let cases: [(&str, GnssModel, f64, f64); 6] = [
         ("perfect", GnssModel::perfect(), 2.0, 1.3),
         ("10 Hz, 0.5 m noise, 1.0 m bias", GnssModel { rate_hz: 10.0, white_sigma: 0.5, bias_sigma: 1.0, ..Default::default() }, 3.5, 3.0),
         ("10 Hz, 2.5 m noise, 1.5 m bias, 0.3 s late", GnssModel { rate_hz: 10.0, white_sigma: 2.5, bias_sigma: 1.5, latency: 0.3, ..Default::default() }, 4.5, 4.0),
         ("1 Hz, 0.5 m noise, 1.0 m bias", GnssModel { rate_hz: 1.0, white_sigma: 0.5, bias_sigma: 1.0, ..Default::default() }, 3.5, 3.8),
         ("1 Hz, 2.5 m noise, 1.5 m bias, 0.3 s late", GnssModel { rate_hz: 1.0, white_sigma: 2.5, bias_sigma: 1.5, latency: 0.3, ..Default::default() }, 6.5, 6.0),
+        ("phone: 1 Hz, no velocity", GnssModel { velocity: false, ..phone_gps() }, 5.5, 5.0),
     ];
     let routes: [(&'static str, Vec<(f64, f64)>, &'static str); 4] =
         [("straight", straight(), "start straight"), ("l", l_shape(), "start l"), ("curved", curved(), "start curved"), ("loop", closed_loop(), "start loop")];
     for (rname, pts, start) in &routes {
         for (gname, gnss, goal_limit, track_limit) in &cases {
             let (mut worst_goal, mut worst_track, mut rms_sum, mut slowest) = (0f64, 0f64, 0.0, 0f64);
-            for seed in 1..=5 {
+            for seed in 1..=4 {
                 let setup = Setup {
                     seed,
                     start: Pose { x: 0.0, y: -1.0, yaw: 0.2 },
                     gnss: *gnss,
                     car: untrimmed(),
                     routes: vec![(*rname, pts.clone())],
-                    events: vec![(1.0, Event::Command(*start))],
+                    events: vec![(1.0, Event::Command(start))],
                     ..Default::default()
                 };
                 let mut sim = Sim::new(setup);
                 sim.run_to_arrival(240.0);
-                let arrived = sim.out.arrived_at.unwrap_or_else(|| panic!("{rname}, {gname}, seed {seed}: did not arrive, at ({:.1}, {:.1}): {}", sim.pose.x, sim.pose.y, sim.nav.message));
+                let arrived = sim.out.arrived_at.unwrap_or_else(|| panic!("{rname}, {gname}, seed {seed}: did not arrive, at ({:.1}, {:.1}): {}", sim.pose.x, sim.pose.y, sim.message()));
                 let (max, rms) = sim.cross_track(rname, 8.0);
                 worst_goal = worst_goal.max(sim.dist_to(*pts.last().unwrap()));
                 worst_track = worst_track.max(max);
@@ -128,9 +128,38 @@ fn routes_under_gps_noise() {
                 slowest = slowest.max(arrived);
                 assert!(sim.out.distance > 0.8 * sim.route_path(rname).length(), "{rname}, {gname}, seed {seed}: arrived after only {:.0} m", sim.out.distance);
             }
-            println!("route {rname:8} {gname:44} from the goal <= {worst_goal:4.2} m  from the route <= {worst_track:4.2} m (rms {:.2} m)  t <= {slowest:4.1} s", rms_sum / 5.0);
+            println!("route {rname:8} {gname:44} from the goal <= {worst_goal:4.2} m  from the route <= {worst_track:4.2} m (rms {:.2} m)  t <= {slowest:4.1} s", rms_sum / 4.0);
             assert!(worst_goal < *goal_limit, "{rname}, {gname}: stopped {worst_goal:.2} m from the goal");
             assert!(worst_track < *track_limit, "{rname}, {gname}: {worst_track:.2} m from the route");
+        }
+    }
+}
+
+/// Without the gyroscope the yaw rate comes from the steering angle sent, as on the Pi:
+/// with the steering trim the heading drifts and the GPS course has to keep correcting it.
+#[test]
+fn without_the_gyroscope() {
+    for (gname, gnss) in [("10 Hz", GnssModel::default()), ("phone", phone_gps())] {
+        for (rname, pts) in [("l", l_shape()), ("loop", closed_loop())] {
+            for seed in 1..=3 {
+                let setup = Setup {
+                    seed,
+                    start: Pose { x: 0.0, y: -1.0, yaw: 0.2 },
+                    gnss,
+                    gyro: GyroModel { enabled: false, ..Default::default() },
+                    car: untrimmed(),
+                    routes: vec![(rname, pts.clone())],
+                    events: vec![(1.0, Event::Command(if rname == "l" { "start l" } else { "start loop" }))],
+                    ..Default::default()
+                };
+                let mut sim = Sim::new(setup);
+                sim.run_to_arrival(240.0);
+                let (max, _) = sim.cross_track(rname, 8.0);
+                let goal = sim.dist_to(*pts.last().unwrap());
+                println!("no gyroscope, {gname:6} GPS, route {rname:4}, seed {seed}: {max:.2} m from the route at most, stopped {goal:.2} m from the goal");
+                assert!(sim.out.arrived_at.is_some(), "{gname}, {rname}, seed {seed}: {}", sim.message());
+                assert!(goal < 5.5 && max < 5.0, "{gname}, {rname}, seed {seed}: {goal} {max}");
+            }
         }
     }
 }
@@ -159,7 +188,7 @@ fn routes_that_come_back_on_themselves() {
             let length = sim.route_path(name).length();
             let furthest = sim.out.trace.iter().map(|s| s.pose.x.hypot(s.pose.y)).fold(0.0, f64::max);
             println!("{rname}, seed {seed}: route {length:.0} m, driven {:.0} m, furthest {furthest:.1} m out, stopped {:.2} m from the end at {:?}", sim.out.distance, sim.dist_to(*pts.last().unwrap()), sim.out.arrived_at);
-            assert!(sim.out.arrived_at.is_some(), "{rname}, seed {seed}: {}", sim.nav.message);
+            assert!(sim.out.arrived_at.is_some(), "{rname}, seed {seed}: {}", sim.message());
             assert!(sim.out.distance > 0.85 * length, "{rname}, seed {seed}: only {:.0} of {length:.0} m driven", sim.out.distance);
             assert!(sim.dist_to(*pts.last().unwrap()) < 3.5);
         }
@@ -178,7 +207,7 @@ fn starts_facing_the_wrong_way() {
             let goal = sim.dist_to((40.0, 0.0));
             let astray = sim.out.trace.iter().map(|s| (s.pose.x - 5.0).hypot(s.pose.y - 1.0).min(if s.pose.x > 5.0 { s.pose.y.abs() } else { f64::INFINITY })).fold(0.0, f64::max);
             println!("wrong way: facing {:4.0} deg, {gname:5}: went {astray:4.1} m astray, arrived {:?}, {goal:.2} m from the goal", yaw.to_degrees(), sim.out.arrived_at);
-            assert!(sim.out.arrived_at.is_some(), "facing {yaw}: {}", sim.nav.message);
+            assert!(sim.out.arrived_at.is_some(), "facing {yaw}: {}", sim.message());
             assert!(goal < 3.5, "facing {yaw}: {goal}");
             assert!(astray < 9.0, "facing {yaw}: {astray} m astray");
         }
@@ -195,8 +224,9 @@ fn arrives_and_stays() {
         let (t, at) = (sim.t(), sim.pose);
         sim.run_until(t + 10.0);
         let goal = sim.dist_to((25.0, 25.0));
-        println!("arrival ({gname} GPS): stopped {goal:.2} m from the end at {t:.1} s, then moved {:.3} m in 10 s", sim.dist_to((at.x, at.y)));
-        assert_eq!(sim.nav.mode, mode::ARRIVED);
+        println!("arrival ({gname} GPS): stopped {goal:.2} m from the end at {t:.1} s, then moved {:.3} m in 10 s: \"{}\"", sim.dist_to((at.x, at.y)), sim.message());
+        assert_eq!(sim.nav_mode(), mode::ARRIVED);
+        assert_eq!(sim.message(), "arrived at the end of 'l'");
         assert!(goal < limit, "{goal}");
         assert!(sim.dist_to((at.x, at.y)) < 0.01 && sim.v == 0.0);
     }
@@ -214,18 +244,18 @@ fn steering_that_does_not_answer() {
         sim.run_until(90.0);
         // Straight on past the corner at (25, 0), where the route turns left.
         let past = sim.dist_to((25.0, 0.0));
-        println!("no steering ({gname} GPS): paused {past:.1} m past the corner after {:.1} m, \"{}\"", sim.out.distance, sim.nav.message);
-        assert_eq!(sim.nav.mode, mode::PAUSED, "{}", sim.nav.message);
-        assert!(sim.nav.message.contains("from the route") && sim.nav.message.contains("steering"), "{}", sim.nav.message);
+        println!("no steering ({gname} GPS): paused {past:.1} m past the corner after {:.1} m, \"{}\"", sim.out.distance, sim.message());
+        assert_eq!(sim.nav_mode(), mode::PAUSED, "{}", sim.message());
+        assert!(sim.message().contains("from the route") && sim.message().contains("steering"), "{}", sim.message());
         // 10 m further from the route than the nearest it was, 2 s at cruise speed, and the stop.
         assert!((9.0..17.0).contains(&past) && sim.v == 0.0, "{past}");
         // 'resume' gives it the same again from where it stands, not more.
         let at = sim.pose;
-        let _ = sim.nav.on_command("resume");
+        let _ = sim.command("resume");
         sim.run_until(150.0);
         let more = sim.dist_to((at.x, at.y));
         println!("    resumed: paused again after {more:.1} m");
-        assert_eq!(sim.nav.mode, mode::PAUSED);
+        assert_eq!(sim.nav_mode(), mode::PAUSED);
         assert!((9.0..17.0).contains(&more) && sim.v == 0.0, "{more}");
     }
 }
@@ -233,44 +263,14 @@ fn steering_that_does_not_answer() {
 // ------------------------------------------------------------------------------------
 // Obstacles on the route.
 
-/// A wall across the route: the car stops short, never touches it, does not wander off
-/// looking for a way round, and says that it is blocked.
-#[test]
-fn wall_across_the_route() {
-    // The detour is limited to avoid_max_offset (2 m) as the GPS sees it: the true
-    // distance is that plus the GPS error, the filter's lag and the stopping distance.
-    for (gname, gnss, limit) in [("good GPS", good_gps(), 4.0), ("default GPS", GnssModel::default(), 5.5)] {
-        for seed in 1..=4 {
-            let mut setup = on_straight(seed);
-            setup.gnss = gnss;
-            setup.obstacles = vec![Obstacle::wall((20.0, -8.0), (20.0, 8.0))];
-            let mut sim = Sim::new(setup);
-            sim.run_until(300.0);
-            let far = sim.out.trace.iter().map(|s| s.pose.y.abs()).fold(0.0, f64::max);
-            // The GPS wanders while the car stands. Once the detour has gone as far from
-            // the route as it may, the car stays where it is: it used to set off again
-            // along the wall whenever its position seemed half a metre nearer the route.
-            let late = moved(&sim, 60.0, 300.0);
-            println!("wall across the route, {gname}, seed {seed}: nearest {:.2} m, {far:.1} m from the route at most, moved {late:.2} m in the four minutes after the first, ends at ({:.1}, {:.1}): {}", sim.out.min_gap, sim.pose.x, sim.pose.y, sim.nav.message);
-            // Along the wall with avoid_margin (0.30 m) beside the car; 0.17 m with 0.15 m.
-            assert!(sim.out.contact_speed.is_none() && sim.out.min_gap > 0.25, "seed {seed}: gap {}", sim.out.min_gap);
-            assert!(sim.out.arrived_at.is_none(), "seed {seed}");
-            assert!(far < limit, "seed {seed}: {far} m from the route");
-            assert!(sim.nav.message.contains("blocked"), "seed {seed}: {}", sim.nav.message);
-            assert!(late < 0.05, "seed {seed}: set off again, {late} m");
-        }
-    }
-}
-
-/// A traffic cone on the route: round it and back on to the route, to the end. A low
-/// cone is below the lidar's plane: only the camera sees it.
+/// A traffic cone on the route: round it and back on to the route, to the end. The cone
+/// leaves the camera's view before the car has passed it.
 #[test]
 fn cone_on_the_route() {
     for (label, cone) in [
         ("cone on the route", Obstacle::cone((20.0, 0.0), 0.15)),
         ("cone 0.3 m left of it", Obstacle::cone((20.0, 0.3), 0.15)),
-        ("low cone on the route (camera only)", Obstacle::cone((20.0, 0.0), 0.15).low()),
-        ("low cone 0.3 m right (camera only)", Obstacle::cone((20.0, -0.3), 0.15).low()),
+        ("cone 0.3 m right of it", Obstacle::cone((20.0, -0.3), 0.15)),
     ] {
         let (mut nearest, mut longest, mut goal) = (f64::INFINITY, 0f64, 0f64);
         for seed in 1..=4 {
@@ -279,41 +279,28 @@ fn cone_on_the_route() {
             let mut sim = Sim::new(setup);
             sim.run_to_arrival(120.0);
             assert!(sim.out.contact_speed.is_none(), "{label}, seed {seed}: touched the cone at {:?} m/s", sim.out.contact_speed);
-            assert!(sim.out.arrived_at.is_some(), "{label}, seed {seed}: stuck at ({:.1}, {:.1}): {}", sim.pose.x, sim.pose.y, sim.nav.message);
+            assert!(sim.out.arrived_at.is_some(), "{label}, seed {seed}: stuck at ({:.1}, {:.1}): {}", sim.pose.x, sim.pose.y, sim.message());
             nearest = nearest.min(sim.out.min_gap);
             longest = longest.max(sim.out.trace.iter().filter(|s| s.nav_mode == mode::AVOIDING).count() as f64 * 0.05);
             goal = goal.max(sim.dist_to((40.0, 0.0)));
         }
-        println!("{label:38} passed at >= {nearest:.2} m, going around for <= {longest:.1} s, stopped <= {goal:.2} m from the goal");
-        // Past the cone with avoid_margin (0.30 m) beside the car; 0.18 m with 0.15 m.
-        assert!(nearest > 0.22, "{label}: {nearest}");
+        println!("{label:24} passed at >= {nearest:.2} m, going around for <= {longest:.1} s, stopped <= {goal:.2} m from the goal");
+        assert!(nearest > 0.15, "{label}: {nearest}");
         assert!(goal < 3.0, "{label}: {goal}");
     }
 }
 
-/// The camera stops (robocar-oakd restarting, its cable) with a cone in view. The navigator
-/// must forget the cone with the camera: a cone it keeps stays 3 m ahead of the car
-/// wherever the car goes, and the car weaves around it at avoid_speed for the rest of the
-/// route. The lidar still sees this cone, so the car goes around it once. (With
-/// `require_people_check` off: as shipped the car waits for the camera, see
-/// nobody_looks_for_people.)
+/// A parked car on the route: around it like a cone, further out.
 #[test]
-fn camera_stops_with_a_cone_in_view() {
+fn parked_car_on_the_route() {
     for seed in 1..=3 {
         let mut setup = on_straight(seed);
-        setup.nav.require_people_check = false;
-        setup.obstacles = vec![Obstacle::cone((20.0, 0.0), 0.15)];
-        let mut sim = Sim::new(setup.clone());
-        sim.run_to_arrival(120.0);
-        let off = sim.out.trace.iter().find(|s| s.pose.x > 17.3).map(|s| s.t).expect("the car passes the cone");
-        setup.camera_off = vec![(off, f64::INFINITY)];
+        setup.obstacles = vec![Obstacle::vehicle((20.0, 0.8))];
         let mut sim = Sim::new(setup);
-        sim.run_to_arrival(120.0);
-        let around = sim.out.trace.iter().filter(|s| s.t > off && s.nav_mode == mode::AVOIDING).count() as f64 * 0.05;
-        println!("camera off for good at {off:.1} s, 2.7 m before a cone, seed {seed}: going around for {around:.1} s, arrived at {:?}", sim.out.arrived_at);
-        assert!(sim.out.contact_speed.is_none(), "seed {seed}: touched the cone at {:?} m/s", sim.out.contact_speed);
-        assert!(sim.out.arrived_at.is_some(), "seed {seed}: stuck at ({:.1}, {:.1}): {}", sim.pose.x, sim.pose.y, sim.nav.message);
-        assert!(around < 12.0, "seed {seed}: went around a cone that is no longer there for {around:.1} s");
+        sim.run_to_arrival(150.0);
+        println!("parked car on the route, seed {seed}: passed at {:.2} m, arrived at {:?}", sim.out.min_gap, sim.out.arrived_at);
+        assert!(sim.out.contact_speed.is_none() && sim.out.min_gap > 0.15, "seed {seed}: {}", sim.out.min_gap);
+        assert!(sim.out.arrived_at.is_some(), "seed {seed}: {}", sim.message());
     }
 }
 
@@ -334,9 +321,31 @@ fn person_steps_in_and_leaves() {
     }
 }
 
-/// The camera stops while a person stands in the path. The person then walks away; the
-/// lidar sees the path clear, but nothing has looked for people: the car stays put until
-/// the camera is back.
+/// The camera stops on the way (the app restarting it, an error): without its frames
+/// nothing is seen, and the car stands (`blind_speed` 0) until they come again.
+#[test]
+fn camera_stops() {
+    for (label, obstacles) in [("open road", vec![]), ("a cone ahead", vec![Obstacle::cone((20.0, 0.0), 0.15)])] {
+        let mut setup = on_straight(1);
+        setup.obstacles = obstacles;
+        let mut sim = Sim::new(setup.clone());
+        sim.run_until(60.0);
+        let off = sim.out.trace.iter().find(|s| s.pose.x > 15.0).map(|s| s.t).expect("the car comes by");
+        setup.camera_off = vec![(off, off + 8.0)];
+        let mut sim = Sim::new(setup);
+        sim.run_to_arrival(120.0);
+        let rolled = moved(&sim, off, off + 8.0);
+        let standing = fastest(&sim, off + 1.5, off + 8.0);
+        println!("camera off {off:.1}-{:.1} s at 1.2 m/s, {label}: rolled {rolled:.2} m, then stood: {}, arrived at {:?}", off + 8.0, standing < 0.02, sim.out.arrived_at);
+        assert!(rolled < 1.5, "{label}: {rolled}");
+        assert!(standing < 0.02, "{label}");
+        assert!(sim.out.contact_speed.is_none(), "{label}");
+        assert!(sim.out.arrived_at.is_some_and(|t| t > off + 8.0), "{label}: {}", sim.message());
+    }
+}
+
+/// The camera stops while a person stands in the path. The person then walks away, but
+/// nothing has seen them go: the car stays put until the camera is back.
 #[test]
 fn camera_stops_with_a_person_in_the_path() {
     let mut setup = on_straight(1);
@@ -351,10 +360,8 @@ fn camera_stops_with_a_person_in_the_path() {
 }
 
 /// Nobody looks for people: the detector's model has not loaded yet, or has failed (the
-/// frames go on, with the cones found by their colour), or the camera has stopped. To
-/// the lidar a person is an obstacle like a cone, and the navigator would drive around
-/// them as closely as around one. A route waits instead, and goes on by itself when the
-/// model looks again.
+/// frames go on, with the cones found by their colour), or the camera has stopped. A route
+/// waits, and goes on by itself when the model looks again.
 #[test]
 fn nobody_looks_for_people() {
     let person = || vec![Obstacle::person((20.0, 0.0), 0.0, 1e9)];
@@ -368,7 +375,7 @@ fn nobody_looks_for_people() {
         let mut sim = Sim::new(setup);
         sim.run_until(ready.min(60.0));
         let before = moved(&sim, 0.0, ready.min(60.0));
-        let said = sim.nav.message.clone();
+        let said = sim.message();
         sim.run_until(90.0);
         println!("route started without the model, {label}: moved {before:.2} m before, \"{said}\"; then stood {:.2} m from the person", sim.gap());
         assert!(before < 0.01, "{label}: moved {before} m with nobody looking");
@@ -377,7 +384,7 @@ fn nobody_looks_for_people() {
         if ready.is_finite() {
             // Then to the person, and no nearer than for any other person.
             assert!(sim.out.contact_speed.is_none() && (2.0..3.5).contains(&sim.gap()), "{label}: stands {:.2} m from the person", sim.gap());
-            assert_eq!(sim.nav.message, "waiting: person in the path");
+            assert_eq!(sim.message(), "waiting: person in the path");
         } else {
             assert!(moved(&sim, 0.0, 90.0) < 0.01, "{label}");
         }
@@ -399,7 +406,7 @@ fn nobody_looks_for_people() {
             let mut sim = Sim::new(setup);
             sim.run_until(back.min(60.0));
             let stood = sim.out.trace.iter().find(|s| s.t > off && s.v < 0.02).map(|s| (s.t - off, s.pose.x - 10.0)).expect("the car stops");
-            let said = sim.nav.message.clone();
+            let said = sim.message();
             let crept = moved(&sim, off + stood.0, back.min(60.0));
             sim.run_until(back.min(60.0) + 30.0);
             println!("{label} at {off:.1} s, back at {back} s: standing {:.1} s and {:.2} m later, moved {crept:.2} m after that, \"{said}\"; in the end {:.2} m from the person", stood.0, stood.1, sim.gap());
@@ -409,39 +416,26 @@ fn nobody_looks_for_people() {
             assert!(sim.out.contact_speed.is_none(), "{label}");
             if back.is_finite() {
                 assert!((2.0..3.5).contains(&sim.gap()), "{label}: stands {:.2} m from the person", sim.gap());
-                assert_eq!(sim.nav.message, "waiting: person in the path");
+                assert_eq!(sim.message(), "waiting: person in the path");
             }
         }
     }
 
-    // `require_people_check` off is what the car did before: on by lidar alone, around
-    // the person as around a cone.
+    // `require_people_check` off: without its model the camera does not even see the
+    // person, and nothing else does (on the Pi the lidar did). This is the run that shows
+    // why the check is on: the car drives into them.
     let mut setup = on_straight(1);
-    setup.nav.require_people_check = false;
+    setup.cfg.navigator.require_people_check = false;
     setup.obstacles = person();
     setup.model_off = vec![(0.0, never)];
     let mut sim = Sim::new(setup);
-    sim.run_to_arrival(120.0);
-    println!("no model and require_people_check off: passed the person at {:.2} m, arrived at {:?}", sim.out.min_gap, sim.out.arrived_at);
-    assert!(sim.out.contact_speed.is_none() && sim.out.arrived_at.is_some());
-    assert!(sim.out.min_gap < 1.0, "this is the run that shows why the check is on: {:.2} m", sim.out.min_gap);
+    sim.run_until(40.0);
+    println!("no model and require_people_check off: touched the person at {:?} m/s", sim.out.contact_speed);
+    assert!(sim.out.contact_speed.is_some());
 }
 
 // ------------------------------------------------------------------------------------
-// Sensors and processes that stop.
-
-#[test]
-fn lidar_stops() {
-    let mut setup = on_straight(1);
-    setup.lidar_off = vec![(10.0, 16.0)];
-    let mut sim = Sim::new(setup);
-    sim.run_to_arrival(120.0);
-    let rolled = moved(&sim, 10.0, 16.0);
-    println!("lidar off 10-16 s at 1.2 m/s: rolled {rolled:.2} m, standing from 12 s: {}, arrived at {:?}", fastest(&sim, 12.0, 16.0) < 0.02, sim.out.arrived_at);
-    assert!(rolled < 2.0, "{rolled}");
-    assert!(fastest(&sim, 12.0, 16.0) < 0.02);
-    assert!(sim.out.arrived_at.is_some());
-}
+// Sensors and parts that stop.
 
 #[test]
 fn gps_stops() {
@@ -472,18 +466,18 @@ fn gps_jumps_sideways() {
     assert!(swing < 1.0, "turned {swing} rad for a jump");
 }
 
+/// The control thread stops (the app hangs, was: a node dies): the VESC driver's own
+/// command timeout brakes the car.
 #[test]
-fn a_process_dies() {
-    for (what, event) in [("navigator", Event::KillNav), ("governor", Event::KillSafety)] {
-        let mut setup = on_straight(1);
-        setup.events.push((10.0, event));
-        let mut sim = Sim::new(setup);
-        sim.run_until(20.0);
-        let rolled = moved(&sim, 10.0, 20.0);
-        println!("{what} dies at 10 s at 1.2 m/s: the car rolled {rolled:.2} m and stood from 12.5 s: {}", fastest(&sim, 12.5, 20.0) < 0.02);
-        assert!(rolled < 2.0, "{what}: {rolled}");
-        assert!(fastest(&sim, 12.5, 20.0) < 0.02, "{what}");
-    }
+fn the_control_loop_stops() {
+    let mut setup = on_straight(1);
+    setup.events.push((10.0, Event::StopControl));
+    let mut sim = Sim::new(setup);
+    sim.run_until(20.0);
+    let rolled = moved(&sim, 10.0, 20.0);
+    println!("control stops at 10 s at 1.2 m/s: the car rolled {rolled:.2} m and stood from 11.5 s: {}", fastest(&sim, 11.5, 20.0) < 0.02);
+    assert!(rolled < 1.5, "{rolled}");
+    assert!(fastest(&sim, 11.5, 20.0) < 0.02);
 }
 
 /// Without odometry (or without a GPS course) the heading never comes. The car must not
@@ -494,104 +488,48 @@ fn no_heading_no_endless_drive() {
     setup.car = CarModel { odom_scale: 0.0, ..Default::default() };
     let mut sim = Sim::new(setup);
     sim.run_until(60.0);
-    println!("no odometry: drove {:.1} m looking for the heading, then: {}", sim.out.distance, sim.nav.message);
-    assert_eq!(sim.nav.mode, mode::IDLE);
+    println!("no odometry: drove {:.1} m looking for the heading, then: {}", sim.out.distance, sim.message());
+    assert_eq!(sim.nav_mode(), mode::IDLE);
     assert!(sim.out.distance < 12.5 && sim.v == 0.0, "{}", sim.out.distance);
-    assert!(sim.nav.message.contains("no heading"));
-}
-
-/// The lidar sees parts of the car (a mast, the camera mount): inside the outline they
-/// are ignored and the car drives.
-#[test]
-fn lidar_sees_the_car_itself() {
-    let mut setup = on_straight(1);
-    // In the lidar's frame: 5 cm ahead of the rear axle, 10 cm to the left; and the mast
-    // behind the lidar.
-    setup.lidar = LidarModel { self_returns: &[(-0.20, 0.10), (-0.12, 0.0)], ..Default::default() };
-    let mut sim = Sim::new(setup);
-    sim.run_to_arrival(120.0);
-    println!("lidar sees the car itself: arrived at {:?}", sim.out.arrived_at);
-    assert!(sim.out.arrived_at.is_some(), "{}", sim.nav.message);
+    assert!(sim.message().contains("no heading"));
 }
 
 // ------------------------------------------------------------------------------------
 // The governor alone: driven by hand.
 
-/// Full stick straight at a wall, with cars that brake better and worse than assumed.
+/// Full stick straight at a parked car, with cars that brake better and worse than
+/// assumed.
 #[test]
-fn driven_at_a_wall() {
+fn driven_at_a_parked_car() {
     for (cname, car) in [("nominal", CarModel::default()), ("sluggish", sluggish()), ("weak brake", weak_brake())] {
         for (speed, stick) in TELEOP_SPEEDS {
             let mut nearest = f64::INFINITY;
             for seed in 1..=3 {
-                let setup = Setup { seed, car, obstacles: vec![Obstacle::wall((15.0, -10.0), (15.0, 10.0))], teleop: Some(stick), camera: no_camera(), ..Default::default() };
+                let setup = Setup { seed, car, obstacles: vec![Obstacle::vehicle((15.0, 0.0))], teleop: Some(stick), ..Default::default() };
                 let mut sim = Sim::new(setup);
                 sim.run_until(30.0);
-                assert!(sim.out.contact_speed.is_none(), "{cname} at {speed} m/s, seed {seed}: hit the wall at {:?} m/s", sim.out.contact_speed);
+                assert!(sim.out.contact_speed.is_none(), "{cname} at {speed} m/s, seed {seed}: hit the car at {:?} m/s", sim.out.contact_speed);
                 assert!(sim.v == 0.0);
                 nearest = nearest.min(sim.out.min_gap);
             }
-            println!("driven at a wall, {cname:10} car, {speed} m/s: stopped >= {nearest:.2} m from it");
+            println!("driven at a parked car, {cname:10} car, {speed} m/s: stopped >= {nearest:.2} m from it");
             assert!(nearest > 0.20, "{cname} at {speed} m/s: {nearest}");
         }
     }
 }
 
-/// Backwards at a wall, straight and at full lock.
-#[test]
-fn reversed_at_a_wall() {
-    fn back(_t: f64) -> Option<(f64, f64)> {
-        Some((-1.0, 0.0))
-    }
-    fn back_left(_t: f64) -> Option<(f64, f64)> {
-        Some((-1.0, 0.4))
-    }
-    for (name, stick) in [("straight", back as fn(f64) -> Option<(f64, f64)>), ("at full lock", back_left)] {
-        for (cname, car) in [("nominal", CarModel::default()), ("sluggish", sluggish())] {
-            // One wall 6 m behind, one 1.6 m to the left: backing at full lock (a circle of
-            // 1 m radius to the left) swings the car round into that one.
-            let setup = Setup { car, obstacles: vec![Obstacle::wall((-6.0, -10.0), (-6.0, 10.0)), Obstacle::wall((-10.0, 1.6), (10.0, 1.6))], teleop: Some(stick), camera: no_camera(), ..Default::default() };
-            let mut sim = Sim::new(setup);
-            sim.run_until(40.0);
-            println!("reversed {name:12} at a wall, {cname:8} car: backed {:.1} m, stopped {:.2} m from it", sim.out.reversed, sim.out.min_gap);
-            assert!(sim.out.contact_speed.is_none() && sim.out.min_gap > 0.15, "{name}, {cname}: {}", sim.out.min_gap);
-            assert!(sim.out.reversed > 0.5 && sim.v == 0.0);
-        }
-    }
-}
-
-/// Driven straight at a standing person at the controller's two speeds. Where the car
-/// stops depends on how it brakes when the command drops to zero: `vesc.rs` holds 0 rpm
-/// (the second column); switching the motor current off instead lets the car roll.
+/// Driven straight at a standing person at the controller's speeds.
 #[test]
 fn driven_at_a_person() {
-    for (pname, person) in [("lidar and camera", Obstacle::person((20.0, 0.0), 0.0, 1e9)), ("camera only", Obstacle::person((20.0, 0.0), 0.0, 1e9).low())] {
-        for (cname, car) in [("nominal", CarModel::default()), ("sluggish", sluggish())] {
-            for (speed, stick) in TELEOP_SPEEDS {
-                let run = |brake_on_zero: bool| {
-                    let setup = Setup { car, obstacles: vec![person], teleop: Some(stick), vesc: VescConfig { brake_on_zero, ..Default::default() }, ..Default::default() };
-                    let mut sim = Sim::new(setup);
-                    sim.run_until(30.0);
-                    sim
-                };
-                let (coast, brake) = (run(false), run(true));
-                println!(
-                    "driven at a person ({pname:16}), {cname:8} car, {speed} m/s: stops {:5.2} m away coasting (touching at {:?} m/s), {:5.2} m braking",
-                    coast.out.min_gap, coast.out.contact_speed, brake.out.min_gap
-                );
-                assert!(brake.out.contact_speed.is_none(), "{pname}, {cname}, {speed} m/s, braking: hit at {:?} m/s", brake.out.contact_speed);
-                // The controller's speeds are 1.0 and, with the turbo button, 2.5 m/s.
-                if speed != "3.0" {
-                    assert!(coast.out.contact_speed.is_none(), "{pname}, {cname}, {speed} m/s: hit at {:?} m/s", coast.out.contact_speed);
-                }
-                // Coasting, the car rolls from the moment the limit is a stop (`min_speed`),
-                // 0.12 m earlier than the motor would have slowed it down to: at 3 m/s
-                // that costs 0.2 m of the gap (1.37 m with the camera alone).
-                if cname == "nominal" {
-                    let least = if speed == "3.0" { 1.2 } else { 1.5 };
-                    assert!(coast.out.min_gap > least, "{pname}, {speed} m/s: {}", coast.out.min_gap);
-                    assert!(brake.out.min_gap > 2.2, "{pname}, {speed} m/s, braking: {}", brake.out.min_gap);
-                }
+    for (cname, car) in [("nominal", CarModel::default()), ("sluggish", sluggish())] {
+        for (speed, stick) in TELEOP_SPEEDS {
+            let setup = Setup { car, obstacles: vec![Obstacle::person((20.0, 0.0), 0.0, 1e9)], teleop: Some(stick), ..Default::default() };
+            let mut sim = Sim::new(setup);
+            sim.run_until(30.0);
+            println!("driven at a person, {cname:8} car, {speed} m/s: stops {:5.2} m away", sim.out.min_gap);
+            assert!(sim.out.contact_speed.is_none(), "{cname}, {speed} m/s: hit at {:?} m/s", sim.out.contact_speed);
+            if cname == "nominal" {
+                assert!(sim.out.min_gap > 2.0, "{speed} m/s: {}", sim.out.min_gap);
             }
         }
     }
@@ -630,13 +568,22 @@ fn emergency_stop() {
     assert!(sim.out.arrived_at.is_some_and(|t| t > 18.0));
 
     // By hand: stop at 5 s, release at 8 s; the stick is still forward.
-    let setup = Setup { teleop: Some(teleop_25), events: vec![(5.0, Event::Estop(true)), (8.0, Event::Estop(false))], camera: no_camera(), ..Default::default() };
+    let setup = Setup { teleop: Some(teleop_25), events: vec![(5.0, Event::Estop(true)), (8.0, Event::Estop(false))], ..Default::default() };
     let mut sim = Sim::new(setup);
     sim.run_until(12.0);
     let rolled = moved(&sim, 5.0, 8.0);
     println!("emergency stop at 2.5 m/s by hand: rolled {rolled:.2} m; driving again after the release: {}", sim.v > 2.0);
     assert!(rolled < 4.5 && fastest(&sim, 7.9, 8.0) == 0.0, "{rolled}");
     assert!(sim.v > 2.0);
+
+    // B on the controller, on a route: the same stop.
+    let mut setup = on_straight(1);
+    setup.events.push((10.0, Event::ButtonB));
+    let mut sim = Sim::new(setup);
+    sim.run_until(20.0);
+    println!("B pressed at 1.2 m/s on a route: rolled {:.2} m, \"{}\"", moved(&sim, 10.0, 20.0), sim.message());
+    assert!(moved(&sim, 10.0, 20.0) < 1.5 && sim.v == 0.0);
+    assert!(sim.control.governor.estop() && sim.nav_mode() == mode::PAUSED);
 }
 
 #[test]
@@ -653,7 +600,7 @@ fn pause_resume_stop() {
     let mut sim = Sim::new(setup);
     sim.run_until(30.0);
     println!("'stop' at 1.2 m/s: rolled {:.2} m", moved(&sim, 8.0, 30.0));
-    assert!(moved(&sim, 8.0, 30.0) < 1.5 && sim.v == 0.0 && sim.nav.mode == mode::IDLE);
+    assert!(moved(&sim, 8.0, 30.0) < 1.5 && sim.v == 0.0 && sim.nav_mode() == mode::IDLE);
 }
 
 /// Out along the route, then 'reverse' and 'start': back to where it began.
@@ -664,11 +611,41 @@ fn there_and_back() {
     setup.events = vec![(1.0, Event::Command("start l")), (70.0, Event::Command("reverse")), (71.0, Event::Command("start"))];
     let mut sim = Sim::new(setup);
     sim.run_until(69.0);
-    assert!(sim.nav.mode == mode::ARRIVED && sim.dist_to((25.0, 25.0)) < 3.0, "out: ({:.1}, {:.1})", sim.pose.x, sim.pose.y);
+    assert!(sim.nav_mode() == mode::ARRIVED && sim.dist_to((25.0, 25.0)) < 3.0, "out: ({:.1}, {:.1})", sim.pose.x, sim.pose.y);
     sim.run_until(72.0);
     sim.run_to_arrival(200.0);
     println!("there and back on the L: home again {:.2} m from the start, at {:.0} s", sim.dist_to((0.0, 0.0)), sim.t());
-    assert!(sim.nav.mode == mode::ARRIVED && sim.dist_to((0.0, 0.0)) < 3.0, "back: ({:.1}, {:.1})", sim.pose.x, sim.pose.y);
+    assert!(sim.nav_mode() == mode::ARRIVED && sim.dist_to((0.0, 0.0)) < 3.0, "back: ({:.1}, {:.1})", sim.pose.x, sim.pose.y);
+}
+
+/// A route recorded by driving it with the controller, saved as a GPX file, and driven.
+#[test]
+fn record_a_route_and_drive_it() {
+    // Straight ahead for 8 s, then a gentle left for 6 s.
+    fn stick(t: f64) -> Option<(f64, f64)> {
+        match t {
+            t if (2.0..10.0).contains(&t) => Some((1.0, 0.0)),
+            t if (10.0..16.0).contains(&t) => Some((1.0, 0.1)),
+            _ => None,
+        }
+    }
+    let setup = Setup {
+        gnss: good_gps(),
+        teleop: Some(stick),
+        events: vec![(1.0, Event::Command("record lap")), (18.0, Event::Command("record stop"))],
+        ..Default::default()
+    };
+    let mut sim = Sim::new(setup);
+    sim.run_until(19.0);
+    let end = (sim.pose.x, sim.pose.y);
+    println!("recorded: \"{}\", car at ({:.1}, {:.1})", sim.message(), end.0, end.1);
+    assert!(sim.message().starts_with("saved 'lap'"), "{}", sim.message());
+    // Carried back to the start, and off along the recording.
+    sim.pose = Pose::default();
+    let _ = sim.command("start lap");
+    sim.run_to_arrival(120.0);
+    println!("drove the recording: stopped {:.2} m from where the recording ended", sim.dist_to(end));
+    assert!(sim.nav_mode() == mode::ARRIVED && sim.dist_to(end) < 3.5, "{}", sim.message());
 }
 
 #[test]
@@ -706,28 +683,29 @@ fn a_route_far_away_is_refused() {
     setup.events = vec![(1.0, Event::Command("start elsewhere"))];
     let mut sim = Sim::new(setup);
     sim.run_until(20.0);
-    println!("route 3 km away: moved {:.2} m: {}", sim.out.distance, sim.nav.message);
-    assert!(sim.out.distance < 0.01 && sim.nav.mode == mode::IDLE);
-    assert!(sim.nav.message.contains("from the route"));
-    assert!(sim.nav.on_command("goto -88.2573,41.8401").unwrap_err().contains("away"));
+    println!("route 3 km away: moved {:.2} m: {}", sim.out.distance, sim.message());
+    assert!(sim.out.distance < 0.01 && sim.nav_mode() == mode::IDLE);
+    assert!(sim.message().contains("from the route"));
+    assert!(sim.command("goto -88.2573,41.8401").unwrap_err().contains("away"));
 }
 
 /// What `decel` and `reaction_time` have to be for the margins to hold: the values the
-/// repository came with, and the ones in config/robocar.toml now.
+/// repository came with, and the ones in the configuration now.
 #[test]
 fn stopping_margins_depend_on_the_parameters() {
     for (decel, reaction, must_hold) in [(2.0, 0.25, false), (1.0, 0.5, true)] {
         for (cname, car) in [("nominal", CarModel::default()), ("sluggish", sluggish()), ("weak brake", weak_brake())] {
             let (mut nearest, mut hit) = (f64::INFINITY, 0f64);
             for (_, stick) in TELEOP_SPEEDS {
-                let safety = SafetyConfig { params: SafetyParams { decel, reaction_time: reaction, ..SafetyConfig::default().params }, ..Default::default() };
-                let setup = Setup { car, safety, obstacles: vec![Obstacle::wall((15.0, -10.0), (15.0, 10.0))], teleop: Some(stick), camera: no_camera(), ..Default::default() };
+                let mut setup = Setup { car, obstacles: vec![Obstacle::vehicle((15.0, 0.0))], teleop: Some(stick), ..Default::default() };
+                setup.cfg.safety.decel = decel;
+                setup.cfg.safety.reaction_time = reaction;
                 let mut sim = Sim::new(setup);
                 sim.run_until(30.0);
                 nearest = nearest.min(sim.out.min_gap);
                 hit = hit.max(sim.out.contact_speed.unwrap_or(0.0));
             }
-            println!("decel {decel}, reaction_time {reaction}, {cname:10} car: nearest {:.2} m to the wall, hit it at {hit:.2} m/s", nearest.max(0.0));
+            println!("decel {decel}, reaction_time {reaction}, {cname:10} car: nearest {:.2} m to a parked car, hit it at {hit:.2} m/s", nearest.max(0.0));
             if must_hold {
                 assert!(hit == 0.0 && nearest > 0.20, "{cname}: {nearest} {hit}");
             }

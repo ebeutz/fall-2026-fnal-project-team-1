@@ -1,0 +1,157 @@
+//! Drawing the screen on a thread of its own, so the event loop never waits for it.
+//!
+//! The window is drawn in software (ANativeWindow_lock, RGBA_8888) at half its size; the
+//! compositor scales it up. About 12 frames a second.
+
+use super::canvas::Canvas;
+use super::estop::ScreenEstop;
+use super::screen::{self, Layout, ScreenModel};
+use super::start::Shared;
+use ndk::hardware_buffer_format::HardwareBufferFormat;
+use ndk::native_window::NativeWindow;
+use robocar_core::drive::Drive;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+const FRAME: Duration = Duration::from_millis(80);
+
+/// The window, shared between the event loop (which sets it) and the drawing thread.
+#[derive(Default)]
+pub struct Screen {
+    window: Mutex<Option<NativeWindow>>,
+    /// The last layout and the window size it was drawn for (to map touches).
+    layout: Mutex<Option<(Layout, i32, i32)>>,
+    pub estop: Mutex<ScreenEstop>,
+    stop: AtomicBool,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+impl Screen {
+    /// Set or clear the window. Clearing waits for a frame being drawn (the window must
+    /// not be used once TerminateWindow has been handled).
+    pub fn set_window(&self, w: Option<NativeWindow>) {
+        *lock(&self.window) = w;
+    }
+
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.set_window(None);
+    }
+
+    /// Whether a touch at window pixel (x, y) is on the emergency stop bar.
+    pub fn touch_in_bar(&self, x: f32, y: f32) -> bool {
+        let _ = x;
+        match *lock(&self.layout) {
+            Some((l, _win_w, win_h)) if win_h > 0 => {
+                let by = (y * l.height as f32 / win_h as f32) as i32;
+                l.in_bar(by)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Start the drawing thread for one activity.
+pub fn spawn(shared: Arc<Shared>) -> Arc<Screen> {
+    let screen = Arc::new(Screen::default());
+    let s = screen.clone();
+    if let Err(e) = std::thread::Builder::new().name("screen".into()).spawn(move || run(shared, s)) {
+        log::error!("cannot start the screen thread: {e}");
+    }
+    screen
+}
+
+fn run(shared: Arc<Shared>, screen: Arc<Screen>) {
+    let mut configured: Option<(i32, i32)> = None;
+    while !screen.stop.load(Ordering::Relaxed) {
+        let started = Instant::now();
+        {
+            let window = lock(&screen.window);
+            if let Some(w) = window.as_ref() {
+                if let Err(e) = draw(&shared, &screen, w, &mut configured) {
+                    log::warn!("screen: {e}");
+                }
+            } else {
+                configured = None;
+            }
+        }
+        std::thread::sleep(FRAME.saturating_sub(started.elapsed()));
+    }
+}
+
+/// The status lines, most important first. Lines starting with '!' are drawn yellow.
+fn lines(shared: &Shared) -> Vec<String> {
+    let st = shared.status();
+    let mut v = Vec::new();
+    if shared.paused() {
+        v.push("!App was in the background: emergency stop engaged".to_string());
+    }
+    if !st.missing.is_empty() {
+        v.push(format!("!Permission missing: {} (tap here to ask)", st.missing.join(", ")));
+    }
+    for e in &st.config_errors {
+        v.push(format!("!{e}"));
+    }
+    v.extend(shared.car.screen_lines());
+    for s in [&st.vesc, &st.gps, &st.camera, &st.model, &st.calibration, &st.sensors, &st.web] {
+        if !s.is_empty() {
+            v.push(s.clone());
+        }
+    }
+    if st.urls.is_empty() {
+        v.push("!Website: no network (Wi-Fi or hotspot)".into());
+    }
+    for u in &st.urls {
+        v.push(format!("Website: {u}"));
+    }
+    v
+}
+
+fn draw(shared: &Shared, screen: &Screen, window: &NativeWindow, configured: &mut Option<(i32, i32)>) -> Result<(), String> {
+    let (win_w, win_h) = (window.width(), window.height());
+    if win_w <= 0 || win_h <= 0 {
+        return Ok(());
+    }
+    if *configured != Some((win_w, win_h)) {
+        // Half resolution: a quarter of the pixels to fill, scaled up by the compositor.
+        window
+            .set_buffers_geometry((win_w / 2).max(1), (win_h / 2).max(1), Some(HardwareBufferFormat::R8G8B8A8_UNORM))
+            .map_err(|e| format!("setBuffersGeometry: {e}"))?;
+        *configured = Some((win_w, win_h));
+    }
+    let lines = lines(shared);
+    let estop = Drive::snapshot(&*shared.car).estop;
+    let hint = lock(&screen.estop).show_hint(Instant::now());
+    let (frame, detections) = {
+        let v = shared.view();
+        (v.frame.clone(), v.detections.clone())
+    };
+    let mut buf = window.lock(None).map_err(|e| format!("ANativeWindow_lock: {e}"))?;
+    let (w, h, stride) = (buf.width(), buf.height(), buf.stride());
+    if buf.format() != HardwareBufferFormat::R8G8B8A8_UNORM && buf.format() != HardwareBufferFormat::R8G8B8X8_UNORM {
+        return Err(format!("unexpected window format {:?}", buf.format()));
+    }
+    let bits = buf.bits() as *mut u32;
+    if bits.is_null() || stride < w {
+        return Err("no window buffer".into());
+    }
+    // SAFETY: the locked buffer holds `stride * height` 4-byte pixels (RGBA_8888) until
+    // `buf` is dropped (unlockAndPost), which happens after the last use of `px`.
+    let px = unsafe { std::slice::from_raw_parts_mut(bits, stride * h) };
+    let mut c = Canvas { px, width: w, height: h, stride };
+    let model = ScreenModel {
+        image: frame.as_ref().map(|f| (f.as_raw().as_slice(), f.width(), f.height())),
+        detections: detections.as_ref(),
+        lines: &lines,
+        estop,
+        estop_hint: hint,
+    };
+    let layout = screen::draw(&mut c, &model);
+    drop(buf);
+    *lock(&screen.layout) = Some((layout, win_w, win_h));
+    Ok(())
+}

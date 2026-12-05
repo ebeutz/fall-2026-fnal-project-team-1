@@ -99,7 +99,7 @@ pub fn decode(outputs: &[Output], conf: f32, lb: &Letterbox, w0: u32, h0: u32) -
         // End to end: the model has done the suppression.
         for b in d.chunks_exact(6).take(rows) {
             let score = b[4];
-            if score.is_nan() || score < conf || !(b[5] >= 0.0) {
+            if score.is_nan() || score < conf || b[5].is_nan() || b[5] < 0.0 {
                 continue;
             }
             dets.push(Det { x1: fx(b[0]), y1: fy(b[1]), x2: fx(b[2]), y2: fy(b[3]), score, cls: b[5] as usize });

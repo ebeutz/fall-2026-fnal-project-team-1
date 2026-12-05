@@ -1,0 +1,20 @@
+# The git checkouts TensorFlow's CMake build fetches by itself (FetchContent), with the commit
+# each must be at: "<dir in the build tree> <commit> [android]". scripts/build-tflite.sh
+# refuses to build if what was fetched differs. The commits are TensorFlow v2.22.0's pins
+# (tensorflow/lite/tools/cmake/modules/*.cmake; abseil-cpp tag 20260526.0 and flatbuffers tag
+# v25.9.23 resolved to commits) and, for nested directories, the parent's git submodules.
+abseil-cpp 5650e9cf76d3be4318d5fa3af38ee483ddfd5e4a
+cpuinfo 8ce83db858065145192c97af90cb668ad72a12e9
+eigen ea13a98decd497a8c5588fb5de71b57bcf10d864
+farmhash 0d859a811870d10f53a594927d0d0b97573ad06d
+flatbuffers 187240970746d00bbd26b0f5873ed54d2477f9f3
+gemmlowp 16e8662c34917be0065110bfcd9cc27d30f52fdf
+ml_dtypes 00d98cd92ade342fef589c0470379abb27baebe9
+ml_dtypes/third_party/eigen 7bf2968fed5f246c0589e1111004cb420fcd7c71
+protobuf 90b73ac3f0b10320315c2ca0d03a5a9b095d2f66
+protobuf/third_party/benchmark 5b7683f49e1e9223cf9927b24f6fd3d6bd82e3f8
+protobuf/third_party/googletest 5ec7f0c4a113e2f18ac2c6cc7df51ad6afc24081
+ruy 3286a34cc8de6149ac6844107dfdffac91531e72
+ruy/third_party/cpuinfo 082deffc80ce517f81dc2f3aebe6ba671fcd09c9
+ruy/third_party/googletest 6c58c11d5497b6ee1df3cb400ce30deb72fc28c0
+xnnpack d89ef6669a14db203b3b7935b1b3862cb63fb6df

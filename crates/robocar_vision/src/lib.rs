@@ -231,7 +231,7 @@ impl Detector {
         let names = load_names(&cfg.class_names);
         let classes = Some(cfg.classes.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect::<HashSet<_>>()).filter(|s| !s.is_empty());
         let (accel, threads) = (cfg.accelerator, cfg.threads);
-        let model = model.map(|path| Model::start(move || load_model(&path, accel, threads), |e: &Box<dyn engine::Engine>, img: &RgbImage, conf| yolo::detect(e.as_ref(), img, conf)));
+        let model = model.map(|path| Model::start(move || load_model(&path, accel, threads), |e, img, conf| yolo::detect(&**e, img, conf)));
         if model.is_none() {
             log::info!("no model: cone colour detector only");
         }

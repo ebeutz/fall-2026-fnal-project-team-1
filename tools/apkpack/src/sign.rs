@@ -114,6 +114,14 @@ pub fn sign(zip_bytes: &[u8], key: &SigningKey) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+pub fn sha256_hex(data: &[u8]) -> String {
+    ring::digest::digest(&SHA256, data)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 /// What `verify` found.
 pub struct Verified {
     pub schemes: Vec<&'static str>,
@@ -194,11 +202,7 @@ pub fn verify(apk: &[u8]) -> Result<Verified, String> {
         if key::cert_public_key(cert)? != public_key {
             return Err("the certificate's key is not the signer's key".into());
         }
-        let hash: String = ring::digest::digest(&SHA256, cert)
-            .as_ref()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let hash = sha256_hex(cert);
         if !result.cert_sha256.is_empty() && result.cert_sha256 != hash {
             return Err("v2 and v3 name different certificates".into());
         }

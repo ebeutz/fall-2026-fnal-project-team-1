@@ -1,27 +1,37 @@
-//! Closed-loop simulated drives of the navigator and the safety governor.
+//! Closed-loop simulated drives of the car's own code: `robocar_core::control::Control`
+//! (the controller, the navigator and the safety governor) and the VESC driver, exactly as
+//! the app runs them, on simulated time.
 //!
 //! ```text
-//! cargo test -p robocar_autonomy --test drive -- --nocapture --test-threads=1
+//! cargo test -p robocar_core --test drive -- --nocapture --test-threads=1
 //! ```
 //! prints what the car did in each scenario.
 //!
-//! * `nodes.rs`: the decision code of robocar-safety, robocar-navigator and robocar-vesc,
-//!   copied statement by statement from `crates/robocar_nodes/src/bin` with ROS taken out
-//!   (those binaries need ROS to build; this crate must not). **When a node changes, change
-//!   its copy here**: the scenarios test the copy.
 //! * `sim.rs`: the car (bicycle model with actuator lag, steering trim, odometry scale),
+//!   the VESC (reads the driver's frames, brakes at 0 rpm, answers telemetry), the phone's
 //!   GNSS (1 or 10 Hz, white noise, wandering bias, latency, noisy course at low speed),
-//!   lidar (10 Hz, beams spread over the revolution, dropouts), camera (people, cones,
-//!   depth), and the message latencies between the nodes.
-//! * `world.rs`: walls, cones, people; the gap between them and the car's outline.
+//!   its gyroscope (noise, bias) and its camera with the detector (about 65° wide, people,
+//!   cones and parked cars to 15 m, distance noise, missed objects, a frame rate and a
+//!   latency, frames without the model).
+//! * `world.rs`: cones, people, parked cars; the gap between them and the car's outline.
 //! * `scenarios.rs`: the drives and what must come of them.
+//!
+//! Known limits, no longer driven here: on the Raspberry Pi the LD06 lidar saw everything
+//! around the car at its own height, and the stereo depth what was below it. The phone's
+//! camera only sees what its model names, ahead. So these Pi scenarios are gone, and on the
+//! phone the car would fail them:
+//! * a wall (or fence, hedge, kerb, step) across the route: not seen; the car drives into
+//!   it, by hand or on a route;
+//! * driving at a wall with the controller (the governor stopped the car short of it);
+//! * reversing at a wall, straight and at full lock: nothing behind the car is seen;
+//! * a low cone below the lidar's plane, and the lidar seeing the car itself: no lidar;
+//! * the camera stopping with a cone in view: the car now stands until the camera is back
+//!   (`blind_speed` 0), so there is no stale cone to weave around.
+//!
+//! Objects beside the car are out of the camera's view too: going around a cone, the cone
+//! leaves the picture before the car has passed it. `cone_on_the_route` drives that.
 
-// The copies of the nodes keep fields that no scenario reads.
-#![allow(dead_code)]
-
-mod nodes;
 mod rng;
+mod scenarios;
 mod sim;
 mod world;
-
-mod scenarios;

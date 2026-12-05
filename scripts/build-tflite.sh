@@ -195,12 +195,9 @@ cmake "${CMAKE_ARGS[@]}" >"$BUILD/configure.log" 2>&1 || {
 # Each line of deps.lock is "<checkout dir relative to the build dir> <commit>".
 actual=$(cd "$BUILD" && find . -name .git -prune -printf '%h\n' | sed 's|^\./||' | sort |
     while read -r dir; do echo "$dir $(git -C "$dir" rev-parse HEAD)"; done)
-expected=$(grep -v '^#' "$PIN_DIR/deps.lock" | sed '/^$/d' | sort)
-if [[ $TARGET != android-arm64 ]]; then
-    # The GPU-only dependencies are fetched for Android only.
-    expected=$(echo "$expected" | grep -v ' gpu$' || true)
-fi
-expected=$(echo "$expected" | awk '{print $1, $2}')
+# A third field "android" marks dependencies only the Android build fetches.
+expected=$(awk -v android=$([[ $TARGET == android-arm64 ]] && echo 1 || echo 0) \
+    '!/^#/ && NF >= 2 && ($3 != "android" || android) { print $1, $2 }' "$PIN_DIR/deps.lock" | sort)
 if [[ $actual != "$expected" ]]; then
     diff <(echo "$expected") <(echo "$actual") >&2 || true
     die "fetched dependencies differ from third_party/tflite/deps.lock (< expected, > fetched)"
