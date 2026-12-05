@@ -93,3 +93,23 @@ pub struct Cmd {
     /// Steering angle, rad, left positive.
     pub steer: f64,
 }
+
+/// How light it is, for driving at night (from the app's camera and light sensor).
+///
+/// The Pi had no light sensor; its OAK-D's auto exposure simply produced dark, noisy pictures
+/// at night and the detector found less in them without anyone being told.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Lighting {
+    pub stamp: Instant,
+    /// The phone's ambient light sensor, lux; None on a phone without one. It sits on the
+    /// screen side, so it reads the sky or the car, not the scene the camera sees.
+    pub ambient_lux: Option<f32>,
+    /// Mean brightness of the camera picture after auto exposure, 0..1.
+    pub image_brightness: Option<f32>,
+    /// The camera's exposure time (ms) and sensitivity (ISO) for the latest frame: long
+    /// exposures blur moving things, high ISO makes the picture noisy.
+    pub exposure_ms: Option<f32>,
+    pub iso: Option<i32>,
+    /// The phone's flashlight is lit as a headlight.
+    pub torch: bool,
+}
