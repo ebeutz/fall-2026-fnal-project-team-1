@@ -1,22 +1,21 @@
 [package]
 name = "robocar_vision"
-description = "robocar-detector: YOLO object detection on the Raspberry Pi 5 GPU (yolo_vk, Vulkan) and a traffic-cone colour detector, fused with OAK-D stereo depth."
+description = "What the phone's camera sees, and where it is: YOLO26n (ONNX, run on the phone's CPU with tract) and a traffic-cone colour detector, placed on the ground with the camera's height and the phone's gravity."
 version.workspace = true
 edition.workspace = true
-# Links yolo_vk (AGPL-3.0-or-later), so the binary is AGPL-3.0-or-later.
-license = "AGPL-3.0-or-later"
+license.workspace = true
 rust-version.workspace = true
 
-[[bin]]
-name = "robocar-detector"
-path = "src/main.rs"
-
 [dependencies]
+robocar_core.workspace = true
 robocar_autonomy.workspace = true
-robocar_nodes = { path = "../robocar_nodes" }
-yolo_vk = { path = "../yolo_vk" }
 anyhow.workspace = true
 image = { version = "0.25", default-features = false }
 log.workspace = true
-rclrs.workspace = true
-ros-env.workspace = true
+serde.workspace = true
+tract-onnx = "0.23"
+
+[dev-dependencies]
+# The example reads photos.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+toml.workspace = true
