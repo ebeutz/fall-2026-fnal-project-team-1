@@ -76,12 +76,14 @@ pub struct Governor {
     last_source: &'static str,
     /// When a command that is not a number was last reported.
     last_bad_cmd: Option<f64>,
+    /// The free distances ahead and behind used in the last cycle, and when.
+    free_used: Option<(f64, f64, f64)>,
 }
 
 impl Governor {
     pub fn new(cfg: SafetyConfig) -> Governor {
         let estop = cfg.estop_at_start;
-        Governor { cfg, teleop: None, nav: None, frame: None, person: PersonLatch::default(), detections_at: None, people_checked_at: None, estop, last_source: "", last_bad_cmd: None }
+        Governor { cfg, teleop: None, nav: None, frame: None, person: PersonLatch::default(), detections_at: None, people_checked_at: None, estop, last_source: "", last_bad_cmd: None, free_used: None }
     }
 
     fn geometry(&self) -> CarGeometry {
@@ -178,6 +180,25 @@ impl Governor {
         let arc = points.map(|p| circles.iter().map(|&k| lidar::free_along_arc(p, k, &geo, range)).fold(range, f64::min));
         // Backing up, the car follows the same circle the other way.
         let behind = points.map(|p| circles.iter().map(|&k| lidar::free_behind_arc(p, k, &geo, range)).fold(range, f64::min));
+        // Not more room than a moment ago plus `free_growth_rate`: an object missing from
+        // one frame has not gone. (New on the phone; a frame never lost what a lidar saw.)
+        let (arc, behind) = match (arc, behind) {
+            (Some(a), Some(b)) => {
+                let (a, b) = match self.free_used {
+                    Some((pa, pb, t)) if c.free_growth_rate > 0.0 => {
+                        let grow = c.free_growth_rate * (now - t).max(0.0);
+                        (a.min(pa + grow), b.min(pb + grow))
+                    }
+                    _ => (a, b),
+                };
+                self.free_used = Some((a, b, now));
+                (Some(a), Some(b))
+            }
+            _ => {
+                self.free_used = None;
+                (None, None)
+            }
+        };
 
         // Held until the camera shows the path clear for `person_hold`: a camera that
         // stops sending frames has not seen the person leave.
@@ -305,9 +326,21 @@ mod tests {
         g.on_frame(lidar::obstacle_points(1.0, 0.0, 0.2), None, true, 1.6, 1.7);
         let o = g.tick(1.7);
         assert_eq!(o.status.state, st::STOP_OBSTACLE, "{}", o.status.reason);
-        // The next frame without it replaces it.
+        // A frame without it (missed, or gone): the room grows back at free_growth_rate,
+        // not at once.
         g.on_frame(Vec::new(), None, true, 1.75, 1.8);
-        assert_eq!(g.tick(1.8).status.state, st::CLEAR);
+        g.on_teleop(Cmd { speed: 1.0, steer: 0.1 }, 1.8);
+        let o = g.tick(1.8);
+        assert!(o.status.state != st::CLEAR && o.cmd.unwrap().speed < 0.3, "{o:?}");
+        let mut t = 1.8;
+        while t < 4.0 {
+            t += 0.05;
+            g.on_frame(Vec::new(), None, true, t - 0.05, t);
+            g.on_teleop(Cmd { speed: 1.0, steer: 0.1 }, t);
+            g.tick(t);
+        }
+        g.on_teleop(Cmd { speed: 1.0, steer: 0.1 }, 4.0);
+        assert_eq!(g.tick(4.0).status.state, st::CLEAR, "{}", g.tick(4.0).status.reason);
     }
 
     #[test]

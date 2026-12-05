@@ -67,16 +67,22 @@ pub fn scan_points(scan: &Scan, g: &CarGeometry) -> Vec<(f64, f64)> {
         .collect()
 }
 
-/// Points outlining a round obstacle seen by another sensor (a traffic cone found by the
-/// camera), to add to the lidar points: centre (x, y) in the car frame, radius in m.
+/// Points outlining a round obstacle seen by another sensor (an object found by the
+/// camera): centre (x, y) in the car frame, radius in m. At least eight, and no more than
+/// `OUTLINE_SPACING` apart, so that the band the car sweeps cannot pass between two of
+/// them however big the obstacle is (on the phone a parked car is one of these).
 pub fn obstacle_points(x: f64, y: f64, radius: f64) -> Vec<(f64, f64)> {
+    let n = if radius.is_finite() { ((TAU * radius.abs() / OUTLINE_SPACING).ceil() as usize).clamp(8, 1000) } else { 8 };
     let mut pts = vec![(x, y)];
-    pts.extend((0..8).map(|k| {
-        let a = k as f64 * TAU / 8.0;
+    pts.extend((0..n).map(|k| {
+        let a = k as f64 * TAU / n as f64;
         (x + radius * a.cos(), y + radius * a.sin())
     }));
     pts
 }
+
+/// Largest gap between two points of an `obstacle_points` outline, m.
+pub const OUTLINE_SPACING: f64 = 0.1;
 
 /// The circles to check for a steering command of `steer` rad on a car that reaches
 /// `lock` rad at full lock: the commanded one, and the one the car will drive if the

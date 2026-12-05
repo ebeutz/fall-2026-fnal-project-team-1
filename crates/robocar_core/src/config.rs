@@ -149,6 +149,10 @@ pub struct SafetyConfig {
     pub cmd_timeout: f64,
     /// Free distance beyond this is reported as this, m.
     pub max_range: f64,
+    /// How fast the free distance ahead (and behind) may grow, m/s. The camera misses an
+    /// object in a frame now and then (a lidar did not): one frame without it must not
+    /// read as an open road and let the car lunge forward. 0 or less: no limit.
+    pub free_growth_rate: f64,
     /// Radius given to an object the camera reports, by class, m. The camera reports the
     /// point where the object meets the ground nearest the car; the obstacle is a circle
     /// of this radius around it. Used by the governor and the navigator alike.
@@ -183,6 +187,7 @@ impl Default for SafetyConfig {
             scan_timeout: 0.5,
             cmd_timeout: 0.5,
             max_range: 10.0,
+            free_growth_rate: 2.0,
             person_radius: 0.3,
             vehicle_radius: 1.0,
             cone_radius: 0.2,

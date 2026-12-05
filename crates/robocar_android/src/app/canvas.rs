@@ -44,8 +44,8 @@ pub fn fit(iw: u32, ih: u32, ax: i32, ay: i32, aw: i32, ah: i32) -> Option<Fit> 
         return None;
     }
     let scale = (aw as f32 / iw as f32).min(ah as f32 / ih as f32);
-    let w = ((iw as f32 * scale) as i32).clamp(1, aw);
-    let h = ((ih as f32 * scale) as i32).clamp(1, ah);
+    let w = ((iw as f32 * scale).round() as i32).clamp(1, aw);
+    let h = ((ih as f32 * scale).round() as i32).clamp(1, ah);
     Some(Fit { x: ax + (aw - w) / 2, y: ay + (ah - h) / 2, w, h, scale })
 }
 
@@ -169,8 +169,8 @@ mod tests {
     fn fit_keeps_aspect_and_centres() {
         // 640x480 into 1000x500: limited by the height.
         let f = fit(640, 480, 0, 100, 1000, 500).unwrap();
-        assert_eq!((f.w, f.h), (666, 500));
-        assert_eq!((f.x, f.y), (167, 100));
+        assert_eq!((f.w, f.h), (667, 500));
+        assert_eq!((f.x, f.y), (166, 100));
         assert!(fit(0, 480, 0, 0, 10, 10).is_none());
         assert!(fit(640, 480, 0, 0, 0, 10).is_none());
     }

@@ -91,7 +91,7 @@ mod tests {
             objects: vec![det("person", 4.0, 0.0, true), det("traffic cone", 3.0, 1.0, false), det("car", f32::NAN, 0.0, false), det("person", 2.5, 2.0, false)],
         };
         let p = points(&d, &r);
-        assert_eq!(p.len(), 27, "three circles of nine points; the car has no position");
+        assert_eq!(p.len(), 20 + 14 + 20, "three circles; the car has no position");
         let far = |cx: f64, cy: f64| p.iter().filter(|q| (q.0 - cx).hypot(q.1 - cy) < 1e-9 + 0.3).map(|q| (q.0 - cx).hypot(q.1 - cy)).fold(0.0, f64::max);
         assert!((far(4.0, 0.0) - 0.3).abs() < 1e-6);
         assert!((far(3.0, 1.0) - 0.2).abs() < 1e-6);

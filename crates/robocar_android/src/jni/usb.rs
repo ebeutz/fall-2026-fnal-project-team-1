@@ -139,9 +139,9 @@ fn find_device<'local>(env: &mut Env<'local>, manager: &JObject) -> JResult<Opti
     let values = env.call_method(&map, jni_str!("values"), jni_sig!("()Ljava/util/Collection;"), &[])?.l()?;
     let array = env.call_method(&values, jni_str!("toArray"), jni_sig!("()[Ljava/lang/Object;"), &[])?.l()?;
     let array: JObjectArray = env.cast_local::<JObjectArray>(array)?;
-    let n = env.get_array_length(&array)?;
+    let n = array.len(env)?;
     for i in 0..n {
-        let dev = env.get_object_array_element(&array, i)?;
+        let dev = array.get_element(env, i)?;
         if dev.is_null() {
             continue;
         }

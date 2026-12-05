@@ -8,6 +8,8 @@ use std::collections::HashMap;
 
 #[derive(Clone, PartialEq, Message)]
 pub struct ModelProto {
+    #[prost(int64, tag = "1")]
+    pub ir_version: i64,
     #[prost(message, optional, tag = "7")]
     pub graph: Option<GraphProto>,
     #[prost(message, repeated, tag = "8")]
@@ -66,6 +68,9 @@ pub struct AttributeProto {
     pub floats: Vec<f32>,
     #[prost(int64, repeated, tag = "8")]
     pub ints: Vec<i64>,
+    /// AttributeType: 1 float, 2 int, 3 string, 4 tensor, 6 floats, 7 ints.
+    #[prost(int32, tag = "20")]
+    pub r#type: i32,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -257,9 +262,6 @@ impl NodeProto {
     }
     pub fn int(&self, name: &str, default: i64) -> i64 {
         self.attr(name).map(|a| a.i).unwrap_or(default)
-    }
-    pub fn float(&self, name: &str, default: f32) -> f32 {
-        self.attr(name).map(|a| a.f).unwrap_or(default)
     }
     pub fn ints(&self, name: &str) -> Option<Vec<i64>> {
         self.attr(name).map(|a| a.ints.clone())

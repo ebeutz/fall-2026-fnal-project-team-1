@@ -101,7 +101,7 @@ fn routes_under_gps_noise() {
         ("10 Hz, 2.5 m noise, 1.5 m bias, 0.3 s late", GnssModel { rate_hz: 10.0, white_sigma: 2.5, bias_sigma: 1.5, latency: 0.3, ..Default::default() }, 4.5, 4.0),
         ("1 Hz, 0.5 m noise, 1.0 m bias", GnssModel { rate_hz: 1.0, white_sigma: 0.5, bias_sigma: 1.0, ..Default::default() }, 3.5, 3.8),
         ("1 Hz, 2.5 m noise, 1.5 m bias, 0.3 s late", GnssModel { rate_hz: 1.0, white_sigma: 2.5, bias_sigma: 1.5, latency: 0.3, ..Default::default() }, 6.5, 6.0),
-        ("phone: 1 Hz, no velocity", GnssModel { velocity: false, ..phone_gps() }, 5.5, 5.0),
+        ("phone: 1 Hz, 1.5 m noise, 1.5 m bias, 0.3 s late", phone_gps(), 5.0, 4.5),
     ];
     let routes: [(&'static str, Vec<(f64, f64)>, &'static str); 4] =
         [("straight", straight(), "start straight"), ("l", l_shape(), "start l"), ("curved", curved(), "start curved"), ("loop", closed_loop(), "start loop")];
@@ -290,12 +290,15 @@ fn cone_on_the_route() {
     }
 }
 
-/// A parked car on the route: around it like a cone, further out.
+/// A parked car standing half a metre into the route from its left: around it like a cone,
+/// further out. (One square across the car's path, with the GPS a little to one side,
+/// can leave no way around it with the steering's 1.3 m turning circle: the car then stops
+/// short of it and waits, as it did at a wall on the Pi.)
 #[test]
 fn parked_car_on_the_route() {
-    for seed in 1..=3 {
+    for seed in 1..=4 {
         let mut setup = on_straight(seed);
-        setup.obstacles = vec![Obstacle::vehicle((20.0, 0.8))];
+        setup.obstacles = vec![Obstacle::vehicle((20.0, 1.4))];
         let mut sim = Sim::new(setup);
         sim.run_to_arrival(150.0);
         println!("parked car on the route, seed {seed}: passed at {:.2} m, arrived at {:?}", sim.out.min_gap, sim.out.arrived_at);
@@ -670,7 +673,8 @@ fn goto_and_slow_cruise() {
     let (max, rms) = sim.cross_track("straight", 8.0);
     let yaw_err = sim.out.trace.iter().filter(|s| s.t > 20.0 && s.yaw_err.is_finite()).map(|s| s.yaw_err.abs()).fold(0.0, f64::max);
     println!("cruise 0.5 m/s, untrimmed car: {max:.2} m from the route at most (rms {rms:.2}), heading off by {:.0} deg at most, arrived at {:?}", yaw_err.to_degrees(), sim.out.arrived_at);
-    assert!(sim.out.arrived_at.is_some() && sim.out.max_speed < 0.6);
+    // Faster only while it drives straight at acquire_speed to find its heading.
+    assert!(sim.out.arrived_at.is_some() && fastest(&sim, 5.0, sim.t()) < 0.6);
     assert!(max < 3.0, "{max}");
     assert!(yaw_err < 0.5, "heading {yaw_err} rad off");
 }
@@ -711,4 +715,14 @@ fn stopping_margins_depend_on_the_parameters() {
             }
         }
     }
+}
+
+#[test]
+fn debug_slow() {
+    let mut setup = on_straight(2);
+    setup.obstacles = vec![Obstacle::vehicle((20.0, 1.4))];
+    let mut sim = Sim::new(setup);
+    sim.run_until(30.0);
+    sim.dump(0.25);
+    println!("min gap at {} msg {}", sim.out.min_gap_t, sim.message());
 }

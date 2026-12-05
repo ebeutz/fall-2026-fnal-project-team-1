@@ -69,7 +69,7 @@ impl AndroidTts {
         if ok >= 0 {
             *applied = Some(want);
         } else {
-            log::warn!("text-to-speech: language {:?} not available yet ({ok})", voice.voice);
+            log::debug!("text-to-speech: language {:?} not set ({ok}; the engine may still be starting)", voice.voice);
         }
         Ok(())
     }

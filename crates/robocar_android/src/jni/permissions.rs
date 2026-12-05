@@ -55,7 +55,7 @@ pub fn request(activity: *mut std::ffi::c_void, permissions: &[&str]) -> Result<
         let array = env.new_object_array(permissions.len() as i32, &string_class, JObject::null())?;
         for (i, p) in permissions.iter().enumerate() {
             let s = env.new_string(p)?;
-            env.set_object_array_element(&array, i, &s)?;
+            array.set_element(env, i, &s)?;
         }
         env.call_method(&activity, jni_str!("requestPermissions"), jni_sig!("([Ljava/lang/String;I)V"), &[JValue::Object(&array), JValue::Int(1)])?;
         Ok(())

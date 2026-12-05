@@ -15,9 +15,9 @@ pub fn device_ids() -> Result<Vec<i32>, String> {
             return Ok(Vec::new());
         }
         let ids: JIntArray = env.cast_local::<JIntArray>(ids)?;
-        let len = env.get_array_length(&ids)?;
+        let len = ids.len(env)?;
         let mut out = vec![0i32; len];
-        env.get_int_array_region(&ids, 0, &mut out)?;
+        ids.get_region(env, 0, &mut out)?;
         Ok(out)
     })
 }

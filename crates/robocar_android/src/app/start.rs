@@ -57,7 +57,6 @@ pub struct Shared {
     pub paused: AtomicBool,
     pub status: Mutex<Status>,
     pub view: Mutex<View>,
-    pub dirs: AppDirs,
     pub camera_cfg: CameraConfig,
     pub listen: String,
 }
@@ -278,7 +277,6 @@ fn start(app: &AndroidApp) -> Arc<Shared> {
         paused: AtomicBool::new(false),
         status: Mutex::new(Status { config_errors: errors, ..Status::default() }),
         view: Mutex::new(View::default()),
-        dirs: dirs.clone(),
         camera_cfg,
         listen: audio_cfg.listen.clone(),
     });

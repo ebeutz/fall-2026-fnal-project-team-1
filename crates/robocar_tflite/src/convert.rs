@@ -76,7 +76,8 @@ struct Converter<'a> {
 /// Converts a parsed ONNX graph. 4-D inputs become NHWC tensors of the TFLite graph (the
 /// runtime transposes the caller's NCHW input); outputs keep ONNX's shape and layout.
 pub fn convert(src: &onnx::Graph) -> Result<Graph, String> {
-    let mut c = Converter { src, g: Graph::default(), values: HashMap::new(), relaid: HashMap::new() };
+    let values = src.consts.iter().map(|(k, v)| (k.clone(), Value::Const(v.clone()))).collect();
+    let mut c = Converter { src, g: Graph::default(), values, relaid: HashMap::new() };
     for (name, shape) in &src.inputs {
         let layout = if shape.len() == 4 { Layout::Nhwc } else { Layout::Plain };
         let t = c.g.add_tensor(name, stored_shape(shape, layout), Dtype::F32, None);
