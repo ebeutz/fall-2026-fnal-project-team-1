@@ -1,4 +1,5 @@
-//! Music playback and text-to-speech, shared by the web interface and the ROS 2 side.
+//! Music playback and text-to-speech, shared by the website and the car (`robocar_core`
+//! talks to it through [`AudioHandle`]).
 //!
 //! Ported from github.com/ebeutz/Autonomous-Robocar-Sound (src/audio.rs), with:
 //! * situation music: tracks in `music/<mood>/` (idle, manual, cruise, caution, stopped,
@@ -7,6 +8,12 @@
 //! * a queue for voice announcements, so the car's own announcements and typed messages
 //!   are spoken one after the other instead of being dropped;
 //! * running without a sound device (the website still drives the car).
+//!
+//! Speech is rendered to a WAV file by a [`Synthesizer`] and played through the same mixer
+//! as the music. On the Pi that was always espeak-ng; on the phone the app supplies one
+//! built on Android's TextToSpeech, and [`Espeak`] remains for Linux (tests, the desktop
+//! stub). The WAV files go to a private folder under a directory the app gives, since an
+//! Android app cannot write the system temp directory.
 
 use std::collections::VecDeque;
 use std::error::Error;
@@ -21,6 +28,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use robocar_autonomy::audio_policy::Mood;
+use robocar_core::platform::AudioSink;
 use rodio::mixer::Mixer;
 use rodio::{Decoder, Player, Source};
 
@@ -29,7 +37,7 @@ pub const MAX_SPEECH_CHARS: usize = 300;
 const AUDIO_EXTENSIONS: [&str; 4] = ["mp3", "wav", "ogg", "flac"];
 const ESPEAK_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_QUEUE: usize = 4;
-/// How long past its own length a spoken message may take before the sound device
+/// How long past its own length a spoken message may take before the sound output
 /// counts as hung.
 const STALL_MARGIN: Duration = Duration::from_secs(3);
 /// Assumed length of a spoken message when the file does not tell.
@@ -126,16 +134,36 @@ pub struct Status {
 /// How speech is produced.
 #[derive(Clone, Debug)]
 pub struct Voice {
-    /// espeak-ng voice, e.g. "en-us".
+    /// Language or voice name: an espeak-ng voice ("en-us") for [`Espeak`]; Android's
+    /// TextToSpeech reads the same text as a language tag (en-US).
     pub voice: String,
-    /// Words per minute.
+    /// Words per minute (80..400); [`NORMAL_RATE`] is the usual speed.
     pub rate: u32,
+}
+
+/// espeak-ng's usual speed, in words per minute.
+pub const NORMAL_RATE: u32 = 165;
+
+impl Voice {
+    /// The rate as a multiple of the usual speed, for synthesizers that take one
+    /// (Android's `TextToSpeech.setSpeechRate`: 1.0 is normal).
+    pub fn speed_factor(&self) -> f32 {
+        self.rate.clamp(80, 400) as f32 / NORMAL_RATE as f32
+    }
 }
 
 impl Default for Voice {
     fn default() -> Self {
-        Voice { voice: "en-us".into(), rate: 165 }
+        Voice { voice: "en-us".into(), rate: NORMAL_RATE }
     }
+}
+
+/// Renders text to speech.
+pub trait Synthesizer: Send + Sync {
+    /// Write `text`, spoken with `voice`, to the WAV file `wav` (which does not exist yet).
+    /// Called on the speech thread, one message at a time; it may block until the file is
+    /// complete, but should give up after some seconds.
+    fn synthesize(&self, text: &str, wav: &Path, voice: &Voice) -> Result<(), Box<dyn Error>>;
 }
 
 struct State {
@@ -177,17 +205,33 @@ pub struct Audio {
     mixer: Option<Mixer>,
     music_dir: PathBuf,
     voice: Voice,
+    synth: Box<dyn Synthesizer>,
+    temp_dir: PathBuf,
     state: Mutex<State>,
 }
 
 impl Audio {
-    /// `mixer` is None when no sound device could be opened.
-    pub fn new(mixer: Option<Mixer>, music_dir: PathBuf, voice: Voice, volume: f64, auto_music: bool, announcements: bool) -> Audio {
+    /// `mixer` is None when no sound output could be opened (see `speaker::Speaker`).
+    /// Speech is rendered by `synth` into private folders created under `temp_dir` (on
+    /// Android the app's cache directory).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        mixer: Option<Mixer>,
+        music_dir: PathBuf,
+        voice: Voice,
+        volume: f64,
+        auto_music: bool,
+        announcements: bool,
+        synth: Box<dyn Synthesizer>,
+        temp_dir: PathBuf,
+    ) -> Audio {
         let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64) | 1;
         Audio {
             mixer,
             music_dir,
             voice,
+            synth,
+            temp_dir,
             state: Mutex::new(State {
                 music: None,
                 track: None,
@@ -403,8 +447,8 @@ impl Audio {
         }
     }
 
-    /// Queue a text-to-speech message from a person (web page, `tts_request`). Music
-    /// pauses while it is spoken.
+    /// Queue a text-to-speech message from a person (the website). Music pauses while it
+    /// is spoken.
     pub fn speak(self: &Arc<Self>, text: &str) -> Outcome {
         self.enqueue(text, None)
     }
@@ -474,9 +518,9 @@ impl Audio {
 
     fn say(&self, text: &str) -> Result<(), Box<dyn Error>> {
         let mixer = self.mixer.as_ref().ok_or("no audio device")?;
-        let dir = PrivateTempDir::create()?;
+        let dir = PrivateTempDir::create(&self.temp_dir)?;
         let wav = dir.path().join("speech.wav");
-        synthesize(text, &wav, &self.voice)?;
+        self.synth.synthesize(text, &wav, &self.voice)?;
         let volume = self.lock().volume as f32;
         let start = Instant::now();
         play_to_end(mixer, &wav, volume, STALL_MARGIN)?;
@@ -485,9 +529,10 @@ impl Audio {
     }
 }
 
-/// Play a sound file and wait until it is over, but not forever: a sound device that
-/// stopped taking sound (a USB speaker that hung or was unplugged) would otherwise leave
-/// the car "speaking" for good, with the music paused and nothing said ever again.
+/// Play a sound file and wait until it is over, but not forever: a sound output that
+/// stopped taking sound (on the Pi a USB speaker that hung or was unplugged; on the phone
+/// an output stream that is being reopened) would otherwise leave the car "speaking" for
+/// good, with the music paused and nothing said ever again.
 fn play_to_end(mixer: &Mixer, file: &Path, volume: f32, margin: Duration) -> Result<(), Box<dyn Error>> {
     let decoder = open_audio(file)?;
     let length = decoder.total_duration().unwrap_or(LONGEST_SPEECH);
@@ -529,8 +574,16 @@ fn open_audio(path: &Path) -> Result<Decoder<BufReader<File>>, Box<dyn Error>> {
     Ok(Decoder::try_from(File::open(path)?)?)
 }
 
-/// Render `text` to a WAV file with espeak-ng.
-fn synthesize(text: &str, wav: &Path, voice: &Voice) -> Result<(), Box<dyn Error>> {
+/// Speech from the espeak-ng program (Linux: tests and the desktop stub; the Pi's voice).
+pub struct Espeak;
+
+impl Synthesizer for Espeak {
+    fn synthesize(&self, text: &str, wav: &Path, voice: &Voice) -> Result<(), Box<dyn Error>> {
+        espeak(text, wav, voice)
+    }
+}
+
+fn espeak(text: &str, wav: &Path, voice: &Voice) -> Result<(), Box<dyn Error>> {
     let mut child = Command::new("espeak-ng")
         .arg("-v")
         .arg(&voice.voice)
@@ -569,9 +622,10 @@ fn synthesize(text: &str, wav: &Path, voice: &Voice) -> Result<(), Box<dyn Error
 struct PrivateTempDir(PathBuf);
 
 impl PrivateTempDir {
-    fn create() -> std::io::Result<PrivateTempDir> {
+    /// A new directory inside `base` (created if missing).
+    fn create(base: &Path) -> std::io::Result<PrivateTempDir> {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let base = std::env::temp_dir();
+        fs::create_dir_all(base)?;
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
         loop {
             let n = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -595,9 +649,32 @@ impl Drop for PrivateTempDir {
     }
 }
 
+/// The car's sound as `robocar_core` sees it: its announcements, the music for the driving
+/// situation, and the regular tick. On the Pi the ROS node of robocar-audio did this itself.
+pub struct AudioHandle(pub Arc<Audio>);
+
+impl AudioSink for AudioHandle {
+    fn announce(&self, text: &str) {
+        self.0.announce(text);
+    }
+
+    fn set_mood(&self, mood: Mood) {
+        self.0.set_mood(mood);
+    }
+
+    fn tick(&self) {
+        self.0.tick();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An Audio that cannot speak (no espeak-ng needed), with its temp files in `dir`.
+    fn test_audio(mixer: Option<Mixer>, dir: &Path) -> Audio {
+        Audio::new(mixer, dir.to_path_buf(), Voice::default(), 0.5, true, true, Box::new(Espeak), dir.join("tmp"))
+    }
 
     #[test]
     fn lists_tracks_in_mood_folders() {
@@ -606,7 +683,7 @@ mod tests {
         fs::write(dir.join("a.mp3"), b"").unwrap();
         fs::write(dir.join("notes.txt"), b"").unwrap();
         fs::write(dir.join("cruise/b.OGG"), b"").unwrap();
-        let a = Audio::new(None, dir.clone(), Voice::default(), 0.5, true, true);
+        let a = test_audio(None, &dir);
         assert_eq!(a.tracks(), vec!["a.mp3".to_string(), "cruise/b.OGG".to_string()]);
         // Without a device nothing plays, but nothing breaks either.
         assert_eq!(a.play(Some("a.mp3")), Outcome::NoAudioDevice);
@@ -705,7 +782,7 @@ mod tests {
         let dir = test_dir("skip");
         write_wav(&dir.join("cruise/good.wav"), 0.05);
         fs::write(dir.join("cruise/broken.wav"), b"this is not a sound file").unwrap();
-        let a = Audio::new(Some(fast_device()), dir.clone(), Voice::default(), 0.5, true, true);
+        let a = test_audio(Some(fast_device()), &dir);
         // Whichever file is tried first, the playable one ends up playing...
         a.set_mood(Mood::Cruise);
         assert_eq!(a.status().track.as_deref(), Some("cruise/good.wav"));
@@ -739,13 +816,67 @@ mod tests {
     fn no_sound_device_means_no_situation_music_attempts() {
         let dir = test_dir("nodevice");
         write_wav(&dir.join("cruise/good.wav"), 0.05);
-        let a = Audio::new(None, dir.clone(), Voice::default(), 0.5, true, true);
+        let a = test_audio(None, &dir);
         a.set_mood(Mood::Cruise);
         a.tick();
         // Nothing was started or scheduled (it used to log "playing ..." on every tick).
         assert!(a.lock().music_retry.is_none());
         assert_eq!(a.status().track, None);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Writes a short silent WAV and remembers what it was asked.
+    struct FakeSynth(Mutex<Vec<(String, PathBuf)>>);
+
+    impl Synthesizer for Arc<FakeSynth> {
+        fn synthesize(&self, text: &str, wav: &Path, _: &Voice) -> Result<(), Box<dyn Error>> {
+            self.0.lock().unwrap().push((text.to_string(), wav.to_path_buf()));
+            write_wav(wav, 0.1);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn speech_is_synthesized_into_the_given_temp_dir_and_played() {
+        let dir = test_dir("speech");
+        let synth = Arc::new(FakeSynth(Mutex::new(Vec::new())));
+        let cache = dir.join("cache");
+        let a = Arc::new(Audio::new(Some(fast_device()), dir.clone(), Voice::default(), 0.5, true, true, Box::new(synth.clone()), cache.clone()));
+        let car: &dyn AudioSink = &AudioHandle(a.clone());
+        let wait_until_quiet = || {
+            let limit = Instant::now() + Duration::from_secs(5);
+            while a.status().speaking {
+                assert!(Instant::now() < limit, "still speaking");
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        car.announce("Person ahead. Stopping.");
+        assert_eq!(a.speak("Hello"), Outcome::Accepted);
+        wait_until_quiet();
+        let said = synth.0.lock().unwrap().clone();
+        assert_eq!(said.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(), ["Person ahead. Stopping.", "Hello"]);
+        for (_, wav) in &said {
+            assert!(wav.starts_with(&cache), "{wav:?}");
+            assert!(!wav.exists() && !wav.parent().unwrap().exists(), "not cleaned up: {wav:?}");
+        }
+        // Announcements off: the car's own are dropped, a person's are still said.
+        a.set_announcements(false);
+        car.announce("Stop sign ahead.");
+        assert!(!a.status().speaking);
+        assert_eq!(a.speak("Thank you!"), Outcome::Accepted);
+        wait_until_quiet();
+        assert_eq!(synth.0.lock().unwrap().len(), 3);
+        // The car's mood reaches the music through the handle.
+        car.set_mood(Mood::Arrived);
+        car.tick();
+        assert_eq!(a.status().mood, Some(Mood::Arrived));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn speed_factor_is_relative_to_the_usual_rate() {
+        assert_eq!(Voice::default().speed_factor(), 1.0);
+        assert_eq!(Voice { voice: "en-us".into(), rate: 10_000 }.speed_factor(), 400.0 / 165.0);
     }
 
     #[test]

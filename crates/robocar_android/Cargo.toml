@@ -23,6 +23,7 @@ toml.workspace = true
 
 # The app itself: only built for the phone.
 [target.'cfg(target_os = "android")'.dependencies]
+robocar_autonomy.workspace = true
 robocar_vision.workspace = true
 robocar_audio.workspace = true
 android-activity = { version = "0.6.1", features = ["native-activity"] }

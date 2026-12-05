@@ -1,18 +1,20 @@
-//! The GPU model on a thread of its own.
+//! The object model on a thread of its own.
 //!
-//! Loading the model takes a while (about 20 s the first time, while the driver compiles
-//! the kernels), and a GPU can fail in ways the frame loop cannot handle in line: an
-//! error, a panic (wgpu's answer to a validation or internal error) or a call into the
-//! driver that never returns. None of that may stop the cone detector or `scan/depth`.
-//! So the model is loaded and run by its own thread, and the frame loop only ever waits a
-//! bounded time for it. After a failure the model is loaded again, later and later (up to
-//! a minute apart). A thread stuck in the driver is left behind, a few times at most.
+//! Loading the model takes a while (seconds: tract optimises the graph, NNAPI compiles it
+//! for the phone's accelerator), and an accelerator driver can fail in ways the frame
+//! loop cannot handle in line: an error, a panic or a call into the driver that never
+//! returns. None of that may stop the cone detector. So the model is loaded and run by
+//! its own thread, and the frame loop only ever waits a bounded time for it. After a
+//! failure the model is loaded again, later and later (up to a minute apart). A thread
+//! stuck in the driver is left behind, a few times at most.
+//!
+//! (On the Raspberry Pi this was `GpuModel`, around the yolo_vk engine on the Pi's GPU.)
 
 use image::RgbImage;
 use std::any::Any;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// What the model has for one frame.
@@ -25,10 +27,22 @@ pub enum Answer<T> {
     Failed(String),
 }
 
+/// How the model is doing, for the phone's screen and the website.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Status {
+    Loading,
+    /// Loaded; what it runs on.
+    Ready(String),
+    /// It failed (why), and is loaded again at the given time.
+    Retrying(String, Instant),
+    /// Given up until the app restarts; why.
+    Off(String),
+}
+
 /// Failed frames in a row before the model is loaded afresh.
 const MAX_FAILURES: u32 = 3;
-/// Threads left stuck in the driver before the model is given up until the node restarts
-/// (each keeps its GPU buffers).
+/// Threads left stuck in the driver before the model is given up until the app restarts
+/// (each keeps its buffers).
 const MAX_STUCK: u32 = 3;
 
 const LOADING: u8 = 0;
@@ -37,9 +51,12 @@ const FAILED: u8 = 2;
 
 type Job = (Arc<RgbImage>, f32);
 type Run<M, T> = dyn Fn(&M, &RgbImage, f32) -> anyhow::Result<T> + Send + Sync;
+type Load<M> = dyn Fn() -> Result<(M, String), String> + Send + Sync;
 
 struct Worker<T> {
     status: Arc<AtomicU8>,
+    /// What the model runs on once loaded, or why it could not be loaded.
+    about: Arc<Mutex<String>>,
     jobs: mpsc::Sender<Job>,
     answers: mpsc::Receiver<Result<T, String>>,
 }
@@ -48,13 +65,13 @@ enum State<T> {
     Running(Worker<T>),
     /// Load (again) at this time.
     Idle(Instant),
-    /// Given up until the node restarts.
+    /// Given up until the app restarts.
     Off,
 }
 
 /// A model of type `M` that turns an image and a minimum score into a `T`.
-pub struct GpuModel<M, T> {
-    load: Arc<dyn Fn() -> Option<M> + Send + Sync>,
+pub struct Model<M, T> {
+    load: Arc<Load<M>>,
     run: Arc<Run<M, T>>,
     state: State<T>,
     /// Longest wait for one frame.
@@ -65,16 +82,19 @@ pub struct GpuModel<M, T> {
     reloads: u32,
     failures: u32,
     stuck: u32,
+    /// Why the model was last let go of.
+    why: Option<String>,
 }
 
-impl<M: 'static, T: Send + 'static> GpuModel<M, T> {
-    /// Start loading with `load` (None: it failed, and has logged why). `run` is one frame.
+impl<M: 'static, T: Send + 'static> Model<M, T> {
+    /// Start loading with `load`, which returns the model and what it runs on, or why it
+    /// failed. `run` is one frame.
     pub fn start(
-        load: impl Fn() -> Option<M> + Send + Sync + 'static,
+        load: impl Fn() -> Result<(M, String), String> + Send + Sync + 'static,
         run: impl Fn(&M, &RgbImage, f32) -> anyhow::Result<T> + Send + Sync + 'static,
-    ) -> GpuModel<M, T> {
+    ) -> Model<M, T> {
         let retry = (Duration::from_secs(5), Duration::from_secs(60));
-        GpuModel {
+        Model {
             load: Arc::new(load),
             run: Arc::new(run),
             state: State::Idle(Instant::now()),
@@ -83,6 +103,23 @@ impl<M: 'static, T: Send + 'static> GpuModel<M, T> {
             reloads: 0,
             failures: 0,
             stuck: 0,
+            why: None,
+        }
+    }
+
+    /// How the model is doing.
+    pub fn status(&self) -> Status {
+        match &self.state {
+            State::Running(w) => match w.status.load(Ordering::SeqCst) {
+                LOADING => Status::Loading,
+                READY => Status::Ready(w.about.lock().unwrap().clone()),
+                _ => Status::Retrying(w.about.lock().unwrap().clone(), Instant::now()),
+            },
+            State::Idle(at) => match &self.why {
+                Some(why) => Status::Retrying(why.clone(), *at),
+                None => Status::Loading,
+            },
+            State::Off => Status::Off(self.why.clone().unwrap_or_default()),
         }
     }
 
@@ -90,15 +127,21 @@ impl<M: 'static, T: Send + 'static> GpuModel<M, T> {
         let status = Arc::new(AtomicU8::new(LOADING));
         let (jobs, job_rx) = mpsc::channel::<Job>();
         let (answer_tx, answers) = mpsc::channel();
-        let (load, run, st) = (self.load.clone(), self.run.clone(), status.clone());
-        let thread = std::thread::Builder::new().name("gpu-model".into()).spawn(move || {
-            let loaded = catch_unwind(AssertUnwindSafe(|| load())).unwrap_or_else(|p| {
-                log::error!("loading the GPU model panicked: {}", panic_text(&*p));
-                None
-            });
-            let Some(model) = loaded else {
-                st.store(FAILED, Ordering::SeqCst);
-                return;
+        let about = Arc::new(Mutex::new(String::new()));
+        let (load, run, st, ab) = (self.load.clone(), self.run.clone(), status.clone(), about.clone());
+        let thread = std::thread::Builder::new().name("model".into()).spawn(move || {
+            let loaded = catch_unwind(AssertUnwindSafe(|| load())).unwrap_or_else(|p| Err(format!("loading panicked: {}", panic_text(&*p))));
+            let model = match loaded {
+                Ok((model, on)) => {
+                    *ab.lock().unwrap() = on;
+                    model
+                }
+                Err(e) => {
+                    log::error!("cannot load the model: {e}");
+                    *ab.lock().unwrap() = e;
+                    st.store(FAILED, Ordering::SeqCst);
+                    return;
+                }
             };
             st.store(READY, Ordering::SeqCst);
             // Ends when the frame loop lets go of this worker; the model is dropped here.
@@ -113,10 +156,11 @@ impl<M: 'static, T: Send + 'static> GpuModel<M, T> {
             }
         });
         if let Err(e) = thread {
-            log::error!("cannot start the GPU model's thread: {e}");
+            log::error!("cannot start the model's thread: {e}");
+            *about.lock().unwrap() = format!("cannot start its thread: {e}");
             status.store(FAILED, Ordering::SeqCst);
         }
-        Worker { status, jobs, answers }
+        Worker { status, about, jobs, answers }
     }
 
     /// Run the model on `img`. Returns at once while the model is not loaded, and after
@@ -132,7 +176,8 @@ impl<M: 'static, T: Send + 'static> GpuModel<M, T> {
         match w.status.load(Ordering::SeqCst) {
             LOADING => return Answer::NotReady,
             FAILED => {
-                self.retire(false);
+                let why = w.about.lock().unwrap().clone();
+                self.retire(false, why);
                 return Answer::NotReady;
             }
             _ => {}
@@ -150,35 +195,38 @@ impl<M: 'static, T: Send + 'static> GpuModel<M, T> {
             Ok(Err(e)) => {
                 self.failures += 1;
                 if self.failures >= MAX_FAILURES {
-                    self.retire(false);
+                    self.retire(false, e.clone());
                 }
                 Answer::Failed(e)
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                self.retire(true);
-                Answer::Failed(format!("no answer from the GPU in {:.1} s", self.timeout.as_secs_f64()))
+                let e = format!("no answer from the model in {:.1} s", self.timeout.as_secs_f64());
+                self.retire(true, e.clone());
+                Answer::Failed(e)
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                self.retire(false);
-                Answer::Failed("the GPU model's thread ended".into())
+                let e = "the model's thread ended".to_string();
+                self.retire(false, e.clone());
+                Answer::Failed(e)
             }
         }
     }
 
     /// Let go of the worker and plan the next load. Its thread ends and drops the model
     /// once its job queue is gone, unless it is `stuck` in the driver.
-    fn retire(&mut self, stuck: bool) {
+    fn retire(&mut self, stuck: bool, why: String) {
         self.failures = 0;
+        self.why = Some(why);
         self.stuck += u32::from(stuck);
         if self.stuck >= MAX_STUCK {
-            log::error!("the GPU stopped answering {MAX_STUCK} times: no GPU model until the node restarts");
+            log::error!("the model stopped answering {MAX_STUCK} times: no model until the app restarts");
             self.state = State::Off;
             return;
         }
         // Twice as long after every load that did not lead to a good frame.
         let wait = self.retry.0.saturating_mul(1 << self.reloads.min(16)).min(self.retry.1);
         self.reloads += 1;
-        log::warn!("loading the GPU model again in {:.0} s", wait.as_secs_f64());
+        log::warn!("loading the model again in {:.0} s", wait.as_secs_f64());
         self.state = State::Idle(Instant::now() + wait);
     }
 }
@@ -199,7 +247,7 @@ mod tests {
     }
 
     /// Ask until the model answers something other than NotReady.
-    fn wait<M: 'static>(m: &mut GpuModel<M, u32>) -> Answer<u32> {
+    fn wait<M: 'static>(m: &mut Model<M, u32>) -> Answer<u32> {
         let end = Instant::now() + Duration::from_secs(10);
         loop {
             match m.detect(&frame(), 0.5) {
@@ -209,7 +257,7 @@ mod tests {
         }
     }
 
-    fn quick<M: 'static>(mut m: GpuModel<M, u32>) -> GpuModel<M, u32> {
+    fn quick<M: 'static>(mut m: Model<M, u32>) -> Model<M, u32> {
         m.retry = (Duration::from_millis(5), Duration::from_millis(20));
         m.timeout = Duration::from_millis(100);
         m
@@ -219,10 +267,10 @@ mod tests {
     fn frames_do_not_wait_for_the_model_to_load() {
         let (go, gate) = mpsc::channel::<()>();
         let gate = Mutex::new(gate);
-        let mut m = quick(GpuModel::start(
+        let mut m = quick(Model::start(
             move || {
                 gate.lock().unwrap().recv().ok();
-                Some(7u32)
+                Ok((7u32, "test".into()))
             },
             |m: &u32, img: &RgbImage, _| Ok(*m + img.width()),
         ));
@@ -239,12 +287,12 @@ mod tests {
     fn a_failed_load_is_tried_again() {
         let loads = Arc::new(AtomicU32::new(0));
         let n = loads.clone();
-        let mut m = quick(GpuModel::start(
+        let mut m = quick(Model::start(
             // The first load fails, the second panics, the third works.
             move || match n.fetch_add(1, Ordering::SeqCst) {
-                0 => None,
+                0 => Err("no such file".into()),
                 1 => panic!("driver fault"),
-                _ => Some(1u32),
+                _ => Ok((1u32, "test".into())),
             },
             |m: &u32, _: &RgbImage, _| Ok(*m),
         ));
@@ -257,13 +305,13 @@ mod tests {
         let loads = Arc::new(AtomicU32::new(0));
         let n = loads.clone();
         let calls = AtomicU32::new(0);
-        let mut m = quick(GpuModel::start(
-            move || Some(n.fetch_add(1, Ordering::SeqCst)),
+        let mut m = quick(Model::start(
+            move || Ok((n.fetch_add(1, Ordering::SeqCst), "test".into())),
             // The first model works once, then fails for good; the one loaded after it works.
             move |m: &u32, _: &RgbImage, _| match (*m, calls.fetch_add(1, Ordering::SeqCst)) {
                 (0, 0) => Ok(100),
                 (0, 1) => anyhow::bail!("device lost"),
-                (0, _) => panic!("wgpu error: validation"),
+                (0, _) => panic!("driver error"),
                 (m, _) => Ok(200 + m),
             },
         ));
@@ -273,7 +321,7 @@ mod tests {
         assert_eq!(wait(&mut m), Answer::Done(100));
         assert_eq!(m.detect(&frame(), 0.5), Answer::Failed("device lost".into()));
         for _ in 1..MAX_FAILURES {
-            assert_eq!(m.detect(&frame(), 0.5), Answer::Failed("panic: wgpu error: validation".into()));
+            assert_eq!(m.detect(&frame(), 0.5), Answer::Failed("panic: driver error".into()));
         }
         assert_eq!(wait(&mut m), Answer::Done(201));
         assert_eq!(loads.load(Ordering::SeqCst), 2);
@@ -283,8 +331,8 @@ mod tests {
     fn a_call_that_never_returns_does_not_hold_the_frames() {
         let loads = Arc::new(AtomicU32::new(0));
         let n = loads.clone();
-        let mut m = quick(GpuModel::start(
-            move || Some(n.fetch_add(1, Ordering::SeqCst)),
+        let mut m = quick(Model::start(
+            move || Ok((n.fetch_add(1, Ordering::SeqCst), "test".into())),
             |_: &u32, _: &RgbImage, _| loop {
                 std::thread::park();
             },

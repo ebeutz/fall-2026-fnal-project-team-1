@@ -1,0 +1,330 @@
+//! The car's settings: the `[vesc]`, `[teleop]`, `[safety]` and `[navigator]` tables of
+//! `robocar.toml`.
+//!
+//! On the Raspberry Pi these were the ROS parameters of each node
+//! (`[nodes.<node>.params]`); the defaults are the values that file shipped with. Keys that
+//! only made sense there are gone: device ports, ROS frame names, the joystick's axis and
+//! button numbers (Android reports a standard gamepad), the lidar's position, `use_depth`
+//! (there is no stereo depth), `routes_dir` (the app gives it), `publish_odom`/`publish_tf`.
+//!
+//! The same file holds other parts' tables (`[detector]`, `[audio]`, `[camera]`):
+//! [`Config::from_toml`] reads only its own and leaves the rest alone. A key it does not
+//! know inside one of its own tables is an error that names the key, so that a typo does
+//! not silently leave a safety setting at its default.
+
+use serde::Deserialize;
+
+#[derive(Deserialize, Clone, Debug, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub vesc: VescConfig,
+    pub teleop: TeleopConfig,
+    pub safety: SafetyConfig,
+    pub navigator: NavConfig,
+}
+
+/// The tables `Config` reads; every other top-level table belongs to somebody else.
+const TABLES: [&str; 4] = ["vesc", "teleop", "safety", "navigator"];
+
+impl Config {
+    /// Read the car's tables from the text of `robocar.toml`. Missing tables and keys take
+    /// their defaults.
+    pub fn from_toml(text: &str) -> Result<Config, String> {
+        let doc: toml::Table = text.parse().map_err(|e: toml::de::Error| format!("robocar.toml: {}", e.message()))?;
+        let mut cfg = Config::default();
+        for name in TABLES {
+            let Some(value) = doc.get(name) else { continue };
+            let table = value.as_table().ok_or_else(|| format!("robocar.toml: [{name}] is not a table"))?.clone();
+            let err = |e: toml::de::Error| format!("robocar.toml [{name}]: {}", e.message());
+            match name {
+                "vesc" => cfg.vesc = table.try_into().map_err(err)?,
+                "teleop" => cfg.teleop = table.try_into().map_err(err)?,
+                "safety" => cfg.safety = table.try_into().map_err(err)?,
+                _ => cfg.navigator = table.try_into().map_err(err)?,
+            }
+        }
+        Ok(cfg)
+    }
+}
+
+/// `[vesc]`: the motor controller and the steering servo.
+#[derive(Deserialize, Clone, Debug)]
+#[serde(default, deny_unknown_fields)]
+pub struct VescConfig {
+    /// ERPM per m/s. Calibrate for the car.
+    pub speed_to_erpm_gain: f64,
+    /// ERPM at 0 m/s.
+    pub speed_to_erpm_offset: f64,
+    /// Servo units per rad of steering (negative: the servo turns the other way).
+    pub steering_angle_to_servo_gain: f64,
+    /// Servo position for straight ahead.
+    pub steering_angle_to_servo_offset: f64,
+    pub servo_min: f64,
+    pub servo_max: f64,
+    /// Speed limit, ERPM.
+    pub max_erpm: f64,
+    /// Stop the motor (brake) if no command arrives for this long, s. The servo keeps its
+    /// position.
+    pub cmd_timeout: f64,
+    /// Telemetry rate, Hz.
+    pub poll_rate: f64,
+    /// Front-to-rear axle distance, m: the yaw rate from the steering angle when the phone's
+    /// gyroscope is not reporting.
+    pub wheelbase: f64,
+}
+
+impl Default for VescConfig {
+    fn default() -> Self {
+        VescConfig {
+            speed_to_erpm_gain: 4614.0,
+            speed_to_erpm_offset: 0.0,
+            steering_angle_to_servo_gain: -1.2135,
+            steering_angle_to_servo_offset: 0.5304,
+            servo_min: 0.15,
+            servo_max: 0.85,
+            max_erpm: 20000.0,
+            cmd_timeout: 0.5,
+            poll_rate: 20.0,
+            wheelbase: 0.33,
+        }
+    }
+}
+
+/// `[teleop]`: driving with the game controller (hold LB; RB for turbo).
+#[derive(Deserialize, Clone, Debug)]
+#[serde(default, deny_unknown_fields)]
+pub struct TeleopConfig {
+    /// Speed at full stick, m/s.
+    pub max_speed: f64,
+    /// Speed at full stick with RB held, m/s.
+    pub turbo_speed: f64,
+    /// Steering angle at full stick, rad.
+    pub max_steering: f64,
+    pub invert_throttle: bool,
+    pub invert_steering: bool,
+    /// The controller counts as gone after this long without its state, s.
+    pub joy_timeout: f64,
+}
+
+impl Default for TeleopConfig {
+    fn default() -> Self {
+        TeleopConfig { max_speed: 1.0, turbo_speed: 2.5, max_steering: 0.4, invert_throttle: false, invert_steering: false, joy_timeout: 0.5 }
+    }
+}
+
+/// `[safety]`: the governor between every driver and the VESC.
+#[derive(Deserialize, Clone, Debug)]
+#[serde(default, deny_unknown_fields)]
+pub struct SafetyConfig {
+    /// Car outline relative to the rear axle, m.
+    pub half_width: f64,
+    /// Clearance kept either side of the car, m.
+    pub margin: f64,
+    pub front_x: f64,
+    pub rear_x: f64,
+    pub wheelbase: f64,
+    /// The steering angle the servo reaches at full lock, rad (0 = not known).
+    pub max_steering: f64,
+    /// Distance always kept to obstacles, m.
+    pub stop_distance: f64,
+    /// Braking deceleration assumed, m/s^2.
+    pub decel: f64,
+    /// Delay before braking, on top of the age of the camera frame, s.
+    pub reaction_time: f64,
+    pub max_speed: f64,
+    pub max_reverse: f64,
+    /// Speed limit while the camera delivers no frames, m/s (0 = do not move).
+    pub blind_speed: f64,
+    /// Lowest speed the motor controller regulates, m/s: a limit at or below it is a stop.
+    pub min_speed: f64,
+    /// Stop for a person in the path this close, m.
+    pub person_stop_distance: f64,
+    /// Stay stopped this long after the person leaves the path, s.
+    pub person_hold: f64,
+    pub estop_at_start: bool,
+    /// The camera counts as not running after this long without a frame, s: `blind_speed`
+    /// then applies. (On the Pi: a lidar scan older than this.)
+    pub scan_timeout: f64,
+    /// A speed command older than this counts as none, s.
+    pub cmd_timeout: f64,
+    /// Free distance beyond this is reported as this, m.
+    pub max_range: f64,
+    /// Radius given to an object the camera reports, by class, m. The camera reports the
+    /// point where the object meets the ground nearest the car; the obstacle is a circle
+    /// of this radius around it. Used by the governor and the navigator alike.
+    pub person_radius: f64,
+    /// Cars, trucks, buses, motorcycles, bicycles.
+    pub vehicle_radius: f64,
+    /// Traffic cones. (On the Pi: `cone_radius` of the navigator.)
+    pub cone_radius: f64,
+    /// Everything else the camera names (dogs, stop signs, ...).
+    pub other_radius: f64,
+}
+
+impl Default for SafetyConfig {
+    fn default() -> Self {
+        SafetyConfig {
+            half_width: 0.15,
+            margin: 0.10,
+            front_x: 0.45,
+            rear_x: 0.10,
+            wheelbase: 0.33,
+            max_steering: 0.26,
+            stop_distance: 0.35,
+            decel: 1.0,
+            reaction_time: 0.5,
+            max_speed: 3.0,
+            max_reverse: 1.0,
+            blind_speed: 0.0,
+            min_speed: 0.2,
+            person_stop_distance: 3.0,
+            person_hold: 1.0,
+            estop_at_start: false,
+            scan_timeout: 0.5,
+            cmd_timeout: 0.5,
+            max_range: 10.0,
+            person_radius: 0.3,
+            vehicle_radius: 1.0,
+            cone_radius: 0.2,
+            other_radius: 0.3,
+        }
+    }
+}
+
+/// `[navigator]`: driving GPS routes.
+#[derive(Deserialize, Clone, Debug)]
+#[serde(default, deny_unknown_fields)]
+pub struct NavConfig {
+    /// Route to load at start (not started until 'start'); "" = none.
+    pub route: String,
+    pub cruise_speed: f64,
+    pub min_speed: f64,
+    pub wheelbase: f64,
+    /// Steering limit, rad: what the servo reaches at full lock.
+    pub max_steering: f64,
+    pub lookahead_min: f64,
+    pub lookahead_gain: f64,
+    pub lookahead_max: f64,
+    /// Arrived within this distance of the end, m.
+    pub goal_tolerance: f64,
+    /// Deceleration when arriving, m/s^2.
+    pub decel: f64,
+    /// Speed limit in turns, m/s^2.
+    pub max_lateral_accel: f64,
+    /// A fix older than this counts as lost, s.
+    pub fix_timeout: f64,
+    /// Speed while driving straight to find the heading, m/s.
+    pub acquire_speed: f64,
+    /// The GPS course is used above this speed, m/s.
+    pub heading_min_speed: f64,
+    /// Weight of one GPS course measurement at 10 Hz (0..1).
+    pub heading_gain: f64,
+    /// Time constant with which a fix corrects the dead-reckoned position, s (0: jump).
+    pub position_filter: f64,
+    /// Refuse routes and points further away than this, m.
+    pub max_route_distance: f64,
+    /// Pause when this much further from the route than the nearest since the start, m (0: never).
+    pub off_route_distance: f64,
+    /// Hold a route while the camera's model is not looking for people.
+    pub require_people_check: bool,
+    /// Start going around obstacles this close on the path, m.
+    pub avoid_distance: f64,
+    pub avoid_speed: f64,
+    /// A detour goes no further from the route than this, m (by GPS).
+    pub avoid_max_offset: f64,
+    pub avoid_horizon: f64,
+    pub avoid_min_free: f64,
+    /// Spacing of recorded waypoints, m.
+    pub record_spacing: f64,
+    pub half_width: f64,
+    /// Something within this of the car's side counts as in the way of the route, m.
+    pub margin: f64,
+    /// Clearance kept either side on the way around an obstacle, m.
+    pub avoid_margin: f64,
+    pub front_x: f64,
+    pub rear_x: f64,
+}
+
+impl Default for NavConfig {
+    fn default() -> Self {
+        NavConfig {
+            route: String::new(),
+            cruise_speed: 1.2,
+            min_speed: 0.4,
+            wheelbase: 0.33,
+            max_steering: 0.26,
+            lookahead_min: 2.0,
+            lookahead_gain: 1.0,
+            lookahead_max: 6.0,
+            goal_tolerance: 2.0,
+            decel: 0.8,
+            max_lateral_accel: 1.5,
+            fix_timeout: 2.0,
+            acquire_speed: 0.7,
+            heading_min_speed: 0.3,
+            heading_gain: 0.3,
+            position_filter: 1.5,
+            max_route_distance: 500.0,
+            off_route_distance: 10.0,
+            require_people_check: true,
+            avoid_distance: 2.0,
+            avoid_speed: 0.6,
+            avoid_max_offset: 2.0,
+            avoid_horizon: 4.0,
+            avoid_min_free: 1.0,
+            record_spacing: 2.0,
+            half_width: 0.15,
+            margin: 0.15,
+            avoid_margin: 0.30,
+            front_x: 0.45,
+            rear_x: 0.10,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_its_own_tables_and_leaves_the_others() {
+        let text = r#"
+            [vesc]
+            speed_to_erpm_gain = 5000.0
+            [safety]
+            decel = 1.5
+            cone_radius = 0.25
+            [navigator]
+            route = "campus"
+            require_people_check = false
+            [detector]
+            conf = 0.4
+            whatever = "the detector's business"
+            [audio]
+            volume = 0.3
+            [camera]
+            width = 640
+        "#;
+        let c = Config::from_toml(text).unwrap();
+        assert_eq!(c.vesc.speed_to_erpm_gain, 5000.0);
+        assert_eq!(c.vesc.max_erpm, 20000.0);
+        assert_eq!((c.safety.decel, c.safety.cone_radius, c.safety.stop_distance), (1.5, 0.25, 0.35));
+        assert_eq!(c.navigator.route, "campus");
+        assert!(!c.navigator.require_people_check);
+        assert_eq!(c.teleop.turbo_speed, 2.5);
+        let empty = Config::from_toml("").unwrap();
+        assert_eq!(empty.safety.blind_speed, 0.0);
+    }
+
+    #[test]
+    fn an_unknown_key_in_its_own_tables_is_named() {
+        let e = Config::from_toml("[safety]\nstop_distanse = 0.5\n").unwrap_err();
+        assert!(e.contains("[safety]") && e.contains("stop_distanse"), "{e}");
+        let e = Config::from_toml("[teleop]\naxis_throttle = 1\n").unwrap_err();
+        assert!(e.contains("axis_throttle"), "{e}");
+        let e = Config::from_toml("[vesc]\ncmd_timeout = \"soon\"\n").unwrap_err();
+        assert!(e.contains("[vesc]"), "{e}");
+        assert!(Config::from_toml("vesc = 3").unwrap_err().contains("not a table"));
+        assert!(Config::from_toml("[vesc").is_err());
+    }
+}

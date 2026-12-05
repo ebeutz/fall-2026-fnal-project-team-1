@@ -1,0 +1,14 @@
+[package]
+name = "apkpack"
+description = "Packs the robocar APK without the Android SDK's Java tools: compiles AndroidManifest.xml to binary XML (attribute IDs from android.jar), writes an aligned zip and signs it with APK Signature Schemes v2 and v3."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+crc32fast = "1"
+flate2 = "1"
+ring = "0.17"
+roxmltree = "0.20"

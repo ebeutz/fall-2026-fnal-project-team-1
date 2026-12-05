@@ -306,6 +306,63 @@ impl FwVersion {
     }
 }
 
+// What the VESC's side of the link does: read commands and answer with telemetry. Used by
+// emulated VESCs (the robocar_core tests drive the real driver against one).
+
+impl Command {
+    /// The command in a payload the VESC received; None for anything else (or too short).
+    pub fn parse(payload: &[u8]) -> Option<Command> {
+        let (&id, rest) = payload.split_first()?;
+        let i32_at = |scale: f64| rest.get(..4).map(|b| i32::from_be_bytes(b.try_into().unwrap()) as f64 / scale);
+        Some(match id {
+            comm::SET_DUTY => Command::SetDuty(i32_at(100_000.0)?),
+            comm::SET_CURRENT => Command::SetCurrent(i32_at(1000.0)?),
+            comm::SET_CURRENT_BRAKE => Command::SetCurrentBrake(i32_at(1000.0)?),
+            comm::SET_RPM => Command::SetRpm(i32_at(1.0)?),
+            comm::SET_POS => Command::SetPos(i32_at(1_000_000.0)?),
+            comm::SET_SERVO_POS => Command::SetServoPos(i16::from_be_bytes(rest.get(..2)?.try_into().unwrap()) as f64 / 1000.0),
+            comm::GET_VALUES => Command::GetValues,
+            comm::FW_VERSION => Command::FwVersion,
+            comm::ALIVE => Command::Alive,
+            _ => return None,
+        })
+    }
+}
+
+impl Values {
+    /// The `COMM_GET_VALUES` reply payload for these values (what `parse` reads).
+    pub fn payload(&self) -> Vec<u8> {
+        let mut p = vec![comm::GET_VALUES];
+        let i16s = |p: &mut Vec<u8>, v: f64, scale: f64| p.extend_from_slice(&((v * scale).round() as i16).to_be_bytes());
+        let i32s = |p: &mut Vec<u8>, v: f64, scale: f64| p.extend_from_slice(&((v * scale).round() as i32).to_be_bytes());
+        i16s(&mut p, self.temp_fet, 10.0);
+        i16s(&mut p, self.temp_motor, 10.0);
+        for v in [self.current_motor, self.current_input, self.current_id, self.current_iq] {
+            i32s(&mut p, v, 100.0);
+        }
+        i16s(&mut p, self.duty_cycle, 1000.0);
+        i32s(&mut p, self.erpm, 1.0);
+        i16s(&mut p, self.voltage_input, 10.0);
+        for v in [self.amp_hours, self.amp_hours_charged, self.watt_hours, self.watt_hours_charged] {
+            i32s(&mut p, v, 10_000.0);
+        }
+        p.extend_from_slice(&self.tachometer.to_be_bytes());
+        p.extend_from_slice(&self.tachometer_abs.to_be_bytes());
+        p.push(self.fault_code);
+        p
+    }
+}
+
+impl FwVersion {
+    /// The `COMM_FW_VERSION` reply payload.
+    pub fn payload(&self) -> Vec<u8> {
+        let mut p = vec![comm::FW_VERSION, self.major, self.minor];
+        p.extend_from_slice(self.hw_name.as_bytes());
+        p.push(0);
+        p
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -506,5 +563,18 @@ mod tests {
                 assert!(r.is_finite(), "{x} {a} -> {r}");
             }
         }
+    }
+
+    #[test]
+    fn the_vesc_side_reads_what_the_driver_writes() {
+        for c in [Command::SetRpm(-4000.0), Command::SetServoPos(0.53), Command::SetCurrent(-1.5), Command::SetDuty(0.25), Command::GetValues, Command::FwVersion, Command::Alive] {
+            assert_eq!(Command::parse(&c.payload()), Some(c));
+        }
+        assert_eq!(Command::parse(&[comm::SET_RPM, 0, 0]), None);
+        assert_eq!(Command::parse(&[]), None);
+        let v = Values::parse(&values_payload()).unwrap();
+        assert_eq!(Values::parse(&v.payload()), Some(v));
+        let fw = FwVersion { major: 6, minor: 2, hw_name: "60".into() };
+        assert_eq!(FwVersion::parse(&fw.payload()), Some(fw));
     }
 }

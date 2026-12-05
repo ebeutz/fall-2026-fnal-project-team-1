@@ -1,0 +1,125 @@
+//! What runs the ONNX model: NNAPI on the phone, tract on any other machine.
+//!
+//! On the Raspberry Pi the model ran on the GPU through yolo_vk (WGSL kernels on Mesa's
+//! v3dv driver), which only the Pi's GPU could run well. On the phone it runs through
+//! Android's NeuralNetworks API (`robocar_nnapi`), which hands it to the phone's own
+//! accelerator (NPU, DSP or GPU) or its CPU. tract, a pure-Rust ONNX runtime, runs the
+//! same model file on the CPU of any other machine: the reference for the tests and for
+//! trying the detector on a desktop. It is never built into the APK.
+//!
+//! Both only run the model: the letterbox before it and the decoding after it are the
+//! same code for both (`yolo`).
+
+use crate::yolo::Output;
+use anyhow::Result;
+
+/// An ONNX model, loaded and ready to run.
+pub trait Engine {
+    /// Run the model on one input (NCHW, 1 x 3 x H x W, 0..1) and return its outputs as
+    /// the ONNX model defines them.
+    fn run(&self, input: &[f32]) -> Result<Vec<Output>>;
+    /// [1, 3, H, W].
+    fn input_shape(&self) -> [usize; 4];
+    /// What it runs on, for the screen and the logs: "NNAPI qti-dsp", "tract CPU, 4 threads".
+    fn name(&self) -> String;
+}
+
+/// Load the model at `path` with the engine of this platform. `threads` is the number of
+/// CPU threads tract may use (NNAPI decides that itself).
+pub fn load(path: &std::path::Path, threads: usize) -> Result<Box<dyn Engine>, String> {
+    #[cfg(target_os = "android")]
+    {
+        let _ = threads;
+        Ok(Box::new(nnapi::Nnapi(robocar_nnapi::Model::load(path)?)))
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        Ok(Box::new(tract::Tract::load(path, threads).map_err(|e| format!("{e:#}"))?))
+    }
+}
+
+#[cfg(target_os = "android")]
+mod nnapi {
+    use super::*;
+
+    pub struct Nnapi(pub robocar_nnapi::Model);
+
+    impl Engine for Nnapi {
+        fn run(&self, input: &[f32]) -> Result<Vec<Output>> {
+            let out = self.0.run(input).map_err(anyhow::Error::msg)?;
+            Ok(out.into_iter().map(|o| Output { name: o.name, shape: o.shape, data: o.data }).collect())
+        }
+        fn input_shape(&self) -> [usize; 4] {
+            self.0.input_shape()
+        }
+        fn name(&self) -> String {
+            format!("NNAPI {}", self.0.device())
+        }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+pub mod tract {
+    use super::*;
+    use anyhow::Context as _;
+    use tract_onnx::prelude::*;
+    use tract_onnx::tract_core::multithread::{multithread_tract_scope, Executor};
+
+    type Plan = TypedRunnableModel;
+
+    pub struct Tract {
+        plan: Plan,
+        input: [usize; 4],
+        outputs: Vec<String>,
+        pool: Executor,
+        threads: usize,
+    }
+
+    /// The input size when the model leaves it open (YOLO exports with dynamic axes).
+    const DEFAULT_INPUT: [usize; 4] = [1, 3, 384, 640];
+
+    impl Tract {
+        /// Load and optimise the model once, for its fixed input size.
+        pub fn load(path: &std::path::Path, threads: usize) -> Result<Tract> {
+            let mut model = tract_onnx::onnx().model_for_path(path).with_context(|| format!("read {}", path.display()))?;
+            let fact = model.input_fact(0)?.clone();
+            let mut input = DEFAULT_INPUT;
+            if let Some(shape) = fact.shape.concretize() {
+                if shape.len() == 4 {
+                    for (i, d) in shape.iter().enumerate() {
+                        if let Ok(d) = d.to_usize() {
+                            input[i] = d;
+                        }
+                    }
+                }
+            }
+            model.set_input_fact(0, f32::fact(input).into())?;
+            let model = model.into_optimized()?;
+            let outputs = model.output_outlets()?.iter().map(|o| model.outlet_label(*o).map(String::from).unwrap_or_else(|| model.node(o.node).name.clone())).collect();
+            let plan = model.into_runnable()?;
+            let threads = threads.max(1);
+            let pool = if threads > 1 { Executor::multithread_with_name(threads, "tract") } else { Executor::SingleThread };
+            Ok(Tract { plan, input, outputs, pool, threads })
+        }
+    }
+
+    impl Engine for Tract {
+        fn run(&self, input: &[f32]) -> Result<Vec<Output>> {
+            let x = Tensor::from_shape(&self.input, input)?;
+            let out = multithread_tract_scope(self.pool.clone(), || self.plan.run(tvec!(x.into())))?;
+            out.iter()
+                .zip(&self.outputs)
+                .map(|(t, name)| {
+                    let t = t.cast_to::<f32>()?;
+                    Ok(Output { name: name.clone(), shape: t.shape().to_vec(), data: t.as_slice::<f32>()?.to_vec() })
+                })
+                .collect()
+        }
+        fn input_shape(&self) -> [usize; 4] {
+            self.input
+        }
+        fn name(&self) -> String {
+            format!("tract CPU, {} thread{}", self.threads, if self.threads == 1 { "" } else { "s" })
+        }
+    }
+}
