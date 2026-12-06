@@ -74,6 +74,7 @@ slowly, with someone holding the controller.
 | `crates/robocar_audio` | Situation music, voice announcements and the website; grown from [Autonomous-Robocar-Sound](https://github.com/ebeutz/Autonomous-Robocar-Sound) |
 | `tools/apkpack` | Builds and signs the APK in Rust (manifest, icon, zip alignment, APK Signature Scheme v2 and v3), in place of aapt2, zipalign and apksigner |
 | `scripts/build-apk.sh` | Builds `target/robocar.apk` |
+| `scripts/ci-signing-key.sh` | Gives CI a stable signing key (repository secrets), run once on your machine |
 | `scripts/build-tflite.sh` | Provides the TensorFlow Lite library: Google's prebuilt one for Android, built from source for Linux (host tests) |
 | `third_party/tflite` | Pinned versions and checksums for `build-tflite.sh`, and the CMake wrapper for the Linux build |
 | `.github/workflows/apk.yml` | CI: tests on the host, builds and checks the APK |
@@ -171,7 +172,20 @@ With the repository secrets `ROBOCAR_SIGNING_KEY` and `ROBOCAR_SIGNING_CERT` (th
 of `debug-key.pem` and `debug-cert.pem` from `apkpack keygen`), CI signs with that key, and
 builds from CI and from your own machine can replace each other on the phone. Without them
 every run signs with a new key, and the phone refuses to update ("signatures do not match")
-until the old app is uninstalled.
+until the old app is uninstalled; a `v*` tag then fails rather than release such a build.
+
+To set the secrets, run once on your own machine (needs `cargo` and the GitHub CLI, logged
+in with `gh auth login`, and admin rights on the repository):
+
+```bash
+scripts/ci-signing-key.sh
+```
+
+It makes the key in `~/.config/robocar` (the one local builds sign with) unless it is there
+already, stores it in the two secrets and prints the certificate's SHA-256, which every CI
+run's summary shows too. Keep a copy of `~/.config/robocar` somewhere safe: GitHub cannot give
+the key back, and a phone takes a build signed with a new key only after the app (with its
+routes and settings) is uninstalled.
 
 ## Installing and updating
 

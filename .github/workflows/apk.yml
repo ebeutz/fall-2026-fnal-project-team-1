@@ -8,11 +8,12 @@
 # and ROBOCAR_SIGNING_CERT (its certificate, PEM) every build is signed with that key.
 # Without them each run signs with a new debug key: a phone then refuses to update an
 # installed copy with the next build ("signatures do not match") and the old app must be
-# uninstalled first, which deletes its routes and settings. To make a key once:
-#   cargo run -p apkpack -- keygen ~/.config/robocar
-# (the key local builds use too), then paste debug-key.pem into ROBOCAR_SIGNING_KEY and
-# debug-cert.pem into ROBOCAR_SIGNING_CERT. Builds from CI and from your machine are then
-# interchangeable on the phone.
+# uninstalled first, which deletes its routes and settings; a v* tag fails instead. To set
+# the secrets, run once on your own machine (cargo, and gh logged in):
+#   scripts/ci-signing-key.sh
+# which makes the key in ~/.config/robocar (the one local builds use too) and stores
+# debug-key.pem in ROBOCAR_SIGNING_KEY and debug-cert.pem in ROBOCAR_SIGNING_CERT. Builds
+# from CI and from your machine are then interchangeable on the phone.
 name: apk
 
 on:
@@ -163,9 +164,12 @@ jobs:
             echo "ROBOCAR_KEY=$RUNNER_TEMP/key.pem" >> "$GITHUB_ENV"
             echo "ROBOCAR_CERT=$RUNNER_TEMP/cert.pem" >> "$GITHUB_ENV"
             echo "Signing with the repository's key."
+          elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            echo "::error::A release ($GITHUB_REF_NAME) needs the ROBOCAR_SIGNING_KEY and ROBOCAR_SIGNING_CERT secrets (scripts/ci-signing-key.sh): a build signed with a throwaway key could not update an installed app."
+            exit 1
           else
             echo "ROBOCAR_DEBUG_KEY_DIR=$RUNNER_TEMP/debug-key" >> "$GITHUB_ENV"
-            echo "::warning::No ROBOCAR_SIGNING_KEY/ROBOCAR_SIGNING_CERT secrets: signed with a debug key made for this run only. Phones must uninstall a previous build before installing this one."
+            echo "::warning::No ROBOCAR_SIGNING_KEY/ROBOCAR_SIGNING_CERT secrets: signed with a debug key made for this run only. Phones must uninstall a previous build before installing this one. Run scripts/ci-signing-key.sh once to set them."
           fi
 
       - name: Build the APK
