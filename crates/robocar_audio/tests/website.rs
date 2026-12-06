@@ -443,10 +443,13 @@ fn routes_upload_in_every_format_and_never_outside_the_routes_folder() {
     let r = raw(s.port, &request("POST", "/api/route?name=bin", &[("X-Car-Request", "1")], b"\xff\xfe\x00<\x00g\x00p\x00x"));
     assert_eq!(r.status, 400);
     assert!(!s.routes.join("bad.gpx").exists() && !s.routes.join("bin.gpx").exists());
-    // A 64-character name is the most there is.
+    // A long name is cut (at MAX_NAME_BYTES bytes, with a hash of the whole name, so two
+    // long names that start alike stay two routes; it used to be cut at 64 characters).
     let long = "x".repeat(200);
     assert_eq!(s.api(&format!("/api/route?name={long}"), ROUTE_CSV).status, 200);
-    assert!(s.routes.join(format!("{}.gpx", "x".repeat(64))).exists());
+    let stored = robocar_autonomy::route::sanitize_name(&long).unwrap();
+    assert!(stored.starts_with(&"x".repeat(64)) && stored.len() <= robocar_autonomy::route::MAX_NAME_BYTES, "{stored}");
+    assert!(s.routes.join(format!("{stored}.gpx")).exists(), "{:?}", files_in(&s.routes));
     // Everything stored is listed, and listed names start.
     let listed: Vec<String> = serde_json::from_value(s.status()["routes"].clone()).unwrap();
     assert!(listed.contains(&"csv".to_string()) && listed.contains(&"Campus_Loop".to_string()));
@@ -1158,4 +1161,76 @@ fn the_simulator_section_buttons_and_api() {
         assert_eq!(r.status, 403, "{path}");
     }
     assert!(s.car.log().is_empty());
+}
+
+// ---------------------------------------------------------------------------------------
+// What the page says after a form
+
+/// The line at the top of the page that says what came of the last form.
+fn status_line(page: &str) -> String {
+    let start = page.find("role=\"status\"").expect("a status line");
+    let start = start + page[start..].find('>').unwrap() + 1;
+    page[start..start + page[start..].find("</p>").unwrap()].to_string()
+}
+
+#[test]
+fn a_route_that_cannot_be_read_comes_back_with_why_and_the_text_kept() {
+    let s = site("draft");
+    let ct = "multipart/form-data; boundary=XyZ";
+    let pasted = "NaN,NaN\n32.8801,-117.2340\n32.8811,-117.2350";
+    let r = upload(&s, ct, &multipart("XyZ", &[("name", None, "Ünï <loop>".as_bytes()), ("file", Some(""), b""), ("text", None, pasted.as_bytes())]));
+    assert_eq!(r.header("Location"), Some("/?d=bad-route#routes"));
+    // Not saved as the two good lines.
+    assert!(files_in(&s.routes).is_empty(), "{:?}", files_in(&s.routes));
+    // The redirect's page says which line is wrong, and the form holds what was sent: it
+    // used to be lost with the redirect, the text to paste again from wherever it was.
+    let page = s.get("/?d=bad-route").text();
+    assert_eq!(status_line(&page), "Could not read a route from that file or text: line 1: &#39;NaN,NaN&#39;: latitude and longitude must be numbers");
+    assert!(page.contains(&format!("aria-label=\"Route as text\">{pasted}</textarea>")), "{page}");
+    assert!(page.contains("value=\"Ünï &lt;loop&gt;\""), "{page}");
+    // Reloading the page shows it again (and posts nothing: it is a GET).
+    assert!(s.get("/?d=bad-route").text().contains(pasted));
+    // The same, fixed: saved, and the form is empty again.
+    let fixed = pasted.replace("NaN,NaN\n", "");
+    let r = upload(&s, ct, &multipart("XyZ", &[("name", None, "Ünï <loop>".as_bytes()), ("text", None, fixed.as_bytes())]));
+    assert_eq!(r.header("Location"), Some("/?d=saved#routes"));
+    let page = s.get("/?d=saved").text();
+    assert_eq!(status_line(&page), "Route saved");
+    assert!(page.contains("aria-label=\"Route as text\"></textarea>") && !page.contains("NaN"));
+    assert!(files_in(&s.routes).contains(&"Ünï_loop.gpx".to_string()), "{:?}", files_in(&s.routes));
+    // The error's link is the past now: it shows nothing.
+    assert_eq!(status_line(&s.get("/?d=bad-route").text()), "Connected");
+    // The url-encoded form, a file with one point, and nothing at all.
+    assert_eq!(s.form("/route", "name=x&text=1%2C2%0A1000%2C2").header("Location"), Some("/?d=bad-route#routes"));
+    let page = s.get("/?d=bad-route").text();
+    assert!(status_line(&page).ends_with("line 2: &#39;1000,2&#39;: latitude must be within ±90 and longitude within ±180"), "{}", status_line(&page));
+    assert!(page.contains("aria-label=\"Route as text\">1,2\n1000,2</textarea>"));
+    let r = upload(&s, ct, &multipart("XyZ", &[("name", None, b"walk"), ("file", Some("walk.csv"), b"32.88,-117.23\n")]));
+    assert_eq!(r.header("Location"), Some("/?d=bad-route#routes"));
+    let page = s.get("/?d=bad-route").text();
+    assert!(status_line(&page).contains("walk.csv: a route needs at least 2 different points"), "{}", status_line(&page));
+    assert!(page.contains("value=\"walk\""));
+    let r = upload(&s, ct, &multipart("XyZ", &[("name", None, b"none"), ("file", Some(""), b""), ("text", None, b" ")]));
+    assert_eq!(r.header("Location"), Some("/?d=bad-route#routes"));
+    assert!(status_line(&s.get("/?d=bad-route").text()).ends_with("choose a file, or paste the route into the box"));
+    // The API says why too.
+    let r = s.api("/api/route?name=bad", "NaN,NaN\n1,2");
+    assert_eq!(r.status, 400);
+    assert_eq!(r.json()["error"], json!("Could not read a route from that file or text: line 1: 'NaN,NaN': latitude and longitude must be numbers"));
+}
+
+#[test]
+fn a_result_in_a_link_shows_only_if_it_is_what_this_client_did() {
+    let s = site("forged");
+    // Nobody released the stop: a link saying so (from anywhere) said "Emergency stop
+    // released" all the same. Now it says nothing of it.
+    assert_eq!(status_line(&s.get("/?d=released").text()), "Connected");
+    assert_eq!(status_line(&s.get("/?r=ok").text()), "Connected");
+    assert_eq!(s.form("/drive", "action=estop").header("Location"), Some("/?d=estop#top"));
+    assert_eq!(status_line(&s.get("/?d=estop").text()), "EMERGENCY STOP engaged");
+    assert_eq!(status_line(&s.get("/?d=released").text()), "Connected");
+    // Of a link naming two results, the one this client's last form came to.
+    assert_eq!(s.form("/auto", "music=off").header("Location"), Some("/?r=ok#music"));
+    assert_eq!(status_line(&s.get("/?d=released&r=ok").text()), "Command accepted");
+    assert_eq!(status_line(&s.get("/?d=estop").text()), "Connected");
 }

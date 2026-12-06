@@ -240,7 +240,7 @@ pub fn site_with(tag: &str, o: SiteOptions) -> Site {
     let car = Arc::new(FakeCar::default());
     car.snapshot.lock().unwrap().nav_online = true;
     let taps = Arc::new(EstopTaps::default());
-    let app = App { audio: audio.clone(), drive: car.clone(), routes_dir: routes.clone(), estop_taps: taps.clone() };
+    let app = App { audio: audio.clone(), drive: car.clone(), routes_dir: routes.clone(), estop_taps: taps.clone(), results: Default::default() };
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let limits = o.limits.unwrap_or_default();
     thread::spawn(move || web::serve_with_limits(app, &format!("127.0.0.1:{port}"), 2, limits));

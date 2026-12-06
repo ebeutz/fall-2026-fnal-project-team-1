@@ -13,9 +13,11 @@
 //! Every page action is a plain form post that redirects back to the page (no
 //! JavaScript), so it works on any phone browser.
 
+use std::collections::HashMap;
 use std::error::Error;
 use std::fmt::Write as _;
 use std::io::Read;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -199,12 +201,88 @@ impl EstopTaps {
     }
 }
 
+/// How long the page shows what came of a client's last form (and keeps the route text
+/// it could not read).
+const RESULT_KEPT: Duration = Duration::from_secs(10 * 60);
+/// Clients whose last result is kept at once; past that the oldest is forgotten.
+const RESULT_CLIENTS: usize = 64;
+/// Pasted route text longer than this is not kept for the form.
+const DRAFT_MAX_BYTES: usize = 64 * 1024;
+
+/// The result of a form, as its redirect names it ("?d=saved").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Code {
+    Audio(Outcome),
+    Drive(DriveOutcome),
+}
+
+impl Code {
+    /// The result named by a redirect's Location ("/?d=saved#routes").
+    fn of_location(location: &str) -> Option<Code> {
+        let query = location.strip_prefix("/?")?.split('#').next()?;
+        let drive = form_field(query, "d").and_then(|c| DriveOutcome::from_code(&c)).map(Code::Drive);
+        drive.or_else(|| form_field(query, "r").and_then(|c| Outcome::from_code(&c)).map(Code::Audio))
+    }
+}
+
+/// More of a result than its code: why a route was refused, and the name and the pasted
+/// text that were sent, to fill the form in again.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Note {
+    pub why: String,
+    pub name: String,
+    pub text: String,
+}
+
+impl Note {
+    /// A route refused for `why`: the name and the pasted text go back into the form.
+    fn refused(why: String, name: Option<&str>, pasted: Option<&str>) -> Note {
+        let mut note = Note { why, name: name.unwrap_or_default().chars().take(256).collect(), text: String::new() };
+        match pasted {
+            Some(t) if t.len() > DRAFT_MAX_BYTES => note.why.push_str(" (the text was too long to keep here: fix it where it came from)"),
+            Some(t) => note.text = t.to_owned(),
+            None => {}
+        }
+        note
+    }
+}
+
+/// What came of each client's last form, by the client's address. The page shows a result
+/// only when it is this record's: a link with "?d=released" in it, sent by anyone, used to
+/// say "Emergency stop released" whatever the stop was doing. And the text of a route that
+/// could not be read is kept here, for the form, instead of in the redirect (it may be
+/// long) or nowhere (it used to be lost with the error).
+#[derive(Debug, Default)]
+pub struct Results(Mutex<HashMap<IpAddr, (Instant, Code, Note)>>);
+
+impl Results {
+    fn record(&self, client: IpAddr, now: Instant, code: Code, note: Note) {
+        let mut all = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        all.retain(|_, (t, ..)| now.saturating_duration_since(*t) < RESULT_KEPT);
+        if !all.contains_key(&client) && all.len() >= RESULT_CLIENTS {
+            if let Some(oldest) = all.iter().min_by_key(|(_, (t, ..))| *t).map(|(c, _)| *c) {
+                all.remove(&oldest);
+            }
+        }
+        all.insert(client, (now, code, note));
+    }
+
+    /// The client's last result, if it is one of `asked` and recent.
+    fn shown(&self, client: IpAddr, now: Instant, asked: &[Code]) -> Option<(Code, Note)> {
+        let all = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let (t, code, note) = all.get(&client)?;
+        (now.saturating_duration_since(*t) < RESULT_KEPT && asked.contains(code)).then(|| (*code, note.clone()))
+    }
+}
+
 pub struct App {
     pub audio: Arc<Audio>,
     pub drive: Arc<dyn Drive>,
     pub routes_dir: PathBuf,
     /// Shared with the phone's own screen, so a tap on either holds back a release on both.
     pub estop_taps: Arc<EstopTaps>,
+    /// What came of each client's last form (`Default::default()` to start with none).
+    pub results: Results,
 }
 
 /// Serve requests on `addr`, taking them off the listener with `workers` threads. Blocks
@@ -544,21 +622,31 @@ fn load_named_route(dir: &Path, name: &str) -> Option<Route> {
 /// Parse `text` as a route and store it as `<dir>/<name>.gpx`, replacing any route of
 /// that name. The name comes from `name`, else the file name, else the route itself.
 pub fn save_route(dir: &Path, name: Option<&str>, filename: Option<&str>, text: &str) -> Result<Route, DriveOutcome> {
+    store_route(dir, name, filename, text).map_err(|(outcome, _)| outcome)
+}
+
+/// [`save_route`], with why it failed (the line or point that is wrong, for one).
+fn store_route(dir: &Path, name: Option<&str>, filename: Option<&str>, text: &str) -> Result<Route, (DriveOutcome, String)> {
     // Some browsers send the whole path of the file, a Windows one with backslashes.
     let base = filename.map(|f| f.rsplit(['/', '\\']).next().unwrap_or(f));
     let fallback = base.and_then(|f| Path::new(f).file_stem()).and_then(|s| s.to_str()).unwrap_or("route");
     let mut r = route::parse(text, fallback).map_err(|e| {
         log::warn!("route upload rejected: {e}");
-        DriveOutcome::RouteInvalid
+        let why = match base {
+            Some(file) => format!("{file}: {e}"),
+            None => e,
+        };
+        (DriveOutcome::RouteInvalid, why)
     })?;
     let wanted = name.filter(|n| !n.trim().is_empty()).map(str::to_string).or_else(|| filename.map(|_| fallback.to_string())).unwrap_or_else(|| r.name.clone());
-    let stem = route::sanitize_name(&wanted).ok_or(DriveOutcome::BadName)?;
-    std::fs::create_dir_all(dir).map_err(|_| DriveOutcome::Failed)?;
+    let stem = route::sanitize_name(&wanted).ok_or_else(|| (DriveOutcome::BadName, "that name has no letter or digit to name a file by".to_owned()))?;
+    let failed = |e: std::io::Error| (DriveOutcome::Failed, format!("could not write to the routes folder: {e}"));
+    std::fs::create_dir_all(dir).map_err(failed)?;
     for old in route_files(dir, &stem) {
         let _ = std::fs::remove_file(old);
     }
     r.name = stem.clone();
-    std::fs::write(dir.join(format!("{stem}.gpx")), r.to_gpx()).map_err(|_| DriveOutcome::Failed)?;
+    std::fs::write(dir.join(format!("{stem}.gpx")), r.to_gpx()).map_err(failed)?;
     log::info!("route '{stem}' saved: {} waypoints, {:.0} m", r.waypoints.len(), r.length_m());
     Ok(r)
 }
@@ -870,11 +958,19 @@ impl App {
             let _ = request.respond(text(413, "Request body too large"));
             return;
         }
-        let response = self.route(&mut request);
+        let client = request.remote_addr().map(|a| a.ip());
+        let mut note = Note::default();
+        let response = self.route(&mut request, client, &mut note);
+        // A form's result, for the page it redirects to (see `Results`).
+        let location = response.headers().iter().find(|h| h.field.equiv("Location")).map(|h| h.value.as_str());
+        if let (Some(client), Some(code)) = (client, location.and_then(Code::of_location)) {
+            self.results.record(client, Instant::now(), code, note);
+        }
         let _ = request.respond(response);
     }
 
-    fn route(&self, request: &mut Request) -> Reply {
+    /// The reply to `request` from `client`; `note`: more about a form's result.
+    fn route(&self, request: &mut Request, client: Option<IpAddr>, note: &mut Note) -> Reply {
         let url = request.url().to_owned();
         let (path, query) = url.split_once('?').unwrap_or((&url, ""));
         let method = request.method().clone();
@@ -908,7 +1004,7 @@ impl App {
             };
         }
         match (path, method) {
-            ("/", Method::Get | Method::Head) => self.page(query),
+            ("/", Method::Get | Method::Head) => self.page(query, client),
             ("/api/status", Method::Get | Method::Head) => self.status_json(),
             ("/speak", Method::Post) => {
                 let body = body!();
@@ -965,7 +1061,7 @@ impl App {
             ("/route", Method::Post) => {
                 let ctype = request_header(request, "Content-Type").unwrap_or_default().to_string();
                 match read_bytes(request, MAX_UPLOAD_BYTES) {
-                    Ok(body) => redirect_drive(self.route_upload(&ctype, &body), "routes"),
+                    Ok(body) => redirect_drive(self.route_upload(&ctype, &body, note), "routes"),
                     Err(e) => e.reply(),
                 }
             }
@@ -1032,10 +1128,10 @@ impl App {
                     Err(e) => return e.reply(),
                 };
                 let text = String::from_utf8_lossy(&body);
-                drive_json(match save_route(&self.routes_dir, name.as_deref(), None, &text) {
-                    Ok(_) => DriveOutcome::RouteSaved,
-                    Err(e) => e,
-                })
+                match store_route(&self.routes_dir, name.as_deref(), None, &text) {
+                    Ok(_) => drive_json(DriveOutcome::RouteSaved),
+                    Err((e, why)) => json_reply(e.http_status(), &json!({ "error": format!("{}: {why}", e.message()) })),
+                }
             }
             ("/" | "/api/status" | "/speak" | "/music" | "/auto" | "/drive" | "/record" | "/route" | "/simulator" | "/api/speak" | "/api/music" | "/api/drive" | "/api/route" | "/api/simulator", _) => {
                 text(405, "Method not allowed")
@@ -1144,7 +1240,9 @@ impl App {
         }
     }
 
-    fn route_upload(&self, ctype: &str, body: &[u8]) -> DriveOutcome {
+    /// A route from the page's form: saved, or refused with why in `note` (and what was
+    /// sent, to fill the form in again).
+    fn route_upload(&self, ctype: &str, body: &[u8], note: &mut Note) -> DriveOutcome {
         if let Some(boundary) = ctype.split(';').find_map(|p| p.trim().strip_prefix("boundary=")).map(|b| b.trim_matches('"').to_string()) {
             let parts = parse_multipart(body, &boundary);
             let field = |n: &str| parts.iter().find(|p| p.name == n);
@@ -1157,28 +1255,48 @@ impl App {
             let (text, filename) = match (file, pasted) {
                 (Some(f), _) => (String::from_utf8_lossy(&f.data).into_owned(), f.filename.clone()),
                 (None, Some(t)) => (String::from_utf8_lossy(&t.data).into_owned(), None),
-                (None, None) => return DriveOutcome::RouteInvalid,
+                (None, None) => {
+                    *note = Note::refused("choose a file, or paste the route into the box".into(), name.as_deref(), None);
+                    return DriveOutcome::RouteInvalid;
+                }
             };
-            return match save_route(&self.routes_dir, name.as_deref(), filename.as_deref(), &text) {
+            return match store_route(&self.routes_dir, name.as_deref(), filename.as_deref(), &text) {
                 Ok(_) => DriveOutcome::RouteSaved,
-                Err(e) => e,
+                Err((e, why)) => {
+                    // A file cannot be put back into its input; pasted text can.
+                    *note = Note::refused(why, name.as_deref(), filename.is_none().then_some(text.as_str()));
+                    e
+                }
             };
         }
         let body = String::from_utf8_lossy(body).into_owned();
+        let name = form_field(&body, "name");
         if form_field(&body, "action").as_deref() == Some("delete") {
-            return delete_route(&self.routes_dir, &form_field(&body, "name").unwrap_or_default());
+            return delete_route(&self.routes_dir, &name.unwrap_or_default());
         }
         let text = form_field(&body, "text").unwrap_or_default();
-        match save_route(&self.routes_dir, form_field(&body, "name").as_deref(), None, &text) {
+        match store_route(&self.routes_dir, name.as_deref(), None, &text) {
             Ok(_) => DriveOutcome::RouteSaved,
-            Err(e) => e,
+            Err((e, why)) => {
+                *note = Note::refused(why, name.as_deref(), Some(&text));
+                e
+            }
         }
     }
 
-    fn page(&self, query: &str) -> Reply {
-        let outcome = form_field(query, "r").and_then(|code| Outcome::from_code(&code));
-        let drive_outcome = form_field(query, "d").and_then(|code| DriveOutcome::from_code(&code));
-        let html = render_page_with(&self.audio.status(), &self.drive.snapshot(), self.drive.simulator().as_ref(), &self.routes_dir, outcome, drive_outcome);
+    /// The page, with the result the query names if it is what `client`'s last form came
+    /// to (see `Results`): a result named by anyone else's link shows nothing.
+    fn page(&self, query: &str, client: Option<IpAddr>) -> Reply {
+        let audio = form_field(query, "r").and_then(|code| Outcome::from_code(&code)).map(Code::Audio);
+        let drive = form_field(query, "d").and_then(|code| DriveOutcome::from_code(&code)).map(Code::Drive);
+        let asked: Vec<Code> = drive.into_iter().chain(audio).collect();
+        let shown = client.and_then(|c| self.results.shown(c, Instant::now(), &asked));
+        let (outcome, drive_outcome, note) = match shown {
+            Some((Code::Audio(o), note)) => (Some(o), None, note),
+            Some((Code::Drive(d), note)) => (None, Some(d), note),
+            None => (None, None, Note::default()),
+        };
+        let html = render_page_full(&self.audio.status(), &self.drive.snapshot(), self.drive.simulator().as_ref(), &self.routes_dir, outcome, drive_outcome, &note);
         Response::from_string(html)
             .with_header(header("Content-Type", "text/html; charset=utf-8"))
             .with_header(header("Cache-Control", "no-store"))
@@ -1246,7 +1364,14 @@ fn render_page(status: &Status, d: &DriveSnapshot, routes_dir: &Path, outcome: O
     render_page_with(status, d, None, routes_dir, outcome, drive_outcome)
 }
 
+#[cfg(test)]
 fn render_page_with(status: &Status, d: &DriveSnapshot, sim: Option<&SimSnapshot>, routes_dir: &Path, outcome: Option<Outcome>, drive_outcome: Option<DriveOutcome>) -> String {
+    render_page_full(status, d, sim, routes_dir, outcome, drive_outcome, &Note::default())
+}
+
+/// The page; `note`: more about the result shown (why, and the route form's draft).
+#[allow(clippy::too_many_arguments)]
+fn render_page_full(status: &Status, d: &DriveSnapshot, sim: Option<&SimSnapshot>, routes_dir: &Path, outcome: Option<Outcome>, drive_outcome: Option<DriveOutcome>, note: &Note) -> String {
     let track_options = if status.tracks.is_empty() {
         "<option value=\"\">No music on the phone yet (see above)</option>".to_owned()
     } else {
@@ -1271,6 +1396,7 @@ fn render_page_with(status: &Status, d: &DriveSnapshot, sim: Option<&SimSnapshot
         (None, None) if status.speaking => "Speaking…",
         (None, None) => "Connected",
     };
+    let message = if note.why.is_empty() { escape_html(message) } else { format!("{}: {}", escape_html(message), escape_html(&note.why)) };
     let volume = ((status.volume * 100.0).round() as u32).to_string();
 
     let estop_block = if d.estop {
@@ -1374,7 +1500,9 @@ fn render_page_with(status: &Status, d: &DriveSnapshot, sim: Option<&SimSnapshot
             ("volume", &volume),
             ("music_folder", &escape_html(&usb_path(&status.music_dir))),
             ("routes_folder", &escape_html(&usb_path(routes_dir))),
-            ("status", message),
+            ("status", &message),
+            ("route_name", &escape_html(&note.name)),
+            ("route_text", &escape_html(&note.text)),
             ("status_class", status_class),
             ("sim_nav", sim_nav),
         ],
@@ -1508,7 +1636,7 @@ mod tests {
         save_route(&dir, Some("loop"), None, "32.88,-117.23\n32.881,-117.231").unwrap();
         let drive = Arc::new(FakeDrive(Mutex::new(Vec::new())));
         let audio = Arc::new(Audio::new(None, dir.clone(), Default::default(), 0.5, true, true, Box::new(Espeak), dir.join("tmp")));
-        let app = App { audio, drive: drive.clone(), routes_dir: dir.clone(), estop_taps: Default::default() };
+        let app = App { audio, drive: drive.clone(), routes_dir: dir.clone(), estop_taps: Default::default(), results: Default::default() };
         assert_eq!(app.drive_action("start", Some("loop"), None, None), DriveOutcome::Sent);
         assert_eq!(app.drive_action("start", Some("nope"), None, None), DriveOutcome::UnknownRoute);
         assert_eq!(app.drive_action("estop", None, None, None), DriveOutcome::EStopOn);
@@ -1547,7 +1675,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let drive = Arc::new(FakeDrive(Mutex::new(Vec::new())));
         let audio = Arc::new(Audio::new(None, dir.clone(), Default::default(), 0.5, true, true, Box::new(Espeak), dir.join("tmp")));
-        let app = App { audio, drive: drive.clone(), routes_dir: dir.clone(), estop_taps: Default::default() };
+        let app = App { audio, drive: drive.clone(), routes_dir: dir.clone(), estop_taps: Default::default(), results: Default::default() };
         (app, drive, dir)
     }
 
@@ -1617,7 +1745,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let car = Arc::new(SlowRelease { estop: true.into(), releasing: Mutex::new(Some(tx)) });
         let (plain, _, dir) = test_app("estop-race");
-        let app = Arc::new(App { audio: plain.audio.clone(), drive: car.clone(), routes_dir: dir.clone(), estop_taps: Default::default() });
+        let app = Arc::new(App { audio: plain.audio.clone(), drive: car.clone(), routes_dir: dir.clone(), estop_taps: Default::default(), results: Default::default() });
         let releasing = {
             let app = app.clone();
             thread::spawn(move || app.drive_action("release", None, None, None))
@@ -1854,7 +1982,7 @@ mod tests {
         let (plain, _, dir) = test_app("fuzz");
         save_route(&dir, Some("loop"), None, "32.88,-117.23\n32.881,-117.231").unwrap();
         let car = Arc::new(SetDrive(Mutex::new(DriveSnapshot::default()), Mutex::new(None)));
-        let app = App { audio: plain.audio.clone(), drive: car.clone(), routes_dir: dir.clone(), estop_taps: Default::default() };
+        let app = App { audio: plain.audio.clone(), drive: car.clone(), routes_dir: dir.clone(), estop_taps: Default::default(), results: Default::default() };
         let numbers = [0.0, -0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e300, -1e300, 1e-300, 32.88, -117.23, 4.5, f64::MAX, f64::MIN_POSITIVE];
         let texts = ["", "ünïcødé 🚗 \u{2028}\u{2029}", "<script>alert(1)</script>", "\"'&<>{{status}}{{", "\u{0}\u{1}\u{1f}\u{7f}", "loop", "loop (reversed)", "x\ny\r\nz\t"];
         let long = "é".repeat(5000);
@@ -2003,6 +2131,85 @@ mod tests {
         assert!(spoken.contains("class=\"notice\">Busy or invalid message"));
         // And where there is no music, the page says where to read how to add some: above.
         assert!(plain.contains("No music on the phone yet (see above)") && plain.find("To add music").unwrap() < plain.find("No music on the phone yet").unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A result is shown to the client whose form it was, and only while it is that
+    /// client's last one: a link naming a result (sent by anyone) shows nothing of it.
+    #[test]
+    fn results_are_each_clients_own_and_recent() {
+        let results = Results::default();
+        let (me, other): (IpAddr, IpAddr) = ("192.168.43.2".parse().unwrap(), "192.168.43.3".parse().unwrap());
+        let t0 = Instant::now();
+        let released = Code::Drive(DriveOutcome::EStopOff);
+        assert_eq!(Code::of_location("/?d=released#top"), Some(released));
+        assert_eq!(Code::of_location("/?r=no-speech#speech"), Some(Code::Audio(Outcome::SpeechUnavailable)));
+        assert_eq!(Code::of_location("/?d=nonsense#top"), None);
+        assert_eq!(results.shown(me, t0, &[released]), None, "nothing done, nothing shown");
+        let note = Note { why: "line 1: 'NaN,NaN'".into(), name: "loop".into(), text: "NaN,NaN".into() };
+        results.record(me, t0, Code::Drive(DriveOutcome::RouteInvalid), note.clone());
+        results.record(other, t0, released, Note::default());
+        // Mine: the refused route, with its text. Not the other phone's release.
+        assert_eq!(results.shown(me, t0, &[Code::Drive(DriveOutcome::RouteInvalid)]), Some((Code::Drive(DriveOutcome::RouteInvalid), note)));
+        assert_eq!(results.shown(me, t0, &[released]), None);
+        assert_eq!(results.shown(other, t0, &[released]), Some((released, Note::default())));
+        // The next form replaces it; and it does not last.
+        results.record(me, t0, Code::Audio(Outcome::Accepted), Note::default());
+        assert_eq!(results.shown(me, t0, &[Code::Drive(DriveOutcome::RouteInvalid)]), None);
+        assert!(results.shown(me, t0 + RESULT_KEPT, &[Code::Audio(Outcome::Accepted)]).is_none());
+        // A crowd of clients does not grow it without end.
+        for i in 0..RESULT_CLIENTS as u32 * 2 {
+            results.record(IpAddr::from(std::net::Ipv4Addr::from(0x0a00_0000 + i)), t0 + Duration::from_millis(i.into()), Code::Audio(Outcome::Accepted), Note::default());
+        }
+        assert_eq!(results.0.lock().unwrap().len(), RESULT_CLIENTS);
+        // A long pasted text is not kept, and the page says so.
+        let long = "1,2\n".repeat(DRAFT_MAX_BYTES);
+        let kept = Note::refused("line 1: why".into(), Some("n"), Some(&long));
+        assert!(kept.text.is_empty() && kept.why.contains("too long to keep"));
+    }
+
+    /// Route names in any language, letter case or Unicode form: one name, one route, as
+    /// on the phone's storage (where "Loop.gpx" and "loop.gpx" are one file) and for the
+    /// navigator (`route::same_name`).
+    #[test]
+    fn route_names_are_one_route_whatever_the_case_or_unicode_form() {
+        let (app, drive, dir) = test_app("names");
+        let two = "32.88,-117.23\n32.881,-117.231";
+        // A file copied from a Mac: its name decomposed ("U" + a combining diaeresis).
+        std::fs::write(dir.join("U\u{308}ber_Loop.csv"), two).unwrap();
+        std::fs::write(dir.join("\u{6563}\u{6b69}.csv"), two).unwrap();
+        // Both listed (it used to show neither: only ASCII names were), the first composed.
+        assert_eq!(list_routes(&dir), vec!["\u{dc}ber_Loop".to_string(), "\u{6563}\u{6b69}".to_string()]);
+        assert_eq!(load_route(&dir, "\u{fc}ber_loop").map(|r| r.waypoints.len()), Some(2));
+        assert_eq!(app.drive_action("start", Some("\u{6563}\u{6b69}"), None, None), DriveOutcome::Sent);
+        // Saving "LOOP" after "loop" replaces it (two files of one name on a phone's
+        // storage are one file); listed once.
+        save_route(&dir, Some("loop"), None, two).unwrap();
+        save_route(&dir, Some("LOOP"), None, "32.88,-117.23\n32.881,-117.231\n32.882,-117.232").unwrap();
+        let loops: Vec<_> = list_routes(&dir).into_iter().filter(|n| same_ascii(n, "loop")).collect();
+        assert_eq!(loops, vec!["LOOP".to_string()]);
+        assert_eq!(load_route(&dir, "loop").unwrap().waypoints.len(), 3);
+        assert_eq!(delete_route(&dir, "Loop"), DriveOutcome::RouteDeleted);
+        assert!(load_route(&dir, "LOOP").is_none());
+        assert_eq!(drive.0.lock().unwrap().last().map(String::as_str), Some("start \u{6563}\u{6b69}"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn same_ascii(a: &str, b: &str) -> bool {
+        a.eq_ignore_ascii_case(b)
+    }
+
+    #[test]
+    fn a_refused_route_is_explained_and_its_form_filled_in_again() {
+        let (app, _, dir) = test_app("draft");
+        let note = Note { why: "line 1: 'NaN,NaN': latitude and longitude must be numbers".into(), name: "\"><b>loop".into(), text: "NaN,NaN\n1,2</textarea><b>".into() };
+        let html = render_page_full(&app.audio.status(), &DriveSnapshot::default(), None, &dir, None, Some(DriveOutcome::RouteInvalid), &note);
+        assert!(html.contains("class=\"notice\">Could not read a route from that file or text: line 1: &#39;NaN,NaN&#39;: latitude and longitude must be numbers</p>"), "{html}");
+        assert!(html.contains("aria-label=\"Route name\" value=\"&quot;&gt;&lt;b&gt;loop\">"), "{html}");
+        assert!(html.contains("aria-label=\"Route as text\">NaN,NaN\n1,2&lt;/textarea&gt;&lt;b&gt;</textarea>"), "{html}");
+        // Without a note the form is empty.
+        let plain = render_page(&app.audio.status(), &DriveSnapshot::default(), &dir, None, None);
+        assert!(plain.contains("aria-label=\"Route name\" value=\"\">") && plain.contains("aria-label=\"Route as text\"></textarea>"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

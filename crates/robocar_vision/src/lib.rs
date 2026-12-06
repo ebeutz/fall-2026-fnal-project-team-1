@@ -403,7 +403,7 @@ fn find_cones(img: &RgbImage, cfg: &DetectorConfig) -> Vec<Found> {
     let any = ConeParams { min_cells: 1, min_fill: 0.0, min_aspect: 0.0, max_aspect: f32::INFINITY, ..p };
     let (w, h) = img.dimensions();
     let parts = vision::find_cones(img.as_raw(), w as usize, h as usize, &any);
-    let mut cones: Vec<(BBox, usize)> = parts.into_iter().map(|b| (b.bbox, b.cells)).collect();
+    let mut cones = join_banded(img, parts.into_iter().map(|b| (b.bbox, b.cells)).collect());
     // The biggest first, as robocar_autonomy lists them.
     cones.sort_by_key(|c| std::cmp::Reverse(c.1));
     cones

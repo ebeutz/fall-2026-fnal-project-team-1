@@ -219,7 +219,7 @@ fn main() {
 
     let drive = Arc::new(WithSimulator { drive: Arc::new(Paused { car, background }), sim });
     say(&format!("website on http://{listen}, data in {}", data.display()));
-    let app = web::App { audio, drive, routes_dir: routes, estop_taps: taps };
+    let app = web::App { audio, drive, routes_dir: routes, estop_taps: taps, results: Default::default() };
     if let Err(e) = web::serve(app, &listen, 4) {
         eprintln!("website: {e}");
         std::process::exit(1);

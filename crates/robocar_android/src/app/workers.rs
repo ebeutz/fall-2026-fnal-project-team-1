@@ -48,7 +48,7 @@ pub fn spawn_web(shared: &Arc<Shared>, drive: Arc<dyn Drive>, audio: Arc<Audio>,
     let s = shared.clone();
     spawn("web", move || {
         let listen = s.listen.clone();
-        let app = web::App { audio, drive, routes_dir, estop_taps };
+        let app = web::App { audio, drive, routes_dir, estop_taps, results: Default::default() };
         s.status().web = format!("website on port {}", net::listen_port(&listen));
         if let Err(e) = web::serve(app, &listen, 4) {
             log::error!("website on {listen}: {e}");

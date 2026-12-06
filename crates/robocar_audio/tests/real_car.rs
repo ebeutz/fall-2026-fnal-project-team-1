@@ -35,7 +35,7 @@ fn real_site(tag: &str) -> RealSite {
     let car = Car::start(Config::default(), dirs.clone(), Arc::new(Silent));
     let synth = FakeSynth::new(SynthMode::Ok);
     let audio = Arc::new(Audio::new(None, dir.path().join("music"), Voice::default(), 0.5, true, true, Box::new(SharedSynth(synth)), dir.path().join("cache")));
-    let app = App { audio, drive: car.clone(), routes_dir: dirs.routes, estop_taps: Arc::new(EstopTaps::default()) };
+    let app = App { audio, drive: car.clone(), routes_dir: dirs.routes, estop_taps: Arc::new(EstopTaps::default()), results: Default::default() };
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     thread::spawn(move || web::serve(app, &format!("127.0.0.1:{port}"), 2));
     for _ in 0..250 {

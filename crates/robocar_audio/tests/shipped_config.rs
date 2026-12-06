@@ -137,7 +137,7 @@ fn a_bad_listen_address_is_an_error_from_the_website() {
     for listen in ["", "not an address", "0.0.0.0", "0.0.0.0:99999", "999.1.1.1:8000", busy_addr.as_str()] {
         let dir = std::env::temp_dir().join(format!("robocar-listen-{}", std::process::id()));
         let audio = Arc::new(robocar_audio::Audio::new(None, dir.clone(), Default::default(), 0.5, true, true, Box::new(robocar_audio::Espeak), dir.join("tmp")));
-        let app = App { audio, drive: Arc::new(NoCar), routes_dir: dir, estop_taps: Default::default() };
+        let app = App { audio, drive: Arc::new(NoCar), routes_dir: dir, estop_taps: Default::default(), results: Default::default() };
         let (tx, rx) = std::sync::mpsc::channel();
         let l = listen.to_string();
         std::thread::spawn(move || {
