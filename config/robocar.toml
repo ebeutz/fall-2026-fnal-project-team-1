@@ -288,3 +288,34 @@ fps = 15
 torch = "auto"
 torch_on_lux = 5.0
 torch_off_lux = 50.0
+
+[simulator]
+# Trying the app with the phone alone, no car: the car's own code drives a simulated car
+# through a simulated VESC, with a simulated GPS, gyroscope, accelerometer, compass and
+# barometer in place of the phone's. The camera stays real: a person in front of the phone
+# stops the simulated car. The button on the phone's screen and in the website's Simulator
+# section turn it on and off, only while no VESC is connected; turning it on or off engages
+# the emergency stop, and a VESC plugged in while simulating ends the simulation with the
+# emergency stop engaged.
+#
+# Simulate from the start (once the app has found no VESC on USB).
+enabled = false
+# The simulated GPS's error, m (about the 68 % radius of its fixes: a slowly wandering bias
+# and noise on each fix, once a second, as a phone in the open; 0: perfect fixes).
+gps_noise = 3.0
+# Where the simulated car starts, degrees (both or neither), and which way it faces,
+# degrees clockwise from north. Without them: the start of the route chosen on the website
+# when turning it on, else the phone's last GPS fix, facing the compass's heading (or north).
+# start_lat = 32.8812
+# start_lon = -117.2344
+# start_heading = 90.0
+# The simulated car: its speed's lag behind the command (s), its strongest acceleration and
+# braking (m/s²), its wheelbase (m). Its speed and steering come from the [vesc] table, as
+# the real car's.
+speed_lag = 0.2
+max_accel = 3.0
+wheelbase = 0.33
+# true: the real camera's detections go to the car, with the virtual obstacles (website:
+# "Person ahead", "Cone ahead", "Parked car ahead") added as the camera would see them.
+# false: the virtual obstacles alone, seen perfectly (the camera picture is still shown).
+real_camera = true

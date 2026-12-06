@@ -49,6 +49,14 @@ impl Screen {
             None => false,
         }
     }
+
+    /// Whether a touch at window pixel (`x`, `y`) is on the simulator's button.
+    pub fn touch_on_sim_button(&self, x: f32, y: f32) -> bool {
+        match *lock(&self.layout) {
+            Some((l, win_w, win_h)) => l.window_touch_on_sim_button(x, y, win_w, win_h),
+            None => false,
+        }
+    }
 }
 
 /// Start the drawing thread for one activity.
@@ -99,8 +107,16 @@ fn lines(process: &Process, shared: Option<&Shared>, estop: bool) -> Vec<String>
     for e in &st.config_errors {
         v.push(format!("!{e}"));
     }
+    let sim = shared.sim.snapshot();
+    if !sim.note.is_empty() && (sim.active || sim.available) {
+        v.push(format!("Simulator: {}", sim.note));
+    }
     v.extend(shared.car.screen_lines());
-    let vesc = if shared.car.vesc_connected() { "VESC: connected".to_string() } else { st.vesc.clone() };
+    let vesc = match (shared.car.vesc_connected(), sim.active) {
+        (true, true) => "VESC: simulated".to_string(),
+        (true, false) => "VESC: connected".to_string(),
+        (false, _) => st.vesc.clone(),
+    };
     for s in [&vesc, &st.gps, &st.camera, &st.model, &st.calibration, &st.sensors, &st.web] {
         if !s.is_empty() {
             v.push(s.clone());
@@ -138,6 +154,7 @@ fn draw(process: &Process, screen: &Screen, window: &NativeWindow, configured: &
         }
         None => (None, None),
     };
+    let sim = shared.as_ref().map(|s| s.sim.snapshot());
     let mut buf = window.lock(None).map_err(|e| format!("ANativeWindow_lock: {e}"))?;
     let (w, h, stride) = (buf.width(), buf.height(), buf.stride());
     if buf.format() != HardwareBufferFormat::R8G8B8A8_UNORM && buf.format() != HardwareBufferFormat::R8G8B8X8_UNORM {
@@ -157,6 +174,7 @@ fn draw(process: &Process, screen: &Screen, window: &NativeWindow, configured: &
         lines: &lines,
         estop,
         estop_hint: hint,
+        sim: sim.as_ref(),
     };
     let layout = screen::draw(&mut c, &model);
     drop(buf);

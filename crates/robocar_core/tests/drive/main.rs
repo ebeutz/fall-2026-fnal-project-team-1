@@ -7,13 +7,15 @@
 //! ```
 //! prints what the car did in each scenario.
 //!
-//! * `sim.rs`: the car (bicycle model with actuator lag, steering trim, odometry scale),
+//! * `sim.rs`: the harness on the models of `robocar_sim` (which the app's simulator also
+//!   uses): the car (bicycle model with actuator lag, steering trim, odometry scale),
 //!   the VESC (reads the driver's frames, brakes at 0 rpm, answers telemetry), the phone's
 //!   GNSS (1 or 10 Hz, white noise, wandering bias, latency, noisy course at low speed),
 //!   its gyroscope (noise, bias) and its camera with the detector (about 65° wide, people,
 //!   cones and parked cars to 15 m, distance noise, missed objects, a frame rate and a
 //!   latency, frames without the model).
-//! * `world.rs`: cones, people, parked cars; the gap between them and the car's outline.
+//! * `world.rs`: cones, people, parked cars (`robocar_sim::world`); the gap between them
+//!   and the car's outline.
 //! * `scenarios.rs`: the drives and what must come of them.
 //!
 //! Known limits, no longer driven here: on the Raspberry Pi the LD06 lidar saw everything

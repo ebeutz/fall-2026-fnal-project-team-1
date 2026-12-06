@@ -618,7 +618,7 @@ pub fn sim_svg(s: &SimSnapshot) -> String {
     let scale = ((w - 2.0 * pad) / span).min((h - 2.0 * pad) / span);
     let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
     let map = |(x, y): (f64, f64)| (w / 2.0 + (x - cx) * scale, h / 2.0 - (y - cy) * scale);
-    let line = |pts: &[(f64, f64)]| finite(pts).map(|p| map(p)).map(|(x, y)| format!("{x:.1},{y:.1}")).collect::<Vec<_>>().join(" ");
+    let line = |pts: &[(f64, f64)]| finite(pts).map(&map).map(|(x, y)| format!("{x:.1},{y:.1}")).collect::<Vec<_>>().join(" ");
     let mut out = format!("<svg viewBox=\"0 0 {w} {h}\" width=\"100%\" role=\"img\" aria-label=\"Simulator map\" style=\"background:#0b1220;border-radius:10px\">");
     let _ = write!(out, "<polyline points=\"{}\" fill=\"none\" stroke=\"#6ea8fe\" stroke-width=\"3\" stroke-linejoin=\"round\"/>", line(&s.route));
     let _ = write!(out, "<polyline points=\"{}\" fill=\"none\" stroke=\"#3ecf6e\" stroke-width=\"2\"/>", line(&s.trail));

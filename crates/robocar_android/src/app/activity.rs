@@ -5,7 +5,8 @@
 //!   while the car and its threads keep running for the next activity in this process.
 //! - Input: the game controller (sticks, triggers, buttons) becomes `Gamepad` states for
 //!   the car, repeated at 20 Hz; a tap on the bottom bar of the screen is the emergency
-//!   stop; a tap elsewhere asks again for missing permissions.
+//!   stop; a tap on the simulator's button turns it on or off; a tap elsewhere asks again
+//!   for missing permissions.
 
 use super::estop::Tap;
 use super::gamepad::{self, Axes, PadState};
@@ -166,7 +167,7 @@ fn handle_input(event: &InputEvent, pad: &mut PadState, process: &Process, scree
                 let down = matches!(m.action(), MotionAction::Down | MotionAction::PointerDown);
                 if down {
                     let p = m.pointer_at_index(m.pointer_index());
-                    touch(p.y(), process, screen, app);
+                    touch(p.x(), p.y(), process, screen, app);
                 }
                 return (InputStatus::Handled, false);
             }
@@ -191,8 +192,8 @@ fn handle_input(event: &InputEvent, pad: &mut PadState, process: &Process, scree
     }
 }
 
-/// A finger touched the screen at height `y` (window pixels).
-fn touch(y: f32, process: &Process, screen: &Screen, app: &AndroidApp) {
+/// A finger touched the screen at (`x`, `y`) (window pixels).
+fn touch(x: f32, y: f32, process: &Process, screen: &Screen, app: &AndroidApp) {
     let shared = process.shared();
     if screen.touch_in_bar(y) {
         let engaged = process.estop();
@@ -213,6 +214,12 @@ fn touch(y: f32, process: &Process, screen: &Screen, app: &AndroidApp) {
         let tap = screen.estop.lock().unwrap_or_else(|p| p.into_inner()).tap(&*process.taps, engaged, Instant::now(), engage, release);
         if tap == Tap::TooSoon {
             log::info!("emergency stop: release refused (tapped within 3 s)");
+        }
+    } else if let Some(s) = shared.as_ref().filter(|_| screen.touch_on_sim_button(x, y)) {
+        // On or off; either engages the emergency stop. What came of it is on the screen.
+        match s.sim.action("toggle", None) {
+            Ok(m) => log::info!("simulator (screen): {m}"),
+            Err(e) => log::info!("simulator (screen): {e}"),
         }
     } else if shared.is_none_or(|s| !s.status().missing.is_empty()) {
         ask_permissions(app);

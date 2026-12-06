@@ -243,7 +243,7 @@ mod tests {
         // Without the model: cones only.
         assert!(s.camera(&cam, &car, pose, &obstacles, false).is_empty());
         // A camera looking 45° left does not see straight ahead with 65°; with 120° it does.
-        let left = CameraModel { yaw_deg: 45.0, ..cam.clone() };
+        let left = CameraModel { yaw_deg: 45.0, ..cam };
         assert!(s.camera(&left, &car, pose, &obstacles, true).is_empty());
         assert_eq!(s.camera(&CameraModel { hfov_deg: 120.0, ..left }, &car, pose, &obstacles, true).len(), 1);
     }

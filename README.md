@@ -67,6 +67,7 @@ slowly, with someone holding the controller.
 | `crates/robocar_android` | The app: a NativeActivity in Rust. `src/app` (start-up, threads, the screen, the controller, the emergency stop bar), `src/jni` (UsbManager, LocationManager, TextToSpeech, permissions, folders, called through JNI), `src/media` (NDK Camera2 and the motion sensors). `AndroidManifest.xml` |
 | `crates/robocar_core` | The car as one process: the 20 Hz control thread, the controller, the safety governor, the navigator, the VESC driver, the obstacles from the camera. `tests/drive`: closed-loop drives on a simulated car |
 | `crates/robocar_autonomy` | The decisions as plain functions: GPS geometry, route import (Google Maps, KML, GPX, ...), pure pursuit, clearance along the steering arc, the safety rules, camera geometry, the cone colour detector, music and announcement policy |
+| `crates/robocar_sim` | The simulated car: physics, an emulated VESC, the phone's GNSS, gyroscope, accelerometer, compass, barometer and camera as models, and the in-app simulator built on them; `robocar_core`'s closed-loop drives use the same models |
 | `crates/robocar_hw` | The VESC's serial protocol (framing, commands, telemetry), without I/O |
 | `crates/robocar_vision` | The detector: LibreYOLO9t, YOLOv9-T (TensorFlow Lite on the phone, tract on any other machine) and the cone colour detector; distances from where an object meets the ground |
 | `crates/robocar_tflite` | TensorFlow Lite from Rust: loads `libtensorflowlite_c.so` at run time with the NPU (NNAPI), GPU or CPU (XNNPACK), and `onnx2tflite`, which converts the ONNX model at build time |
@@ -302,7 +303,8 @@ The page has:
   circle) and *Reset steering trim* (after adjusting the servo or its linkage), and the
   car's latest alert (an impact, a stall, the light changing);
 - typed messages to speak, quick phrases, and an on/off switch for announcements;
-- music: situation music on/off, a track list, play/pause/stop, volume.
+- music: situation music on/off, a track list, play/pause/stop, volume;
+- the **Simulator** (below): on/off, a map of the simulated car, virtual obstacles.
 
 It asks for no password: anyone on the same network can use it, the E-STOP and the routes
 included. Use a network only the team is on. Only the page itself (or a client that sends
@@ -311,7 +313,48 @@ the same browser cannot. Requests that name the phone by a public DNS name are r
 web page whose own name was pointed at the phone's address could otherwise read the car's
 position and send commands as if it were the car's page. Open the page by the phone's IP
 address (or a local name such as `phone.local` or `phone.lan`). It also has a JSON API (`/api/status`, `/api/drive`, `/api/route`,
-`/api/speak`, `/api/music`), as the Pi version did.
+`/api/speak`, `/api/music`), as the Pi version did, and `/api/simulator`.
+
+### Simulator: trying the app without the car
+
+With no VESC connected the app can drive a **simulated car**, so the phone alone shows how
+everything works: the screen, the controller, the website, recording and driving routes,
+the governor stopping for a person the real camera sees, detours, E-STOP, pause and resume,
+announcements and music. It is off unless turned on.
+
+**Turning it on.** The button `SIMULATOR ON (no car)` above the bar on the phone's screen,
+or *Turn the simulator on* in the website's Simulator section, where a route can be chosen
+to start at. The simulated car starts at the first point of that route facing the second;
+else at `start_lat`/`start_lon` under `[simulator]`; else at the phone's last GPS fix,
+facing the compass's heading. Indoors without a fix, choose a route or set a start.
+`enabled = true` under `[simulator]` turns it on by itself once the app has found no VESC.
+
+**What is simulated and what is real.** The car's own code runs unchanged: the controller,
+the navigator, the safety governor and the VESC driver, through `Car::run_vesc`, talk to an
+emulated VESC (the real protocol, ERPM, servo, tachometer, its 1 s command timeout). The
+simulated car answers with speed lag, limited acceleration and Ackermann steering. In place
+of the phone's own sensors the car gets a simulated GPS (once a second, late, with a
+wandering bias and noise: `gps_noise`, 3 m by default), gyroscope, accelerometer, compass
+and barometer; the phone's are read and dropped. **The camera stays real**: what it sees
+goes to the car, so a person stepping in front of the phone stops the simulated car. The
+virtual obstacles (*Person ahead*, *Cone ahead*, *Parked car ahead*, a distance ahead of
+the simulated car) are added to its detections as the camera would see them, through the
+same field of view. `real_camera = false` gives the car the virtual obstacles alone. The
+controller, the website, the sound and the routes are all real.
+
+**While simulating** the screen has a yellow `SIMULATION` banner on the picture, the line
+"SIMULATION: no car; ...", "VESC: simulated", and a map (north up: the route white, where
+the car went green, GPS fixes yellow dots, obstacles red, the car yellow with its heading).
+The website has a `SIMULATION` banner on top and the same map in its Simulator section; the
+status JSON's `simulator` key has it in metres east and north of the start. What the car
+learns while simulating (the compass's offset, the steering trim) is not kept.
+
+**Switching is a stop.** Turning the simulator on or off engages the emergency stop, and
+it is released as always (3 s after the last tap). Commands meant for nothing could
+otherwise start something real, or the other way round. Plugging a VESC in while
+simulating ends the simulation at once, with the emergency stop engaged and announced. The
+real VESC's link opens only after that, and stays stopped until someone releases it. The
+simulator cannot be turned on while a VESC is connected (or before the app has looked).
 
 ## Autonomy
 
@@ -720,7 +763,8 @@ One file, `robocar.toml`, with a table per part: `[vesc]` (gains, servo limits, 
 `[teleop]` (the controller's speeds), `[safety]` (car outline, stopping, speed limits,
 obstacle radii), `[navigator]` (cruising, pursuit, GPS, detours, recording), `[detector]`
 (classes, accelerator, where the camera sits, cone colours), `[audio]` (sound, voice, the
-website's address) and `[camera]` (stream size and rate). `config/robocar.toml` is the
+website's address), `[camera]` (stream size and rate) and `[simulator]` (trying the app
+without the car). `config/robocar.toml` is the
 shipped one, with every key documented; the defaults in the code are the same values.
 
 **Calibrate before driving.** `speed_to_erpm_gain`, `steering_angle_to_servo_gain/offset`
@@ -748,7 +792,8 @@ No phone and no car were available. Everything ran on Linux (x86_64) without har
   only been compiled.
 * **Closed-loop drives**, `crates/robocar_core/tests/drive`: the car's own control code (the
   controller, the navigator, the governor and the VESC driver, exactly as the app runs them)
-  drives a simulated car (actuator lag, steering trim, odometry error) with a simulated
+  drives a simulated car (`crates/robocar_sim`: actuator lag, steering trim, odometry
+  error) with a simulated
   phone GNSS (1 Hz, noise, a wandering bias, latency), gyroscope and camera with detector
   (about 65° wide, distance noise, missed objects, latency, frames without the model). The
   scenarios assert on what the car physically did: routes of four shapes under several kinds
@@ -763,6 +808,13 @@ No phone and no car were available. Everything ran on Linux (x86_64) without har
   cargo test -p robocar_core --test drive -- --nocapture --test-threads=1
   ```
   prints what the car did in each.
+* **The in-app simulator**, `cargo test -p robocar_sim`: the car's own code drives the
+  emulated VESC through `Car::run_vesc` in real time (it moves, the E-STOP stops it, the
+  odometry matches the distance driven); a route driven end to end; a person seen by the
+  camera and a virtual one stop it; switching on or off and a real VESC appearing engage the
+  stop; the `[simulator]` table with nonsense. The website's simulator section and API, and
+  the screen's button and map with empty and nonsense data, are tested in `robocar_audio`
+  and `robocar_android`.
 
   The Pi's scenarios with walls, kerbs and reversing at a wall are gone: on the phone the
   car would fail them ([What the camera cannot see](#what-the-camera-cannot-see)).
@@ -896,6 +948,11 @@ computer.
    from `music/idle`.
 7. **Background.** Press home and come back: the bar is yellow, "The app was in the
    background", and the website refuses Release until the app is back.
+8. **Simulator.** With no VESC, tap `SIMULATOR ON (no car)` (or use the website; see
+   [Simulator](#simulator-trying-the-app-without-the-car)): the stop engages, the banner and
+   the map appear. Release, hold LB and drive the simulated car with the sticks; record a
+   short route and drive it; stand in front of the camera while it drives and see it stop.
+   Plug the VESC in while it simulates: the simulation ends with the stop engaged.
 
 ### 2. On a stand: the VESC and the controller
 
@@ -993,7 +1050,7 @@ cargo test
 
 runs the workspace's default members (everything except `crates/robocar_android`'s
 Android-only parts: `robocar_hw`, `robocar_autonomy`, `robocar_core`, `robocar_vision`,
-`robocar_audio`, `robocar_tflite` and `tools/apkpack`) on any Linux machine. On Linux
+`robocar_audio`, `robocar_tflite`, `robocar_sim` and `tools/apkpack`) on any Linux machine. On Linux
 `robocar_audio` plays through ALSA, so the ALSA headers are needed (`libasound2-dev` and
 `pkg-config` on Ubuntu). The app crate's host-testable logic:
 
@@ -1029,8 +1086,8 @@ and `python3` (XNNPACK's CMake runs two small scripts; standard library only). I
 are pinned in `third_party/tflite/version.env` and `deps.lock`. It is only for these tests:
 the APK uses Google's prebuilt library.
 
-`config/robocar.toml` is parsed by the tests of `robocar_core`, `robocar_vision` and
-`robocar_audio` (`tests/shipped_config.rs`): a key the code does not know fails them. Run the
+`config/robocar.toml` is parsed by the tests of `robocar_core`, `robocar_vision`,
+`robocar_audio` (`tests/shipped_config.rs`) and `robocar_sim`: a key the code does not know fails them. Run the
 closed-loop drives after changing the governor, the navigator or the defaults.
 
 ## License

@@ -150,6 +150,20 @@ mod tests {
         assert_eq!((g.white_sigma, g.bias_sigma), (0.0, 0.0));
     }
 
+    /// config/robocar.toml's [simulator] is the defaults, and documents every key (the start
+    /// ones commented out).
+    #[test]
+    fn the_shipped_table_is_the_defaults() {
+        let doc: toml::Table = include_str!("../../../config/robocar.toml").parse().unwrap();
+        let t = doc["simulator"].as_table().unwrap();
+        assert_eq!(SimConfig::from_table(t), (SimConfig::default(), vec![]));
+        let text = include_str!("../../../config/robocar.toml");
+        let section = &text[text.find("[simulator]").unwrap()..];
+        for key in ["enabled", "gps_noise", "start_lat", "start_lon", "start_heading", "speed_lag", "max_accel", "wheelbase", "real_camera"] {
+            assert!(section.contains(&format!("{key} = ")), "{key}");
+        }
+    }
+
     #[test]
     fn nonsense_is_the_default_with_an_error() {
         for (text, key) in [

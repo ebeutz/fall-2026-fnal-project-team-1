@@ -192,7 +192,7 @@ fn clip(x0: f64, y0: f64, x1: f64, y1: f64, w: f64, h: f64, pad: f64) -> Option<
             }
         }
     }
-    (t0 <= t1).then(|| (x0 + t0 * dx, y0 + t0 * dy, x0 + t1 * dx, y0 + t1 * dy))
+    (t0 <= t1).then_some((x0 + t0 * dx, y0 + t0 * dy, x0 + t1 * dx, y0 + t1 * dy))
 }
 
 #[cfg(test)]
