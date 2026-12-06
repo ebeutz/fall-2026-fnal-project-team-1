@@ -490,38 +490,53 @@ fn check_model(e: &dyn engine::Engine, names: usize) -> Result<(), String> {
 /// distance or angle, a camera not above the ground. (A NaN `conf` would find objects
 /// everywhere, a NaN height or field of view would put no one in the path, a negative
 /// height would put everyone behind the car.)
-fn usable(mut cfg: DetectorConfig) -> DetectorConfig {
-    let d = DetectorConfig::default();
-    let fix64 = |name: &str, v: &mut f64, ok: fn(f64) -> bool, default: f64| {
-        if !ok(*v) {
-            log::error!("[detector] {name} = {v} cannot be used: {default} instead");
-            *v = default;
-        }
-    };
-    let finite: fn(f64) -> bool = f64::is_finite;
-    fix64("max_rate", &mut cfg.max_rate, |v| !v.is_nan(), d.max_rate);
-    fix64("hfov_deg", &mut cfg.hfov_deg, finite, d.hfov_deg);
-    fix64("camera_x", &mut cfg.camera_x, finite, d.camera_x);
-    fix64("camera_height", &mut cfg.camera_height, |v| v.is_finite() && v > 0.0, d.camera_height);
-    fix64("camera_yaw_deg", &mut cfg.camera_yaw_deg, finite, d.camera_yaw_deg);
-    fix64("camera_pitch_deg", &mut cfg.camera_pitch_deg, finite, d.camera_pitch_deg);
-    fix64("half_width", &mut cfg.half_width, finite, d.half_width);
-    fix64("path_margin", &mut cfg.path_margin, finite, d.path_margin);
-    fix64("person_margin", &mut cfg.person_margin, finite, d.person_margin);
-    fix64("in_path_range", &mut cfg.in_path_range, |v| !v.is_nan(), d.in_path_range);
-    fix64("cone_height", &mut cfg.cone_height, finite, d.cone_height);
-    let fix32 = |name: &str, v: &mut f32, default: f32| {
-        if v.is_nan() {
-            log::error!("[detector] {name} = NaN cannot be used: {default} instead");
-            *v = default;
-        }
-    };
-    fix32("conf", &mut cfg.conf, d.conf);
-    fix32("cone_hue_min", &mut cfg.cone_hue_min, d.cone_hue_min);
-    fix32("cone_hue_max", &mut cfg.cone_hue_max, d.cone_hue_max);
-    fix32("cone_sat_min", &mut cfg.cone_sat_min, d.cone_sat_min);
-    fix32("cone_val_min", &mut cfg.cone_val_min, d.cone_val_min);
+fn usable(cfg: DetectorConfig) -> DetectorConfig {
+    let (cfg, errors) = cfg.checked();
+    for e in errors {
+        log::error!("{e}");
+    }
     cfg
+}
+
+impl DetectorConfig {
+    /// The config with every value the detector cannot use replaced by its default (see
+    /// `usable`), and one error for each, naming the key, for the screen and the website as
+    /// the other tables' errors are ("robocar.toml [detector] camera_height = -0.2 cannot
+    /// be used: 0.2 instead"). `Detector::new` does the same by itself and only logs.
+    pub fn checked(mut self) -> (DetectorConfig, Vec<String>) {
+        let d = DetectorConfig::default();
+        let mut errors = Vec::new();
+        let mut fix64 = |name: &str, v: &mut f64, ok: fn(f64) -> bool, default: f64| {
+            if !ok(*v) {
+                errors.push(format!("robocar.toml [detector] {name} = {v} cannot be used: {default} instead"));
+                *v = default;
+            }
+        };
+        let finite: fn(f64) -> bool = f64::is_finite;
+        fix64("max_rate", &mut self.max_rate, |v| !v.is_nan(), d.max_rate);
+        fix64("hfov_deg", &mut self.hfov_deg, finite, d.hfov_deg);
+        fix64("camera_x", &mut self.camera_x, finite, d.camera_x);
+        fix64("camera_height", &mut self.camera_height, |v| v.is_finite() && v > 0.0, d.camera_height);
+        fix64("camera_yaw_deg", &mut self.camera_yaw_deg, finite, d.camera_yaw_deg);
+        fix64("camera_pitch_deg", &mut self.camera_pitch_deg, finite, d.camera_pitch_deg);
+        fix64("half_width", &mut self.half_width, finite, d.half_width);
+        fix64("path_margin", &mut self.path_margin, finite, d.path_margin);
+        fix64("person_margin", &mut self.person_margin, finite, d.person_margin);
+        fix64("in_path_range", &mut self.in_path_range, |v| !v.is_nan(), d.in_path_range);
+        fix64("cone_height", &mut self.cone_height, finite, d.cone_height);
+        let mut fix32 = |name: &str, v: &mut f32, default: f32| {
+            if v.is_nan() {
+                errors.push(format!("robocar.toml [detector] {name} = nan cannot be used: {default} instead"));
+                *v = default;
+            }
+        };
+        fix32("conf", &mut self.conf, d.conf);
+        fix32("cone_hue_min", &mut self.cone_hue_min, d.cone_hue_min);
+        fix32("cone_hue_max", &mut self.cone_hue_max, d.cone_hue_max);
+        fix32("cone_sat_min", &mut self.cone_sat_min, d.cone_sat_min);
+        fix32("cone_val_min", &mut self.cone_val_min, d.cone_val_min);
+        (self, errors)
+    }
 }
 
 fn load_names(path: &str) -> Vec<String> {

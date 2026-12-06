@@ -21,8 +21,8 @@ button.estop{width:100%;background:#d62828;color:#fff;border:3px solid #ff8787;f
 {{simulator}}
 <section id="routes"><h2>Routes</h2>
 <p>Plan a route in <a href="https://www.google.com/mymaps" rel="noreferrer" target="_blank">Google My Maps</a>: draw a line along the path, then ⋮ → Export to KML/KMZ → "Export as KML" (not KMZ), and upload the file here. GPX and GeoJSON files, a Google Maps directions link with coordinates, or one "lat,lon" per line work too. Route files can also be copied over USB into <code>{{routes_folder}}/</code> on the phone.</p>
-<form method="post" action="/route" enctype="multipart/form-data"><input name="name" placeholder="Route name (optional for files)" maxlength="64" aria-label="Route name"><input name="file" type="file" accept=".kml,.gpx,.geojson,.json,.csv,.txt" aria-label="Route file"><textarea name="text" rows="3" placeholder="…or paste KML/GPX, a Google Maps link, or lat,lon lines" aria-label="Route as text"></textarea><button class="primary">Save route</button></form>
-<h2>Record a route</h2><p>Drive (or push) the car along the path with GPS fix; a waypoint is stored every 2 m.</p>{{record_block}}
+<form method="post" action="/route" enctype="multipart/form-data"><input name="name" placeholder="Route name (optional for files)" maxlength="64" aria-label="Route name"><input name="file" type="file" accept=".kml,.gpx,.geojson,.json,.csv,.txt,.url" aria-label="Route file"><textarea name="text" rows="3" placeholder="…or paste KML/GPX, a Google Maps link, or lat,lon lines" aria-label="Route as text"></textarea><button class="primary">Save route</button></form>
+<h2>Record a route</h2><p>Drive (or push) the car along the path with GPS fix; {{record_spacing}}.</p>{{record_block}}
 {{delete_block}}</section>
 
 <section id="camera"><h2>Camera sees</h2>{{seen}}{{camera_calibration}}

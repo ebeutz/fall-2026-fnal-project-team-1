@@ -618,7 +618,9 @@ impl Drive for Car {
         // The governor's own state, not the last reported status (up to a cycle old):
         // engaged or released a moment ago shows at once. (A page reloaded right after
         // "Release" used to show "EMERGENCY STOP ENGAGED" under "Emergency stop released".)
-        d.estop = lock(&self.control).governor.estop();
+        let c = lock(&self.control);
+        d.estop = c.governor.estop();
+        d.record_spacing = c.cfg.navigator.record_spacing;
         d
     }
 

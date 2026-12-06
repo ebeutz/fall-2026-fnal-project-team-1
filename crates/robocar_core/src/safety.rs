@@ -1534,9 +1534,10 @@ mod turning_blind {
     }
 
     /// The table the team agreed to (README, "Safety governor"): about 1.8 m/s at 5° of
-    /// steering, 0.7 m/s at 10°, stopped from 13.1° (the speed reaches `min_speed`; the camera's 65°
-    /// see none of the path from 13.3°), the same turning either way, slower the more the wheels are turned; and
-    /// straight ahead nothing changes. The status says why. The steering is never changed.
+    /// steering, 0.7 m/s at 10°, stopped from 13.1° (the speed reaches `min_speed`; the
+    /// camera's 65° see none of the path from 13.3°), the same turning either way, slower
+    /// the more the wheels are turned; and straight ahead nothing changes. The status says
+    /// why. The steering is never changed.
     #[test]
     fn the_speed_in_a_turn_is_what_the_camera_sees_of_it() {
         let c = SafetyConfig::default();

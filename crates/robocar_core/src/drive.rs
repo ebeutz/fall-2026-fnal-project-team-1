@@ -19,6 +19,8 @@ pub struct DriveSnapshot {
     pub route: String,
     pub recording: bool,
     pub recorded_points: u32,
+    /// A recorded route keeps a point every this many metres (`[navigator] record_spacing`).
+    pub record_spacing: f64,
     pub waypoint_index: u32,
     pub waypoint_count: u32,
     pub route_length: f64,
@@ -64,6 +66,7 @@ impl Default for DriveSnapshot {
             route: String::new(),
             recording: false,
             recorded_points: 0,
+            record_spacing: crate::config::NavConfig::default().record_spacing,
             waypoint_index: 0,
             waypoint_count: 0,
             route_length: 0.0,

@@ -266,6 +266,9 @@ fn start(app: &AndroidApp, process: &'static Process) -> Arc<Shared> {
         errors.push(format!("robocar.toml [detector]: {e}"));
         DetectorConfig::default()
     });
+    // Values it cannot use (nan, a camera not above the ground): on the screen, as above.
+    let (detector_cfg, detector_errors) = detector_cfg.checked();
+    errors.extend(detector_errors);
     let camera_cfg: CameraConfig = toml::Value::Table(split.camera.clone()).try_into().unwrap_or_else(|e| {
         errors.push(format!("robocar.toml [camera]: {e}"));
         CameraConfig::default()

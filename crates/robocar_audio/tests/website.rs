@@ -723,6 +723,7 @@ fn hostile_snapshot(p: &str) -> DriveSnapshot {
         route: p.into(),
         recording: true,
         recorded_points: 3,
+        record_spacing: 2.0,
         waypoint_index: 1,
         waypoint_count: 4,
         route_length: 120.0,

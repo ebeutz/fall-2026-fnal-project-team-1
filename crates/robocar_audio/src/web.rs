@@ -708,6 +708,18 @@ fn sim_json(s: &SimSnapshot) -> Value {
     })
 }
 
+/// "a waypoint is stored every 2 m", as the navigator records (`[navigator] record_spacing`).
+fn record_spacing_text(spacing: f64) -> String {
+    if (0.01..1000.0).contains(&spacing) {
+        // 2 → "2", 0.5 → "0.5", 2.25 → "2.25".
+        let n = format!("{spacing:.2}");
+        let n = n.trim_end_matches('0').trim_end_matches('.');
+        format!("a waypoint is stored every {n} m")
+    } else {
+        "waypoints are stored as it moves".to_owned()
+    }
+}
+
 fn fmt_m(m: f64) -> String {
     if !m.is_finite() {
         "–".into()
@@ -1309,6 +1321,7 @@ fn render_page_with(status: &Status, d: &DriveSnapshot, sim: Option<&SimSnapshot
             ("route_map", &route_map),
             ("maps_link", &maps),
             ("record_block", &record_block),
+            ("record_spacing", &record_spacing_text(d.record_spacing)),
             ("delete_block", &delete_block),
             ("seen", &seen_html(d)),
             ("camera_calibration", &calibration_html(d)),
@@ -1825,6 +1838,7 @@ mod tests {
                 route: t[0].into(),
                 recording: r & 4 != 0,
                 recorded_points: (r >> 8) as u32,
+                record_spacing: n[15],
                 waypoint_index: if r & 8 != 0 { u32::MAX } else { (r >> 16) as u32 % 5 },
                 waypoint_count: (r >> 24) as u32 % 7,
                 route_length: n[0],
@@ -1906,6 +1920,30 @@ mod tests {
                     }
                 }
             }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The page says what the navigator does when recording (`[navigator] record_spacing`),
+    /// not a fixed "every 2 m"; and its file picker offers every kind of route file the
+    /// routes folder holds (".url", a saved Google Maps link, was not offered).
+    #[test]
+    fn the_page_follows_the_settings_and_offers_every_route_file() {
+        let (app, _, dir) = test_app("spacing");
+        let page = |spacing: f64| render_page_with(&app.audio.status(), &DriveSnapshot { record_spacing: spacing, ..Default::default() }, None, &dir, None, None);
+        assert!(page(2.0).contains("a waypoint is stored every 2 m."));
+        for (spacing, says) in [(5.0, "every 5 m."), (0.5, "every 0.5 m."), (2.25, "every 2.25 m.")] {
+            let html = page(spacing);
+            assert!(html.contains(says) && !html.contains("every 2 m"), "{spacing}: {}", &html[html.find("Record a route").unwrap()..][..200]);
+        }
+        for spacing in [f64::NAN, 0.0, -1.0, f64::INFINITY] {
+            assert!(page(spacing).contains("waypoints are stored as it moves."), "{spacing}");
+        }
+        let html = page(2.0);
+        let accept = html.split("accept=\"").nth(1).map(|r| &r[..r.find('"').unwrap()]).unwrap();
+        let offered: Vec<&str> = accept.split(',').collect();
+        for ext in ROUTE_EXTENSIONS {
+            assert!(offered.contains(&format!(".{ext}").as_str()), ".{ext} is not offered: {accept}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

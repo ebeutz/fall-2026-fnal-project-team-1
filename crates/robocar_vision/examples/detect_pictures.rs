@@ -4,12 +4,14 @@
 //!
 //! ```text
 //! cargo run --release -p robocar_vision --example detect_pictures -- \
-//!     LibreYOLO9t.onnx photo.jpg [more.jpg ...] [--threads 4] [--frame 640x480] [--repeat 5] [--pitch 0]
+//!     LibreYOLO9t.onnx photo.jpg [more.jpg ...] [--threads 4] [--frame 640x480] [--repeat 5] [--pitch 0] [--all-classes]
 //! ```
 //!
 //! Each picture is scaled and centre-cropped to the camera's frame size (`--frame`), then
 //! processed `--repeat` times once the model has loaded; `--pitch` is the camera tilt the
-//! phone's gravity would report (deg, down positive).
+//! phone's gravity would report (deg, down positive). Only the configured classes are
+//! reported (`[detector] classes`, as on the phone); `--all-classes` lists every class the
+//! model finds.
 use anyhow::{bail, Context as _, Result};
 use image::imageops::FilterType;
 use robocar_vision::{CameraPose, Detector, DetectorConfig};
@@ -18,12 +20,13 @@ use std::time::{Duration, Instant};
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    let (mut pos, mut threads, mut frame, mut repeat, mut pitch) = (Vec::new(), 4usize, (640u32, 480u32), 5usize, 0.0f64);
+    let (mut pos, mut threads, mut frame, mut repeat, mut pitch, mut all) = (Vec::new(), 4usize, (640u32, 480u32), 5usize, 0.0f64, false);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--threads" => threads = args.next().context("--threads needs a count")?.parse()?,
             "--repeat" => repeat = args.next().context("--repeat needs a count")?.parse::<usize>()?.max(1),
             "--pitch" => pitch = args.next().context("--pitch needs degrees")?.parse()?,
+            "--all-classes" => all = true,
             "--frame" => {
                 let v = args.next().context("--frame needs WxH")?;
                 let (w, h) = v.split_once('x').context("--frame needs WxH")?;
@@ -33,9 +36,12 @@ fn main() -> Result<()> {
         }
     }
     let Some((model, pictures)) = pos.split_first().filter(|(_, p)| !p.is_empty()) else {
-        bail!("usage: detect_pictures <model.onnx> <picture>... [--threads n] [--frame WxH] [--repeat n] [--pitch deg]")
+        bail!("usage: detect_pictures <model.onnx> <picture>... [--threads n] [--frame WxH] [--repeat n] [--pitch deg] [--all-classes]")
     };
-    let cfg = DetectorConfig { threads, max_rate: 60.0, classes: vec![], ..DetectorConfig::default() };
+    let mut cfg = DetectorConfig { threads, max_rate: 60.0, ..DetectorConfig::default() };
+    if all {
+        cfg.classes.clear();
+    }
     let mut det = Detector::new(cfg, Some(model.into()));
     let pose = CameraPose { hfov_deg: None, pitch_deg: Some(pitch) };
     let (w, h) = frame;
@@ -50,7 +56,8 @@ fn main() -> Result<()> {
         std::thread::sleep(Duration::from_millis(50));
     }
     println!("model loaded in {:.1} s: {}", t.elapsed().as_secs_f64(), det.model_status());
-    println!("camera: {}", det.calibration_summary());
+    // The tilt is the one given, standing in for the phone's gravity reading.
+    println!("camera: {}", det.calibration_summary().replace("(gravity)", "(--pitch)"));
 
     for picture in pictures {
         let img = image::open(picture).with_context(|| picture.clone())?.to_rgb8();

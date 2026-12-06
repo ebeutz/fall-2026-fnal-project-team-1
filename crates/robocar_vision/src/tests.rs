@@ -975,6 +975,17 @@ fn config_values_that_cannot_be_used_get_their_defaults() {
     let d = Detector::new(cfg, None);
     let def = DetectorConfig::default();
     assert_eq!((d.cfg.conf, d.cfg.camera_height, d.cfg.hfov_deg, d.cfg.max_rate, d.cfg.person_margin, d.cfg.cone_sat_min), (def.conf, def.camera_height, def.hfov_deg, def.max_rate, def.person_margin, def.cone_sat_min));
+    // The same values as errors naming each key, for the screen (they were only logged,
+    // while every other table's mistakes are shown).
+    let cfg: DetectorConfig = toml::from_str("conf = nan\ncamera_height = -0.2\nhfov_deg = inf\nmax_rate = nan\nperson_margin = nan\ncone_sat_min = nan").unwrap();
+    let (checked, errors) = cfg.checked();
+    assert_eq!(checked, d.cfg);
+    assert_eq!(errors.len(), 6, "{errors:?}");
+    for key in ["conf", "camera_height", "hfov_deg", "max_rate", "person_margin", "cone_sat_min"] {
+        assert!(errors.iter().any(|e| e.starts_with(&format!("robocar.toml [detector] {key} = ")) && e.contains("cannot be used")), "{key}: {errors:?}");
+    }
+    assert!(errors.iter().any(|e| e.contains("camera_height = -0.2 cannot be used: 0.2 instead")), "{errors:?}");
+    assert!(DetectorConfig::default().checked().1.is_empty());
     // Values that are odd but usable stay.
     let d = Detector::new(DetectorConfig { camera_height: 1.2, max_rate: f64::INFINITY, in_path_range: f64::INFINITY, camera_pitch_deg: -10.0, ..fast() }, None);
     assert_eq!((d.cfg.camera_height, d.cfg.max_rate, d.cfg.in_path_range, d.cfg.camera_pitch_deg), (1.2, f64::INFINITY, f64::INFINITY, -10.0));
