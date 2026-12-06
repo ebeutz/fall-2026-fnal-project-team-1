@@ -57,7 +57,7 @@ learn_steering_gain = true
 # emergency stop. Android maps the buttons itself, so there are no axis numbers to set.
 # At full stick: the speed (m/s), the speed with RB held (m/s), the steering (rad).
 max_speed = 1.0
-turbo_speed = 2.5
+turbo_speed = 2.0
 max_steering = 0.4
 invert_throttle = false
 invert_steering = false
@@ -87,8 +87,9 @@ max_steering = 0.26
 stop_distance = 0.35
 decel = 1.0
 reaction_time = 0.5
-# Speed limits forward and reversing, whoever drives (m/s).
-max_speed = 3.0
+# Speed limits forward and reversing, whoever drives (m/s). Shipped at 2.0 (with
+# [teleop] turbo_speed): raise them only once braking has been measured (First drive).
+max_speed = 2.0
 max_reverse = 1.0
 # Speed allowed while the camera is not delivering detections (0 = do not move).
 blind_speed = 0.0

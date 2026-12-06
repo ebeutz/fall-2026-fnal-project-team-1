@@ -198,7 +198,7 @@ impl Default for TeleopConfig {
     fn default() -> Self {
         TeleopConfig {
             max_speed: 1.0,
-            turbo_speed: 2.5,
+            turbo_speed: 2.0,
             max_steering: 0.4,
             invert_throttle: false,
             invert_steering: false,
@@ -306,7 +306,7 @@ impl Default for SafetyConfig {
             stop_distance: 0.35,
             decel: 1.0,
             reaction_time: 0.5,
-            max_speed: 3.0,
+            max_speed: 2.0,
             max_reverse: 1.0,
             blind_speed: 0.0,
             min_speed: 0.2,

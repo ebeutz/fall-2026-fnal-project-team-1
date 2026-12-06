@@ -264,7 +264,7 @@ RX/RY on pads Android has no layout file for), so there are no numbers to config
 |---|---|
 | **LB** (hold) | dead-man button: the car drives only while it is held |
 | left stick up/down | speed, up to `max_speed` (1.0 m/s) |
-| **RB** (with LB) | turbo: up to `turbo_speed` (2.5 m/s) |
+| **RB** (with LB) | turbo: up to `turbo_speed` (2.0 m/s) |
 | right stick left/right | steering, up to `max_steering`; within `deadzone` (0.08) of the centre, straight ahead |
 | **B** | emergency stop (released on the screen or the website) |
 
@@ -1033,9 +1033,10 @@ computer.
     within 2-4 s. Drive into a kerb: "Stalled" and the throttle cut until the stick is let
     go. Drive hard over a bump and brake hard: no impact. If bumps trigger it, raise
     `impact_accel`; if the box does not, the phone may sit loose in its mount.
-20. **Braking.** From 1, 2 and 2.5 m/s to zero: measure the distance. `decel` must not be
-    more than the car really does, `reaction_time` not less than its delay. Until this is
-    measured keep `max_speed` and `turbo_speed` at 2.0 or below.
+20. **Braking.** From 1 and 2 m/s to zero: measure the distance. `decel` must not be
+    more than the car really does, `reaction_time` not less than its delay. `max_speed`
+    (`[safety]`) and `turbo_speed` ship at 2.0 m/s; raise them only after measuring the
+    braking from the higher speed too.
 21. **A person.** Walk into the path at 1 m/s: the car slows from about 4 m and stands about
     3 m away, and drives on by itself when the path is clear. Then walk beside the path,
     1 m and 2 m from it: note where the car stops for you and where it passes.
