@@ -24,3 +24,9 @@ serde.workspace = true
 serde_json = "1"
 tiny_http = "0.12"
 toml.workspace = true
+
+[dev-dependencies]
+# The website against the real car and the app's simulator (examples/web_sim.rs).
+robocar_sim.workspace = true
+# setrlimit, to run the website out of file descriptors (tests/website_resources.rs).
+libc.workspace = true

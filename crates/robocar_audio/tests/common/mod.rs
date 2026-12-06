@@ -214,11 +214,13 @@ pub struct Site {
 pub struct SiteOptions {
     pub sound: bool,
     pub synth: SynthMode,
+    /// The server's limits (None: the defaults `web::serve` uses).
+    pub limits: Option<web::ServerLimits>,
 }
 
 impl Default for SiteOptions {
     fn default() -> Self {
-        SiteOptions { sound: false, synth: SynthMode::Ok }
+        SiteOptions { sound: false, synth: SynthMode::Ok, limits: None }
     }
 }
 
@@ -240,7 +242,8 @@ pub fn site_with(tag: &str, o: SiteOptions) -> Site {
     let taps = Arc::new(EstopTaps::default());
     let app = App { audio: audio.clone(), drive: car.clone(), routes_dir: routes.clone(), estop_taps: taps.clone() };
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    thread::spawn(move || web::serve(app, &format!("127.0.0.1:{port}"), 2));
+    let limits = o.limits.unwrap_or_default();
+    thread::spawn(move || web::serve_with_limits(app, &format!("127.0.0.1:{port}"), 2, limits));
     for _ in 0..250 {
         if TcpStream::connect(("127.0.0.1", port)).is_ok() {
             return Site { port, car, audio, taps, routes, music, synth, dir };

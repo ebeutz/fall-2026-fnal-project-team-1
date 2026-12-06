@@ -51,6 +51,8 @@ const BY: usize = 6;
 /// χ² for 99.9 % with one and two degrees of freedom.
 const GATE_1: f64 = 10.83;
 const GATE_2: f64 = 13.82;
+/// A heading less certain than this (σ, rad) is no heading.
+const HEADING_LOST: f64 = std::f64::consts::FRAC_PI_2;
 /// How much history is kept for measurements that arrive late, s.
 const HISTORY: f64 = 3.0;
 /// Android's accuracy is the radius of 68 % confidence: 1.51 sigma per axis for a round
@@ -565,6 +567,27 @@ fn propagate(st: &mut State, t: f64, prm: &EstimatorParams) {
     // The steering angle's yaw rate is off by the trim (a few degrees of wheel angle
     // turn the car by 0.1 rad/s at speed): much less trusted than a gyroscope.
     p[YAW][YAW] += if st.gyro { prm.gyro_noise.powi(2) * dt } else { (0.03 + 0.1 * v.abs()).powi(2) * dt };
+    if st.yaw_known && p[YAW][YAW] > HEADING_LOST * HEADING_LOST {
+        // The heading is no longer known at all: a σ of more than a right angle is no
+        // heading, and linearised it gives the position an uncertainty that is long across
+        // the heading and thin along it, which rejected the true fixes after an hour by
+        // controller in a garage (6 km "error", the fixes 4 km along the thin side), and
+        // showed "heading ±354°". From here on it is not known, and the position may be
+        // anywhere around (the largest of its uncertainties, every way).
+        st.yaw_known = false;
+        p[YAW] = [0.0; N];
+        for row in p.iter_mut() {
+            row[YAW] = 0.0;
+        }
+        p[YAW][YAW] = 10.0;
+        let (a, b, c) = (p[X][X], p[Y][Y], p[X][Y]);
+        let largest = 0.5 * (a + b) + (0.25 * (a - b).powi(2) + c * c).sqrt();
+        // Adding λI - P_pos (positive semi-definite) keeps P positive.
+        p[X][X] = largest;
+        p[Y][Y] = largest;
+        p[X][Y] = 0.0;
+        p[Y][X] = 0.0;
+    }
     p[BG][BG] += 1e-5f64.powi(2) * dt;
     p[SCALE][SCALE] += 1e-3f64.powi(2) * dt;
     let qb = st.bias_var.max(prm.gps_bias.powi(2)) * (1.0 - a * a);

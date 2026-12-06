@@ -362,3 +362,39 @@ fn the_speaker_opens_or_says_why_without_hanging() {
         Err(_) => panic!("Speaker::open hung"),
     }
 }
+
+/// A burst of the same words (a quick phrase tapped again and again, the car repeating an
+/// announcement) waits once. Copies used to fill the queue, were said one after the other,
+/// and pushed out what else was waiting, a person's message included.
+#[test]
+fn a_burst_of_the_same_words_waits_once_and_pushes_nothing_out() {
+    let dir = TempDir::new("burst");
+    let synth = FakeSynth::new(SynthMode::Ok);
+    *synth.delay.lock().unwrap() = Duration::from_millis(150);
+    let a = audio_in(dir.path(), true, &synth);
+    let car: &dyn AudioSink = &AudioHandle(a.clone());
+    assert_eq!(a.speak("first"), Outcome::Accepted);
+    wait_asked(&synth, 1);
+    assert_eq!(a.speak("Please let me through."), Outcome::Accepted);
+    for _ in 0..6 {
+        assert_eq!(a.speak("Excuse me, please."), Outcome::Accepted);
+        car.announce("Person ahead. Stopping.");
+        assert_eq!(a.speak("  Excuse me, please.  "), Outcome::Accepted);
+    }
+    assert_eq!(a.status().queued, 3);
+    wait_quiet(&a);
+    assert_eq!(*synth.said.lock().unwrap(), ["first", "Please let me through.", "Excuse me, please.", "Person ahead. Stopping."]);
+    // Once said, the same words can be said again.
+    assert_eq!(a.speak("Excuse me, please."), Outcome::Accepted);
+    wait_quiet(&a);
+    assert_eq!(synth.said.lock().unwrap().last().map(String::as_str), Some("Excuse me, please."));
+    // A person's words that the car also announces are kept as the person's: they do not
+    // expire with the car's.
+    *synth.delay.lock().unwrap() = Duration::from_millis(300);
+    assert_eq!(a.speak("long one"), Outcome::Accepted);
+    wait_asked(&synth, 6);
+    car.announce("Thank you!");
+    assert_eq!(a.speak("Thank you!"), Outcome::Accepted);
+    wait_quiet(&a);
+    assert_eq!(synth.said.lock().unwrap().last().map(String::as_str), Some("Thank you!"));
+}

@@ -130,31 +130,55 @@ pub const CAMERA_NEAR: f64 = 0.3;
 /// that are a hazard on a turn are those on the circle the car drives.
 pub fn visible_along_arc(curvature: f64, view: &CameraView, front_x: f64, range: f64) -> f64 {
     let half = view.hfov / 2.0;
-    let seen = |s: f64| {
+    let point = |s: f64| {
         let (px, py) = if curvature.abs() < 1e-9 {
             (s, 0.0)
         } else {
             let a = curvature * s;
             (a.sin() / curvature, (1.0 - a.cos()) / curvature)
         };
-        let (dx, dy) = (px - view.x, py);
-        if dx.hypot(dy) < CAMERA_NEAR {
-            return true;
-        }
+        (px - view.x, py)
+    };
+    // Below the picture, and in it.
+    let near = |s: f64| {
+        let (dx, dy) = point(s);
+        dx.hypot(dy) < CAMERA_NEAR
+    };
+    let framed = |s: f64| {
+        let (dx, dy) = point(s);
         let bearing = (dy.atan2(dx) - view.yaw + PI).rem_euclid(TAU) - PI;
         bearing.abs() <= half
     };
+    let seen = |s: f64| near(s) || framed(s);
+    // A range that is not a number is no room (it came back as NaN, which `f64::min`
+    // ignores: no cap at all).
+    let range = if range.is_nan() { 0.0 } else { range.max(0.0) };
     if !(half > 0.0) || !curvature.is_finite() {
         return 0.0;
     }
-    // Straight ahead with the camera looking ahead: all of it.
-    if curvature.abs() < 1e-9 && view.yaw.abs() <= half {
+    // Straight ahead with the camera looking ahead: all of it, unless the lens is further
+    // ahead of the bumper than `CAMERA_NEAR` (the ground between is behind it).
+    if curvature.abs() < 1e-9 && view.yaw.abs() <= half && front_x > view.x - CAMERA_NEAR {
         return range;
     }
-    let limit = if range.is_finite() { range.max(0.0) } else { 50.0 };
+    let limit = if range.is_finite() { range } else { 50.0 };
     // The circle crosses each edge of the picture at most twice: samples 5 cm apart, then
-    // the crossing between two of them to a millimetre.
+    // the crossing between two of them to a millimetre. It also leaves the ground below
+    // the lens (`CAMERA_NEAR`) once, and may do so outside the picture and come into it a
+    // few centimetres on (a camera ahead of the bumper, aimed aside): between two samples
+    // in view, that sliver is looked for where it leaves.
     const STEP: f64 = 0.05;
+    let bisect = |mut lo: f64, mut hi: f64, inside: &dyn Fn(f64) -> bool, n: usize| {
+        for _ in 0..n {
+            let mid = 0.5 * (lo + hi);
+            if inside(front_x + mid) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        (lo, hi)
+    };
     let mut seen_to = 0.0;
     let mut i = 0;
     loop {
@@ -164,16 +188,13 @@ pub fn visible_along_arc(curvature: f64, view: &CameraView, front_x: f64, range:
                 return 0.0;
             }
             // Where between the last sample in view and this one it leaves the picture.
-            let (mut lo, mut hi) = (seen_to, room);
-            for _ in 0..6 {
-                let mid = 0.5 * (lo + hi);
-                if seen(front_x + mid) {
-                    lo = mid;
-                } else {
-                    hi = mid;
-                }
+            return bisect(seen_to, room, &seen, 6).0;
+        }
+        if i > 0 && near(front_x + seen_to) && !near(front_x + room) {
+            let (lo, hi) = bisect(seen_to, room, &near, 16);
+            if !framed(front_x + hi) {
+                return lo;
             }
-            return lo;
         }
         if room >= limit {
             return range;
@@ -661,7 +682,12 @@ impl Governor {
                 "person last seen {:.1} m ahead, then the camera stopped: holding (engage and release the emergency stop to go on)",
                 person.unwrap_or(f64::NAN)
             ),
-            st::STOP_PERSON => format!("person {:.1} m ahead in the path", person.unwrap_or(f64::NAN)),
+            st::STOP_PERSON => match person {
+                Some(p) => format!("person {p:.1} m ahead in the path"),
+                // Gone from the path, held for RESTART_AFTER and RESTART_FRAMES before going
+                // on: there is no distance to show (it said "person NaN m ahead").
+                None => "person no longer in the path: going on once it stays clear".to_string(),
+            },
             st::STOP_OBSTACLE if requested < 0.0 => format!("obstacle {:.2} m behind", behind.unwrap_or(0.0)),
             st::SLOW if requested < 0.0 => format!("obstacle {:.1} m behind: limited to {:.2} m/s", behind.unwrap_or(0.0), d.limit),
             st::STOP_OBSTACLE if blind => format!("turning blind: straighten the wheels (the camera sees {:.1} m of this turn)", visible.unwrap_or(0.0)),
@@ -1508,8 +1534,8 @@ mod turning_blind {
     }
 
     /// The table the team agreed to (README, "Safety governor"): about 1.8 m/s at 5° of
-    /// steering, 0.7 m/s at 10°, stopped from about 14° (the camera's 65° see none of the
-    /// circle), the same turning either way, slower the more the wheels are turned; and
+    /// steering, 0.7 m/s at 10°, stopped from 13.1° (the speed reaches `min_speed`; the camera's 65°
+    /// see none of the path from 13.3°), the same turning either way, slower the more the wheels are turned; and
     /// straight ahead nothing changes. The status says why. The steering is never changed.
     #[test]
     fn the_speed_in_a_turn_is_what_the_camera_sees_of_it() {

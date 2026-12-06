@@ -17,7 +17,7 @@ use crate::control::Control;
 use crate::drive::{Drive, DriveSnapshot, SeenObject};
 use crate::msgs::{Cmd, Detections, Fix, Gamepad, Imu, Lighting, Magnetic, MagneticReference};
 use crate::navigator::NavStatus;
-use crate::platform::{AudioSink, VescTransport};
+use crate::platform::{AudioSink, Clock, VescTransport, WallClock};
 use crate::safety::SafetyStatus;
 use crate::vesc::{self, Reply};
 use robocar_autonomy::audio_policy::{self, Announcer, DriveState, MoodTracker, Seen};
@@ -102,6 +102,8 @@ struct Policy {
 }
 
 pub struct Car {
+    /// The real time in the app; a simulated one in tests (see [`Car::start_on`]).
+    clock: Arc<dyn Clock>,
     epoch: Instant,
     control: Mutex<Control>,
     reported: Mutex<Reported>,
@@ -131,7 +133,14 @@ fn fresh(t: Instant, now: Instant, secs: f64) -> bool {
 impl Car {
     /// Set the car up and start its control thread.
     pub fn start(cfg: Config, dirs: Dirs, audio: Arc<dyn AudioSink>) -> Arc<Car> {
-        let epoch = Instant::now();
+        Car::start_on(cfg, dirs, audio, Arc::new(WallClock))
+    }
+
+    /// As [`Car::start`], on `clock`: every time the car reads, every wait and its control
+    /// thread are the clock's (the app's is [`WallClock`]; tests run the whole car on a
+    /// simulated one).
+    pub fn start_on(cfg: Config, dirs: Dirs, audio: Arc<dyn AudioSink>, clock: Arc<dyn Clock>) -> Arc<Car> {
+        let epoch = clock.now();
         let mut control = Control::new(cfg.clone(), dirs.routes, epoch);
         if let Some(o) = load_compass(&dirs.data) {
             log::info!("compass: calibration loaded ({:.1}, {:.1}, {:.1} µT)", o[0], o[1], o[2]);
@@ -143,6 +152,7 @@ impl Car {
             control.steering.set_learned(trim, gain);
         }
         let car = Arc::new(Car {
+            clock: clock.clone(),
             epoch,
             vesc_cfg: cfg.vesc.checked(),
             control: Mutex::new(control),
@@ -158,12 +168,12 @@ impl Car {
             data: dirs.data,
         });
         let c = car.clone();
-        std::thread::Builder::new().name("robocar-control".into()).spawn(move || c.control_loop()).expect("cannot start the control thread");
+        clock.spawn("robocar-control", Box::new(move || c.control_loop())).expect("cannot start the control thread");
         car
     }
 
     fn control_loop(&self) {
-        let mut next = Instant::now();
+        let mut next = self.clock.now();
         let (mut last_status, mut last_nav, mut last_policy) = (None::<Instant>, None::<Instant>, None::<Instant>);
         let due = |last: &mut Option<Instant>, now: Instant, ms: u64| {
             let d = last.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(ms));
@@ -173,7 +183,7 @@ impl Car {
             d
         };
         while !self.shutdown.load(Ordering::SeqCst) {
-            let now = Instant::now();
+            let now = self.clock.now();
             let (cmd, safety, nav, alerts, learned, sensors) = {
                 let mut c = lock(&self.control);
                 let cmd = c.tick(now);
@@ -224,11 +234,11 @@ impl Car {
                 self.audio_policy(now);
             }
             next += CYCLE;
-            let now = Instant::now();
+            let now = self.clock.now();
             if next < now {
                 next = now;
             }
-            std::thread::sleep(next - now);
+            self.clock.sleep(next - now);
         }
     }
 
@@ -264,9 +274,12 @@ impl Car {
 
     /// A position from the phone's GNSS.
     pub fn on_fix(&self, fix: Fix) {
-        let now = Instant::now();
+        let now = self.clock.now();
         lock(&self.control).on_fix(&fix, now);
-        lock(&self.reported).fix = Some((fix, now));
+        // Not one the navigator ignores either: the screen showed "GPS NaN, NaN".
+        if robocar_autonomy::geo::LatLon::new(fix.lat, fix.lon).is_valid() {
+            lock(&self.reported).fix = Some((fix, now));
+        }
     }
 
     /// The phone's gyroscope about the vertical, rad/s counter-clockwise, measured at
@@ -326,14 +339,14 @@ impl Car {
     /// joystick node repeated it at 20 Hz), and with `connected: false` when it goes. The
     /// controller counts as gone `joy_timeout` after the last call.
     pub fn on_gamepad(&self, pad: Gamepad) {
-        let now = Instant::now();
+        let now = self.clock.now();
         lock(&self.control).on_gamepad(pad, now);
         lock(&self.reported).pad = Some((pad, now));
     }
 
     /// A camera frame's detections.
     pub fn on_detections(&self, d: &Detections) {
-        let now = Instant::now();
+        let now = self.clock.now();
         lock(&self.control).on_detections(d, now);
         let seen: Vec<SeenObject> = d.objects.iter().map(|o| SeenObject { class: o.class_name.clone(), distance: o.distance, in_path: o.in_path }).collect();
         {
@@ -388,15 +401,21 @@ impl Car {
     pub fn announce(&self, text: &str) {
         log::warn!("{text}");
         self.audio.announce(text);
-        lock(&self.reported).alert = Some((text.to_string(), Instant::now()));
+        lock(&self.reported).alert = Some((text.to_string(), self.clock.now()));
     }
 
     /// The simulator (`robocar_sim`) drives in place of the car (`true`), or no longer.
     /// While it does, the screen says so and what the compass and the steering learn is
     /// not saved; when it ends, both are back to what their files say (as at the start).
+    /// Either way the navigator forgets where the car is and which way it faces.
     pub fn set_simulation(&self, on: bool) {
         let mut c = lock(&self.control);
-        if self.simulating.swap(on, Ordering::SeqCst) == on || on {
+        if self.simulating.swap(on, Ordering::SeqCst) == on {
+            return;
+        }
+        // Another car in another place: the navigator's position and heading are not its.
+        c.navigator.relocated();
+        if on {
             return;
         }
         match load_compass(&self.data) {
@@ -404,14 +423,22 @@ impl Car {
             None => c.compass.restart_calibration(),
         }
         let _ = c.compass.take_learned();
+        // The simulated car's correction (up to 5° of servo) and its half-learnt trim are
+        // not this car's either: set_learned keeps them, and they steered the real car.
+        c.steering = robocar_autonomy::steering::SteeringLoop::new(c.steering.params.clone());
         match load_steering(&self.data).filter(|_| c.cfg.vesc.learn_trim) {
             Some((trim, gain)) => c.steering.set_learned(trim, gain),
             None => {
                 c.steering.reset();
-                let t = c.secs(Instant::now());
+                let t = c.secs(self.clock.now());
                 let _ = c.steering.take_learned(t);
             }
         }
+    }
+
+    /// The car's clock (the simulator runs on it too).
+    pub fn clock(&self) -> Arc<dyn Clock> {
+        self.clock.clone()
     }
 
     /// Whether the simulator drives.
@@ -427,7 +454,7 @@ impl Car {
 
     /// Engage (true) or release (false) the emergency stop.
     pub fn set_estop(&self, on: bool) {
-        lock(&self.control).set_estop(on, Instant::now());
+        lock(&self.control).set_estop(on, self.clock.now());
     }
 
     /// Drive the VESC over `link` until it fails (Err: reconnect and call again) or
@@ -443,12 +470,12 @@ impl Car {
         let result = vesc::run(
             link,
             &self.vesc_cfg,
-            || Instant::now().saturating_duration_since(self.epoch).as_secs_f64(),
+            || self.clock.now().saturating_duration_since(self.epoch).as_secs_f64(),
             &self.shutdown,
             || lock(&self.vesc_cmd).take(),
             |reply| match reply {
                 Reply::Telemetry(t) => {
-                    let now = Instant::now();
+                    let now = self.clock.now();
                     {
                         let mut c = lock(&self.control);
                         c.on_motor_current(t.values.current_motor);
@@ -476,15 +503,15 @@ impl Car {
     /// 300 ms for the stop to go out.
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
-        let until = Instant::now() + Duration::from_millis(300);
-        while self.vesc_running.load(Ordering::SeqCst) && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(5));
+        let until = self.clock.now() + Duration::from_millis(300);
+        while self.vesc_running.load(Ordering::SeqCst) && self.clock.now() < until {
+            self.clock.sleep(Duration::from_millis(5));
         }
     }
 
     /// A few short lines for the phone's own screen.
     pub fn screen_lines(&self) -> Vec<String> {
-        let now = Instant::now();
+        let now = self.clock.now();
         let r = lock(&self.reported);
         let mut lines = Vec::new();
         let simulating = self.simulating();
@@ -540,7 +567,7 @@ impl Car {
 
 impl Drive for Car {
     fn snapshot(&self) -> DriveSnapshot {
-        let now = Instant::now();
+        let now = self.clock.now();
         let r = lock(&self.reported);
         let mut d = DriveSnapshot::default();
         if let Some((n, t)) = &r.nav {
@@ -588,15 +615,17 @@ impl Drive for Car {
             }
         }
         drop(r);
-        // Engaged a moment ago: show it before the next status.
-        d.estop |= lock(&self.control).governor.estop();
+        // The governor's own state, not the last reported status (up to a cycle old):
+        // engaged or released a moment ago shows at once. (A page reloaded right after
+        // "Release" used to show "EMERGENCY STOP ENGAGED" under "Emergency stop released".)
+        d.estop = lock(&self.control).governor.estop();
         d
     }
 
     /// The navigator's answer (or what is wrong with the command) becomes its status
     /// message, as on the Pi; the command itself always arrives.
     fn command(&self, cmd: &str) -> Result<(), String> {
-        let now = Instant::now();
+        let now = self.clock.now();
         let mut c = lock(&self.control);
         // Not the navigator's: the compass's calibration.
         if cmd.trim().eq_ignore_ascii_case("calibrate compass") {
@@ -705,6 +734,49 @@ mod tests {
         runner.join().unwrap().unwrap();
         assert_eq!(told.lock().unwrap().last(), Some(&proto::STOP));
         assert!(!car.vesc_connected());
+    }
+
+    /// What a simulated car learns is not kept (no compass.txt, steering.txt unchanged), and
+    /// once the simulation ends nothing of it steers the real car: its gyro correction
+    /// (5° of servo here) stayed after `set_learned`, and turned the wheels while standing.
+    #[test]
+    fn a_simulation_leaves_nothing_behind() {
+        use robocar_autonomy::compass::{field_for, Reference};
+        use robocar_autonomy::steering::SteerInput;
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join(STEERING_FILE), "0.0314 0.9\n").unwrap();
+        let car = Car::start(Config::default(), Dirs { routes: dir.path().to_path_buf(), data: data.clone() }, Arc::new(Silent));
+        car.set_simulation(true);
+        {
+            let mut c = lock(&car.control);
+            // The simulated car: a compass circle, a trim forgotten, a car that pulls left.
+            let r = Reference { declination: 0.2, inclination: 1.0, strength: 45.0 };
+            c.compass.set_reference(r);
+            for k in 0..800 {
+                let t = 100.0 + k as f64 * 0.02;
+                c.compass.on_gyro(t, 0.5);
+                let f = field_for(&r, 0.5 * (t - 100.0));
+                c.compass.on_field(t, [f[0] + 10.0, f[1], f[2]], 0.0, 0.0);
+            }
+            c.steering.reset();
+            for k in 0..60 {
+                let i = SteerInput { t: 100.0 + k as f64 * 0.05, asked: 0.0, speed: 1.5, yaw_rate: Some(0.3), slipping: false, side_slope: None, feedback: true, learn_trim: false, learn_gain: false };
+                c.steering.update(&i);
+            }
+            assert!(c.steering.correction().abs() > 0.05, "{}", c.steering.correction());
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!data.join(COMPASS_FILE).exists(), "the simulated compass was kept");
+        assert_eq!(std::fs::read_to_string(data.join(STEERING_FILE)).unwrap(), "0.0314 0.9\n");
+        car.set_simulation(false);
+        {
+            let c = lock(&car.control);
+            assert_eq!(c.compass.offset(), None);
+            assert_eq!((c.steering.trim(), c.steering.gain(), c.steering.correction()), (0.0314, 0.9, 0.0));
+        }
+        car.shutdown();
     }
 
     /// The steering's trim is read from its file at the start, shown, and written back as

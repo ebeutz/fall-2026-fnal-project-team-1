@@ -71,9 +71,20 @@ jobs:
           key: test-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: test-${{ runner.os }}-
 
-      # The default members: everything except the app crate, which only builds for Android.
+      # The default members: everything except the app crate, whose library only builds for
+      # Android.
       - name: Test
         run: cargo test --locked
+
+      # The app's own logic, which builds and runs on the host too (USB descriptors and
+      # usbfs I/O, GNSS, gamepad, screen and touch areas, camera math, the lifecycle), and
+      # its JNI calls and manifest checked against the runner's newest android.jar (javap
+      # and api-versions.xml).
+      - name: Test the app's logic
+        run: |
+          jar=$(ls -d "$ANDROID_HOME"/platforms/android-*/android.jar 2>/dev/null | sort -V | tail -n 1)
+          echo "android.jar: ${jar:-none}"
+          ANDROID_PLATFORM_JAR=$jar cargo test --locked -p robocar_android
 
   apk:
     runs-on: ubuntu-24.04

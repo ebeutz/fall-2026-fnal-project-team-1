@@ -1128,7 +1128,7 @@ fn tensorflow_lite_runtime_situations() {
     for accel in [crate::Accelerator::Npu, crate::Accelerator::Gpu, crate::Accelerator::Auto] {
         let m = crate::Model::load(&path, accel, 1).unwrap();
         let d = m.device();
-        assert!(d.starts_with("XNNPACK CPU, 1 threads") && (d.contains("NNAPI") || d.contains("GPU")), "{accel:?}: {d}");
+        assert!(d.starts_with("XNNPACK CPU, 1 thread,") && (d.contains("NNAPI") || d.contains("GPU")), "{accel:?}: {d}");
     }
     // One model, used from several threads at once: the same answers.
     let m = std::sync::Arc::new(m);

@@ -72,9 +72,12 @@ impl Path {
         }
         let mut best = Projection { s: s_min.max(0.0), offset: f64::INFINITY };
         let mut best_d = f64::INFINITY;
-        for i in 1..self.pts.len() {
-            if self.cum[i] < s_min || self.cum[i - 1] > s_max {
-                continue;
+        // Only the segments in the window (the arc lengths only grow): a cycle on a route of a
+        // two days' recording looked at all its 200 000 segments, twice.
+        let first = self.cum.partition_point(|&c| c < s_min).max(1);
+        for i in first..self.pts.len() {
+            if self.cum[i - 1] > s_max {
+                break;
             }
             let (a, b) = (self.pts[i - 1], self.pts[i]);
             let (dx, dy) = (b.0 - a.0, b.1 - a.1);

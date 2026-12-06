@@ -2,10 +2,12 @@ use ascii::AsciiString;
 
 use std::io::Error as IoError;
 use std::io::Result as IoResult;
-use std::io::{BufReader, BufWriter, ErrorKind, Read};
+use std::io::{BufReader, BufWriter, ErrorKind, Read, Write};
 
 use std::net::SocketAddr;
 use std::str::FromStr;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::{Duration, Instant};
 
 use crate::common::{HTTPVersion, Method};
 use crate::util::RefinedTcpStream;
@@ -34,6 +36,31 @@ pub struct ClientConnection {
 
     // true if the connection goes through SSL
     secure: bool,
+
+    // robocar: longest time from the first byte of a request's head to its end.
+    head_timeout: Option<Duration>,
+    // robocar: when the first byte of the head being read arrived.
+    head_started: Option<Instant>,
+    // robocar: disconnected when the previous request's reply has been written (or
+    // abandoned). The next request is read only then: a client that pipelined requests
+    // and read no reply used to get a thread for each of them at once, all waiting to
+    // write.
+    previous_reply: Option<Receiver<()>>,
+}
+
+// robocar: a writer that tells, by dropping `_done`, that the reply has been written.
+struct DoneOnDrop<W: Write> {
+    inner: W,
+    _done: Sender<()>,
+}
+
+impl<W: Write> Write for DoneOnDrop<W> {
+    fn write(&mut self, buf: &[u8]) -> IoResult<usize> {
+        self.inner.write(buf)
+    }
+    fn flush(&mut self) -> IoResult<()> {
+        self.inner.flush()
+    }
 }
 
 // robocar: limits on the request head. tiny_http 0.12.0 read a header line of any length
@@ -64,9 +91,11 @@ enum ReadError {
 
 impl ClientConnection {
     /// Creates a new `ClientConnection` that takes ownership of the `TcpStream`.
+    // robocar: `head_timeout` added.
     pub fn new(
         write_socket: RefinedTcpStream,
         mut read_socket: RefinedTcpStream,
+        head_timeout: Option<Duration>,
     ) -> ClientConnection {
         let remote_addr = read_socket.peer_addr();
         let secure = read_socket.secure();
@@ -81,6 +110,9 @@ impl ClientConnection {
             next_header_source: first_header,
             no_more_requests: false,
             secure,
+            head_timeout,
+            head_started: None,
+            previous_reply: None,
         }
     }
 
@@ -105,7 +137,14 @@ impl ClientConnection {
         loop {
             let byte = self.next_header_source.by_ref().bytes().next();
 
+            // robocar: a read that timed out (SO_RCVTIMEO: WouldBlock on Linux) before any
+            // byte of the head is an idle connection, closed quietly; during the head it is
+            // a slow client, answered 408.
             let byte = match byte {
+                Some(Err(e)) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    let kind = if self.head_started.is_some() { ErrorKind::TimedOut } else { ErrorKind::WouldBlock };
+                    return Err(ReadError::ReadIoError(IoError::new(kind, e)));
+                }
                 Some(b) => b.map_err(ReadError::ReadIoError)?,
                 None => {
                     return Err(ReadError::ReadIoError(IoError::new(
@@ -125,6 +164,15 @@ impl ClientConnection {
                 });
             }
 
+            // robocar: the head as a whole must arrive within `head_timeout`.
+            match self.head_started {
+                None => self.head_started = Some(Instant::now()),
+                Some(t) if self.head_timeout.is_some_and(|limit| t.elapsed() > limit) => {
+                    return Err(ReadError::ReadIoError(IoError::new(ErrorKind::TimedOut, "request head too slow")));
+                }
+                Some(_) => {}
+            }
+
             // robocar: refuse a line over the limit instead of reading it without end.
             if buf.len() > limit {
                 return Err(too_long());
@@ -139,6 +187,7 @@ impl ClientConnection {
     /// Reads a request from the stream.
     /// Blocks until the header has been read.
     fn read(&mut self) -> Result<Request, ReadError> {
+        self.head_started = None;
         let (method, path, version, headers) = {
             // reading the request line
             let (method, path, version) = {
@@ -180,7 +229,10 @@ impl ClientConnection {
         };
 
         // building the writer for the request
-        let writer = self.sink.next().unwrap();
+        // robocar: one that tells when the reply is done (see `previous_reply`).
+        let (done, previous_reply) = channel();
+        let writer = DoneOnDrop { inner: self.sink.next().unwrap(), _done: done };
+        self.previous_reply = Some(previous_reply);
 
         // follow-up for next potential request
         let mut data_source = self.source.next().unwrap();
@@ -224,6 +276,12 @@ impl Iterator for ClientConnection {
         //  or is using HTTP 1.0, meaning that no new request will come
         if self.no_more_requests {
             return None;
+        }
+
+        // robocar: one request at a time: the next is read once the reply to the last
+        // has been written or abandoned.
+        if let Some(previous) = self.previous_reply.take() {
+            let _ = previous.recv();
         }
 
         loop {

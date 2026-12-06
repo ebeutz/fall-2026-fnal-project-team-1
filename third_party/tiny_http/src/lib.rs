@@ -98,7 +98,9 @@ use std::error::Error;
 use std::io::Error as IoError;
 use std::io::ErrorKind as IoErrorKind;
 use std::io::Result as IoResult;
-use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::collections::HashMap;
+use std::net::{IpAddr, Shutdown, TcpStream, ToSocketAddrs};
+use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc;
@@ -171,6 +173,74 @@ pub struct IncomingRequests<'a> {
     server: &'a Server,
 }
 
+// robocar: limits on what one client can hold of the server (see ROBOCAR.md).
+/// How long a client may take, and how many connections one address may hold.
+#[derive(Debug, Clone)]
+pub struct Limits {
+    /// Longest wait for any read from or write to a client: a client that sends nothing
+    /// (an idle kept-alive connection, a request or body that stalls) or reads nothing is
+    /// disconnected after this. None: no limit (tiny_http's own behaviour).
+    pub io_timeout: Option<Duration>,
+    /// Longest time from the first byte of a request's head to its end: a client that
+    /// trickles a head a byte at a time is answered 408 and disconnected after this.
+    pub head_timeout: Option<Duration>,
+    /// Most connections open at once from one IP address; more are closed when accepted.
+    pub per_address: Option<usize>,
+}
+
+impl Default for Limits {
+    /// 20 s for any read or write, 15 s for a request's head, 64 connections per address.
+    fn default() -> Self {
+        Limits { io_timeout: Some(Duration::from_secs(20)), head_timeout: Some(Duration::from_secs(15)), per_address: Some(64) }
+    }
+}
+
+impl Limits {
+    /// tiny_http's own behaviour: no limits at all.
+    pub fn none() -> Self {
+        Limits { io_timeout: None, head_timeout: None, per_address: None }
+    }
+}
+
+// robocar: how long the accept thread waits after an error before accepting again.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
+
+// robocar: a connection's place in the count of connections open from its address.
+struct Slot {
+    open: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    ip: Option<IpAddr>,
+}
+
+impl Slot {
+    /// A place for a connection from `ip` (None: not an IP connection, not counted), or
+    /// None if that address has `limit` connections open already.
+    fn take(open: &Arc<Mutex<HashMap<IpAddr, usize>>>, ip: Option<IpAddr>, limit: Option<usize>) -> Option<Slot> {
+        if let Some(ip) = ip {
+            let mut map = open.lock().unwrap_or_else(|p| p.into_inner());
+            let n = map.entry(ip).or_insert(0);
+            if limit.is_some_and(|limit| *n >= limit) {
+                return None;
+            }
+            *n += 1;
+        }
+        Some(Slot { open: open.clone(), ip })
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        if let Some(ip) = self.ip {
+            let mut map = self.open.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(n) = map.get_mut(&ip) {
+                *n -= 1;
+                if *n == 0 {
+                    map.remove(&ip);
+                }
+            }
+        }
+    }
+}
+
 /// Represents the parameters required to create a server.
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -231,6 +301,16 @@ impl Server {
         })
     }
 
+    // robocar: a server with limits.
+    /// A server on a specific address, with `limits` on what one client can hold of it.
+    pub fn http_limited<A>(addr: A, limits: Limits) -> Result<Server, Box<dyn Error + Send + Sync + 'static>>
+    where
+        A: ToSocketAddrs,
+    {
+        let listener = ConfigListenAddr::from_socket_addrs(addr)?.bind()?;
+        Self::from_listener_limited(listener, None, limits)
+    }
+
     /// Builds a new server that listens on the specified address.
     pub fn new(config: ServerConfig) -> Result<Server, Box<dyn Error + Send + Sync + 'static>> {
         let listener = config.addr.bind()?;
@@ -244,6 +324,16 @@ impl Server {
     pub fn from_listener<L: Into<Listener>>(
         listener: L,
         ssl_config: Option<SslConfig>,
+    ) -> Result<Server, Box<dyn Error + Send + Sync + 'static>> {
+        Self::from_listener_limited(listener, ssl_config, Limits::none())
+    }
+
+    // robocar: `from_listener` with limits.
+    /// [`Server::from_listener`] with `limits` on what one client can hold of the server.
+    pub fn from_listener_limited<L: Into<Listener>>(
+        listener: L,
+        ssl_config: Option<SslConfig>,
+        limits: Limits,
     ) -> Result<Server, Box<dyn Error + Send + Sync + 'static>> {
         let listener = listener.into();
         // building the "close" variable
@@ -291,13 +381,38 @@ impl Server {
             // a tasks pool is used to dispatch the connections into threads
             let tasks_pool = util::TaskPool::new();
 
+            // robocar: connections open per address.
+            let open = Arc::new(Mutex::new(HashMap::new()));
+
             log::debug!("Running accept thread");
             while !inside_close_trigger.load(Relaxed) {
                 let new_client = match server.accept() {
-                    Ok((sock, _)) => {
+                    Ok((sock, addr)) => {
                         use util::RefinedTcpStream;
+                        // robocar: one address holds at most `per_address` connections.
+                        let slot = match Slot::take(&open, addr.map(|a| a.ip()), limits.per_address) {
+                            Some(slot) => slot,
+                            None => {
+                                log::warn!("refused a connection from {:?}: too many from there", addr);
+                                continue;
+                            }
+                        };
+                        // robocar: no read or write waits longer than `io_timeout`.
+                        if let Err(e) = sock.set_timeouts(limits.io_timeout) {
+                            log::warn!("cannot set the timeouts of a connection: {}", e);
+                            continue;
+                        }
                         let (read_closable, write_closable) = match ssl {
-                            None => RefinedTcpStream::new(sock),
+                            // robocar: a socket that cannot be duplicated (no file descriptor
+                            // left) is closed, and the server goes on.
+                            None => match RefinedTcpStream::try_new(sock) {
+                                Ok(halves) => halves,
+                                Err(e) => {
+                                    log::error!("Error accepting new client: {}", e);
+                                    thread::sleep(ACCEPT_BACKOFF);
+                                    continue;
+                                }
+                            },
                             #[cfg(any(feature = "ssl-openssl", feature = "ssl-rustls"))]
                             Some(ref ssl) => {
                                 // trying to apply SSL over the connection
@@ -313,17 +428,18 @@ impl Server {
                             Some(ref _ssl) => unreachable!(),
                         };
 
-                        Ok(ClientConnection::new(write_closable, read_closable))
+                        Ok((ClientConnection::new(write_closable, read_closable, limits.head_timeout), slot))
                     }
                     Err(e) => Err(e),
                 };
 
                 match new_client {
-                    Ok(client) => {
+                    Ok((client, slot)) => {
                         let messages = inside_messages.clone();
-                        let mut client = Some(client);
+                        let mut client = Some((client, slot));
                         tasks_pool.spawn(Box::new(move || {
-                            if let Some(client) = client.take() {
+                            // robocar: the slot is given back when the connection ends.
+                            if let Some((client, _slot)) = client.take() {
                                 // Synchronization is needed for HTTPS requests to avoid a deadlock
                                 if client.secure() {
                                     let (sender, receiver) = mpsc::channel();
@@ -340,10 +456,12 @@ impl Server {
                         }));
                     }
 
+                    // robocar: an error accepting a connection (no file descriptor left, a
+                    // client gone before it was accepted) ended this thread, and with it the
+                    // server, for good. It is logged, and the server goes on.
                     Err(e) => {
                         log::error!("Error accepting new client: {}", e);
-                        inside_messages.push(e.into());
-                        break;
+                        thread::sleep(ACCEPT_BACKOFF);
                     }
                 }
             }

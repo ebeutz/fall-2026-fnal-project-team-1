@@ -1,8 +1,9 @@
 //! `android_main`: the activity's lifecycle and input.
 //!
-//! - Lifecycle: Pause or Stop engages the emergency stop (see `Shared::set_paused`); the
-//!   window comes and goes with InitWindow / TerminateWindow; Destroy ends this function,
-//!   while the car and its threads keep running for the next activity in this process.
+//! - Lifecycle: Pause or Stop engages the emergency stop (see `lifecycle::ActivityState`,
+//!   tested on the host); the window comes and goes with InitWindow / TerminateWindow;
+//!   Destroy ends this function, while the car and its threads keep running for the next
+//!   activity in this process.
 //! - Input: the game controller (sticks, triggers, buttons) becomes `Gamepad` states for
 //!   the car, repeated at 20 Hz; a tap on the bottom bar of the screen is the emergency
 //!   stop; a tap on the simulator's button turns it on or off; a tap elsewhere asks again
@@ -10,6 +11,7 @@
 
 use super::estop::Tap;
 use super::gamepad::{self, Axes, PadState};
+use super::lifecycle::{ActivityEvent, ActivityState};
 use super::render::{self, Screen};
 use super::start::{self, Process};
 use crate::jni::{self as aj, input_devices, permissions};
@@ -62,38 +64,29 @@ pub fn run(app: AndroidApp) {
     let screen = render::spawn(process);
 
     let mut pad = PadState::default();
-    let mut asked = false;
-    let mut focused = true;
+    let mut activity = ActivityState::default();
     let mut last_device_check = Instant::now();
-    let mut quit = false;
-    while !quit {
+    while !activity.destroyed() {
         let mut pad_changed = false;
         app.poll_events(Some(Duration::from_millis(20)), |event| {
-            if let PollEvent::Main(e) = event {
-                match e {
-                    MainEvent::InitWindow { .. } => screen.set_window(app.native_window()),
-                    MainEvent::TerminateWindow { .. } => screen.set_window(None),
-                    MainEvent::Pause | MainEvent::Stop => {
-                        process.set_paused(true);
-                        pad.reset();
-                    }
-                    MainEvent::Resume { .. } => {
-                        process.set_paused(false);
-                        if !asked {
-                            asked = true;
-                            ask_permissions(&app);
-                        }
-                    }
-                    MainEvent::LostFocus => {
-                        // Controller events go elsewhere now (a dialog, the notification
-                        // shade): a release of LB would be missed.
-                        focused = false;
-                        pad.reset();
-                    }
-                    MainEvent::GainedFocus => focused = true,
-                    MainEvent::Destroy => quit = true,
-                    _ => {}
-                }
+            let PollEvent::Main(e) = event else { return };
+            let event = match e {
+                MainEvent::InitWindow { .. } => return screen.set_window(app.native_window()),
+                MainEvent::TerminateWindow { .. } => return screen.set_window(None),
+                MainEvent::Pause => ActivityEvent::Pause,
+                MainEvent::Stop => ActivityEvent::Stop,
+                MainEvent::Resume { .. } => ActivityEvent::Resume,
+                MainEvent::LostFocus => ActivityEvent::LostFocus,
+                MainEvent::GainedFocus => ActivityEvent::GainedFocus,
+                MainEvent::Destroy => ActivityEvent::Destroy,
+                _ => return,
+            };
+            let reaction = process.on_event(&mut activity, event);
+            if reaction.reset_pad {
+                pad.reset();
+            }
+            if reaction.ask_permissions {
+                ask_permissions(&app);
             }
         });
 
@@ -126,7 +119,7 @@ pub fn run(app: AndroidApp) {
         }
         // Until the car has started the controller's input goes nowhere.
         if let Some(shared) = process.shared() {
-            if !process.paused() && focused {
+            if process.controller_live(&activity) {
                 if let Some(p) = pad.publish(now, pad_changed) {
                     shared.car.on_gamepad(p);
                 }

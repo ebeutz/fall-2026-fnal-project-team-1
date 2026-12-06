@@ -16,3 +16,5 @@ toml.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+# The emergency stop's taps as the screen and the website share them (tests/car).
+robocar_audio.workspace = true

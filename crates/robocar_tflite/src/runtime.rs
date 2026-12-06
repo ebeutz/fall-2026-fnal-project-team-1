@@ -426,6 +426,11 @@ fn op_name(code: c_int) -> String {
     name.into()
 }
 
+/// "XNNPACK CPU, 4 threads", "XNNPACK CPU, 1 thread": what runs the model on the CPU.
+fn cpu_label(what: &str, threads: usize) -> String {
+    format!("{what}, {threads} thread{}", if threads == 1 { "" } else { "s" })
+}
+
 /// "LOGISTIC x2, SUB" for the ops a delegate left.
 fn left_ops(codes: &[c_int]) -> String {
     let mut counts: Vec<(c_int, usize)> = Vec::new();
@@ -573,9 +578,9 @@ impl Model {
                     let mut o = unsafe { (d.default)() };
                     o.set_i32(XNNPACK_THREADS, threads as i32);
                     let p = unsafe { (d.create)(&o) };
-                    (Some((p, d.delete)), format!("XNNPACK CPU, {threads} threads"))
+                    (Some((p, d.delete)), cpu_label("XNNPACK CPU", threads))
                 }
-                None => (None, format!("CPU, {threads} threads")),
+                None => (None, cpu_label("CPU", threads)),
             },
         };
         if let Some((p, _)) = delegate {
@@ -653,7 +658,7 @@ impl Model {
             } else {
                 if delegate.is_none() && log.contains("XNNPACK") {
                     // The library applies XNNPACK by itself.
-                    device = format!("XNNPACK CPU, {threads} threads");
+                    device = cpu_label("XNNPACK CPU", threads);
                 }
                 // Ops XNNPACK does not take run on TFLite's slower built-in kernels.
                 if let Some((n, total, left)) = taken.filter(|(n, total, _)| n < total) {
@@ -840,6 +845,14 @@ mod tests {
         assert!(skipped.is_empty());
         let e = first_that_works(&[Choice::Gpu, Choice::Cpu], |c| Err::<(), _>(format!("{c:?} failed"))).unwrap_err();
         assert_eq!(e, "Gpu failed; Cpu failed");
+    }
+
+    /// "1 thread", not "1 threads" (the status line said so on a phone set to one thread).
+    #[test]
+    fn thread_counts_in_the_device_line() {
+        assert_eq!(cpu_label("XNNPACK CPU", 1), "XNNPACK CPU, 1 thread");
+        assert_eq!(cpu_label("XNNPACK CPU", 4), "XNNPACK CPU, 4 threads");
+        assert_eq!(cpu_label("CPU", 0), "CPU, 0 threads");
     }
 
     #[test]

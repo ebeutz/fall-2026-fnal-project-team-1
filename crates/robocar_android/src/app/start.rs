@@ -4,7 +4,7 @@
 use super::assets;
 use super::config;
 use super::estop::TapMemory;
-use super::lifecycle::{CarStop, Lifecycle, PausedDrive};
+use super::lifecycle::{ActivityEvent, ActivityState, CarStop, Lifecycle, PausedDrive, Reaction};
 use super::workers;
 use crate::jni::{self as aj, dirs::AppDirs};
 use crate::media::camera::CameraConfig;
@@ -162,9 +162,15 @@ impl Process {
         self.life.paused()
     }
 
-    /// The activity went to the background or came back (see [`Lifecycle::set_paused`]).
-    pub fn set_paused(&self, paused: bool) {
-        self.life.set_paused(paused);
+    /// One lifecycle event of an activity: going to the background engages the stop (see
+    /// [`ActivityState::on_event`]).
+    pub fn on_event(&self, activity: &mut ActivityState, event: ActivityEvent) -> Reaction {
+        activity.on_event(event, &self.life)
+    }
+
+    /// Whether the controller's state goes to the car now.
+    pub fn controller_live(&self, activity: &ActivityState) -> bool {
+        activity.controller_live(&self.life)
     }
 
     /// Whether the stop (engaged now: `estop`) was engaged by going to the background.

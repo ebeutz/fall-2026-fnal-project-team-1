@@ -26,6 +26,8 @@ use robocar_autonomy::geo::{LatLon, LocalFrame};
 use robocar_autonomy::route::{self, Route};
 use serde_json::{json, Value};
 use tiny_http::{Header, Method, Request, Response, Server};
+/// Limits on what one client can hold of the server (time, connections); see [`serve_with_limits`].
+pub use tiny_http::Limits as ServerLimits;
 
 use crate::audio::{Audio, Outcome, Status};
 use robocar_core::drive::{Drive, DriveSnapshot, SimSnapshot};
@@ -198,7 +200,17 @@ pub struct App {
 /// set of threads a handful of those held up every other request, the emergency stop
 /// included.
 pub fn serve(app: App, addr: &str, workers: usize) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let server = Arc::new(Server::http(addr)?);
+    serve_with_limits(app, addr, workers, ServerLimits::default())
+}
+
+/// [`serve`] with other limits than the default ones on what one client can hold of the
+/// server: a client that sends or reads nothing for 20 s, or takes more than 15 s over a
+/// request's head, is disconnected, and one address may hold 64 connections at once.
+/// Without them a client on the network could hold a thread and a socket for good with
+/// each connection it opened (and kept idle, or fed a byte at a time), until the app ran
+/// out of either and the website, the emergency stop included, stopped answering.
+pub fn serve_with_limits(app: App, addr: &str, workers: usize, limits: ServerLimits) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let server = Arc::new(Server::http_limited(addr, limits)?);
     let app = Arc::new(app);
     let handles: Vec<_> = (0..workers.max(1))
         .map(|_| {
@@ -228,7 +240,10 @@ fn header(name: &str, value: &str) -> Header {
 }
 
 fn text(status: u16, body: &str) -> Reply {
-    Response::from_string(body).with_status_code(status).with_header(header("Content-Type", "text/plain; charset=utf-8"))
+    Response::from_string(body)
+        .with_status_code(status)
+        .with_header(header("Content-Type", "text/plain; charset=utf-8"))
+        .with_header(header("X-Content-Type-Options", "nosniff"))
 }
 
 fn json_reply(status: u16, body: &Value) -> Reply {
@@ -236,6 +251,7 @@ fn json_reply(status: u16, body: &Value) -> Reply {
         .with_status_code(status)
         .with_header(header("Content-Type", "application/json"))
         .with_header(header("Cache-Control", "no-store"))
+        .with_header(header("X-Content-Type-Options", "nosniff"))
 }
 
 fn outcome_json(outcome: Outcome) -> Reply {
@@ -628,7 +644,7 @@ pub fn sim_svg(s: &SimSnapshot) -> String {
     }
     for o in &obstacles {
         let (x, y) = map((o.x, o.y));
-        let r = (o.r * scale).clamp(3.0, 40.0);
+        let r = if o.r.is_finite() { (o.r * scale).clamp(3.0, 40.0) } else { 3.0 };
         let color = match o.class.as_str() {
             "person" => "#ff5c5c",
             "traffic cone" => "#ff922b",
@@ -711,7 +727,7 @@ fn drive_status_html(d: &DriveSnapshot) -> String {
     let route = if d.route.is_empty() { "no route loaded".to_string() } else { format!("route <b>{}</b>", escape_html(&d.route)) };
     let _ = write!(s, "<p><b>{}</b> · {route}", escape_html(mode));
     if d.waypoint_count > 0 {
-        let _ = write!(s, " · waypoint {}/{} · {} to go of {}", (d.waypoint_index + 1).min(d.waypoint_count), d.waypoint_count, fmt_m(d.distance_remaining), fmt_m(d.route_length));
+        let _ = write!(s, " · waypoint {}/{} · {} to go of {}", d.waypoint_index.saturating_add(1).min(d.waypoint_count), d.waypoint_count, fmt_m(d.distance_remaining), fmt_m(d.route_length));
         if d.cross_track.is_finite() && d.mode != nav_mode::IDLE {
             let _ = write!(s, " · {:.1} m off the route", d.cross_track.abs());
         }
@@ -720,7 +736,7 @@ fn drive_status_html(d: &DriveSnapshot) -> String {
     if !d.message.is_empty() {
         let _ = write!(s, "<p class=\"msg\">{}</p>", escape_html(&d.message));
     }
-    let gps = if d.fix && d.latitude.is_finite() {
+    let gps = if d.fix && d.latitude.is_finite() && d.longitude.is_finite() {
         let heading = if d.heading.is_finite() { format!(", heading {:.0}°", d.heading) } else { ", heading unknown".to_string() };
         format!("GPS {:.6}, {:.6}{heading}", d.latitude, d.longitude)
     } else {
@@ -740,7 +756,8 @@ fn drive_status_html(d: &DriveSnapshot) -> String {
         "nav" => " · driven by the navigator",
         _ => "",
     };
-    let _ = write!(s, "<p>{} · speed {:.1} m/s{who}</p><p>{}</p>", escape_html(&gps), d.speed, escape_html(&safety));
+    let speed = if d.speed.is_finite() { format!("{:.1} m/s", d.speed) } else { "unknown".to_string() };
+    let _ = write!(s, "<p>{} · speed {speed}{who}</p><p>{}</p>", escape_html(&gps), escape_html(&safety));
     if !d.alert.is_empty() {
         let _ = write!(s, "<p class=\"warn\">{}</p>", escape_html(&d.alert));
     }
@@ -806,14 +823,13 @@ fn json_volume(value: Option<&Value>) -> Option<f64> {
 impl App {
     fn handle(&self, mut request: Request) {
         if request.body_length().is_some_and(|n| n > MAX_ANNOUNCED_BODY) {
-            // tiny_http reads what is left of a body when the request is dropped, into one
-            // buffer as large as the client announced. With "Content-Length:
-            // 1000000000000" that allocation fails and aborts the whole process, before
-            // the request is even looked at. Answer, then never drop the request: this
-            // leaks the connection (a thread and a socket until the app restarts), which
-            // is the lesser evil.
+            // Refused unread. (tiny_http, as patched in third_party, reads what is left of a
+            // body in small pieces and gives up on one this large; it used to read it into
+            // one buffer of the announced size, and "Content-Length: 1000000000000" aborted
+            // the process. This used to "forget" the request instead, which leaked its
+            // connection, a thread and a socket, for good.)
             log::warn!("website: refused a request announcing a {} byte body from {:?}", request.body_length().unwrap_or(0), request.remote_addr());
-            std::mem::forget(request.upgrade("none", text(413, "Request body too large")));
+            let _ = request.respond(text(413, "Request body too large"));
             return;
         }
         let response = self.route(&mut request);
@@ -874,10 +890,12 @@ impl App {
                 if let Some(v) = form_field(&body, "music") {
                     outcome = self.audio.set_auto_music(v == "on");
                 }
-                if let Some(v) = form_field(&body, "announce") {
+                let announce = form_field(&body, "announce");
+                if let Some(v) = &announce {
                     outcome = self.audio.set_announcements(v == "on");
                 }
-                redirect_audio(outcome, "music")
+                // Back to the switch that was pressed: the announcements' is under Speech.
+                redirect_audio(outcome, if announce.is_some() { "speech" } else { "music" })
             }
             ("/drive", Method::Post) => {
                 let body = body!();
@@ -887,9 +905,15 @@ impl App {
                     return forbidden();
                 }
                 let outcome = self.drive_action(&action, get("route").as_deref(), get("speed").as_deref(), get("target").as_deref());
-                let anchor = match outcome {
-                    DriveOutcome::EStopOn | DriveOutcome::EStopOff | DriveOutcome::ReleaseTooSoon => "top",
-                    DriveOutcome::Recalibrating => "camera",
+                // Back to the button that was pressed, whatever came of it: a release that
+                // failed (the app in the background) used to land under Driving, away from
+                // the emergency stop, and the compass's and the steering's buttons (under
+                // Phone sensors) and the route list's Delete (under Routes) there too.
+                let anchor = match action.as_str() {
+                    "estop" | "release" => "top",
+                    "recalibrate_camera" => "camera",
+                    "calibrate_compass" | "reset_steering" => "sensors",
+                    "delete" => "routes",
                     _ => "drive",
                 };
                 redirect_drive(outcome, anchor)
@@ -1109,6 +1133,7 @@ impl App {
             .with_header(header("Cache-Control", "no-store"))
             .with_header(header("Content-Security-Policy", PAGE_CSP))
             .with_header(header("X-Frame-Options", "DENY"))
+            .with_header(header("X-Content-Type-Options", "nosniff"))
     }
 
     fn status_json(&self) -> Reply {
@@ -1172,7 +1197,7 @@ fn render_page(status: &Status, d: &DriveSnapshot, routes_dir: &Path, outcome: O
 
 fn render_page_with(status: &Status, d: &DriveSnapshot, sim: Option<&SimSnapshot>, routes_dir: &Path, outcome: Option<Outcome>, drive_outcome: Option<DriveOutcome>) -> String {
     let track_options = if status.tracks.is_empty() {
-        "<option value=\"\">No music on the phone yet (see below)</option>".to_owned()
+        "<option value=\"\">No music on the phone yet (see above)</option>".to_owned()
     } else {
         status
             .tracks
@@ -1218,7 +1243,7 @@ fn render_page_with(status: &Status, d: &DriveSnapshot, sim: Option<&SimSnapshot
     };
     let shown = if d.route.is_empty() { routes.first().cloned() } else { Some(d.route.clone()) };
     let shown_route = shown.as_deref().and_then(|n| load_named_route(routes_dir, n));
-    let car = (d.fix && d.latitude.is_finite()).then(|| LatLon::new(d.latitude, d.longitude));
+    let car = (d.fix && d.latitude.is_finite() && d.longitude.is_finite()).then(|| LatLon::new(d.latitude, d.longitude));
     let (route_map, maps) = match &shown_route {
         Some(r) => (
             route_svg(r, car, d.heading),
@@ -1238,7 +1263,7 @@ fn render_page_with(status: &Status, d: &DriveSnapshot, sim: Option<&SimSnapshot
             d.recorded_points
         )
     } else {
-        "<form method=\"post\" action=\"/record\"><input name=\"name\" placeholder=\"Name of the new route\" maxlength=\"64\" required><button name=\"action\" value=\"start\">Start recording</button></form>".to_owned()
+        "<form method=\"post\" action=\"/record\"><input name=\"name\" placeholder=\"Name of the new route\" maxlength=\"64\" required aria-label=\"Name of the new route\"><button name=\"action\" value=\"start\">Start recording</button></form>".to_owned()
     };
     let delete_block = if routes.is_empty() {
         String::new()
@@ -1264,6 +1289,8 @@ fn render_page_with(status: &Status, d: &DriveSnapshot, sim: Option<&SimSnapshot
     let audio_warning = if status.device { "" } else { "<p class=\"warn\">No sound output: the phone's speaker could not be opened. Restart the app.</p>" };
     let drive_disabled = if d.nav_online { "" } else { " disabled" };
 
+    let status_class = if outcome.is_some() || drive_outcome.is_some() { " class=\"notice\"" } else { "" };
+    let sim_nav = if sim.is_some() { "<a href=\"#simulator\">Simulator</a>" } else { "" };
     let sim_banner = match sim {
         Some(s) if s.active => "<p class=\"sim\">SIMULATION: no car is driven. The VESC, the GPS and the motion sensors are simulated (see <a href=\"#simulator\">Simulator</a>).</p>",
         _ => "",
@@ -1296,6 +1323,8 @@ fn render_page_with(status: &Status, d: &DriveSnapshot, sim: Option<&SimSnapshot
             ("music_folder", &escape_html(&usb_path(&status.music_dir))),
             ("routes_folder", &escape_html(&usb_path(routes_dir))),
             ("status", message),
+            ("status_class", status_class),
+            ("sim_nav", sim_nav),
         ],
     )
 }
@@ -1728,5 +1757,175 @@ mod tests {
         assert_eq!(drive.0.lock().unwrap().len(), 2);
         drop(stalled);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A car whose snapshot the test sets.
+    use robocar_core::drive::SeenObject;
+
+    struct SetDrive(Mutex<DriveSnapshot>, Mutex<Option<SimSnapshot>>);
+
+    impl Drive for SetDrive {
+        fn snapshot(&self) -> DriveSnapshot {
+            self.0.lock().unwrap().clone()
+        }
+        fn command(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn set_estop(&self, _: bool) -> Result<(), String> {
+            Ok(())
+        }
+        fn recalibrate_camera(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn simulator(&self) -> Option<SimSnapshot> {
+            self.1.lock().unwrap().clone()
+        }
+    }
+
+    /// Text shows a number that is not one ("NaN", "inf").
+    fn shows_a_non_number(text: &str) -> bool {
+        text.contains("NaN") || text.match_indices("inf").any(|(i, _)| !text[i + 3..].starts_with(|c: char| c.is_ascii_alphabetic()) && !text[..i].ends_with(|c: char| c.is_ascii_alphabetic()))
+    }
+
+    fn body_of(reply: Reply) -> Vec<u8> {
+        let mut out = Vec::new();
+        reply.into_reader().read_to_end(&mut out).unwrap();
+        out
+    }
+
+    /// The page and the status for random states: every number odd (NaN, infinite, huge,
+    /// tiny, negative), every text odd (markup, quotes, the template's own braces, control
+    /// characters, emoji, long). The page renders, shows no "NaN" or "inf", escapes every
+    /// text, and the status is JSON a strict parser takes, with the texts unchanged.
+    #[test]
+    fn page_and_status_for_random_states() {
+        let (plain, _, dir) = test_app("fuzz");
+        save_route(&dir, Some("loop"), None, "32.88,-117.23\n32.881,-117.231").unwrap();
+        let car = Arc::new(SetDrive(Mutex::new(DriveSnapshot::default()), Mutex::new(None)));
+        let app = App { audio: plain.audio.clone(), drive: car.clone(), routes_dir: dir.clone(), estop_taps: Default::default() };
+        let numbers = [0.0, -0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e300, -1e300, 1e-300, 32.88, -117.23, 4.5, f64::MAX, f64::MIN_POSITIVE];
+        let texts = ["", "ünïcødé 🚗 \u{2028}\u{2029}", "<script>alert(1)</script>", "\"'&<>{{status}}{{", "\u{0}\u{1}\u{1f}\u{7f}", "loop", "loop (reversed)", "x\ny\r\nz\t"];
+        let long = "é".repeat(5000);
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..400 {
+            let mut num = || numbers[(next() % numbers.len() as u64) as usize];
+            let n: Vec<f64> = (0..16).map(|_| num()).collect();
+            let mut text = || if next() % 13 == 0 { long.as_str() } else { texts[(next() % texts.len() as u64) as usize] };
+            let t: Vec<&str> = (0..12).map(|_| text()).collect();
+            let r = next();
+            let d = DriveSnapshot {
+                nav_online: r & 1 != 0,
+                mode: (r >> 1) as u8,
+                route: t[0].into(),
+                recording: r & 4 != 0,
+                recorded_points: (r >> 8) as u32,
+                waypoint_index: if r & 8 != 0 { u32::MAX } else { (r >> 16) as u32 % 5 },
+                waypoint_count: (r >> 24) as u32 % 7,
+                route_length: n[0],
+                distance_remaining: n[1],
+                cross_track: n[2],
+                latitude: n[3],
+                longitude: n[4],
+                heading: n[5],
+                speed: n[6],
+                fix: r & 16 != 0,
+                message: t[1].into(),
+                safety_online: r & 32 != 0,
+                safety_state: (r >> 32) as u8,
+                safety_reason: t[2].into(),
+                source: t[3].into(),
+                estop: r & 64 != 0,
+                camera_online: r & 128 != 0,
+                seen: vec![SeenObject { class: t[4].into(), distance: n[7] as f32, in_path: r & 256 != 0 }],
+                camera_calibration: t[5].into(),
+                position_error: n[8],
+                compass: t[6].into(),
+                lighting: t[7].into(),
+                steering: t[8].into(),
+                alert: t[9].into(),
+            };
+            let sim = (r & 512 != 0).then(|| SimSnapshot {
+                active: r & 1024 != 0,
+                available: r & 2048 != 0,
+                note: t[10].into(),
+                real_camera: r & 4096 != 0,
+                car: Some((n[9], n[10], n[11])),
+                speed: n[12],
+                route: vec![(n[13], n[14]), (0.0, 0.0), (n[15], 1.0)],
+                trail: vec![(n[0], n[1])],
+                fixes: vec![(n[2], n[3])],
+                obstacles: vec![robocar_core::drive::SimObject { class: t[11].into(), x: n[4], y: n[5], r: n[6] }],
+            });
+            *car.0.lock().unwrap() = d.clone();
+            *car.1.lock().unwrap() = sim.clone();
+            let outcome = DriveOutcome::ALL.get((r >> 40) as usize % 20).copied();
+            let html = render_page_with(&app.audio.status(), &d, sim.as_ref(), &dir, None, outcome);
+            assert!(!html.contains("<script>"), "round {round}: unescaped text");
+            assert!(!shows_a_non_number(&html), "round {round}: a non-number on the page: {d:?} {sim:?}");
+            let json: Value = serde_json::from_slice(&body_of(app.status_json())).unwrap_or_else(|e| panic!("round {round}: not JSON: {e}"));
+            assert_eq!(json["drive"]["message"], json!(d.message));
+            assert_eq!(json["drive"]["route"], json!(d.route));
+            assert_eq!(json["drive"]["seen"][0]["class"], json!(d.seen[0].class));
+            if let Some(s) = &sim {
+                assert_eq!(json["simulator"]["note"], json!(s.note));
+                let api: Value = serde_json::from_str(&sim_json(s).to_string()).unwrap();
+                assert_eq!(api["obstacles"][0]["class"], json!(s.obstacles[0].class));
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Every link of the page's menu leads to a section that is on the page (the
+    /// simulator's only where there is one), and every field has a name a screen reader
+    /// can say, not only a placeholder that goes when something is typed.
+    #[test]
+    fn the_menu_leads_somewhere_and_every_field_is_labelled() {
+        let (app, _, dir) = test_app("menu");
+        save_route(&dir, Some("loop"), None, "32.88,-117.23\n32.881,-117.231").unwrap();
+        let on = SimSnapshot { available: true, ..SimSnapshot::default() };
+        for sim in [None, Some(&on)] {
+            for d in [DriveSnapshot::default(), DriveSnapshot { recording: true, estop: true, nav_online: true, ..Default::default() }] {
+                let html = render_page_with(&app.audio.status(), &d, sim, &dir, None, None);
+                let ids: Vec<&str> = html.split(" id=\"").skip(1).map(|r| &r[..r.find('"').unwrap()]).collect();
+                for target in html.split("href=\"#").skip(1).map(|r| &r[..r.find('"').unwrap()]) {
+                    assert!(ids.contains(&target), "a link to #{target}, which is not on the page (sim: {})", sim.is_some());
+                }
+                for section in ["drive", "routes", "camera", "sensors", "speech", "music"] {
+                    assert!(html.contains(&format!("href=\"#{section}\"")), "no link to #{section}");
+                }
+                assert_eq!(html.contains("href=\"#simulator\""), sim.is_some());
+                for tag in ["<input ", "<select ", "<textarea "] {
+                    for field in html.split(tag).skip(1).map(|r| &r[..r.find('>').unwrap()]) {
+                        assert!(field.contains("aria-label=\""), "{tag}{field}> has no label");
+                    }
+                }
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The result of an action is at the top of the page, which the page then scrolls away
+    /// from (to the section the button was in): on a phone nobody saw "Route saved" or
+    /// "Could not read a route". With a result the line stays in view (sticky); without
+    /// one it is the plain "Connected" line.
+    #[test]
+    fn the_result_of_an_action_stays_in_view() {
+        let (app, _, dir) = test_app("notice");
+        let plain = render_page(&app.audio.status(), &DriveSnapshot::default(), &dir, None, None);
+        assert!(plain.contains("<p id=\"status\" role=\"status\">Connected</p>"), "{plain}");
+        let saved = render_page(&app.audio.status(), &DriveSnapshot::default(), &dir, None, Some(DriveOutcome::RouteInvalid));
+        assert!(saved.contains("<p id=\"status\" role=\"status\" class=\"notice\">Could not read a route"));
+        assert!(PAGE_TEMPLATE.contains("#status.notice{position:sticky;top:0"));
+        let spoken = render_page(&app.audio.status(), &DriveSnapshot::default(), &dir, Some(Outcome::SpeechRejected), None);
+        assert!(spoken.contains("class=\"notice\">Busy or invalid message"));
+        // And where there is no music, the page says where to read how to add some: above.
+        assert!(plain.contains("No music on the phone yet (see above)") && plain.find("To add music").unwrap() < plain.find("No music on the phone yet").unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

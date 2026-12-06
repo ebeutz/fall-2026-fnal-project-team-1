@@ -59,17 +59,31 @@ where
     }
 }
 
+// robocar: what is left of a body is read (and thrown away) in pieces of this size. It
+// was read into one buffer of the size the client announced: "Content-Length:
+// 1000000000000" made that allocation fail, which aborts the process.
+const DRAIN_PIECE: usize = 8 * 1024;
+// robocar: at most this much of a body left unread is read and thrown away; past it the
+// connection gives up on the body, and reads what follows as the next request (which
+// fails and closes the connection), instead of reading for as long as the client sends.
+const MAX_DRAIN: usize = 64 * 1024 * 1024;
+
 impl<R> Drop for EqualReader<R>
 where
     R: Read,
 {
     fn drop(&mut self) {
         let mut remaining_to_read = self.size;
+        if remaining_to_read > MAX_DRAIN {
+            return;
+        }
+        let mut buf = vec![0; remaining_to_read.min(DRAIN_PIECE)];
 
         while remaining_to_read > 0 {
-            let mut buf = vec![0; remaining_to_read];
+            let piece = remaining_to_read.min(DRAIN_PIECE);
+            let buf = &mut buf[..piece];
 
-            match self.reader.read(&mut buf) {
+            match self.reader.read(buf) {
                 Err(e) => {
                     self.last_read_signal.send(Err(e)).ok();
                     break;

@@ -187,6 +187,24 @@ pub fn camera_lux(brightness: f32, exposure_ms: f32, iso: i32) -> Option<f32> {
     ok.then(|| CAMERA_LUX_K * brightness.max(0.0) / (exposure_ms * iso as f32))
 }
 
+/// When a frame was exposed, from its sensor timestamp `ts_ns` and the reading `now_ns` of
+/// the clock it is compared with, taken with `now`. With a REALTIME timestamp source
+/// (`same_clock`: CLOCK_BOOTTIME on both sides) its age is real however large: a frame
+/// that comes out of the camera late is late, and the governor counts its age (`stamp_from_ns`,
+/// for clocks that may not match, took one over a second old for "now": the oldest frames
+/// were handed on as the freshest). With an unknown source an age over a second, or one in
+/// the future, is a clock mismatch: "now". Never later than `now`.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn frame_stamp(ts_ns: i64, now_ns: i64, now: Instant, same_clock: bool) -> Instant {
+    let age = now_ns.saturating_sub(ts_ns);
+    if !same_clock || age <= 0 {
+        return super::stamp_from_ns(ts_ns, now_ns, now);
+    }
+    let age = Duration::from_nanos(age as u64);
+    // Older than this process's clock can say (the phone slept since): as old as it can.
+    now.checked_sub(age).or_else(|| now.checked_sub(Duration::from_secs(10))).unwrap_or(now)
+}
+
 /// Readings older than this are not reported (the camera stalled or is reopening).
 const METER_MAX_AGE: Duration = Duration::from_secs(1);
 /// The ambient light the app last handed in counts for this long.
@@ -359,9 +377,9 @@ pub use self::ndk::{Camera, CameraFrame};
 
 #[cfg(target_os = "android")]
 mod ndk {
-    use super::{choose_fps_range, choose_size, fps_ranges, lens_geometry, mean_luma, stream_sizes, CameraConfig, CameraInfo, Meter, TorchPolicy};
+    use super::{choose_fps_range, choose_size, fps_ranges, frame_stamp, lens_geometry, mean_luma, stream_sizes, CameraConfig, CameraInfo, Meter, TorchPolicy};
     use crate::media::yuv::{yuv420_to_rgb, Yuv420, YuvRange};
-    use crate::media::{clock_ns, stamp_from_ns};
+    use crate::media::clock_ns;
     use image::RgbImage;
     use ndk_sys::*;
     use robocar_core::msgs::Lighting;
@@ -1178,7 +1196,7 @@ mod ndk {
         let (ow, oh, rgb) = yuv420_to_rgb(&src, rotation, YuvRange::Full)?;
         let rgb = RgbImage::from_raw(ow as u32, oh as u32, rgb).ok_or("RGB buffer size mismatch")?;
         let clock = if shared.boottime { libc::CLOCK_BOOTTIME } else { libc::CLOCK_MONOTONIC };
-        let stamp = stamp_from_ns(ts, clock_ns(clock), Instant::now());
+        let stamp = frame_stamp(ts, clock_ns(clock), Instant::now(), shared.boottime);
         Ok((CameraFrame { rgb: Arc::new(rgb), stamp, rotation }, brightness))
     }
 
@@ -1534,5 +1552,31 @@ mod tests {
         assert_eq!(m.lighting(None, t).image_brightness, Some(0.5));
         assert_eq!(mean_luma(&[255; 100], 10, 10, 10, 0), Some(1.0), "pixel stride 0 reads the row start");
         assert_eq!(mean_luma(&[255; 100], 0, 10, 10, 1), None);
+    }
+
+    /// A frame that comes out of the camera late keeps its age when its timestamp is on the
+    /// phone's own clock (REALTIME source): one 1.5 s old used to be stamped "now", and the
+    /// governor drove on a picture that old as if it had just been taken. With an unknown
+    /// source a large age is a clock mismatch, as before.
+    #[test]
+    fn late_frames_keep_their_age_on_the_phones_clock() {
+        let now = Instant::now() + Duration::from_secs(100);
+        let s = 1_000_000_000i64;
+        for age_ms in [0i64, 30, 999, 1000, 1500, 5000, 60_000] {
+            let ts = 500 * s - age_ms * 1_000_000;
+            assert_eq!(frame_stamp(ts, 500 * s, now, true), now - Duration::from_millis(age_ms as u64), "{age_ms} ms");
+            let unknown = frame_stamp(ts, 500 * s, now, false);
+            let want = if age_ms < 1000 { now - Duration::from_millis(age_ms as u64) } else { now };
+            assert_eq!(unknown, want, "{age_ms} ms, unknown source");
+        }
+        // From the future (jitter between the clocks): now, either way.
+        assert_eq!(frame_stamp(500 * s + 5_000_000, 500 * s, now, true), now);
+        assert_eq!(frame_stamp(500 * s + 5_000_000, 500 * s, now, false), now);
+        // Older than this process's clock reaches (the phone slept since): old, not new.
+        let early = Instant::now();
+        let stamp = frame_stamp(0, i64::MAX, early, true);
+        assert!(stamp <= early);
+        assert!(early.checked_sub(Duration::from_secs(10)).is_none_or(|t| stamp <= t), "{:?}", early - stamp);
+        assert!(frame_stamp(i64::MIN, i64::MAX, now, true) <= now - Duration::from_secs(10));
     }
 }

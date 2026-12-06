@@ -475,11 +475,20 @@ impl Audio {
         if self.mixer.is_none() {
             return Outcome::NoAudioDevice;
         }
+        let text = text.trim();
         let mut s = self.lock();
+        // The same words already waiting are not queued again: a quick phrase tapped five
+        // times, or the car repeating itself, used to fill the queue with copies (said one
+        // after the other) and push out everything else waiting, a person's message included.
+        // The one waiting stays where it is, and keeps the later of the two expiries.
+        if let Some(q) = s.queue.iter_mut().find(|q| q.text == text) {
+            q.expires = q.expires.zip(expires).map(|(a, b)| a.max(b));
+            return Outcome::Accepted;
+        }
         if s.queue.len() >= MAX_QUEUE {
             s.queue.pop_front();
         }
-        s.queue.push_back(Queued { text: text.trim().to_owned(), expires });
+        s.queue.push_back(Queued { text: text.to_owned(), expires });
         if s.speaking {
             return Outcome::Accepted;
         }

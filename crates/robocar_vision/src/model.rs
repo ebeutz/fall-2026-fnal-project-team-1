@@ -6,12 +6,13 @@
 //! returns. None of that may stop the cone detector. So the model is loaded and run by
 //! its own thread, and the frame loop only ever waits a bounded time for it. After a
 //! failure the model is loaded again, later and later (up to a minute apart). A thread
-//! stuck in the driver is left behind, a few times at most.
+//! stuck in the driver is left behind; a few at most may be stuck at once, and one that
+//! comes back (the driver stalled rather than hung) no longer counts.
 
 use image::RgbImage;
 use std::any::Any;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -33,19 +34,26 @@ pub enum Status {
     Ready(String),
     /// It failed (why), and is loaded again at the given time.
     Retrying(String, Instant),
-    /// Given up until the app restarts; why.
+    /// Given up while `MAX_STUCK` of its calls are stuck in the driver (until one of them
+    /// returns, or the app restarts); why.
     Off(String),
 }
 
 /// Failed frames in a row before the model is loaded afresh.
 const MAX_FAILURES: u32 = 3;
-/// Threads left stuck in the driver before the model is given up until the app restarts
-/// (each keeps its buffers).
+/// Threads stuck in the driver at once before the model is given up (each keeps its
+/// buffers): until one of them returns, or the app restarts.
 const MAX_STUCK: u32 = 3;
 
 const LOADING: u8 = 0;
 const READY: u8 = 1;
 const FAILED: u8 = 2;
+
+/// A worker thread's life (`Worker::life`): working, let go of by the frame loop while in a
+/// call that had not returned (counted as stuck), or ended.
+const WORKING: u8 = 0;
+const ABANDONED: u8 = 1;
+const ENDED: u8 = 2;
 
 type Job = (Arc<RgbImage>, f32);
 type Run<M, T> = dyn Fn(&M, &RgbImage, f32) -> anyhow::Result<T> + Send + Sync;
@@ -57,13 +65,15 @@ struct Worker<T> {
     about: Arc<Mutex<String>>,
     jobs: mpsc::Sender<Job>,
     answers: mpsc::Receiver<Result<T, String>>,
+    /// WORKING, ABANDONED or ENDED.
+    life: Arc<AtomicU8>,
 }
 
 enum State<T> {
     Running(Worker<T>),
     /// Load (again) at this time.
     Idle(Instant),
-    /// Given up until the app restarts.
+    /// Given up while `MAX_STUCK` calls are stuck.
     Off,
 }
 
@@ -79,7 +89,8 @@ pub struct Model<M, T> {
     /// Loads since the last frame that worked.
     reloads: u32,
     failures: u32,
-    stuck: u32,
+    /// Threads in a call now that they were let go of in: not ended since.
+    stuck: Arc<AtomicU32>,
     /// Why the model was last let go of.
     why: Option<String>,
 }
@@ -100,7 +111,7 @@ impl<M: 'static, T: Send + 'static> Model<M, T> {
             retry,
             reloads: 0,
             failures: 0,
-            stuck: 0,
+            stuck: Arc::new(AtomicU32::new(0)),
             why: None,
         }
     }
@@ -128,8 +139,12 @@ impl<M: 'static, T: Send + 'static> Model<M, T> {
         let (jobs, job_rx) = mpsc::channel::<Job>();
         let (answer_tx, answers) = mpsc::channel();
         let about = Arc::new(Mutex::new(String::new()));
+        let life = Arc::new(AtomicU8::new(WORKING));
         let (load, run, st, ab) = (self.load.clone(), self.run.clone(), status.clone(), about.clone());
+        let ended = Ended { life: life.clone(), stuck: self.stuck.clone() };
         let thread = std::thread::Builder::new().name("model".into()).spawn(move || {
+            // Dropped however the thread ends, after its model.
+            let _ended = ended;
             let loaded = catch_unwind(AssertUnwindSafe(|| load())).unwrap_or_else(|p| Err(format!("loading panicked: {}", panic_text(&*p))));
             let model = match loaded {
                 Ok((model, on)) => {
@@ -160,12 +175,18 @@ impl<M: 'static, T: Send + 'static> Model<M, T> {
             *about.lock().unwrap() = format!("cannot start its thread: {e}");
             status.store(FAILED, Ordering::SeqCst);
         }
-        Worker { status, about, jobs, answers }
+        Worker { status, about, jobs, answers, life }
     }
 
     /// Run the model on `img`. Returns at once while the model is not loaded, and after
     /// `timeout` at the latest.
     pub fn detect(&mut self, img: &Arc<RgbImage>, conf: f32) -> Answer<T> {
+        if matches!(self.state, State::Off) && self.stuck.load(Ordering::SeqCst) < MAX_STUCK {
+            // A stuck call came back: the driver answers again. Loaded again after the
+            // usual wait.
+            log::warn!("a stuck call to the model returned: loading it again");
+            self.state = State::Idle(Instant::now() + self.next_wait());
+        }
         if let State::Idle(at) = self.state {
             if Instant::now() < at {
                 return Answer::NotReady;
@@ -223,9 +244,16 @@ impl<M: 'static, T: Send + 'static> Model<M, T> {
     fn retire(&mut self, stuck: bool, why: String) {
         self.failures = 0;
         self.why = Some(why);
-        self.stuck += u32::from(stuck);
-        if self.stuck >= MAX_STUCK {
-            log::error!("the model stopped answering {MAX_STUCK} times: no model until the app restarts");
+        if let (true, State::Running(w)) = (stuck, &self.state) {
+            // Counted before it is marked, so that a thread ending just now never takes off
+            // what was not added; and not counted if it has already ended.
+            self.stuck.fetch_add(1, Ordering::SeqCst);
+            if w.life.swap(ABANDONED, Ordering::SeqCst) == ENDED {
+                self.stuck.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        if self.stuck.load(Ordering::SeqCst) >= MAX_STUCK {
+            log::error!("{MAX_STUCK} calls to the model are stuck: no model until one of them returns");
             self.state = State::Off;
             return;
         }
@@ -233,6 +261,20 @@ impl<M: 'static, T: Send + 'static> Model<M, T> {
         self.reloads += 1;
         log::warn!("loading the model again in {:.0} s", wait.as_secs_f64());
         self.state = State::Idle(Instant::now() + wait);
+    }
+}
+
+/// Dropped when a worker's thread ends: a thread that was counted as stuck is no longer.
+struct Ended {
+    life: Arc<AtomicU8>,
+    stuck: Arc<AtomicU32>,
+}
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        if self.life.swap(ENDED, Ordering::SeqCst) == ABANDONED {
+            self.stuck.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 }
 
@@ -370,5 +412,84 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(m.detect(&frame(), 0.5), Answer::NotReady);
         assert_eq!(loads.load(Ordering::SeqCst), MAX_STUCK);
+        assert!(matches!(m.status(), Status::Off(e) if e.starts_with("no answer")), "{:?}", m.status());
+        // And stays off: they never come back.
+        std::thread::sleep(Duration::from_millis(200));
+        for _ in 0..10 {
+            assert_eq!(m.detect(&frame(), 0.5), Answer::NotReady);
+        }
+        assert_eq!(loads.load(Ordering::SeqCst), MAX_STUCK);
+    }
+
+    /// A model whose calls stall for longer than `timeout` and then return (a driver that
+    /// stalls, a phone throttled when hot): each stall is a stuck thread only until it
+    /// returns. The model used to be switched off for good after MAX_STUCK such stalls,
+    /// hours apart or not: the car then drove on without looking for people until the app
+    /// was restarted. Now it is loaded again once a stuck call returns, and never more than
+    /// MAX_STUCK threads are left in the driver at once.
+    #[test]
+    fn calls_that_come_back_late_do_not_switch_the_model_off_for_good() {
+        /// A model that counts the live ones.
+        struct Live(u32, Arc<AtomicU32>);
+        impl Drop for Live {
+            fn drop(&mut self) {
+                self.1.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let (loads, live) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
+        let (n, l) = (loads.clone(), live.clone());
+        let mut m = quick(Model::start(
+            move || {
+                l.fetch_add(1, Ordering::SeqCst);
+                Ok((Live(n.fetch_add(1, Ordering::SeqCst), l.clone()), "test".into()))
+            },
+            // The first MAX_STUCK models stall 400 ms on each frame (the timeout is 100 ms);
+            // the ones after that answer.
+            |m: &Live, _: &RgbImage, _| {
+                if m.0 < MAX_STUCK {
+                    std::thread::sleep(Duration::from_millis(400));
+                }
+                Ok(m.0)
+            },
+        ));
+        for i in 0..MAX_STUCK {
+            assert!(matches!(wait(&mut m), Answer::Failed(e) if e.starts_with("no answer")), "round {i}");
+        }
+        assert!(matches!(m.status(), Status::Off(_)), "{:?}", m.status());
+        assert!(live.load(Ordering::SeqCst) <= MAX_STUCK);
+        // They return, end and drop their models; the model is loaded again and answers.
+        assert_eq!(wait(&mut m), Answer::Done(MAX_STUCK));
+        let end = Instant::now() + Duration::from_secs(5);
+        while live.load(Ordering::SeqCst) != 1 && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(live.load(Ordering::SeqCst), 1, "the stalled threads have ended and dropped their models");
+        assert!(matches!(m.status(), Status::Ready(_)), "{:?}", m.status());
+    }
+
+    /// Stalls that come back, over and over: the model keeps being loaded again, and the
+    /// threads left in the driver at once never exceed MAX_STUCK.
+    #[test]
+    fn endless_stalls_never_leave_more_than_max_stuck_threads() {
+        let (busy, most) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
+        let loads = Arc::new(AtomicU32::new(0));
+        let (b, mo, n) = (busy.clone(), most.clone(), loads.clone());
+        let mut m = quick(Model::start(
+            move || Ok((n.fetch_add(1, Ordering::SeqCst), "test".into())),
+            move |_: &u32, _: &RgbImage, _| {
+                let now = b.fetch_add(1, Ordering::SeqCst) + 1;
+                mo.fetch_max(now, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(250));
+                b.fetch_sub(1, Ordering::SeqCst);
+                Ok(0)
+            },
+        ));
+        let end = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < end {
+            let _ = m.detect(&frame(), 0.5);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(most.load(Ordering::SeqCst) <= MAX_STUCK, "{} threads in the driver at once", most.load(Ordering::SeqCst));
+        assert!(loads.load(Ordering::SeqCst) > MAX_STUCK + 1, "loaded again after the stalls: {}", loads.load(Ordering::SeqCst));
     }
 }

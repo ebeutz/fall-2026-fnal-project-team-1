@@ -12,8 +12,10 @@
 #
 # Needs: Rust (rustup; the aarch64-linux-android target is added if missing), the Android
 # NDK (r26 or newer) and a platform android.jar (API 28 or newer, for the manifest's
-# attribute IDs), curl or wget, sha256sum or shasum. No Java, no Gradle, no SDK build-tools:
-# tools/apkpack compiles the manifest, aligns the zip and signs it (APK Signature Scheme v2+v3).
+# attribute IDs), curl or wget, sha256sum or shasum; for TensorFlow Lite (scripts/build-tflite.sh,
+# unless --no-tflite or ROBOCAR_TFLITE_DIR) also curl, sha256sum, git and unzip. No Java, no
+# Gradle, no SDK build-tools: tools/apkpack compiles the manifest, aligns the zip and signs it
+# (APK Signature Scheme v2+v3).
 #
 # Environment:
 #   ANDROID_NDK_HOME (or ANDROID_NDK_ROOT, ANDROID_NDK_LATEST_HOME, ANDROID_NDK)
@@ -169,8 +171,8 @@ if [ "$with_tflite" = 1 ]; then
   tflite=${ROBOCAR_TFLITE_DIR:-}
   if [ -z "$tflite" ]; then
     [ -f scripts/build-tflite.sh ] || die "scripts/build-tflite.sh is missing (or pass --no-tflite)"
-    # It does nothing when the directory already holds a build of the same inputs; the
-    # first build takes long (TensorFlow's CMake project, from source).
+    # Google's prebuilt LiteRT libraries for android-arm64 (downloaded and SHA-256 checked,
+    # nothing compiled); it does nothing when the directory already holds the same inputs.
     tflite=$cache/tflite-android-arm64
     ANDROID_PLATFORM=$MIN_SDK bash scripts/build-tflite.sh android-arm64 "$tflite"
   fi

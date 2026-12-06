@@ -24,7 +24,7 @@
 //! Turning: the governor counts the part of a turn the camera does not see as no room
 //! (`[safety] blind_turns` off, as shipped), and stops the car from about 13° of steering.
 //! So the navigator asks for no more steering than leaves `avoid_min_free` of its circle
-//! in the camera's view ([`Navigator::set_view`]; about 10.5°, a circle of 1.8 m), on the
+//! in the camera's view ([`Navigator::set_view`]; about 10.6°, a circle of 1.8 m), on the
 //! route and on a detour alike: tight corners are driven wider, at the speed the governor
 //! allows for what the camera sees (about 0.65 m/s), instead of standing at full lock.
 //!
@@ -65,6 +65,10 @@ const OBJECT_DEPTH: f64 = 2.0;
 /// Going around starts at most this much earlier than `avoid_distance` for a turning circle
 /// widened by what the camera sees, m.
 const MAX_EARLIER: f64 = 2.0;
+
+/// Steering given up after a cycle stopped for turning blind, and at most, rad.
+const BLIND_MARGIN_STEP: f64 = 0.0087;
+const BLIND_MARGIN_MAX: f64 = 0.1;
 
 /// What the navigator is doing (was robocar_interfaces/NavStatus).
 #[derive(Clone, Debug, PartialEq)]
@@ -184,6 +188,11 @@ pub struct Navigator {
     /// The steering angles (right, left) whose circles the camera sees enough of, and what
     /// they were worked out for (view, front_x, wheelbase, room).
     seen_limits: Option<(SeenKey, (f64, f64))>,
+    /// Steering given up on each side (right, left), rad, because the governor stopped the
+    /// car for turning blind on it: the car turns tighter than asked (a trim the steering
+    /// has not learnt yet, which it only corrects from `gyro_steering_min_speed`, faster
+    /// than the governor lets it go on that circle). It comes back slowly.
+    blind_margin: (f64, f64),
 }
 
 /// What the seen steering limits were worked out for: the camera, front_x, wheelbase and
@@ -291,6 +300,7 @@ impl Navigator {
             cross_track: f64::NAN,
             view: Some(CameraView::default()),
             seen_limits: None,
+            blind_margin: (0.0, 0.0),
         };
         if !initial.is_empty() {
             match load_route(&n.dir, &initial) {
@@ -542,7 +552,40 @@ impl Navigator {
                 limits
             }
         };
-        (right.max(seen.0), left.min(seen.1))
+        let (right, left) = (right.max(seen.0), left.min(seen.1));
+        ((right + self.blind_margin.0).min(0.0), (left - self.blind_margin.1).max(0.0))
+    }
+
+    /// The governor's word on the last command: whether it stopped the car because the
+    /// camera does not see enough of the circle the car drives (not only slowed it, as it
+    /// does on every circle at the limit). While it does, the side
+    /// steered to is given up a little more each cycle (half a degree, up to
+    /// `BLIND_MARGIN_MAX`); otherwise it comes back slowly (a tenth of a degree a second: the
+    /// steering loop needs a while at speed to learn the trim).
+    pub fn on_turn_blind(&mut self, blind: bool) {
+        let driving = self.active() && self.last_cmd.0 > 0.0;
+        let (r, l) = &mut self.blind_margin;
+        if blind && driving {
+            let side = if self.last_cmd.1 < 0.0 { r } else { l };
+            *side = (*side + BLIND_MARGIN_STEP).min(BLIND_MARGIN_MAX);
+        } else {
+            *r = (*r - BLIND_MARGIN_STEP / 100.0).max(0.0);
+            *l = (*l - BLIND_MARGIN_STEP / 100.0).max(0.0);
+        }
+    }
+
+    /// The car is another one, somewhere else (the simulator turned on or off): where the
+    /// last one was and which way it faced are forgotten, as at the start. Not doing so,
+    /// a route started on the simulated car steered by the heading the previous one ended
+    /// with (5 m off the route before the GPS course corrected it), and the real car after
+    /// a simulation by the simulated car's.
+    pub fn relocated(&mut self) {
+        self.est.reset();
+        self.fix = None;
+        self.settled = 0;
+        self.have_heading = false;
+        self.idle_travel = 0.0;
+        self.acquire_since = None;
     }
 
     /// Pause the route for a reason found elsewhere (the car stalled).
@@ -822,6 +865,14 @@ impl Navigator {
             Some((0.0, self.last_cmd.1))
         } else {
             let watched_again = std::mem::take(&mut self.unwatched);
+            if self.mode == mode::NO_FIX {
+                // The position is known again after a wait for the GPS. Where the car was
+                // while it was not known is no measure of leaving the route: a bad stretch
+                // that ends 9 m off the route (the trim turned the car while the estimate
+                // did not know it) paused it "getting no nearer" while it was still turning
+                // back. From here on it is the nearest since the position came back.
+                self.leaving.reset();
+            }
             if self.mode == mode::NO_FIX || (watched_again && self.mode == mode::WAITING) {
                 self.mode = mode::FOLLOWING;
             }
@@ -1583,7 +1634,7 @@ mod tests {
 
     /// The steering the navigator asks for leaves `avoid_min_free` of its circle in the
     /// camera's view: about 10.6° either way with the phone's 65° (the governor stops the car
-    /// from about 14°); a wider camera, or `blind_turns` (no view), allows the lock; a camera
+    /// from 13.1°); a wider camera, or `blind_turns` (no view), allows the lock; a camera
     /// aimed to one side allows more that way. Never more than the lock or the learnt reach.
     #[test]
     fn it_steers_no_tighter_than_the_camera_sees() {
@@ -1842,8 +1893,10 @@ mod tests {
         c.run(30.0);
         let per_cycle = t0.elapsed().as_secs_f64() / 600.0;
         assert!(c.driven > 20.0, "{}", c.n.message());
-        // 50 ms a cycle is all there is; unoptimised, a tenth of it.
-        assert!(per_cycle < 0.005, "{:.1} ms a cycle", per_cycle * 1000.0);
+        // 50 ms a cycle is all there is; unoptimised, a fiftieth of it. (Each cycle looked at
+        // all 200 000 segments, twice: 3.7 ms, and a busy machine made it fail. Now only
+        // those in the tracker's window: 0.06 ms.)
+        assert!(per_cycle < 0.001, "{:.1} ms a cycle", per_cycle * 1000.0);
         let st = c.n.status(c.t);
         assert_eq!(st.waypoint_count, 200_000);
         assert!(st.waypoint_index > 100);

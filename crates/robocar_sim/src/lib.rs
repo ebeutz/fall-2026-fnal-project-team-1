@@ -19,6 +19,7 @@ pub mod vesc;
 pub mod world;
 
 // The app's simulator: the same world in real time, driven through `Car::run_vesc`.
+pub mod clock;
 pub mod config;
 pub mod engine;
 pub mod link;

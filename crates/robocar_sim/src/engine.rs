@@ -10,7 +10,7 @@ use crate::config::SimConfig;
 use crate::models::{BaroModel, CameraModel, CarModel, GnssModel, GyroModel, ImuModel, MagModel};
 use crate::physics::{Held, Physics};
 use crate::sensors::{exposure_for, SensorGen};
-use crate::vesc::EmulatedVesc;
+use crate::vesc::{EmulatedVesc, Motor};
 use crate::world::{Kind, Obstacle, Pose};
 use robocar_autonomy::compass::Reference;
 use robocar_autonomy::geo::{LatLon, LocalFrame};
@@ -67,6 +67,10 @@ pub struct Engine {
     pub vesc_cfg: VescConfig,
     /// The camera's frames are made here, of the virtual obstacles (no real camera).
     pub frames: bool,
+    /// The GNSS delivers nothing (a tunnel, the receiver off), and the extra error of bad
+    /// reception, m per axis (0: none). For tests: the app's simulator leaves them be.
+    pub gnss_off: bool,
+    pub gnss_bad: f64,
     phys: Physics,
     vesc: EmulatedVesc,
     sens: SensorGen,
@@ -113,6 +117,8 @@ impl Engine {
             camera: CameraModel::default(),
             vesc_cfg: vesc_cfg.checked(),
             frames: !cfg.real_camera,
+            gnss_off: false,
+            gnss_bad: 0.0,
             vesc: EmulatedVesc::default(),
             sens,
             epoch,
@@ -175,6 +181,50 @@ impl Engine {
     /// What the car touches now (the class the camera gives it).
     pub fn touching(&self) -> Option<&'static str> {
         self.touching.map(Kind::class)
+    }
+
+    /// What the VESC was last told: the motor, and the steering angle (rad).
+    pub fn commanded(&self) -> (Motor, f64) {
+        (self.vesc.motor, self.vesc.commanded_angle(&self.vesc_cfg))
+    }
+
+    /// The obstacles there now.
+    fn present(&self) -> impl Iterator<Item = &Obstacle> + '_ {
+        let t = self.t();
+        self.obstacles.iter().filter(move |o| o.active(t))
+    }
+
+    /// The smallest gap between the car's outline and an obstacle there now, m (infinite:
+    /// none).
+    pub fn gap(&self) -> f64 {
+        let p = self.phys.pose;
+        self.present().map(|o| self.car.outline.gap(&p, o)).fold(f64::INFINITY, f64::min)
+    }
+
+    /// The obstacles, with when each is there (for tests).
+    pub fn obstacle_list(&self) -> &[Obstacle] {
+        &self.obstacles
+    }
+
+    /// Put an obstacle anywhere, there from `o.from` to `o.until` (s of the engine's time);
+    /// a post stops the car but the camera does not see it. At most [`MAX_OBSTACLES`]: the
+    /// oldest go.
+    pub fn place(&mut self, o: Obstacle) {
+        if self.obstacles.len() >= MAX_OBSTACLES {
+            self.obstacles.remove(0);
+        }
+        self.obstacles.push(o);
+    }
+
+    /// The GNSS position jumps by (dx, dy) m and stays off by that (multipath that stays).
+    pub fn gnss_jump(&mut self, dx: f64, dy: f64) {
+        self.sens.jump = (self.sens.jump.0 + dx, self.sens.jump.1 + dy);
+    }
+
+    /// How much the engine holds: bytes and messages on their way, the trail, the fixes
+    /// and the car's history (for tests that it stays bounded).
+    pub fn held(&self) -> [usize; 6] {
+        [self.to_vesc.iter().map(|(_, b)| b.len()).sum(), self.from_vesc.len(), self.out.len(), self.trail.len(), self.fixes.len(), self.phys.history.len()]
     }
 
     /// Run the world up to time `t` (s). More than [`MAX_CATCH_UP`] behind, it skips ahead
@@ -261,7 +311,7 @@ impl Engine {
                 self.trail.pop_front();
             }
         }
-        let touching = self.obstacles.iter().find(|o| self.car.outline.gap(&p, o) <= 0.0).map(|o| o.kind);
+        let touching = self.present().find(|o| self.car.outline.gap(&p, o) <= 0.0).map(|o| o.kind);
         if touching.is_some() && self.touching.is_none() {
             self.touched += 1;
             log::warn!("simulator: the car ran into a {} at {:.1} m/s", touching.map_or("", Kind::class), self.phys.v.abs());
@@ -274,7 +324,7 @@ impl Engine {
         if self.every(self.gnss.rate_hz, 2) {
             let epoch = self.epoch;
             let at = |t: f64| epoch + Duration::from_secs_f64(t.max(0.0));
-            if let Some(fix) = self.sens.gnss(&self.gnss, now, &self.phys, DT, 0.0, false, at) {
+            if let Some(fix) = self.sens.gnss(&self.gnss, now, &self.phys, DT, self.gnss_bad, self.gnss_off, at) {
                 self.fixes.push_back(self.sens.world.to_local(LatLon::new(fix.lat, fix.lon)));
                 if self.fixes.len() > FIXES_MAX {
                     self.fixes.pop_front();
@@ -287,7 +337,8 @@ impl Engine {
             self.send((self.gyro.latency / DT).round() as u64, Out::YawRate(rate, stamp));
         }
         if self.frames && self.camera.enabled && self.every(self.camera.rate_hz, 5) {
-            let objects = self.sens.camera(&self.camera, &self.car, self.phys.pose, &self.obstacles, true);
+            let present: Vec<Obstacle> = self.present().copied().collect();
+            let objects = self.sens.camera(&self.camera, &self.car, self.phys.pose, &present, true);
             let delay = (self.camera.latency / DT).round() as u64;
             self.send(delay, Out::Detections(Detections { stamp, width: 640, height: 480, inference_ms: 80.0, objects }));
             // Daylight.
@@ -311,11 +362,11 @@ impl Engine {
 
     /// What the camera would see of the virtual obstacles now, to add to a real frame.
     pub fn virtual_detections(&mut self) -> Vec<Detection> {
-        if self.obstacles.is_empty() {
+        let present: Vec<Obstacle> = self.present().copied().collect();
+        if present.is_empty() {
             return Vec::new();
         }
-        let obstacles = self.obstacles.clone();
-        self.sens.camera(&self.camera, &self.car, self.phys.pose, &obstacles, true)
+        self.sens.camera(&self.camera, &self.car, self.phys.pose, &present, true)
     }
 
     /// Put an obstacle `ahead` metres in front of the car's bumper, in its path: a cone, a
@@ -346,7 +397,7 @@ impl Engine {
 
     /// The virtual obstacles, for the map.
     pub fn obstacles(&self) -> Vec<SimObject> {
-        self.obstacles.iter().map(|o| SimObject { class: o.kind.class().to_string(), x: o.c.0, y: o.c.1, r: o.r }).collect()
+        self.present().map(|o| SimObject { class: o.kind.class().to_string(), x: o.c.0, y: o.c.1, r: o.r }).collect()
     }
 
     /// Where the car has been (every 30 cm, the last ones), at most `max` points.

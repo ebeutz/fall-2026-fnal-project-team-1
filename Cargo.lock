@@ -1390,9 +1390,11 @@ name = "robocar_audio"
 version = "0.1.0"
 dependencies = [
  "form_urlencoded",
+ "libc",
  "log",
  "robocar_autonomy",
  "robocar_core",
+ "robocar_sim",
  "rodio",
  "serde",
  "serde_json",
@@ -1429,6 +1431,7 @@ name = "robocar_sim"
 version = "0.1.0"
 dependencies = [
  "log",
+ "robocar_audio",
  "robocar_autonomy",
  "robocar_core",
  "robocar_hw",

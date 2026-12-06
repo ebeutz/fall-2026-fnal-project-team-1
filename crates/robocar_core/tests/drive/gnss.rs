@@ -200,8 +200,11 @@ fn a_route_waits_for_the_gps_and_goes_by_itself() {
 /// too): in a long bad stretch the route waits ("waiting for GPS: ±n m") and goes on by
 /// itself after it. Not before the car is up to 10 m off the route, though: the steering's
 /// trim turns the car while the estimate does not know it, and 6 m (68 %) is about two
-/// sigma of it, and one drive in four arrives, the others pause, too far from the route after it. With the
-/// gyroscope (`phone_gnss_report`) such a stretch is driven through within 5 m.
+/// sigma of it. From there the car turns back to the route (the watch for leaving the route
+/// starts again once the position is known again) and arrives, at least three drives in four
+/// (each of these four does; before, a turn that the camera's view allows no tighter than
+/// about 10° paused three of them "getting no nearer"). With the gyroscope
+/// (`phone_gnss_report`) such a stretch is driven through within 5 m.
 #[test]
 fn without_a_gyroscope_a_bad_stretch_is_waited_out() {
     let mut arrived = 0;
@@ -224,5 +227,5 @@ fn without_a_gyroscope_a_bad_stretch_is_waited_out() {
         assert!(sc.arrived || sim.message().starts_with("paused:"), "{}", sim.message());
         assert!(sc.max < 12.0, "{sc:?}");
     }
-    assert!(arrived >= 1, "{arrived}");
+    assert!(arrived >= 3, "{arrived}");
 }

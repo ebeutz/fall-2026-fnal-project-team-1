@@ -106,6 +106,86 @@ impl<T: Clone + CarStop> Lifecycle<T> {
     }
 }
 
+/// The activity's lifecycle events that `android_main` acts on (android-activity's
+/// `MainEvent`s; the others change nothing here).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActivityEvent {
+    Pause,
+    Stop,
+    Resume,
+    LostFocus,
+    GainedFocus,
+    Destroy,
+}
+
+/// What `android_main` has to do after an event, besides what [`ActivityState::on_event`]
+/// did to the [`Lifecycle`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Reaction {
+    /// Forget the controller's buttons and sticks (its releases would be missed).
+    pub reset_pad: bool,
+    /// Show Android's dialog for the permissions still missing.
+    pub ask_permissions: bool,
+}
+
+/// One activity's own state (a new one for every activity in the process; the
+/// [`Lifecycle`] is the process's).
+#[derive(Debug)]
+pub struct ActivityState {
+    /// The permissions were asked for at this activity's first Resume.
+    asked: bool,
+    /// The window has the input focus (the controller's events come to the app).
+    focused: bool,
+    destroyed: bool,
+}
+
+impl Default for ActivityState {
+    fn default() -> Self {
+        ActivityState { asked: false, focused: true, destroyed: false }
+    }
+}
+
+impl ActivityState {
+    /// One lifecycle event: Pause and Stop engage the emergency stop (once), Resume asks
+    /// for the missing permissions the first time, a lost focus drops the controller.
+    pub fn on_event<T: Clone + CarStop>(&mut self, event: ActivityEvent, life: &Lifecycle<T>) -> Reaction {
+        match event {
+            ActivityEvent::Pause | ActivityEvent::Stop => {
+                life.set_paused(true);
+                Reaction { reset_pad: true, ..Reaction::default() }
+            }
+            ActivityEvent::Resume => {
+                life.set_paused(false);
+                let first = !std::mem::replace(&mut self.asked, true);
+                Reaction { ask_permissions: first, ..Reaction::default() }
+            }
+            ActivityEvent::LostFocus => {
+                // Controller events go elsewhere now (a dialog, the notification shade).
+                self.focused = false;
+                Reaction { reset_pad: true, ..Reaction::default() }
+            }
+            ActivityEvent::GainedFocus => {
+                self.focused = true;
+                Reaction::default()
+            }
+            ActivityEvent::Destroy => {
+                self.destroyed = true;
+                Reaction::default()
+            }
+        }
+    }
+
+    /// Whether the controller's state goes to the car (else only a "disconnected").
+    pub fn controller_live<T: Clone + CarStop>(&self, life: &Lifecycle<T>) -> bool {
+        self.focused && !life.paused()
+    }
+
+    /// Destroy came: `android_main` returns (the process and the car keep running).
+    pub fn destroyed(&self) -> bool {
+        self.destroyed
+    }
+}
+
 /// The website's view of the car: the car's own, except that while the app is in the
 /// background it says so and refuses to release the emergency stop.
 pub struct PausedDrive<D: ?Sized, P> {
@@ -274,6 +354,137 @@ mod tests {
         // Engaging is always allowed.
         paused.store(true, Ordering::SeqCst);
         web.set_estop(true).unwrap();
+    }
+
+    const EVENTS: [ActivityEvent; 6] = [
+        ActivityEvent::Pause,
+        ActivityEvent::Stop,
+        ActivityEvent::Resume,
+        ActivityEvent::LostFocus,
+        ActivityEvent::GainedFocus,
+        ActivityEvent::Destroy,
+    ];
+
+    #[test]
+    fn every_order_of_lifecycle_events() {
+        // Every sequence of up to 5 events (Android's documented orders and the ones it
+        // should never send), with the car started before, in the middle or after: the
+        // activity against a plain model of the rules.
+        let mut sequences: Vec<Vec<ActivityEvent>> = vec![vec![]];
+        for _ in 0..5 {
+            let n = sequences.last().unwrap().len();
+            let longest = sequences.iter().filter(|s| s.len() == n);
+            let longer: Vec<Vec<ActivityEvent>> = longest.flat_map(|s| EVENTS.iter().map(move |e| [s.clone(), vec![*e]].concat())).collect();
+            sequences.extend(longer);
+        }
+        assert_eq!(sequences.len(), 1 + 6 + 36 + 216 + 1296 + 7776);
+        for seq in &sequences {
+            for start_at in [0, seq.len() / 2, seq.len()] {
+                let life: Lifecycle<Arc<Fake>> = Lifecycle::default();
+                let car = Arc::new(Fake::default());
+                let mut activity = ActivityState::default();
+                let (mut paused, mut focused, mut asked, mut destroyed, mut stopped) = (false, true, false, false, false);
+                for (i, &e) in seq.iter().enumerate() {
+                    if i == start_at {
+                        life.started(car.clone());
+                    }
+                    let r = activity.on_event(e, &life);
+                    let want = match e {
+                        ActivityEvent::Pause | ActivityEvent::Stop => {
+                            paused = true;
+                            stopped = true;
+                            Reaction { reset_pad: true, ask_permissions: false }
+                        }
+                        ActivityEvent::Resume => {
+                            paused = false;
+                            Reaction { reset_pad: false, ask_permissions: !std::mem::replace(&mut asked, true) }
+                        }
+                        ActivityEvent::LostFocus => {
+                            focused = false;
+                            Reaction { reset_pad: true, ask_permissions: false }
+                        }
+                        ActivityEvent::GainedFocus => {
+                            focused = true;
+                            Reaction::default()
+                        }
+                        ActivityEvent::Destroy => {
+                            destroyed = true;
+                            Reaction::default()
+                        }
+                    };
+                    assert_eq!(r, want, "{seq:?} at {i}");
+                    assert_eq!(activity.controller_live(&life), focused && !paused, "{seq:?} at {i}: the controller drives only in the foreground with the focus");
+                    assert_eq!(life.paused(), paused, "{seq:?} at {i}");
+                    assert_eq!(life.estop(), stopped, "{seq:?} at {i}: the stop is engaged from the first Pause or Stop on, and only then");
+                    assert_eq!(activity.destroyed(), destroyed, "{seq:?} at {i}");
+                }
+                if start_at == seq.len() {
+                    life.started(car.clone());
+                }
+                // Whenever the car came, a stop from the background reached it.
+                assert_eq!(car.estop(), stopped, "{seq:?}, started at {start_at}");
+                assert!(car.calls.lock().unwrap().iter().all(|&on| on), "{seq:?}: nothing here releases the stop");
+            }
+        }
+    }
+
+    #[test]
+    fn the_permission_dialog_pauses_the_app_once_asked() {
+        let life: Lifecycle<Arc<Fake>> = Lifecycle::default();
+        let car = Arc::new(Fake::default());
+        life.started(car.clone());
+        let mut a = ActivityState::default();
+        assert!(a.on_event(ActivityEvent::Resume, &life).ask_permissions);
+        assert!(a.on_event(ActivityEvent::GainedFocus, &life) == Reaction::default());
+        assert!(a.controller_live(&life) && !car.estop());
+        // The dialog: focus lost, paused; denied (or granted), back.
+        assert!(a.on_event(ActivityEvent::LostFocus, &life).reset_pad);
+        assert!(!a.controller_live(&life), "the dialog has the controller's events");
+        a.on_event(ActivityEvent::Pause, &life);
+        assert!(car.estop());
+        assert!(!a.on_event(ActivityEvent::Resume, &life).ask_permissions, "a denied permission is not asked again by itself (a tap asks)");
+        a.on_event(ActivityEvent::GainedFocus, &life);
+        assert!(a.controller_live(&life));
+        assert!(car.estop() && life.stopped_by_pause(true), "back on the screen, still stopped until released");
+    }
+
+    #[test]
+    fn a_second_activity_in_the_same_process() {
+        // Rotation is handled in place (configChanges), but Android may still re-create the
+        // activity (a multi-window change, memory): a new android_main with a new
+        // ActivityState and the same Lifecycle.
+        let life: Lifecycle<Arc<Fake>> = Lifecycle::default();
+        let car = Arc::new(Fake::default());
+        life.started(car.clone());
+        let mut first = ActivityState::default();
+        for e in [ActivityEvent::Resume, ActivityEvent::GainedFocus, ActivityEvent::LostFocus, ActivityEvent::Pause, ActivityEvent::Stop, ActivityEvent::Destroy] {
+            first.on_event(e, &life);
+        }
+        assert!(first.destroyed() && car.estop());
+        let mut second = ActivityState::default();
+        assert!(!second.controller_live(&life), "before its Resume the process is still in the background");
+        assert!(second.on_event(ActivityEvent::Resume, &life).ask_permissions, "each activity asks once");
+        assert!(second.controller_live(&life));
+        assert!(car.estop(), "the stop from the first activity's pause stays engaged");
+        assert_eq!(*car.calls.lock().unwrap(), vec![true], "engaged once");
+    }
+
+    #[test]
+    fn screen_off_and_on() {
+        // Power button: Pause, Stop (and the window goes); power again: Resume.
+        let life: Lifecycle<Arc<Fake>> = Lifecycle::default();
+        let car = Arc::new(Fake::default());
+        life.started(car.clone());
+        let mut a = ActivityState::default();
+        a.on_event(ActivityEvent::Resume, &life);
+        for e in [ActivityEvent::LostFocus, ActivityEvent::Pause, ActivityEvent::Stop] {
+            a.on_event(e, &life);
+        }
+        assert!(car.estop() && !a.controller_live(&life));
+        a.on_event(ActivityEvent::Resume, &life);
+        assert!(!a.controller_live(&life), "no focus yet (the lock screen)");
+        a.on_event(ActivityEvent::GainedFocus, &life);
+        assert!(a.controller_live(&life) && car.estop() && life.stopped_by_pause(true));
     }
 
     /// The real car (robocar_core::Car) behind the lifecycle, as the app has it.

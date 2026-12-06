@@ -327,8 +327,8 @@ fn page_forms_redirect_back_with_the_result_where_it_belongs() {
         ("/drive", "speed=&action=speed", "/?d=bad-request#drive"),
         ("/drive", "target=32.88%2C-117.23&action=goto", "/?d=sent#drive"),
         ("/drive", "action=recalibrate_camera", "/?d=recalibrating#camera"),
-        ("/drive", "action=calibrate_compass", "/?d=sent#drive"),
-        ("/drive", "action=reset_steering", "/?d=sent#drive"),
+        ("/drive", "action=calibrate_compass", "/?d=sent#sensors"),
+        ("/drive", "action=reset_steering", "/?d=sent#sensors"),
         ("/drive", "action=nonsense", "/?d=bad-request#drive"),
         ("/drive", "", "/?d=bad-request#drive"),
         ("/drive", "%%%%=&&&", "/?d=bad-request#drive"),
@@ -341,7 +341,7 @@ fn page_forms_redirect_back_with_the_result_where_it_belongs() {
         ("/record", "action=cancel", "/?d=sent#routes"),
         ("/record", "action=nope", "/?d=bad-request#routes"),
         ("/auto", "music=off", "/?r=ok#music"),
-        ("/auto", "announce=off", "/?r=ok#music"),
+        ("/auto", "announce=off", "/?r=ok#speech"),
         ("/auto", "", "/?r=bad-action#music"),
         ("/music", "action=volume&value=50", "/?r=ok#music"),
         ("/music", "action=volume&value=150", "/?r=bad-volume#music"),
@@ -497,7 +497,7 @@ fn the_page_upload_form_takes_files_pasted_text_and_deletions() {
     assert_eq!(s.form("/route", "name=plain&action=delete").header("Location"), Some("/?d=deleted#routes"));
     assert_eq!(s.form("/route", "name=plain&action=delete").header("Location"), Some("/?d=no-route#routes"));
     assert_eq!(s.form("/route", "name=..&action=delete").header("Location"), Some("/?d=bad-name#routes"));
-    assert_eq!(s.form("/drive", "route=both&action=delete").header("Location"), Some("/?d=deleted#drive"));
+    assert_eq!(s.form("/drive", "route=both&action=delete").header("Location"), Some("/?d=deleted#routes"));
     assert!(!s.routes.join("both.gpx").exists());
 }
 

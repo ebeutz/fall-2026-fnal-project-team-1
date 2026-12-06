@@ -7,7 +7,8 @@ replaced the Raspberry Pi 5, the OAK-D Lite camera, the GNSS receiver and the LD
 ```
  phone (the robocar app)
    back camera ──── looks ahead
-   GNSS, gyroscope, gravity sensor
+   GNSS, gyroscope, gravity sensor, compass, barometer, light sensor
+   flashlight ──── headlight at night
    speaker ─────── music and voice
    Wi-Fi ───────── the website, port 8000
    Bluetooth ───── Xbox controller
@@ -25,7 +26,13 @@ replaced the Raspberry Pi 5, the OAK-D Lite camera, the GNSS receiver and the LD
   precise location permission.
 - **Gravity sensor (or accelerometer) and gyroscope**: the camera's tilt, which way up the
   picture is, and the car's turn rate for the navigator. Without a gyroscope the turn rate
-  comes from the steering angle, as on the Pi.
+  comes from the steering angle, as on the Pi. The accelerometer also finds impacts and
+  wheel slip.
+- **Magnetometer (compass), barometer, light sensor**, where the phone has them: the
+  heading before the car moves, the slope (earlier braking downhill), and a check on the
+  camera's own measure of the light. The screen says which are missing (`sensors: ...;
+  no barometer`); the car drives without them (README, Known limits).
+- **Flashlight**: the headlight at night (`torch` under `[camera]`).
 - **Model accelerator**: the detector runs on the phone's NPU or TPU through NNAPI where the
   phone has one, else on its GPU, else on the CPU (`accelerator` under `[detector]`). Which
   one is used, and how fast, is on the phone's screen.

@@ -89,6 +89,8 @@ pub struct RefinedTcpStream {
 }
 
 impl RefinedTcpStream {
+    // robocar: only HTTPS uses it now (plain connections use `try_new`).
+    #[cfg_attr(not(any(feature = "ssl-openssl", feature = "ssl-rustls")), allow(dead_code))]
     pub(crate) fn new<S>(stream: S) -> (RefinedTcpStream, RefinedTcpStream)
     where
         S: Into<Stream>,
@@ -110,6 +112,20 @@ impl RefinedTcpStream {
         };
 
         (read, write)
+    }
+
+    // robocar: `new` duplicates the socket with `try_clone().unwrap()`, which panicked
+    // (and so ended the server's accept thread for good) when the app was out of file
+    // descriptors. This returns the error instead.
+    /// The read and write halves of a plain connection; Err if the socket cannot be
+    /// duplicated.
+    pub(crate) fn try_new(conn: Connection) -> IoResult<(RefinedTcpStream, RefinedTcpStream)> {
+        let read = Stream::Http(conn.try_clone()?);
+        let write = Stream::Http(conn);
+        Ok((
+            RefinedTcpStream { stream: read, close_read: true, close_write: false },
+            RefinedTcpStream { stream: write, close_read: false, close_write: true },
+        ))
     }
 
     /// Returns true if this struct wraps around a secure connection.

@@ -11,6 +11,8 @@
 
 pub mod camera;
 pub mod light;
+#[cfg(target_os = "android")]
+mod ndk_abi;
 pub mod orientation;
 pub mod sensors;
 pub mod yuv;

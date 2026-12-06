@@ -21,6 +21,7 @@ speed_to_erpm_gain = 4614.0
 speed_to_erpm_offset = 0.0
 steering_angle_to_servo_gain = -1.2135
 steering_angle_to_servo_offset = 0.5304
+# The servo's range (0..1) and the motor's speed limit (ERPM).
 servo_min = 0.15
 servo_max = 0.85
 max_erpm = 20000.0
@@ -29,6 +30,7 @@ max_erpm = 20000.0
 cmd_timeout = 0.5
 # Telemetry rate (Hz): speed for the odometry, battery voltage.
 poll_rate = 20.0
+# Front-to-rear axle distance (m).
 wheelbase = 0.33
 # Steering by the phone's gyroscope (on a route; by controller: [teleop] gyro_steering).
 # An angle asked for is a circle, a yaw rate at the car's speed; the servo command is
@@ -53,6 +55,7 @@ learn_steering_gain = true
 # Any Android gamepad (an Xbox controller paired over Bluetooth): hold LB to drive, RB for
 # turbo, left stick up/down is throttle, right stick left/right is steering, B is the
 # emergency stop. Android maps the buttons itself, so there are no axis numbers to set.
+# At full stick: the speed (m/s), the speed with RB held (m/s), the steering (rad).
 max_speed = 1.0
 turbo_speed = 2.5
 max_steering = 0.4
@@ -70,6 +73,7 @@ heading_hold = true
 [safety]
 # Car outline relative to the rear axle (m). Measure these on the car.
 half_width = 0.15
+# (margin: the room kept either side of the car.)
 margin = 0.10
 front_x = 0.45
 rear_x = 0.10
@@ -83,6 +87,7 @@ max_steering = 0.26
 stop_distance = 0.35
 decel = 1.0
 reaction_time = 0.5
+# Speed limits forward and reversing, whoever drives (m/s).
 max_speed = 3.0
 max_reverse = 1.0
 # Speed allowed while the camera is not delivering detections (0 = do not move).
@@ -90,6 +95,8 @@ blind_speed = 0.0
 # The lowest speed the motor controller regulates (m/s): 900 erpm (the VESC's
 # s_pid_min_erpm) / 4614 (speed_to_erpm_gain) = 0.195 m/s.
 min_speed = 0.2
+# Stand this far from a person in the path (m), and go on once the camera has shown the
+# path clear for person_hold (s). estop_at_start: start with the emergency stop engaged.
 person_stop_distance = 3.0
 person_hold = 1.0
 estop_at_start = false
@@ -135,7 +142,7 @@ night_reaction_time = 0.3
 # Turning, the camera (about 65 degrees wide) sees less of the car's way; from about 13
 # degrees of steering none of it. false: the part of a turn it does not see is no room, and
 # the speed is limited to what stops within the part it sees (about 1.8 m/s at 5 degrees,
-# 0.7 m/s at 10, stopped from about 14: "turning blind: straighten the wheels"); routes
+# 0.7 m/s at 10, stopped from about 13: "turning blind: straighten the wheels"); routes
 # steer no tighter than leaves avoid_min_free of the circle in view. true: unseen is free,
 # as before (only to measure the turning circle at full lock).
 blind_turns = false
@@ -143,12 +150,16 @@ blind_turns = false
 [navigator]
 # Route files (GPX/KML/GeoJSON/links/lat,lon lists) live in
 # Android/data/edu.ucsd.robocar/files/routes; the phone website stores uploads there.
+# The route loaded at start ("": none); it waits for 'start'.
 route = ""
+# The cruising speed, and the slowest the car slows to in turns and before the end (m/s).
 cruise_speed = 1.2
 min_speed = 0.4
 wheelbase = 0.33
 # Not more than the servo reaches (see max_steering of [safety]).
 max_steering = 0.26
+# Pure pursuit steers towards the point lookahead_min + lookahead_gain * speed (m, s)
+# ahead on the route, at most lookahead_max (m). Arrived within goal_tolerance (m) of the end.
 lookahead_min = 2.0
 lookahead_gain = 1.0
 lookahead_max = 6.0
@@ -196,18 +207,22 @@ require_people_check = true
 # avoid_distance (m; about 0.5 m more while the steering is limited to what the camera
 # sees, [safety] blind_turns).
 avoid_distance = 2.0
+# The speed while going around (m/s).
 avoid_speed = 0.6
 # A detour goes no further from the route than this (m, by GPS: keep it above the GPS's
 # wandering error); beyond it the car waits for the way back to clear. Not while it is
 # beside something it has not passed yet: along a row of objects it can follow the row
 # further out, up to off_route_distance, where the route pauses.
 avoid_max_offset = 2.5
+# How far along each steering circle a detour judges the room (m).
 avoid_horizon = 4.0
 # The least free room along a detour's circle (m); also how much of its circle the camera
 # must see for the navigator to steer that tight (with blind_turns = false: 1.0 allows
 # about 10.6 degrees, a 1.8 m circle, at about 0.65 m/s).
 avoid_min_free = 1.0
+# Recording ('record <name>'): a waypoint every record_spacing (m).
 record_spacing = 2.0
+# The car's outline relative to the rear axle (m), as under [safety].
 half_width = 0.15
 # Something counts as in the way of the route when it is within margin of the car's side
 # (m). The way around it keeps avoid_margin beside the car (not less than margin).
@@ -218,6 +233,7 @@ rear_x = 0.10
 
 [detector]
 # LibreYOLO9t (YOLOv9-T, COCO classes) run with TensorFlow Lite. The model is packed into the APK.
+# The least score (0..1) of an object the model finds.
 conf = 0.35
 # Classes to report; [] = all 80. "traffic cone"/"cone" come from the orange-colour detector.
 classes = ["person", "bicycle", "car", "motorcycle", "bus", "truck", "traffic light",
@@ -263,6 +279,8 @@ cone_floor_check = true
 [audio]
 # Music and voice through the phone's speaker. Music goes in
 # Android/data/edu.ucsd.robocar/files/music/<mood>/ (idle, manual, cruise, caution, stopped, arrived).
+# At start: the volume (0..1), situation music, announcements, and announcements of what
+# the camera sees (the website switches them while running).
 volume = 0.6
 auto_music = true
 announcements = true
@@ -309,9 +327,9 @@ gps_noise = 3.0
 # start_lat = 32.8812
 # start_lon = -117.2344
 # start_heading = 90.0
-# The simulated car: its speed's lag behind the command (s), its strongest acceleration and
-# braking (m/s²), its wheelbase (m). Its speed and steering come from the [vesc] table, as
-# the real car's.
+# The simulated car: its speed's lag behind the command (s), its strongest acceleration
+# (m/s²; it brakes at up to 4 m/s²), its wheelbase (m). Its speed and steering come from the
+# [vesc] table, as the real car's.
 speed_lag = 0.2
 max_accel = 3.0
 wheelbase = 0.33

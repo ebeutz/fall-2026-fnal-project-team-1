@@ -19,16 +19,16 @@
   <!-- GNSS fixes for the navigator. -->
   <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>
   <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>
-  <!-- The phone website (port 8000). -->
+  <!-- The phone website (port 8000). The addresses on the screen come from getifaddrs,
+       which needs no permission; the screen stays on by a window flag (no WAKE_LOCK), and
+       the car stops when the app leaves the screen anyway. -->
   <uses-permission android:name="android.permission.INTERNET"/>
-  <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
-  <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>
-  <!-- Keep the CPU running while the car drives. -->
-  <uses-permission android:name="android.permission.WAKE_LOCK"/>
 
-  <!-- None is required to install: the app reports what is missing instead. -->
+  <!-- None is required to install: the app reports what is missing instead. (The
+       location permissions would otherwise make android.hardware.location required.) -->
   <uses-feature android:name="android.hardware.usb.host" android:required="false"/>
   <uses-feature android:name="android.hardware.camera" android:required="false"/>
+  <uses-feature android:name="android.hardware.location" android:required="false"/>
   <uses-feature android:name="android.hardware.location.gps" android:required="false"/>
 
   <!-- Android 11+ hides other apps' services unless declared: without this the

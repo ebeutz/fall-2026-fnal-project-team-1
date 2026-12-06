@@ -64,8 +64,13 @@ fn class_of(level: f64, current: Light) -> Light {
     if level <= upper && level >= lower {
         return current;
     }
-    let k = BOUNDS.iter().filter(|b| level < **b).count();
-    classes[k]
+    band(level)
+}
+
+/// The class of a light level, without hysteresis.
+fn band(level: f64) -> Light {
+    let classes = [Light::Day, Light::Dusk, Light::Night, Light::TooDark];
+    classes[BOUNDS.iter().filter(|b| level < **b).count()]
 }
 
 #[derive(Clone, Debug)]
@@ -96,7 +101,9 @@ impl LightWatch {
         self.at = Some(t);
         self.level = Some(level);
         self.torch = torch;
-        let next = class_of(level, self.class);
+        // Taken as it is: without the hysteresis of a class that is no longer known (the
+        // first reading of 1.4, dusk, was day because day is where a watch starts).
+        let next = if first { band(level) } else { class_of(level, self.class) };
         if first {
             self.candidate = None;
             let changed = next != self.class;
@@ -208,5 +215,18 @@ mod tests {
         // 4 px at 4 m with 33 ms and 500 px/rad: about 1 m/s.
         assert!((blur_speed(4.0, 4.0, 33.0, 500.0) - 0.97).abs() < 0.01);
         assert!(blur_speed(4.0, 4.0, 2.0, 500.0) > 10.0);
+    }
+
+    /// The first reading, and the first after a silence, is the class its level is in: a
+    /// dusk of 10^1.4 was taken for day (the watch starts at day, and 1.4 is within day's
+    /// margin), and after night and a silence a dusk of 10^0.4 stayed night.
+    #[test]
+    fn the_first_reading_is_taken_as_it_is() {
+        let mut w = LightWatch::default();
+        assert_eq!(w.update(0.0, None, None, None, Some(10f64.powf(1.4 + 1.5)), false), Some(Light::Dusk));
+        w.update(1.0, None, None, None, Some(10f64.powf(-0.5 + 1.5)), false);
+        w.update(1.0 + DWELL, None, None, None, Some(10f64.powf(-0.5 + 1.5)), false);
+        assert_eq!(w.class(1.0 + DWELL), Some(Light::Night));
+        assert_eq!(w.update(20.0, None, None, None, Some(10f64.powf(0.4 + 1.5)), false), Some(Light::Dusk));
     }
 }

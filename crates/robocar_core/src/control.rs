@@ -403,11 +403,20 @@ impl Control {
         if let Some(c) = self.teleop.tick(&self.cfg.teleop, now) {
             self.governor.on_teleop(c, now);
         }
-        self.navigator.on_safety(self.safety.state, self.governor.estop(), now);
+        // The governor's state is the last cycle's: released since, it is no emergency stop
+        // any more (a route started or resumed within a cycle of the release was paused
+        // again, "emergency stop: paused").
+        let state = match self.safety.state {
+            robocar_autonomy::codes::safety::ESTOP if !self.governor.estop() => robocar_autonomy::codes::safety::IDLE,
+            s => s,
+        };
+        self.navigator.on_safety(state, self.governor.estop(), now);
         if let Some(c) = self.navigator.tick(now) {
             self.governor.on_nav(c, now);
         }
         let mut out = self.governor.tick(now);
+        // Stopped on the navigator's circle for not seeing it: it asks for less that way.
+        self.navigator.on_turn_blind(out.blind && out.status.source == "nav" && out.status.state == robocar_autonomy::codes::safety::STOP_OBSTACLE);
         // Stalled: no throttle until the driver asks for nothing (lets go of the stick,
         // or the route is paused).
         if self.stall_hold {

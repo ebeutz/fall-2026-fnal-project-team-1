@@ -565,3 +565,5 @@ pub fn summary(d: &Detections) -> String {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod pipeline_tests;

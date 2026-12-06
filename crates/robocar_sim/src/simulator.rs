@@ -176,7 +176,7 @@ impl Simulator {
         (self.hooks.engage_estop)();
         st.runs += 1;
         let reference = (self.hooks.field_at)(start.lat, start.lon);
-        let epoch = Instant::now();
+        let epoch = self.car.clock().now();
         let mut engine = Engine::new(start, &self.cfg, self.vesc.clone(), reference, self.car.compass_offset(), st.runs, epoch);
         if let Some(v) = st.view {
             apply_view(&mut engine, v);
@@ -247,10 +247,11 @@ impl Simulator {
         lock(&self.st).real_vesc = Some(present);
         if present && self.end("a real VESC was connected") {
             self.car.announce("A real VESC was connected: simulation stopped. Emergency stop engaged; release it to drive the real car.");
-            let until = Instant::now() + Duration::from_secs(1);
-            std::thread::sleep(STOP_SETTLE);
-            while self.car.vesc_connected() && Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(5));
+            let clock = self.car.clock();
+            let until = clock.now() + Duration::from_secs(1);
+            clock.sleep(STOP_SETTLE);
+            while self.car.vesc_connected() && clock.now() < until {
+                clock.sleep(Duration::from_millis(5));
             }
         }
     }
@@ -296,8 +297,7 @@ impl Simulator {
     pub fn link(&self) -> Option<SimLink> {
         let st = lock(&self.st);
         let run = st.run.as_ref()?;
-        let epoch = run.epoch;
-        Some(SimLink::new(run.engine.clone(), run.stop.clone(), Arc::new(move || epoch.elapsed().as_secs_f64())))
+        Some(SimLink::new(run.engine.clone(), run.stop.clone(), self.car.clock(), run.epoch))
     }
 
     /// Run the world up to now and give the car what its sensors read; start by itself if
@@ -311,9 +311,10 @@ impl Simulator {
                 None => return,
             }
         };
+        let t = self.car.clock().now().saturating_duration_since(epoch).as_secs_f64();
         let out = {
             let mut e = lock(&engine);
-            e.advance_to(epoch.elapsed().as_secs_f64());
+            e.advance_to(t);
             e.take_out()
         };
         // Deliver only while this run is still the one (not ended meanwhile).
@@ -354,7 +355,7 @@ impl Simulator {
             }
             Some(false) => {}
         }
-        let now = Instant::now();
+        let now = self.car.clock().now();
         if st.auto_tried.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(1)) {
             return;
         }
@@ -368,23 +369,30 @@ impl Simulator {
     /// Start the simulator's threads: the simulated VESC (driven by the car) and the
     /// sensors (into the car).
     pub fn spawn(self: &Arc<Self>) {
+        let clock = self.car.clock();
         let s = self.clone();
-        let vesc = std::thread::Builder::new().name("sim-vesc".into()).spawn(move || loop {
-            if let Some(mut link) = s.link() {
-                if !s.car.vesc_connected() {
-                    if let Err(e) = s.car.run_vesc(&mut link) {
-                        log::info!("simulated VESC: {e}");
+        let vesc = clock.spawn(
+            "sim-vesc",
+            Box::new(move || loop {
+                if let Some(mut link) = s.link() {
+                    if !s.car.vesc_connected() {
+                        if let Err(e) = s.car.run_vesc(&mut link) {
+                            log::info!("simulated VESC: {e}");
+                        }
                     }
                 }
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        });
+                s.car.clock().sleep(Duration::from_millis(50));
+            }),
+        );
         let s = self.clone();
-        let sensors = std::thread::Builder::new().name("sim-sensors".into()).spawn(move || loop {
-            s.feed();
-            std::thread::sleep(Duration::from_millis(10));
-        });
-        for r in [vesc.map(drop), sensors.map(drop)] {
+        let sensors = clock.spawn(
+            "sim-sensors",
+            Box::new(move || loop {
+                s.feed();
+                s.car.clock().sleep(Duration::from_millis(10));
+            }),
+        );
+        for r in [vesc, sensors] {
             if let Err(e) = r {
                 log::error!("cannot start the simulator's threads: {e}");
             }
@@ -404,6 +412,12 @@ impl Simulator {
     pub fn odometer(&self) -> Option<(f64, f64)> {
         let st = lock(&self.st);
         st.run.as_ref().map(|r| lock(&r.engine).odometer())
+    }
+
+    /// The simulated world while simulating (for tests and tools: the true state, faults
+    /// of the sensors, obstacles anywhere).
+    pub fn engine(&self) -> Option<Arc<Mutex<Engine>>> {
+        lock(&self.st).run.as_ref().map(|r| r.engine.clone())
     }
 
     /// Times the simulated car ran into a virtual obstacle in this run.

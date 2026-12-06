@@ -98,7 +98,7 @@ fn a_loop_is_driven_all_the_way_round() {
 
 /// Corners tighter than the car can turn while the camera sees its way: a hairpin (back
 /// along a line 3 m beside the first) and a zig-zag of right angles 4 m apart. The
-/// governor stops the car from about 14° of steering (it does not see where it would go);
+/// governor stops the car from 13.1° of steering (it does not see where it would go);
 /// the navigator asks for no more than leaves a metre of its circle in view (10.6°, a 1.8 m
 /// circle), so it drives the corners wide and slowly, and never stands in one at full lock.
 /// Bounds: it arrives; while following it never stands (slower than 5 cm/s for more than
@@ -594,3 +594,64 @@ fn recording_through_multipath() {
 }
 
 
+
+/// The navigator's steering against the camera's view, closed loop (TEST-NAV): a hairpin,
+/// a start facing backwards, and a U-turn at a route's end ('reverse', 'start' again), with
+/// cameras narrower, wider and aimed aside. Every command the navigator gives while it
+/// drives asks for a circle of which the camera sees `avoid_min_free` (1 m, worked out
+/// again here with `visible_along_arc`), so the governor never has to stop it for turning
+/// blind for long; it arrives, and never stands for more than a second while following.
+/// With a 3° trim the steering has not learnt yet (it learns from 0.5 m/s, and a turn at
+/// the limit is slower) the car turns tighter than asked: turning round at the start, the
+/// governor stopped it again and again (1.6 s, aimed aside 4.2 s, in stops and starts)
+/// until the navigator learnt to ask for less on that side; now 0.2 s at most.
+#[test]
+fn the_navigator_steers_only_where_the_camera_sees() {
+    use robocar_core::safety::{visible_along_arc, CameraView};
+    let hairpin = vec![(0.0, 0.0), (20.0, 0.0), (20.0, 3.0), (0.0, 3.0)];
+    type Case = (&'static str, Vec<(f64, f64)>, f64, bool);
+    let cases: [Case; 3] = [("hairpin", hairpin, 0.0, false), ("start facing back", straight(), std::f64::consts::PI, false), ("U-turn at the end", vec![(0.0, 0.0), (15.0, 0.0)], 0.0, true)];
+    let views = [(65.0, 0.40, 0.0), (60.0, 0.40, 0.0), (90.0, 0.40, 0.0), (65.0, 0.40, 12.0), (65.0, 0.25, -12.0)];
+    for (name, route, yaw, u_turn) in &cases {
+        for &(hfov, x, aim) in &views {
+            let view = CameraView::new(hfov, x, aim);
+            for (seed, trim) in [(1, 0.052), (2, -0.052)] {
+                let mut setup = good(seed, route.clone());
+                setup.car.steer_offset = trim;
+                setup.start = Pose { x: 0.0, y: 0.0, yaw: *yaw };
+                let mut sim = Sim::new(setup);
+                sim.control.set_camera_view(hfov, x, aim);
+                let mut legs = if *u_turn { 2 } else { 1 };
+                let (mut worst, mut stood, mut longest, mut blind) = (f64::INFINITY, 0.0f64, 0.0f64, 0.0);
+                while sim.t() < 240.0 {
+                    sim.step();
+                    let now = sim.instant(sim.t());
+                    let st = sim.control.nav_status(now);
+                    if matches!(st.mode, mode::FOLLOWING | mode::AVOIDING) && st.speed > 0.0 && sim.t() > 2.0 {
+                        let seen = visible_along_arc(st.steering.tan() / 0.33, &view, 0.45, 10.0);
+                        worst = worst.min(seen);
+                        stood = if sim.v.abs() < 0.05 { stood + DT } else { 0.0 };
+                        longest = longest.max(stood);
+                    }
+                    let s = sim.control.safety_status();
+                    if s.reason.contains("turning blind") {
+                        blind += DT;
+                    }
+                    if st.mode == mode::ARRIVED && sim.v.abs() < 0.01 {
+                        legs -= 1;
+                        if legs == 0 {
+                            break;
+                        }
+                        sim.command("reverse").unwrap();
+                        sim.command("start").unwrap();
+                    }
+                }
+                println!("{name:18} camera {hfov}° at {x} m aimed {aim}°, seed {seed}: arrived {} at {:.0} s; the camera saw {worst:.2} m at least of the circles asked; stood {longest:.2} s at most; {blind:.2} s stopped for turning blind", legs == 0, sim.t());
+                assert_eq!(legs, 0, "{name} {hfov} {aim} seed {seed}: {}", sim.message());
+                assert!(worst >= 1.0 - 1e-6, "{name} {hfov} {aim} seed {seed}: {worst}");
+                assert!(longest <= 1.0, "{name} {hfov} {aim} seed {seed}: stood {longest} s");
+                assert!(blind < 0.5, "{name} {hfov} {aim} seed {seed}: {blind} s");
+            }
+        }
+    }
+}
