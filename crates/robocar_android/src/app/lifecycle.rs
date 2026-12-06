@@ -9,10 +9,11 @@
 //!   screen. Coming back leaves it engaged until someone releases it, on the screen or the
 //!   website; the website cannot release it while the app is in the background.
 //! - Destroy ends the activity, not the process: the car keeps running (stopped) for the
-//!   next activity, which finds the same state.
+//!   next activity, which finds the same state; the GNSS receiver's location updates stop
+//!   while no activity exists ([`Lifecycle::location_wanted`]).
 
 use robocar_core::drive::{Drive, DriveSnapshot};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 /// What the lifecycle needs of the started car.
@@ -33,11 +34,14 @@ pub struct Lifecycle<T> {
     paused: AtomicBool,
     /// The stop was engaged by going to the background (cleared once released).
     stopped_by_pause: AtomicBool,
+    /// Activities resumed and not yet destroyed: while there is none the GNSS receiver's
+    /// location updates are removed (the process lives on, stopped, for the next one).
+    activities: AtomicUsize,
 }
 
 impl<T> Default for Lifecycle<T> {
     fn default() -> Self {
-        Lifecycle { startup: Mutex::new(Startup { shared: None, latched_estop: false }), paused: AtomicBool::new(false), stopped_by_pause: AtomicBool::new(false) }
+        Lifecycle { startup: Mutex::new(Startup { shared: None, latched_estop: false }), paused: AtomicBool::new(false), stopped_by_pause: AtomicBool::new(false), activities: AtomicUsize::new(0) }
     }
 }
 
@@ -96,6 +100,12 @@ impl<T: Clone + CarStop> Lifecycle<T> {
         }
     }
 
+    /// Whether the GNSS receiver's location updates are wanted: while an activity exists
+    /// (from its first Resume to its Destroy).
+    pub fn location_wanted(&self) -> bool {
+        self.activities.load(Ordering::Relaxed) > 0
+    }
+
     /// For the screen, with the stop's state now: whether it is engaged because the app
     /// was in the background (forgotten once the stop is released).
     pub fn stopped_by_pause(&self, estop: bool) -> bool {
@@ -137,11 +147,13 @@ pub struct ActivityState {
     /// The window has the input focus (the controller's events come to the app).
     focused: bool,
     destroyed: bool,
+    /// Counted in [`Lifecycle`]'s activities (from the first Resume to Destroy).
+    counted: bool,
 }
 
 impl Default for ActivityState {
     fn default() -> Self {
-        ActivityState { asked: false, focused: true, destroyed: false }
+        ActivityState { asked: false, focused: true, destroyed: false, counted: false }
     }
 }
 
@@ -156,6 +168,9 @@ impl ActivityState {
             }
             ActivityEvent::Resume => {
                 life.set_paused(false);
+                if !std::mem::replace(&mut self.counted, true) {
+                    life.activities.fetch_add(1, Ordering::Relaxed);
+                }
                 let first = !std::mem::replace(&mut self.asked, true);
                 Reaction { ask_permissions: first, ..Reaction::default() }
             }
@@ -170,6 +185,9 @@ impl ActivityState {
             }
             ActivityEvent::Destroy => {
                 self.destroyed = true;
+                if std::mem::replace(&mut self.counted, false) {
+                    life.activities.fetch_sub(1, Ordering::Relaxed);
+                }
                 Reaction::default()
             }
         }
@@ -383,7 +401,7 @@ mod tests {
                 let life: Lifecycle<Arc<Fake>> = Lifecycle::default();
                 let car = Arc::new(Fake::default());
                 let mut activity = ActivityState::default();
-                let (mut paused, mut focused, mut asked, mut destroyed, mut stopped) = (false, true, false, false, false);
+                let (mut paused, mut focused, mut asked, mut destroyed, mut stopped, mut alive) = (false, true, false, false, false, false);
                 for (i, &e) in seq.iter().enumerate() {
                     if i == start_at {
                         life.started(car.clone());
@@ -397,6 +415,7 @@ mod tests {
                         }
                         ActivityEvent::Resume => {
                             paused = false;
+                            alive = true;
                             Reaction { reset_pad: false, ask_permissions: !std::mem::replace(&mut asked, true) }
                         }
                         ActivityEvent::LostFocus => {
@@ -409,6 +428,7 @@ mod tests {
                         }
                         ActivityEvent::Destroy => {
                             destroyed = true;
+                            alive = false;
                             Reaction::default()
                         }
                     };
@@ -417,6 +437,7 @@ mod tests {
                     assert_eq!(life.paused(), paused, "{seq:?} at {i}");
                     assert_eq!(life.estop(), stopped, "{seq:?} at {i}: the stop is engaged from the first Pause or Stop on, and only then");
                     assert_eq!(activity.destroyed(), destroyed, "{seq:?} at {i}");
+                    assert_eq!(life.location_wanted(), alive, "{seq:?} at {i}: location updates from a Resume to the Destroy");
                 }
                 if start_at == seq.len() {
                     life.started(car.clone());
@@ -467,6 +488,38 @@ mod tests {
         assert!(second.controller_live(&life));
         assert!(car.estop(), "the stop from the first activity's pause stays engaged");
         assert_eq!(*car.calls.lock().unwrap(), vec![true], "engaged once");
+    }
+
+    #[test]
+    fn location_updates_only_while_an_activity_exists() {
+        // Regression: the GNSS receiver's updates were asked for once and never removed:
+        // with the activity destroyed and the process still there the receiver kept going.
+        let life: Lifecycle<Arc<Fake>> = Lifecycle::default();
+        assert!(!life.location_wanted(), "not before the first activity is on the screen");
+        let mut first = ActivityState::default();
+        first.on_event(ActivityEvent::Resume, &life);
+        assert!(life.location_wanted());
+        for e in [ActivityEvent::Pause, ActivityEvent::Stop] {
+            first.on_event(e, &life);
+            assert!(life.location_wanted(), "kept in the background ({e:?}): the activity comes back");
+        }
+        // A second activity resumed before the first is destroyed (Android may overlap
+        // them): the first's Destroy does not take the updates from the second.
+        let mut second = ActivityState::default();
+        second.on_event(ActivityEvent::Resume, &life);
+        second.on_event(ActivityEvent::Resume, &life);
+        first.on_event(ActivityEvent::Destroy, &life);
+        first.on_event(ActivityEvent::Destroy, &life);
+        assert!(life.location_wanted());
+        second.on_event(ActivityEvent::Destroy, &life);
+        assert!(!life.location_wanted(), "no activity left");
+        // An activity destroyed before it was ever resumed changes nothing.
+        let mut third = ActivityState::default();
+        third.on_event(ActivityEvent::Destroy, &life);
+        assert!(!life.location_wanted());
+        let mut fourth = ActivityState::default();
+        fourth.on_event(ActivityEvent::Resume, &life);
+        assert!(life.location_wanted(), "the next activity asks again");
     }
 
     #[test]

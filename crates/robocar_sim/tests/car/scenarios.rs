@@ -226,7 +226,7 @@ fn each_route_shape() {
         println!("{name:15} arrived in {took:5.1} s, {:.2} m from the end, {off:.2} m off the route at most, fastest {:.2} m/s", (x - end.0).hypot(y - end.1), r.watch.max_v);
         assert!((x - end.0).hypot(y - end.1) < 4.0 && off < 3.0, "{name}: ({x:.1}, {y:.1}), off {off:.2}");
         assert!(r.watch.max_v <= r.opts.core.navigator.cruise_speed + 0.05);
-        assert!(r.voice.said(&format!("Starting the route to {}.", name.replace('-', " "))) && r.voice.said("We have arrived at the destination."), "{name}: {:?}", lock(&r.voice.said));
+        assert!(r.voice.said(&format!("Starting the route {}.", name.replace('-', " "))) && r.voice.said("We have arrived at the destination."), "{name}: {:?}", lock(&r.voice.said));
         r.assert_clean(name);
     }
 }
@@ -543,5 +543,19 @@ fn simulator_config_variants() {
             assert!(arrived || r.snap.message.contains("GPS") || r.snap.mode == nav_mode::PAUSED, "{what}: {}", r.snap.message);
         }
         r.assert_clean(what);
+    }
+}
+
+/// The simulated GPS gives the car a fix within a second of turning the simulator on, at
+/// a route's start or at the configured place (the website says "GPS (simulated): no fix
+/// yet, one comes every second" until then, not that the phone needs open sky).
+#[test]
+fn a_simulated_fix_within_a_second() {
+    for route in [None, Some("straight")] {
+        let mut r = Rig::new(Opts { routes: routes(&[("straight", straight())]), ..Opts::default() });
+        let t0 = r.t();
+        r.sim_on(route).unwrap();
+        assert!(r.run_until(1.0, |r| r.snap.fix), "{route:?}: no fix after {:.2} s", r.t() - t0);
+        r.assert_clean("first fix");
     }
 }

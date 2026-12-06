@@ -122,8 +122,10 @@ fn playing_by_hand_with_good_broken_vanished_and_unicode_files() {
     assert_eq!(a.stop(), Outcome::Accepted);
     let st = a.status();
     assert!(!st.playing && st.track.is_none() && !st.auto_music);
-    // Pausing and stopping with nothing playing is fine.
-    assert_eq!(a.pause(), Outcome::Accepted);
+    // Stopping with nothing playing is fine; pausing says there is nothing to pause, and
+    // pauses nothing (it used to set "paused", which held back the situation music).
+    assert_eq!(a.pause(), Outcome::NothingPlaying);
+    assert!(!a.status().paused);
     assert_eq!(a.stop(), Outcome::Accepted);
     assert_eq!(a.resume(), Outcome::Accepted);
 }

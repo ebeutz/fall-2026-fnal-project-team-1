@@ -222,14 +222,16 @@ fn far_away(m: f64) -> String {
     }
 }
 
-/// Every file of the route called `name` in `dir` (whatever its format), sorted.
+/// Every file of the route called `name` in `dir` (whatever its format), sorted. The
+/// letter case and the Unicode form of the name do not count ([`route::same_name`]): the
+/// phone's shared storage does not tell "Loop.gpx" from "loop.gpx" either.
 fn route_files(dir: &FsPath, name: &str) -> Vec<PathBuf> {
     let Some(stem) = route::sanitize_name(name) else { return Vec::new() };
     let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut found: Vec<PathBuf> = entries
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.is_file() && p.file_stem().and_then(|s| s.to_str()) == Some(stem.as_str()))
+        .filter(|p| p.is_file() && p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| route::same_name(s, &stem)))
         .collect();
     found.sort();
     found
@@ -340,6 +342,11 @@ impl Navigator {
     }
 
     /// Say what holds the car up for now.
+    /// The route's speed: `speed N` if given, else `cruise_speed`.
+    fn cruise(&self, c: &NavConfig) -> f64 {
+        self.speed_override.unwrap_or(c.cruise_speed)
+    }
+
     fn hold_up(&mut self, why: &str) {
         if self.message != why {
             self.message = why.into();
@@ -646,7 +653,7 @@ impl Navigator {
                 if !(far <= self.cfg.max_route_distance) {
                     return Err(format!("goto: that is {} away (latitude and longitude swapped?)", far_away(far)));
                 }
-                self.set_route(Route::new("goto", vec![here, p]).cleaned(0.05));
+                self.set_route(Route::new(route::GOTO_ROUTE, vec![here, p]).cleaned(0.05));
                 self.restart()?;
                 Ok(format!("driving to {:.6}, {:.6}", p.lat, p.lon))
             }
@@ -789,7 +796,7 @@ impl Navigator {
                 let (r, l) = turn;
                 (-r).min(l)
             },
-            cruise_speed: self.speed_override.unwrap_or(c.cruise_speed),
+            cruise_speed: self.cruise(&c),
             min_speed: c.min_speed,
             decel: c.decel,
             max_lateral_accel: c.max_lateral_accel,
@@ -893,7 +900,7 @@ impl Navigator {
                 None => {
                     // Heading unknown: drive straight until GPS shows which way the car points.
                     let free = lidar::free_along_arc(&points, 0.0, &geo, 10.0);
-                    let speed = if free > c.avoid_distance { c.acquire_speed } else { 0.0 };
+                    let speed = if free > c.avoid_distance { c.acquire_speed.min(self.cruise(&c)) } else { 0.0 };
                     self.hold_up(if speed == 0.0 { "finding the heading: blocked ahead, waiting" } else { "finding the heading: driving straight ahead" });
                     // Not for ever: without a GPS course or without odometry no heading
                     // comes, and the car would drive straight on until something stops it.
@@ -1029,7 +1036,7 @@ impl Navigator {
                                         self.message = "going around an obstacle".into();
                                     }
                                     self.avoid_steer = Some(s.angle);
-                                    Some((c.avoid_speed, s.angle))
+                                    Some((c.avoid_speed.min(self.cruise(&c)), s.angle))
                                 }
                                 None => {
                                     self.avoid_steer = None;
@@ -1497,6 +1504,37 @@ mod tests {
         assert_eq!(c.n.status(c.t).route, "back");
     }
 
+    /// A route's name in any script, case or Unicode form names the same file: the phone's
+    /// shared storage does not tell "Ünï.gpx" from "ünï.gpx", and a recording called
+    /// "ünï" replaced "Ünï.csv" there but sat next to it elsewhere, which of the two
+    /// 'start' loaded depending on the phone. A file that is no route (a bad line, one
+    /// point) is refused with what is wrong, not driven as the rest of it.
+    #[test]
+    fn route_names_in_any_language_case_and_form() {
+        let mut c = Car::new(NavConfig::default(), &[]);
+        let nfd = "u\u{308}ni\u{308}";
+        std::fs::write(c.dir.join("\u{dc}n\u{ef}.csv"), "32.0,-117.0\n32.001,-117.0\n").unwrap();
+        for name in ["Ünï", "ünï", nfd] {
+            assert_eq!(load_route(&c.dir, name).unwrap().name, "\u{dc}n\u{ef}", "{name:?}");
+        }
+        c.run(1.5);
+        c.command(&format!("record {nfd}")).unwrap();
+        c.run(1.1);
+        c.command("mark").unwrap();
+        c.x = 5.0;
+        c.run(1.1);
+        c.command("mark").unwrap();
+        assert!(c.command("record stop").unwrap().starts_with("saved 'ünï'"));
+        let files: Vec<String> = std::fs::read_dir(&c.dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(files, vec!["ünï.gpx".to_string()]);
+        // Not a route: refused, and the message says why.
+        std::fs::write(c.dir.join("bad.csv"), "32.0,-117.0\nNaN,NaN\n32.001,-117.0\n").unwrap();
+        assert_eq!(c.command("start bad").unwrap_err(), "line 2: 'NaN,NaN': latitude and longitude must be numbers");
+        std::fs::write(c.dir.join("one.csv"), "32.0,-117.0\n").unwrap();
+        assert!(c.command("start one").unwrap_err().contains("at least 2 different points"));
+        assert_eq!(c.n.mode, mode::IDLE);
+    }
+
     /// 'mark' and 'goto' need a fix of now, not the last one from before the GPS was lost.
     #[test]
     fn a_lost_fix_is_no_position() {
@@ -1691,6 +1729,24 @@ mod tests {
         assert_eq!(c.blind, 0.0);
         // 15 s of driving at acquire_speed, not 15 s of standing and driving.
         assert!((c.driven - 15.0 * 0.7).abs() < 1.5, "{:.1} m", c.driven);
+    }
+
+    /// The route's speed (`speed N`, or `cruise_speed`) also caps the speeds of finding the
+    /// heading and of going around: a slow route is slow throughout.
+    #[test]
+    fn a_slow_route_is_slow_while_finding_its_heading() {
+        let mut c = Car::new(NavConfig::default(), &[("r", vec![(0.0, 0.0), (60.0, 0.0)])]).at(0.0, 0.0, 0.3);
+        c.velocity = false;
+        c.run(2.0);
+        c.command("speed 0.4").unwrap();
+        c.command("start r").unwrap();
+        let mut fastest: f64 = 0.0;
+        for _ in 0..1600 {
+            c.step();
+            fastest = fastest.max(c.v);
+        }
+        assert!(c.driven > 1.0, "{}", c.driven);
+        assert!(fastest <= 0.4 + 1e-6, "{fastest:.2} m/s");
     }
 
     /// The fix lost for 6 s while the car drives straight to find its heading: the time it

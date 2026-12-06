@@ -63,6 +63,14 @@ fn save(dir: &std::path::Path, file: &str, text: String) {
     }
 }
 
+/// Whether `text` tells that the emergency stop is engaged ("Simulation on. Emergency stop
+/// engaged; ...", "Impact! Emergency stop. ..."): said by the car, the announcer's own
+/// "Emergency stop." for the same stop would only repeat it.
+fn tells_of_estop(text: &str) -> bool {
+    let t = text.to_lowercase();
+    t.contains("emergency stop") && !t.contains("emergency stop released")
+}
+
 /// The website's command that forgets the steering's trim and gain.
 fn is_reset_steering(cmd: &str) -> bool {
     let c = cmd.trim().to_ascii_lowercase();
@@ -184,7 +192,7 @@ impl Car {
         };
         while !self.shutdown.load(Ordering::SeqCst) {
             let now = self.clock.now();
-            let (cmd, safety, nav, alerts, learned, sensors) = {
+            let (cmd, safety, nav, alerts, learned, sensors, estop) = {
                 let mut c = lock(&self.control);
                 let cmd = c.tick(now);
                 let safety = due(&mut last_status, now, 100).then(|| c.safety_status().clone());
@@ -196,7 +204,7 @@ impl Car {
                 if self.simulating.load(Ordering::SeqCst) {
                     learned = (None, None);
                 }
-                (cmd, safety, nav, c.take_alerts(), learned, sensors)
+                (cmd, safety, nav, c.take_alerts(), learned, sensors, c.governor.estop())
             };
             if let Some(o) = learned.0 {
                 log::info!("compass: calibrated ({:.1}, {:.1}, {:.1} µT)", o[0], o[1], o[2]);
@@ -207,7 +215,7 @@ impl Car {
                 save(&self.data, STEERING_FILE, format!("{trim} {gain}\n"));
             }
             for a in &alerts {
-                self.audio.announce(a);
+                self.say(a, estop, now);
             }
             if let Some(cmd) = cmd {
                 *lock(&self.vesc_cmd) = Some(cmd);
@@ -242,9 +250,20 @@ impl Car {
         }
     }
 
+    /// Say one of the car's own sentences. One that tells of the emergency stop, engaged
+    /// (`estop`), stands for the announcer's "Emergency stop." for that stop: turning the
+    /// simulator on said "Simulation on. Emergency stop engaged; ..." and then
+    /// "Emergency stop.".
+    fn say(&self, text: &str, estop: bool, now: Instant) {
+        if estop && tells_of_estop(text) {
+            lock(&self.policy).announcer.estop_told(now);
+        }
+        self.audio.announce(text);
+    }
+
     /// Announcements for changes of state, and the music for the situation.
     fn audio_policy(&self, now: Instant) {
-        let (state, nav_mode, safety, commanded, route, unwatched) = {
+        let (state, nav_mode, safety, commanded, route, unwatched, fix) = {
             let r = lock(&self.reported);
             let nav = r.nav.as_ref().map(|(n, _)| n);
             let safety = r.safety.as_ref().map(|(s, _)| s);
@@ -255,11 +274,15 @@ impl Car {
                 safety.is_some_and(|s| s.requested_speed != 0.0),
                 nav.map(|n| n.route.clone()).unwrap_or_default(),
                 nav.is_some_and(|n| robocar_autonomy::watch::nobody_looking(&n.message)),
+                nav.map(|n| n.fix),
             )
         };
         let (lines, mood) = {
             let mut p = lock(&self.policy);
             p.announcer.unwatched = unwatched;
+            if let Some(fix) = fix {
+                p.announcer.fix = fix;
+            }
             let lines = p.announcer.on_status(now, nav_mode, safety, commanded, &route);
             (lines, p.moods.update(now, audio_policy::mood(&state)))
         };
@@ -397,11 +420,15 @@ impl Car {
         self.recalibrate.swap(false, Ordering::SeqCst)
     }
 
-    /// Say `text` (the voice, and the alert line on the screen and the website).
+    /// Say `text` (the voice, and the alert line on the screen and the website). A text
+    /// that tells of the emergency stop just engaged ("Simulation on. Emergency stop
+    /// engaged; ...") is all that is said of it: not "Emergency stop." after it too.
     pub fn announce(&self, text: &str) {
         log::warn!("{text}");
-        self.audio.announce(text);
-        lock(&self.reported).alert = Some((text.to_string(), self.clock.now()));
+        let now = self.clock.now();
+        let estop = lock(&self.control).governor.estop();
+        self.say(text, estop, now);
+        lock(&self.reported).alert = Some((text.to_string(), now));
     }
 
     /// The simulator (`robocar_sim`) drives in place of the car (`true`), or no longer.
@@ -736,6 +763,117 @@ mod tests {
         runner.join().unwrap().unwrap();
         assert_eq!(told.lock().unwrap().last(), Some(&proto::STOP));
         assert!(!car.vesc_connected());
+    }
+
+    /// What the car says, in order.
+    #[derive(Default)]
+    struct Said(Mutex<Vec<String>>);
+
+    impl AudioSink for Said {
+        fn announce(&self, text: &str) {
+            self.0.lock().unwrap().push(text.to_string());
+        }
+        fn set_mood(&self, _: robocar_autonomy::audio_policy::Mood) {}
+        fn tick(&self) {}
+    }
+
+    impl Said {
+        fn take(&self) -> Vec<String> {
+            std::mem::take(&mut *self.0.lock().unwrap())
+        }
+    }
+
+    /// Turning the simulator on engages the emergency stop and says so ("Simulation on.
+    /// Emergency stop engaged; ..."): that is all that is said of it. It used to be
+    /// followed by "Emergency stop." from the change of the governor's state. A stop from
+    /// the website's button is still said, as is one engaged again later.
+    #[test]
+    fn a_stop_the_car_tells_of_is_said_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let said = Arc::new(Said::default());
+        let car = Car::start(Config::default(), Dirs { routes: dir.path().to_path_buf(), data: dir.path().join("data") }, said.clone());
+        std::thread::sleep(Duration::from_millis(400));
+        said.take();
+        // What robocar_sim does to turn on: the stop, the simulation, the sentence.
+        let on = "Simulation on. Emergency stop engaged; release it to drive the simulated car.";
+        car.set_estop(true);
+        car.set_simulation(true);
+        car.announce(on);
+        std::thread::sleep(Duration::from_millis(700));
+        assert_eq!(said.take(), vec![on]);
+        car.set_estop(false);
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(said.take(), vec!["Emergency stop released."]);
+        // The website's button: said.
+        Drive::set_estop(&*car, true).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(said.take(), vec!["Emergency stop."]);
+        // Turned off (the stop already engaged): one sentence, and the next stop is said.
+        car.set_simulation(false);
+        car.announce("Simulation off. Emergency stop engaged.");
+        car.set_estop(false);
+        std::thread::sleep(Duration::from_millis(500));
+        car.set_estop(true);
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(said.take(), vec!["Simulation off. Emergency stop engaged.", "Emergency stop released.", "Emergency stop."]);
+        car.shutdown();
+    }
+
+    /// "Waiting for a GPS fix." only while a route waits without one: not at the start of
+    /// every route (the GPS settles for 3 fixes then, with a fix), as it was.
+    #[test]
+    fn waiting_for_a_fix_is_said_only_without_one() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("loop.csv"), "41.84,-88.25\n41.8405,-88.25\n").unwrap();
+        let said = Arc::new(Said::default());
+        let mut cfg = Config::default();
+        cfg.navigator.fix_timeout = 0.5;
+        let car = Car::start(cfg, Dirs { routes: dir.path().to_path_buf(), data: dir.path().join("data") }, said.clone());
+        let fixes = Arc::new(AtomicBool::new(true));
+        let stop = Arc::new(AtomicBool::new(false));
+        let feeder = {
+            let (car, fixes, stop) = (car.clone(), fixes.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    if fixes.load(Ordering::SeqCst) {
+                        car.on_fix(Fix { accuracy: 3.0, ..Fix::new(Instant::now(), 41.84, -88.25) });
+                    }
+                    car.on_detections(&Detections { stamp: Instant::now(), width: 640, height: 480, inference_ms: 50.0, objects: Vec::new() });
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            })
+        };
+        std::thread::sleep(Duration::from_millis(600));
+        car.command("start loop").unwrap();
+        std::thread::sleep(Duration::from_millis(1500));
+        let started = said.take();
+        assert!(started.contains(&"Starting the route loop.".to_string()), "{started:?}");
+        assert!(!started.iter().any(|s| s.contains("GPS")), "{started:?}");
+        // The fix goes: now the route waits for one.
+        fixes.store(false, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(said.take(), vec!["Waiting for a GPS fix."]);
+        stop.store(true, Ordering::SeqCst);
+        feeder.join().unwrap();
+        car.shutdown();
+    }
+
+    /// Every sentence the car says of itself (besides the announcer's, tested in
+    /// robocar_autonomy) reads as one.
+    #[test]
+    fn the_cars_own_sentences_read_as_sentences() {
+        use robocar_autonomy::audio_policy::sentence_problem;
+        let all = crate::control::every_alert();
+        assert_eq!(all.len(), 9);
+        for text in all {
+            assert_eq!(sentence_problem(&text), None);
+        }
+        // What robocar_sim says when it turns on and off (it says it through Car::announce).
+        for text in ["Simulation on. Emergency stop engaged; release it to drive the simulated car.", "Simulation off. Emergency stop engaged.", "A real VESC was connected: simulation stopped. Emergency stop engaged; release it to drive the real car."] {
+            assert_eq!(sentence_problem(text), None);
+            assert!(tells_of_estop(text), "{text}");
+        }
+        assert!(!tells_of_estop("Emergency stop released.") && !tells_of_estop("Person ahead. Stopping."));
     }
 
     /// What a simulated car learns is not kept (no compass.txt, steering.txt unchanged), and

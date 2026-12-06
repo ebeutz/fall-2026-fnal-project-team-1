@@ -737,6 +737,17 @@ fn pipeline_with_the_real_model() {
             }
         }
     }
+    // The photos themselves to the cone colour detector (an orange door, red-white posts,
+    // a pink coat): what it takes for cones, with and without the floor check (the photos
+    // are taken from eye height, not 20 cm up, so the check is only indicative).
+    for photo_path in photo.split(',') {
+        let img = image::imageops::resize(&image::open(photo_path).unwrap().to_rgb8(), 640, 480, image::imageops::FilterType::Triangle);
+        let cfg = DetectorConfig::default();
+        let all = find_cones(&img, &cfg);
+        let mut d = Detector::new(DetectorConfig { max_rate: 1000.0, ..cfg }, None);
+        let floor = d.process(&Arc::new(img), Instant::now(), CameraPose { hfov_deg: None, pitch_deg: Some(0.0) });
+        eprintln!("{photo_path}: {} orange blobs of cone shape {:?}; on the floor of a camera 20 cm up: {}", all.len(), all.iter().map(|c| c.bbox).collect::<Vec<_>>(), summary(&floor));
+    }
     // The time of each stage, at the phone's size (release build for meaningful numbers).
     let photo = image::open(photo.split(',').next().unwrap()).unwrap().to_rgb8();
     let frame = image::imageops::resize(&photo, 640, 480, image::imageops::FilterType::Triangle);

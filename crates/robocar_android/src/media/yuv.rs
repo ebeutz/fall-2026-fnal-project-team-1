@@ -471,4 +471,32 @@ mod tests {
         let src = Yuv420 { width: 1, height: 1, y: &y, y_row_stride: 1, y_pixel_stride: 1, u: &c, v: &c, uv_row_stride: 1, uv_pixel_stride: 1 };
         assert_eq!(yuv420_to_rgb(&src, 0, YuvRange::Full).unwrap().2, vec![255, 255, 255]);
     }
+
+    /// Every Y, U and V (in steps) against BT.601 in floating point, full range (JFIF, what
+    /// Android's camera gives) and video range: within one level, rounded, clamped.
+    #[test]
+    fn matches_bt601_in_floating_point() {
+        for range in [YuvRange::Full, YuvRange::Limited] {
+            let mut worst = 0;
+            for yv in (0..=255u8).step_by(3) {
+                for uv in (0..=255u8).step_by(5) {
+                    for vv in (0..=255u8).step_by(5) {
+                        let (y, u, v) = ([yv], [uv], [vv]);
+                        let src = Yuv420 { width: 1, height: 1, y: &y, y_row_stride: 1, y_pixel_stride: 1, u: &u, v: &v, uv_row_stride: 1, uv_pixel_stride: 1 };
+                        let got = yuv420_to_rgb(&src, 0, range).unwrap().2;
+                        let (yf, uf, vf) = (yv as f64, uv as f64 - 128.0, vv as f64 - 128.0);
+                        let (yf, cs) = match range {
+                            YuvRange::Full => (yf, 1.0),
+                            YuvRange::Limited => ((yf - 16.0) * 255.0 / 219.0, 255.0 / 224.0),
+                        };
+                        let want = [yf + 1.402 * cs * vf, yf - 0.344136 * cs * uf - 0.714136 * cs * vf, yf + 1.772 * cs * uf].map(|c| c.round().clamp(0.0, 255.0) as i32);
+                        for c in 0..3 {
+                            worst = worst.max((got[c] as i32 - want[c]).abs());
+                        }
+                    }
+                }
+            }
+            assert!(worst <= 1, "{range:?}: off by {worst}");
+        }
+    }
 }

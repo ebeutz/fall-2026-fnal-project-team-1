@@ -95,9 +95,11 @@ impl ScreenEstop {
     }
 }
 
-/// The bar's height for a screen `height` pixels high.
-pub fn bar_height(height: i32) -> i32 {
-    (height / 7).max(48)
+/// The bar's height for a screen `height` pixels high with `px_per_dp` pixels per dp: a
+/// seventh of it, and at least `screen::BAR_MIN_DP` and 48 pixels (more than the screen
+/// when that is tiny: then the bar is all there is).
+pub fn bar_height(height: i32, px_per_dp: f32) -> i32 {
+    (height / 7).max(48).max(super::screen::dp(px_per_dp, super::screen::BAR_MIN_DP))
 }
 
 #[cfg(test)]
@@ -193,8 +195,8 @@ mod tests {
 
     #[test]
     fn bar_height_has_a_minimum() {
-        assert_eq!(bar_height(2400), 342);
-        assert_eq!(bar_height(100), 48);
+        assert_eq!(bar_height(2400, 0.5), 342);
+        assert_eq!(bar_height(100, 0.5), 48);
     }
 
     #[test]
@@ -241,9 +243,27 @@ mod tests {
     #[test]
     fn bar_heights() {
         for h in [0, 1, 47, 48, 335, 336, 540, 1080, 1200, 2400, 100_000] {
-            let b = bar_height(h);
+            let b = bar_height(h, 0.5);
             assert!(b >= 48 && b >= h / 7 && b <= (h / 7).max(48), "{h}: {b}");
         }
-        assert_eq!(bar_height(-10), 48);
+        assert_eq!(bar_height(-10, 0.5), 48);
+    }
+
+    #[test]
+    fn the_bar_is_64_dp_on_any_screen() {
+        // Regression: the minimum was 48 pixels of the half-size picture, 96 of the
+        // screen: 24 dp on a 640 dpi phone, and in split screen (a short window, where a
+        // seventh is little) that was the bar.
+        for dpi in [120u32, 160, 240, 320, 420, 480, 560, 640] {
+            // Drawn at half size: half a canvas pixel per screen pixel.
+            let px_per_dp = dpi as f32 / 160.0 / 2.0;
+            for h in [0, 100, 300, 500, 540, 800, 1200] {
+                let b = bar_height(h, px_per_dp);
+                assert!(b as f32 >= 64.0 * px_per_dp && b >= h / 7 && b >= 48, "{dpi} dpi, {h}: {b}");
+                assert!((b as f32) < (64.0 * px_per_dp + 1.0).max((h / 7).max(48) as f32 + 1.0), "{dpi} dpi, {h}: {b} more than needed");
+            }
+        }
+        assert_eq!(bar_height(500, 4.0 / 2.0), 128, "640 dpi: 64 dp is 256 screen pixels");
+        assert_eq!(bar_height(500, f32::NAN), 71);
     }
 }

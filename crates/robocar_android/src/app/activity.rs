@@ -10,14 +10,14 @@
 //!   for missing permissions.
 
 use super::estop::Tap;
-use super::gamepad::{self, Axes, PadState};
+use super::gamepad::{self, AxisLayout, Axes, PadState};
 use super::lifecycle::{ActivityEvent, ActivityState};
 use super::render::{self, Screen};
 use super::start::{self, Process};
-use crate::jni::{self as aj, input_devices, permissions};
+use crate::jni::{self as aj, input_devices, permissions, ui};
 use android_activity::input::{Axis, InputEvent, KeyAction, MotionAction, MotionEvent};
 use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent, WindowManagerFlags};
-use std::sync::Once;
+use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
 
 fn init_logging() {
@@ -40,14 +40,20 @@ fn ask_permissions(app: &AndroidApp) {
         return;
     }
     log::info!("asking for {missing:?}");
-    let a = app.clone();
-    let wanted: Vec<String> = missing.iter().map(|s| s.to_string()).collect();
-    app.run_on_java_main_thread(Box::new(move || {
-        let refs: Vec<&str> = wanted.iter().map(String::as_str).collect();
-        if let Err(e) = permissions::request(a.activity_as_ptr(), &refs) {
-            log::error!("requestPermissions: {e}");
+    ui::on_activity(app, "requestPermissions", move |env, activity| permissions::request(env, activity, &missing));
+}
+
+/// The screen's density and what the system bars and the display cutout cover of the
+/// window, for the layout (the insets are read on the Java main thread).
+fn refresh_screen(app: &AndroidApp, screen: &Arc<Screen>) {
+    screen.set_density(app.config().density());
+    let s = screen.clone();
+    ui::on_activity(app, "window insets", move |env, activity| {
+        if let Some(insets) = ui::window_insets(env, activity)? {
+            s.set_insets(insets);
         }
-    }));
+        Ok(())
+    });
 }
 
 pub fn run(app: AndroidApp) {
@@ -71,7 +77,14 @@ pub fn run(app: AndroidApp) {
         app.poll_events(Some(Duration::from_millis(20)), |event| {
             let PollEvent::Main(e) = event else { return };
             let event = match e {
-                MainEvent::InitWindow { .. } => return screen.set_window(app.native_window()),
+                MainEvent::InitWindow { .. } => {
+                    screen.set_window(app.native_window());
+                    return refresh_screen(&app, &screen);
+                }
+                // Rotated, resized (split screen), the bars shown or hidden, a cutout.
+                MainEvent::WindowResized { .. } | MainEvent::ContentRectChanged { .. } | MainEvent::ConfigChanged { .. } | MainEvent::InsetsChanged { .. } => {
+                    return refresh_screen(&app, &screen)
+                }
                 MainEvent::TerminateWindow { .. } => return screen.set_window(None),
                 MainEvent::Pause => ActivityEvent::Pause,
                 MainEvent::Stop => ActivityEvent::Stop,
@@ -110,6 +123,9 @@ pub fn run(app: AndroidApp) {
         let now = Instant::now();
         if now.duration_since(last_device_check) >= Duration::from_secs(1) {
             last_device_check = now;
+            // Insets change without an event of their own on some versions (a navigation
+            // mode switched in the settings): read them again once a second.
+            refresh_screen(&app, &screen);
             if pad.device().is_some() {
                 match input_devices::device_ids() {
                     Ok(ids) => pad.check_devices(&ids),
@@ -140,6 +156,8 @@ fn axes(m: &MotionEvent) -> Axes {
         y: p.axis_value(Axis::Y),
         z: p.axis_value(Axis::Z),
         rz: p.axis_value(Axis::Rz),
+        rx: p.axis_value(Axis::Rx),
+        ry: p.axis_value(Axis::Ry),
         ltrigger: p.axis_value(Axis::Ltrigger),
         rtrigger: p.axis_value(Axis::Rtrigger),
         brake: p.axis_value(Axis::Brake),
@@ -153,7 +171,20 @@ fn handle_input(event: &InputEvent, pad: &mut PadState, process: &Process, scree
         InputEvent::MotionEvent(m) => {
             let source: u32 = m.source().into();
             if gamepad::is_controller(source) {
-                pad.on_axes(m.device_id(), axes(m));
+                let device = m.device_id();
+                if !pad.knows_layout(device) {
+                    // Where its right stick and triggers are, from the axes it has.
+                    let layout = match input_devices::axes(device, &gamepad::LAYOUT_AXES) {
+                        Ok(have) => AxisLayout::from_axes(|a| have.contains(&a)),
+                        Err(e) => {
+                            log::warn!("controller {device}: its axes: {e}");
+                            AxisLayout::default()
+                        }
+                    };
+                    log::info!("controller {device}: {layout:?}");
+                    pad.set_layout(device, layout);
+                }
+                pad.on_axes(device, axes(m));
                 return (InputStatus::Handled, true);
             }
             if gamepad::is_touchscreen(source) {

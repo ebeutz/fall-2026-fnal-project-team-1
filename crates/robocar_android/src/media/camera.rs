@@ -1647,5 +1647,24 @@ mod tests {
         // No flash: the torch is asked for but lights nothing, and the night gets too dark.
         let (_, classes, _, _) = run(false);
         assert_eq!(classes, ["day", "dusk", "night", "too dark", "night", "dusk", "day"]);
+        // The governor's limit for the blur (README: "about 1 m/s at 33 ms"); at 15 fps the
+        // longest exposure is 67 ms, which halves it.
+        let speed = |exposure_ms: f32| {
+            let t0 = Instant::now();
+            let dir = std::env::temp_dir().join(format!("robocar_android_blur_{}", std::process::id()));
+            let mut car = Control::new(Config::default(), dir, t0);
+            let pad = robocar_core::msgs::Gamepad { connected: true, lb: true, rb: true, left_y: 1.0, ..Default::default() };
+            let mut v = None;
+            for k in 0..20 {
+                let t = t0 + Duration::from_millis(50 * k);
+                car.on_lighting(&Lighting { stamp: t, ambient_lux: None, image_brightness: Some(0.3), exposure_ms: Some(exposure_ms), iso: Some(1600), torch: false });
+                car.on_detections(&robocar_core::msgs::Detections { stamp: t, width: 640, height: 480, inference_ms: 50.0, objects: Vec::new() }, t);
+                car.on_gamepad(pad, t);
+                v = car.tick(t).map(|c| c.speed);
+            }
+            v.unwrap()
+        };
+        assert!((speed(33.0) - 0.97).abs() < 0.02, "{}", speed(33.0));
+        assert!((speed(1000.0 / 15.0) - 0.48).abs() < 0.02, "{}", speed(1000.0 / 15.0));
     }
 }

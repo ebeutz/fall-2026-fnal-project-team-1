@@ -60,14 +60,13 @@ fn measure(trace: &[(f64, f64, f64, f64)], route: Option<&[(f64, f64)]>, from: f
     let path = route.map(|r| Path::new(r.to_vec()));
     let mut off = 0f64;
     let mut max_v = 0f64;
-    for &(t, x, y, v) in trace.iter().filter(|s| s.0 >= from) {
+    for &(_, x, y, v) in trace.iter().filter(|s| s.0 >= from) {
         max_v = max_v.max(v.abs());
         if let Some(p) = &path {
             if v.abs() > 0.1 {
                 off = off.max(p.project((x, y), 0.0, f64::INFINITY).offset.abs());
             }
         }
-        let _ = t;
     }
     (off, max_v)
 }

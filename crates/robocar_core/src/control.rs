@@ -86,6 +86,33 @@ pub struct Control {
 /// "Turning blind: straighten the wheels" is said again after this long at the soonest, s.
 const BLIND_REPEAT: f64 = 10.0;
 
+/// What the car says (and shows) when something happens to it.
+const IMPACT_ALERT: &str = "Impact! Emergency stop. Something the camera did not see?";
+const STALL_ALERT: &str = "Stalled: the car does not move. Stopping.";
+const BLIND_ALERT: &str = "Turning blind: straighten the wheels.";
+const STEERING_ALERT: &str = "Steering: the gyroscope turns against the steering; correction off until 'reset steering'.";
+
+/// What the car says when the light changes to `class` (`torch`: the headlight is on).
+fn light_alert(class: Light, torch: bool) -> &'static str {
+    match class {
+        Light::Day => "Daylight again: normal speed.",
+        Light::Dusk => "It is getting dark: driving slower.",
+        Light::Night => "It is dark: driving slowly.",
+        Light::TooDark if torch => "Very dark: driving slowly by the headlight.",
+        Light::TooDark => "Too dark for the camera: routes wait.",
+    }
+}
+
+/// Every sentence `Control` can say (for the test that they read as sentences).
+#[cfg(test)]
+pub(crate) fn every_alert() -> Vec<String> {
+    let lights = [Light::Day, Light::Dusk, Light::Night, Light::TooDark].into_iter().flat_map(|l| [light_alert(l, false), light_alert(l, true)]);
+    let mut all: Vec<String> = lights.chain([IMPACT_ALERT, STALL_ALERT, BLIND_ALERT, STEERING_ALERT]).map(str::to_string).collect();
+    all.sort();
+    all.dedup();
+    all
+}
+
 /// The servo's reach as steering angles (right, left), rad, from its stops.
 fn servo_reach(v: &crate::config::VescConfig) -> (f64, f64) {
     let (a, b) = (v.angle_for_servo(v.servo_min), v.angle_for_servo(v.servo_max));
@@ -224,14 +251,7 @@ impl Control {
         let f = |v: Option<f32>| v.map(f64::from).filter(|v| v.is_finite());
         self.exposure_ms = f(l.exposure_ms);
         if let Some(class) = self.light.update(t, f(l.image_brightness), f(l.exposure_ms), l.iso.map(f64::from), f(l.ambient_lux), l.torch) {
-            let text = match class {
-                Light::Day => "Daylight again: normal speed.".to_string(),
-                Light::Dusk => "It is getting dark: driving slower.".to_string(),
-                Light::Night => "It is dark: driving slowly.".to_string(),
-                Light::TooDark if l.torch => "Very dark: driving slowly by the headlight.".to_string(),
-                Light::TooDark => "Too dark for the camera: routes wait.".to_string(),
-            };
-            self.alert(text);
+            self.alert(light_alert(class, l.torch).to_string());
         }
     }
 
@@ -256,13 +276,14 @@ impl Control {
                 if !self.governor.estop() {
                     let why = format!("impact at {speed:.1} m/s ({:.1} g): something the camera did not see?", accel / G);
                     self.governor.estop_because(&why, t);
-                    self.alert(format!("Impact! Emergency stop. ({why})"));
+                    // The numbers are in the reason the screen and the website show.
+                    self.alert(IMPACT_ALERT.into());
                 }
             }
             Motion::Stalled => {
                 self.stall_hold = true;
                 self.navigator.pause_for("paused: the car does not move although driven (a kerb, a wall, a slope too steep?); 'resume' to try again");
-                self.alert("Stalled: the car does not move. Stopping.".into());
+                self.alert(STALL_ALERT.into());
             }
             Motion::Standing { mean_rate, var, .. } => self.navigator.on_standing(t, mean_rate, var),
         }
@@ -438,7 +459,7 @@ impl Control {
             && self.blind_said.is_none_or(|t| now - t >= BLIND_REPEAT || now < t)
         {
             self.blind_said = Some(now);
-            self.alert("Turning blind: straighten the wheels.".into());
+            self.alert(BLIND_ALERT.into());
         }
         if let Some(c) = &mut out.cmd {
             c.steer = self.steer(c.steer, out.status.source == "teleop", speed, yaw_rate, now);
@@ -472,7 +493,7 @@ impl Control {
         let was = self.steering.distrusted();
         let servo = self.steering.update(&input);
         if !was && self.steering.distrusted() {
-            self.alert("Steering: the gyroscope turns against the steering; correction off until 'reset steering'.".into());
+            self.alert(STEERING_ALERT.into());
         }
         servo
     }

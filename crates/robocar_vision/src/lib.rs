@@ -403,7 +403,7 @@ fn find_cones(img: &RgbImage, cfg: &DetectorConfig) -> Vec<Found> {
     let any = ConeParams { min_cells: 1, min_fill: 0.0, min_aspect: 0.0, max_aspect: f32::INFINITY, ..p };
     let (w, h) = img.dimensions();
     let parts = vision::find_cones(img.as_raw(), w as usize, h as usize, &any);
-    let mut cones = join_banded(parts.into_iter().map(|b| (b.bbox, b.cells)).collect());
+    let mut cones: Vec<(BBox, usize)> = parts.into_iter().map(|b| (b.bbox, b.cells)).collect();
     // The biggest first, as robocar_autonomy lists them.
     cones.sort_by_key(|c| std::cmp::Reverse(c.1));
     cones
@@ -415,19 +415,22 @@ fn find_cones(img: &RgbImage, cfg: &DetectorConfig) -> Vec<Found> {
 
 /// A traffic cone's white reflective band cuts its orange in two (two bands, in three):
 /// patches stacked on one another, each above narrower than the one below and over it,
-/// with a gap no taller than the part above, are one cone. Without this the part above the
-/// band was taken for a cone of its own standing where the band is, far behind the real
-/// one (4.8 m away was 10.7 m), and the part below, wide and low, was often no cone shape
-/// at all: the cone was seen only that far off.
-fn join_banded(mut parts: Vec<(BBox, usize)>) -> Vec<(BBox, usize)> {
+/// with a white gap no taller than the part above, are one cone. Without this the part
+/// above the band was taken for a cone of its own standing where the band is, far behind
+/// the real one (4.8 m away was 10.7 m), and the part below, wide and low, was often no
+/// cone shape at all: the cone was seen only that far off.
+fn join_banded(img: &RgbImage, mut parts: Vec<(BBox, usize)>) -> Vec<(BBox, usize)> {
     loop {
         let mut joined = false;
         'outer: for i in 0..parts.len() {
             for j in 0..parts.len() {
                 let (a, b) = (parts[i].0, parts[j].0);
-                // `a` above `b`, its middle over `b`, no wider, the gap no taller than `a`.
+                // `a` above `b`, its middle over `b`, no wider, the gap (a row of cells at
+                // least: closer, they would touch) no taller than `a` and white; neither a
+                // speck of one cell.
                 let gap = b.y1 - a.y2;
-                if i != j && gap >= 0.0 && gap <= a.height() && (b.x1..=b.x2).contains(&a.center_x()) && a.width() <= b.width() + 4.0 {
+                let specks = parts[i].1 < 2 || parts[j].1 < 2;
+                if i != j && !specks && gap >= 4.0 && gap <= a.height() && (b.x1..=b.x2).contains(&a.center_x()) && a.width() <= b.width() + 4.0 && white_band(img, &a, b.y1) {
                     let cells = parts[i].1 + parts[j].1;
                     parts[j] = (BBox { x1: a.x1.min(b.x1), y1: a.y1, x2: a.x2.max(b.x2), y2: b.y2 }, cells);
                     parts.swap_remove(i);
@@ -440,6 +443,26 @@ fn join_banded(mut parts: Vec<(BBox, usize)>) -> Vec<(BBox, usize)> {
             return parts;
         }
     }
+}
+
+/// Whether the rows from the bottom of `a` down to `bottom`, in the middle half of `a`'s
+/// width, are mostly white or light grey: a reflective band (in the sun or the torch's
+/// light), not whatever else lies between two orange patches.
+fn white_band(img: &RgbImage, a: &BBox, bottom: f32) -> bool {
+    let (w, h) = img.dimensions();
+    let q = a.width() / 4.0;
+    let (x1, x2) = ((a.x1 + q).max(0.0) as u32, ((a.x2 - q).max(a.x1 + q + 1.0) as u32).min(w));
+    let (y1, y2) = (a.y2.max(0.0) as u32, (bottom.max(0.0) as u32).min(h));
+    let (mut white, mut n) = (0usize, 0usize);
+    for y in (y1..y2).step_by(2) {
+        for x in (x1..x2).step_by(2) {
+            let p = img.get_pixel(x, y).0;
+            let (_, s, v) = vision::rgb_to_hsv(p[0], p[1], p[2]);
+            white += usize::from(s <= 0.3 && v >= 0.45);
+            n += 1;
+        }
+    }
+    n > 0 && white * 10 >= n * 6
 }
 
 /// The box and score of a patch of `cells` (in `p.step` cells) that has a cone's size and

@@ -61,10 +61,14 @@ pub enum Outcome {
     UnknownAction,
     PlaybackFailed,
     NoAudioDevice,
+    /// The phone has no text-to-speech voice (see [`Synthesizer::unavailable`]).
+    SpeechUnavailable,
+    /// Pause with nothing playing.
+    NothingPlaying,
 }
 
 impl Outcome {
-    const ALL: [Outcome; 8] = [
+    const ALL: [Outcome; 10] = [
         Outcome::Accepted,
         Outcome::SpeechRejected,
         Outcome::SpeechInProgress,
@@ -73,6 +77,8 @@ impl Outcome {
         Outcome::UnknownAction,
         Outcome::PlaybackFailed,
         Outcome::NoAudioDevice,
+        Outcome::SpeechUnavailable,
+        Outcome::NothingPlaying,
     ];
 
     /// Short identifier used in redirect URLs.
@@ -86,6 +92,8 @@ impl Outcome {
             Outcome::UnknownAction => "bad-action",
             Outcome::PlaybackFailed => "playback-failed",
             Outcome::NoAudioDevice => "no-audio",
+            Outcome::SpeechUnavailable => "no-speech",
+            Outcome::NothingPlaying => "nothing-playing",
         }
     }
 
@@ -103,15 +111,18 @@ impl Outcome {
             Outcome::UnknownAction => "Unknown action",
             Outcome::PlaybackFailed => "Could not play track",
             Outcome::NoAudioDevice => "No sound output on the phone",
+            Outcome::SpeechUnavailable => "Speech is not available: the phone has no text-to-speech voice",
+            Outcome::NothingPlaying => "Nothing is playing",
         }
     }
 
     pub fn http_status(self) -> u16 {
         match self {
             Outcome::Accepted => 200,
-            Outcome::SpeechRejected | Outcome::SpeechInProgress => 409,
+            Outcome::SpeechRejected | Outcome::SpeechInProgress | Outcome::NothingPlaying => 409,
             Outcome::InvalidVolume | Outcome::UnknownTrack | Outcome::UnknownAction => 400,
             Outcome::PlaybackFailed | Outcome::NoAudioDevice => 500,
+            Outcome::SpeechUnavailable => 503,
         }
     }
 }
@@ -166,6 +177,13 @@ pub trait Synthesizer: Send + Sync {
     /// Called on the speech thread, one message at a time; it may block until the file is
     /// complete, but should give up after some seconds.
     fn synthesize(&self, text: &str, wav: &Path, voice: &Voice) -> Result<(), Box<dyn Error>>;
+
+    /// Why nothing can be spoken at all (no text-to-speech engine on the phone, no
+    /// espeak-ng), if so: a message is then refused with [`Outcome::SpeechUnavailable`]
+    /// instead of being accepted and failing unheard on the speech thread.
+    fn unavailable(&self) -> Option<String> {
+        None
+    }
 }
 
 struct State {
@@ -307,12 +325,14 @@ impl Audio {
     /// picked the music.
     pub fn play(&self, track: Option<&str>) -> Outcome {
         let mut s = self.lock();
-        if s.speaking {
-            return Outcome::SpeechInProgress;
-        }
+        // What was asked for first: with no such track (or no music at all) "Speech in
+        // progress" said to wait for something that would fail after the wait anyway.
         let Some(track) = track.filter(|t| self.tracks().iter().any(|known| known == t)) else {
             return Outcome::UnknownTrack;
         };
+        if s.speaking {
+            return Outcome::SpeechInProgress;
+        }
         s.auto_music = false;
         self.start_track(&mut s, track)
     }
@@ -344,11 +364,18 @@ impl Audio {
         Outcome::Accepted
     }
 
+    /// Pause the music playing. With nothing playing nothing changes: it used to set
+    /// "paused" all the same, which held back the situation music (it starts nothing while
+    /// paused) until someone thought of pressing Resume for music that never played.
     pub fn pause(&self) -> Outcome {
         let mut s = self.lock();
-        if let Some(player) = &s.music {
-            player.pause();
+        if s.paused {
+            return Outcome::Accepted;
         }
+        let Some(player) = s.music.as_ref().filter(|p| s.playing && !p.empty()) else {
+            return Outcome::NothingPlaying;
+        };
+        player.pause();
         s.paused = true;
         Outcome::Accepted
     }
@@ -475,6 +502,10 @@ impl Audio {
         if self.mixer.is_none() {
             return Outcome::NoAudioDevice;
         }
+        if let Some(why) = self.synth.unavailable() {
+            log::warn!("not said ({why}): {}", text.trim());
+            return Outcome::SpeechUnavailable;
+        }
         let text = text.trim();
         let mut s = self.lock();
         // The same words already waiting are not queued again: a quick phrase tapped five
@@ -600,6 +631,17 @@ pub struct Espeak;
 impl Synthesizer for Espeak {
     fn synthesize(&self, text: &str, wav: &Path, voice: &Voice) -> Result<(), Box<dyn Error>> {
         espeak(text, wav, voice)
+    }
+
+    /// Whether espeak-ng can be started, asked once.
+    fn unavailable(&self) -> Option<String> {
+        static MISSING: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        MISSING
+            .get_or_init(|| match Command::new("espeak-ng").arg("--version").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status() {
+                Ok(_) => None,
+                Err(e) => Some(format!("could not start espeak-ng: {e}")),
+            })
+            .clone()
     }
 }
 
@@ -890,6 +932,90 @@ mod tests {
         car.set_mood(Mood::Arrived);
         car.tick();
         assert_eq!(a.status().mood, Some(Mood::Arrived));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What the phone's app uses when Android has no text-to-speech engine.
+    struct NoVoice;
+
+    impl Synthesizer for NoVoice {
+        fn synthesize(&self, _: &str, _: &Path, _: &Voice) -> Result<(), Box<dyn Error>> {
+            Err("no text-to-speech".into())
+        }
+
+        fn unavailable(&self) -> Option<String> {
+            Some("no text-to-speech".into())
+        }
+    }
+
+    #[test]
+    fn without_a_voice_speech_is_refused_not_accepted() {
+        let dir = test_dir("novoice");
+        let a = Arc::new(Audio::new(Some(fast_device()), dir.clone(), Voice::default(), 0.5, true, true, Box::new(NoVoice), dir.join("tmp")));
+        // It used to say "Command accepted" for a message nobody would hear.
+        assert_eq!(a.speak("Hello"), Outcome::SpeechUnavailable);
+        assert_eq!(Outcome::SpeechUnavailable.message(), "Speech is not available: the phone has no text-to-speech voice");
+        assert_eq!(a.announce("Starting the route."), Outcome::SpeechUnavailable);
+        let st = a.status();
+        assert!(!st.speaking && st.queued == 0);
+        // Text that is not a message at all is still refused as such.
+        assert_eq!(a.speak(""), Outcome::SpeechRejected);
+        // Music is not held back by a voice that never speaks.
+        write_wav(&dir.join("song.wav"), 1.0);
+        assert_eq!(a.play(Some("song.wav")), Outcome::Accepted);
+        assert!(!a.status().speaking);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Speaks (slowly) whatever it is given.
+    struct SlowSynth;
+
+    impl Synthesizer for SlowSynth {
+        fn synthesize(&self, _: &str, wav: &Path, _: &Voice) -> Result<(), Box<dyn Error>> {
+            thread::sleep(Duration::from_millis(300));
+            write_wav(wav, 0.05);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn play_says_what_is_wrong_with_the_track_before_waiting_for_the_voice() {
+        let dir = test_dir("playorder");
+        let a = Arc::new(Audio::new(Some(fast_device()), dir.clone(), Voice::default(), 0.5, false, true, Box::new(SlowSynth), dir.join("tmp")));
+        assert_eq!(a.speak("A long message"), Outcome::Accepted);
+        assert!(a.status().speaking);
+        // No music on the phone at all: "Speech in progress" sent the person to wait for
+        // something that could not happen afterwards either.
+        assert_eq!(a.play(None), Outcome::UnknownTrack);
+        assert_eq!(a.play(Some("")), Outcome::UnknownTrack);
+        assert_eq!(a.play(Some("nothing.mp3")), Outcome::UnknownTrack);
+        // A real track waits for the voice, as before.
+        write_wav(&dir.join("song.wav"), 1.0);
+        assert_eq!(a.play(Some("song.wav")), Outcome::SpeechInProgress);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn pause_with_nothing_playing_does_not_hold_back_the_situation_music() {
+        let dir = test_dir("pausenothing");
+        write_wav(&dir.join("cruise/song.wav"), 5.0);
+        let a = test_audio(Some(fast_device()), &dir);
+        assert_eq!(a.pause(), Outcome::NothingPlaying);
+        assert!(!a.status().paused, "nothing to pause, nothing paused");
+        // It used to stay "paused": the situation music then never started.
+        a.set_mood(Mood::Cruise);
+        assert_eq!(a.status().track.as_deref(), Some("cruise/song.wav"));
+        assert!(a.status().playing && !a.status().paused);
+        // With music playing, pause pauses (and a second tap changes nothing).
+        assert_eq!(a.pause(), Outcome::Accepted);
+        assert_eq!(a.pause(), Outcome::Accepted);
+        assert!(a.status().paused && a.status().playing);
+        assert_eq!(a.resume(), Outcome::Accepted);
+        assert!(!a.status().paused);
+        // Stopped: nothing to pause again.
+        assert_eq!(a.stop(), Outcome::Accepted);
+        assert_eq!(a.pause(), Outcome::NothingPlaying);
+        assert!(!a.status().paused);
         fs::remove_dir_all(&dir).unwrap();
     }
 

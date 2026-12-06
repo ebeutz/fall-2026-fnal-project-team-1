@@ -25,7 +25,9 @@ fn spawn(name: &str, f: impl FnOnce() + Send + 'static) {
     }
 }
 
-pub fn spawn_all(shared: &Arc<Shared>, app: AndroidApp, detector_cfg: DetectorConfig, model: PathBuf) {
+/// `location_wanted`: whether an activity exists (the GNSS receiver's updates are
+/// removed while none does).
+pub fn spawn_all(shared: &Arc<Shared>, app: AndroidApp, detector_cfg: DetectorConfig, model: PathBuf, location_wanted: impl Fn() -> bool + Send + 'static) {
     // The camera's yaw in its mount is also the phone's: the sensors' "forward" is the car's.
     shared.sensors.set_mount_yaw(detector_cfg.camera_yaw_deg.to_radians());
     let s = shared.clone();
@@ -35,7 +37,7 @@ pub fn spawn_all(shared: &Arc<Shared>, app: AndroidApp, detector_cfg: DetectorCo
     let s = shared.clone();
     spawn("vesc", move || vesc_loop(s));
     let s = shared.clone();
-    spawn("gnss", move || gnss_loop(s));
+    spawn("gnss", move || gnss_loop(s, location_wanted));
     let s = shared.clone();
     spawn("status", move || status_loop(s));
 }
@@ -249,7 +251,7 @@ fn boottime_ns() -> i64 {
     ts.tv_sec * 1_000_000_000 + ts.tv_nsec
 }
 
-fn gnss_loop(s: Arc<Shared>) {
+fn gnss_loop(s: Arc<Shared>, location_wanted: impl Fn() -> bool) {
     // Polled every 50 ms: a receiver giving 10 fixes a second loses none, and a fix reaches
     // the car at most 50 ms after Android has it.
     const TICKS_PER_S: u32 = 20;
@@ -276,6 +278,16 @@ fn gnss_loop(s: Arc<Shared>) {
             }
             continue;
         };
+        if !location_wanted() {
+            // No activity (the process outlives it): the receiver off until the next one.
+            if let Err(e) = g.remove_updates() {
+                if tick % (5 * TICKS_PER_S) == 0 {
+                    log::warn!("GNSS: {e}");
+                }
+            }
+            s.status().gps = "GPS: off while the app is closed".into();
+            continue;
+        }
         if !permissions::granted(permissions::FINE_LOCATION) {
             s.status().gps = "!GPS: waiting for the location permission".into();
             continue;

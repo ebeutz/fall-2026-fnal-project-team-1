@@ -4,7 +4,8 @@
 //! app asks LocationManager for updates from the "gps" provider as fast as it gives them
 //! (minTime 0: most phones give 1 a second, some up to 10) with a PendingIntent (which
 //! keeps the receiver running and nobody receives), and reads `getLastKnownLocation("gps")`
-//! twenty times a second: a new fix is one with a new `getElapsedRealtimeNanos`. The "gps"
+//! twenty times a second: a new fix is one with a new `getElapsedRealtimeNanos`; while no
+//! activity exists (the process outlives it) the updates are removed. The "gps"
 //! provider rather than "fused": fused mixes in Wi-Fi and cell positions (tens of metres)
 //! and smooths, which hides from the estimator how good each fix really is.
 //!
@@ -176,9 +177,7 @@ mod android {
             }
             let ctx = app_context()?;
             with_env(|env| {
-                // Location fills the Location into the intent's extras: the PendingIntent
-                // must be mutable on Android 12+ (LocationManager rejects an immutable one).
-                let pi = broadcast_intent(env, ctx.as_obj(), "robocar.LOCATION", 2, true)?;
+                let pi = updates_intent(env, ctx.as_obj())?;
                 let provider = env.new_string(PROVIDER)?;
                 env.call_method(
                     self.manager.as_obj(),
@@ -191,6 +190,25 @@ mod android {
             })?;
             log::info!("GNSS: location updates requested");
             self.requested = true;
+            Ok(())
+        }
+
+        /// Stop the updates asked for (no activity left: nothing needs the receiver, and a
+        /// request made with a PendingIntent outlives the process); asked for again by
+        /// the next [`Self::ensure_requested`].
+        pub fn remove_updates(&mut self) -> Result<(), String> {
+            if !self.requested {
+                return Ok(());
+            }
+            let ctx = app_context()?;
+            with_env(|env| {
+                // The same PendingIntent (action, package, request code) as requested.
+                let pi = updates_intent(env, ctx.as_obj())?;
+                env.call_method(self.manager.as_obj(), jni_str!("removeUpdates"), jni_sig!("(Landroid/app/PendingIntent;)V"), &[JValue::Object(&pi)])?;
+                Ok(())
+            })?;
+            log::info!("GNSS: location updates removed (no activity)");
+            self.requested = false;
             Ok(())
         }
 
@@ -228,6 +246,13 @@ mod android {
                 read_location(env, &loc).map(Some)
             })
         }
+    }
+
+    /// The PendingIntent the updates are asked for and removed with. Location fills the
+    /// Location into the intent's extras: it must be mutable on Android 12+
+    /// (LocationManager rejects an immutable one).
+    fn updates_intent<'local>(env: &mut Env<'local>, ctx: &JObject) -> JResult<JObject<'local>> {
+        broadcast_intent(env, ctx, "robocar.LOCATION", 2, true)
     }
 
     fn read_location(env: &mut Env, loc: &JObject) -> JResult<LocationData> {

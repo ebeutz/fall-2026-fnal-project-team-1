@@ -4,11 +4,12 @@
 //! The JNI calls are strings (`jni_str!("getLastKnownLocation")`, `jni_sig!("(Ljava/...)")`)
 //! that only fail on the phone, at run time, as NoSuchMethodError. This test:
 //!
-//! 1. always: extracts every call from `src/` (methods, static methods, constructors, static
-//!    fields, classes) and requires it to be in [`MEMBERS`], which names the class that
-//!    declares it, and every entry of [`MEMBERS`] to be used (so the table stays the list
-//!    of what the app calls); and finds the numbers and names the app copies from the
-//!    platform ([`CONSTANTS`]) in the sources;
+//! 1. always: extracts every call from `src/` (methods, static methods, constructors,
+//!    fields, static fields, classes) and requires it to be in [`MEMBERS`] (or in
+//!    [`NEWER`], behind a check of the API level), which names the class that declares it,
+//!    and every entry to be used (so the tables stay the list of what the app calls); and
+//!    finds the numbers and names the app copies from the platform ([`CONSTANTS`]) in the
+//!    sources;
 //! 2. with `ANDROID_PLATFORM_JAR` set (an `android.jar`, API 28 or newer, and `javap` on the
 //!    PATH): checks with `javap` that each member exists in its class with exactly that
 //!    descriptor, static or not as called, and that each constant has the platform's value;
@@ -29,6 +30,8 @@ enum Kind {
     Ctor,
     /// `env.get_static_field(class, name, sig)`.
     StaticField,
+    /// `env.get_field(obj, name, sig)`: an instance field of `obj`'s class.
+    Field,
     /// `env.find_class(class)`.
     Class,
 }
@@ -54,12 +57,28 @@ const MEMBERS: &[(Kind, &str, &str, &str)] = &[
     (Method, "android.content.Context", "checkSelfPermission", "(Ljava/lang/String;)I"),
     (Class, "java.lang.String", "", ""),
     (Method, "android.app.Activity", "requestPermissions", "([Ljava/lang/String;I)V"),
+    // jni/ui.rs
+    (Method, "android.app.Activity", "isDestroyed", "()Z"),
+    (Method, "android.app.Activity", "getWindow", "()Landroid/view/Window;"),
+    (Method, "android.view.Window", "getDecorView", "()Landroid/view/View;"),
+    (Method, "android.view.View", "getRootWindowInsets", "()Landroid/view/WindowInsets;"),
+    (Method, "android.view.WindowInsets", "getSystemWindowInsetLeft", "()I"),
+    (Method, "android.view.WindowInsets", "getSystemWindowInsetTop", "()I"),
+    (Method, "android.view.WindowInsets", "getSystemWindowInsetRight", "()I"),
+    (Method, "android.view.WindowInsets", "getSystemWindowInsetBottom", "()I"),
+    (Method, "android.view.WindowInsets", "getDisplayCutout", "()Landroid/view/DisplayCutout;"),
+    (Method, "android.view.DisplayCutout", "getSafeInsetLeft", "()I"),
+    (Method, "android.view.DisplayCutout", "getSafeInsetTop", "()I"),
+    (Method, "android.view.DisplayCutout", "getSafeInsetRight", "()I"),
+    (Method, "android.view.DisplayCutout", "getSafeInsetBottom", "()I"),
     // jni/dirs.rs
     (Method, "android.content.Context", "getExternalFilesDir", "(Ljava/lang/String;)Ljava/io/File;"),
     (Method, "android.content.Context", "getFilesDir", "()Ljava/io/File;"),
     (Method, "android.content.Context", "getCacheDir", "()Ljava/io/File;"),
     // jni/input_devices.rs
     (Static, "android.view.InputDevice", "getDeviceIds", "()[I"),
+    (Static, "android.view.InputDevice", "getDevice", "(I)Landroid/view/InputDevice;"),
+    (Method, "android.view.InputDevice", "getMotionRange", "(I)Landroid/view/InputDevice$MotionRange;"),
     // jni/gnss.rs
     (
         Method,
@@ -67,6 +86,7 @@ const MEMBERS: &[(Kind, &str, &str, &str)] = &[
         "requestLocationUpdates",
         "(Ljava/lang/String;JFLandroid/app/PendingIntent;)V",
     ),
+    (Method, "android.location.LocationManager", "removeUpdates", "(Landroid/app/PendingIntent;)V"),
     (Method, "android.location.LocationManager", "isProviderEnabled", "(Ljava/lang/String;)Z"),
     (Method, "android.location.LocationManager", "getLastKnownLocation", "(Ljava/lang/String;)Landroid/location/Location;"),
     (Method, "android.location.Location", "getLatitude", "()D"),
@@ -135,6 +155,24 @@ const MEMBERS: &[(Kind, &str, &str, &str)] = &[
     (Method, "android.hardware.usb.UsbDeviceConnection", "close", "()V"),
 ];
 
+/// Members newer than the app's minSdk, called only where the file checks
+/// `sdk_int(env)? >= api`: (kind, class, name, descriptor, api).
+const NEWER: &[(Kind, &str, &str, &str, u32)] = &[
+    // jni/ui.rs, Android 11+.
+    (Static, "android.view.WindowInsets$Type", "systemBars", "()I", 30),
+    (Static, "android.view.WindowInsets$Type", "displayCutout", "()I", 30),
+    (Method, "android.view.WindowInsets", "getInsets", "(I)Landroid/graphics/Insets;", 30),
+    (Field, "android.graphics.Insets", "left", "I", 30),
+    (Field, "android.graphics.Insets", "top", "I", 30),
+    (Field, "android.graphics.Insets", "right", "I", 30),
+    (Field, "android.graphics.Insets", "bottom", "I", 30),
+];
+
+/// Every member: those of [`MEMBERS`] at minSdk (None), those of [`NEWER`] at their API.
+fn all_members() -> Vec<(Kind, &'static str, &'static str, &'static str, Option<u32>)> {
+    MEMBERS.iter().map(|&(k, c, n, s)| (k, c, n, s, None)).chain(NEWER.iter().map(|&(k, c, n, s, api)| (k, c, n, s, Some(api)))).collect()
+}
+
 /// Where a platform constant appears in the app.
 enum Source {
     /// `const NAME: T = value;` in the file.
@@ -154,6 +192,9 @@ const CONSTANTS: &[(Source, &str, &str)] = &[
     (Source::Const("src/jni/mod.rs", "FLAG_UPDATE_CURRENT"), "android.app.PendingIntent", "FLAG_UPDATE_CURRENT"),
     // FLAG_MUTABLE is passed from Android 12 (S) on.
     (Source::Text("src/jni/mod.rs", "sdk_int(env)? >= {}"), "android.os.Build$VERSION_CODES", "S"),
+    // WindowInsets.getInsets and its types from Android 11 (R) on.
+    (Source::Text("src/jni/ui.rs", "sdk_int(env)? >= {}"), "android.os.Build$VERSION_CODES", "R"),
+    (Source::Const("src/app/screen.rs", "DENSITY_DEFAULT"), "android.util.DisplayMetrics", "DENSITY_DEFAULT"),
     (Source::Text("src/jni/usb.rs", "system_service(env, ctx.as_obj(), \"{}\")"), "android.content.Context", "USB_SERVICE"),
     (Source::Text("src/jni/gnss.rs", "system_service(env, ctx.as_obj(), \"{}\")"), "android.content.Context", "LOCATION_SERVICE"),
     (Source::Const("src/jni/gnss.rs", "PROVIDER"), "android.location.LocationManager", "GPS_PROVIDER"),
@@ -181,6 +222,16 @@ const CONSTANTS: &[(Source, &str, &str)] = &[
     (Source::Const("src/app/gamepad.rs", "KEYCODE_BUTTON_START"), "android.view.KeyEvent", "KEYCODE_BUTTON_START"),
     (Source::Const("src/app/gamepad.rs", "KEYCODE_BUTTON_SELECT"), "android.view.KeyEvent", "KEYCODE_BUTTON_SELECT"),
     (Source::Const("src/app/gamepad.rs", "KEYCODE_BUTTON_MODE"), "android.view.KeyEvent", "KEYCODE_BUTTON_MODE"),
+    (Source::Const("src/app/gamepad.rs", "AXIS_X"), "android.view.MotionEvent", "AXIS_X"),
+    (Source::Const("src/app/gamepad.rs", "AXIS_Y"), "android.view.MotionEvent", "AXIS_Y"),
+    (Source::Const("src/app/gamepad.rs", "AXIS_Z"), "android.view.MotionEvent", "AXIS_Z"),
+    (Source::Const("src/app/gamepad.rs", "AXIS_RX"), "android.view.MotionEvent", "AXIS_RX"),
+    (Source::Const("src/app/gamepad.rs", "AXIS_RY"), "android.view.MotionEvent", "AXIS_RY"),
+    (Source::Const("src/app/gamepad.rs", "AXIS_RZ"), "android.view.MotionEvent", "AXIS_RZ"),
+    (Source::Const("src/app/gamepad.rs", "AXIS_LTRIGGER"), "android.view.MotionEvent", "AXIS_LTRIGGER"),
+    (Source::Const("src/app/gamepad.rs", "AXIS_RTRIGGER"), "android.view.MotionEvent", "AXIS_RTRIGGER"),
+    (Source::Const("src/app/gamepad.rs", "AXIS_GAS"), "android.view.MotionEvent", "AXIS_GAS"),
+    (Source::Const("src/app/gamepad.rs", "AXIS_BRAKE"), "android.view.MotionEvent", "AXIS_BRAKE"),
 ];
 
 fn crate_dir() -> PathBuf {
@@ -322,13 +373,18 @@ fn calls(text: &str, file: &str) -> Vec<(Kind, Option<String>, String, String)> 
         let (Some(class), Some(name), Some(sig)) = (class, name, sig) else { panic!("{file}: get_static_field {a:?}") };
         out.push((StaticField, Some(class.replace('/', ".")), name.to_string(), sig.to_string()));
     }
+    for open in find_all(".get_field(") {
+        let a = args(&s, open);
+        let (Some(name), Some(sig)) = (lit(a[1], "jni_str"), lit(a[2], "jni_sig")) else { panic!("{file}: get_field {a:?}") };
+        out.push((Field, None, name.to_string(), sig.to_string()));
+    }
     for open in find_all(".find_class(") {
         let a = args(&s, open);
         let class = lit(a[0], "jni_str").unwrap_or_else(|| panic!("{file}: find_class {a:?}"));
         out.push((Class, Some(class.replace('/', ".")), String::new(), String::new()));
     }
     // Calls this test does not understand would go unchecked.
-    for other in [".get_field(", ".set_field(", ".get_method_id(", ".get_static_method_id(", ".call_nonvirtual_method(", ".get_static_field_id("] {
+    for other in [".set_field(", ".get_method_id(", ".get_static_method_id(", ".call_nonvirtual_method(", ".get_static_field_id("] {
         assert!(!s.contains(other), "{file}: {other} is not checked by this test: add it");
     }
     out
@@ -354,16 +410,22 @@ fn all_calls() -> Vec<(Kind, Option<String>, String, String, String)> {
 fn every_jni_call_is_in_the_table_and_every_entry_is_called() {
     let found = all_calls();
     assert!(found.len() >= 50, "the extraction found only {} calls", found.len());
+    let members = all_members();
     let mut used = BTreeSet::new();
     for (kind, class, name, sig, file) in &found {
-        let hit = MEMBERS.iter().position(|(k, c, n, s)| k == kind && n == name && s == sig && class.as_deref().is_none_or(|cl| cl == *c));
+        let hit = members.iter().position(|(k, c, n, s, _)| k == kind && n == name && s == sig && class.as_deref().is_none_or(|cl| cl == *c));
         let Some(i) = hit else {
             panic!("{file}: {kind:?} {} {name} {sig} is not in MEMBERS: add it with the class that declares it", class.as_deref().unwrap_or("?"))
         };
+        // A member newer than minSdk only behind the check for its API level.
+        if let Some(api) = members[i].4 {
+            let guard = format!("sdk_int(env)? >= {api}");
+            assert!(read(file).contains(&guard), "{file}: calls {name} (API {api}) without `{guard}`");
+        }
         used.insert(i);
     }
-    for (i, m) in MEMBERS.iter().enumerate() {
-        assert!(used.contains(&i), "MEMBERS has {m:?}, which the app no longer calls: remove it");
+    for (i, m) in members.iter().enumerate() {
+        assert!(used.contains(&i), "MEMBERS or NEWER has {m:?}, which the app no longer calls: remove it");
     }
 }
 
@@ -383,6 +445,7 @@ fn the_extraction_understands_every_call_form() {
         let o = env.new_object(jni_str!("java/io/File"), jni_sig!("(Ljava/lang/String;)V"), &[JValue::Object(&p)])?;
         env.get_static_field(jni_str!("android/os/Build$VERSION"), jni_str!("SDK_INT"), jni_sig!("I"))?;
         let c = env.find_class(jni_str!("java/lang/String"))?;
+        let l = env.get_field(&i, jni_str!("left"), jni_sig!("I"))?.i()?;
     "#;
     let got = calls(text, "inline");
     let want = [
@@ -393,6 +456,7 @@ fn the_extraction_understands_every_call_form() {
         (Ctor, Some("java.io.File"), "<init>", "(Ljava/lang/String;)V"),
         (StaticField, Some("android.os.Build$VERSION"), "SDK_INT", "I"),
         (Class, Some("java.lang.String"), "", ""),
+        (Field, None, "left", "I"),
     ];
     let got: BTreeSet<_> = got.into_iter().collect();
     let want: BTreeSet<_> = want.iter().map(|(k, c, n, s)| (*k, c.map(String::from), n.to_string(), s.to_string())).collect();
@@ -536,12 +600,13 @@ fn every_member_and_constant_exists_on_the_platform() {
         return;
     };
     let jar = jar.into_string().unwrap();
-    let mut classes: BTreeSet<&str> = MEMBERS.iter().map(|m| m.1).collect();
+    let all = all_members();
+    let mut classes: BTreeSet<&str> = all.iter().map(|m| m.1).collect();
     classes.extend(CONSTANTS.iter().map(|c| c.1));
     let classes: Vec<&str> = classes.into_iter().collect();
     let found = javap(&jar, &classes);
     let mut errors = Vec::new();
-    for &(kind, class, name, sig) in MEMBERS {
+    for &(kind, class, name, sig, _) in &all {
         let Some(members) = found.get(class) else {
             errors.push(format!("{class}: no such class"));
             continue;
@@ -586,7 +651,7 @@ fn every_member_and_constant_exists_on_the_platform() {
     if xml.exists() {
         let min = min_sdk();
         let api = api_versions(&xml);
-        for &(kind, class, name, sig) in MEMBERS {
+        for &(kind, class, name, sig, newer) in &all {
             let path = class.replace('.', "/");
             if !api.contains_key(&path) {
                 errors.push(format!("{class}: not in api-versions.xml"));
@@ -594,12 +659,15 @@ fn every_member_and_constant_exists_on_the_platform() {
             }
             let key = match kind {
                 Class => String::new(),
-                StaticField => name.to_string(),
+                StaticField | Field => name.to_string(),
                 _ => format!("{name}{sig}"),
             };
             match api_lookup(&api, &path, &key) {
                 None => errors.push(format!("{class} {key}: not in api-versions.xml")),
-                Some((since, _)) if since > min => errors.push(format!("{class} {key}: API {since}, the app's minSdk is {min}")),
+                Some((since, _)) if since > newer.unwrap_or(min) => match newer {
+                    Some(at) => errors.push(format!("{class} {key}: API {since}, called from API {at} on")),
+                    None => errors.push(format!("{class} {key}: API {since}, the app's minSdk is {min}")),
+                },
                 Some((_, Some(removed))) => errors.push(format!("{class} {key}: removed in API {removed}")),
                 Some(_) => {}
             }

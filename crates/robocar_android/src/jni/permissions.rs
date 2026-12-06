@@ -4,9 +4,9 @@
 //! its own dialog (Activity.requestPermissions); the app checks with
 //! Context.checkSelfPermission until they are granted and shows what is missing.
 
-use super::{app_context, caught, with_env};
+use super::{app_context, caught, with_env, JResult};
 use ::jni::objects::JObject;
-use ::jni::{jni_sig, jni_str, JValue};
+use ::jni::{jni_sig, jni_str, Env, JValue};
 
 pub const CAMERA: &str = "android.permission.CAMERA";
 pub const FINE_LOCATION: &str = "android.permission.ACCESS_FINE_LOCATION";
@@ -43,21 +43,15 @@ pub fn missing() -> Vec<&'static str> {
     m
 }
 
-/// Show Android's permission dialog for `permissions` on `activity` (the raw global
-/// reference android-activity hands out). Must run on the Java main thread
-/// (AndroidApp::run_on_java_main_thread): Activity methods are not thread-safe.
-pub fn request(activity: *mut std::ffi::c_void, permissions: &[&str]) -> Result<(), String> {
-    with_env(|env| {
-        // SAFETY: valid for as long as the AndroidApp that gave it out; JObject does not
-        // delete it when dropped.
-        let activity = unsafe { JObject::from_raw(env, activity as ::jni::sys::jobject) };
-        let string_class = env.find_class(jni_str!("java/lang/String"))?;
-        let array = env.new_object_array(permissions.len() as i32, &string_class, JObject::null())?;
-        for (i, p) in permissions.iter().enumerate() {
-            let s = env.new_string(p)?;
-            array.set_element(env, i, &s)?;
-        }
-        env.call_method(&activity, jni_str!("requestPermissions"), jni_sig!("([Ljava/lang/String;I)V"), &[JValue::Object(&array), JValue::Int(1)])?;
-        Ok(())
-    })
+/// Show Android's permission dialog for `permissions` on `activity`, on the Java main
+/// thread (see `ui::on_activity`: Activity methods are not thread-safe).
+pub fn request(env: &mut Env, activity: &JObject, permissions: &[&str]) -> JResult<()> {
+    let string_class = env.find_class(jni_str!("java/lang/String"))?;
+    let array = env.new_object_array(permissions.len() as i32, &string_class, JObject::null())?;
+    for (i, p) in permissions.iter().enumerate() {
+        let s = env.new_string(p)?;
+        array.set_element(env, i, &s)?;
+    }
+    env.call_method(activity, jni_str!("requestPermissions"), jni_sig!("([Ljava/lang/String;I)V"), &[JValue::Object(&array), JValue::Int(1)])?;
+    Ok(())
 }

@@ -5,11 +5,11 @@
 
 use super::canvas::Canvas;
 use super::estop::ScreenEstop;
-use super::screen::{self, Layout, ScreenModel};
+use super::screen::{self, Geometry, Insets, Layout, ScreenModel};
 use super::start::{Process, Shared};
 use ndk::hardware_buffer_format::HardwareBufferFormat;
 use ndk::native_window::NativeWindow;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -23,6 +23,11 @@ pub struct Screen {
     layout: Mutex<Option<(Layout, i32, i32)>>,
     pub estop: Mutex<ScreenEstop>,
     stop: AtomicBool,
+    /// What the system bars and the display cutout cover of the window (window pixels),
+    /// as the Java main thread last read it (see `jni::ui::window_insets`).
+    insets: Mutex<Insets>,
+    /// The screen's density (AConfiguration, dpi); 0 while unknown.
+    density: AtomicU32,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -34,6 +39,20 @@ impl Screen {
     /// not be used once TerminateWindow has been handled).
     pub fn set_window(&self, w: Option<NativeWindow>) {
         *lock(&self.window) = w;
+    }
+
+    /// The window's insets (window pixels), when they change.
+    pub fn set_insets(&self, insets: Insets) {
+        let mut i = lock(&self.insets);
+        if *i != insets {
+            log::info!("screen: insets {insets:?}");
+            *i = insets;
+        }
+    }
+
+    /// The screen's density in dpi (from the configuration).
+    pub fn set_density(&self, dpi: Option<u32>) {
+        self.density.store(dpi.unwrap_or(0), Ordering::Relaxed);
     }
 
     pub fn stop(&self) {
@@ -168,6 +187,9 @@ fn draw(process: &Process, screen: &Screen, window: &NativeWindow, configured: &
     // `buf` is dropped (unlockAndPost), which happens after the last use of `px`.
     let px = unsafe { std::slice::from_raw_parts_mut(bits, stride * h) };
     let mut c = Canvas { px, width: w, height: h, stride };
+    let win_insets = *lock(&screen.insets);
+    let density = Some(screen.density.load(Ordering::Relaxed)).filter(|&d| d > 0);
+    let geometry = Geometry::new(win_w, win_h, w as i32, h as i32, win_insets, density);
     let model = ScreenModel {
         image: frame.as_ref().map(|f| (f.as_raw().as_slice(), f.width(), f.height())),
         detections: detections.as_ref(),
@@ -175,6 +197,8 @@ fn draw(process: &Process, screen: &Screen, window: &NativeWindow, configured: &
         estop,
         estop_hint: hint,
         sim: sim.as_ref(),
+        insets: geometry.insets,
+        px_per_dp: geometry.px_per_dp,
     };
     let layout = screen::draw(&mut c, &model);
     drop(buf);

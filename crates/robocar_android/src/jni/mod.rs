@@ -24,6 +24,8 @@ pub mod input_devices;
 #[cfg(target_os = "android")]
 pub mod permissions;
 #[cfg(target_os = "android")]
+pub mod ui;
+#[cfg(target_os = "android")]
 pub mod usb;
 
 #[cfg(target_os = "android")]

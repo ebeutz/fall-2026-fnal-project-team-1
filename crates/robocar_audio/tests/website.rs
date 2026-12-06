@@ -351,7 +351,9 @@ fn page_forms_redirect_back_with_the_result_where_it_belongs() {
         ("/music", "action=volume", "/?r=bad-volume#music"),
         ("/music", "action=play&track=nothing.mp3", "/?r=bad-track#music"),
         ("/music", "action=play", "/?r=bad-track#music"),
-        ("/music", "action=pause", "/?r=ok#music"),
+        // Nothing is playing here: pause says so (it used to say "Command accepted" and
+        // set "paused", which held back the situation music).
+        ("/music", "action=pause", "/?r=nothing-playing#music"),
         ("/music", "action=resume", "/?r=ok#music"),
         ("/music", "action=stop", "/?r=ok#music"),
         ("/music", "action=dance", "/?r=bad-action#music"),
@@ -1102,8 +1104,14 @@ fn the_simulator_section_buttons_and_api() {
     s.car.sim.lock().unwrap().as_mut().unwrap().available = true;
     let page = s.get("/").text();
     assert!(page.contains("value=\"on\"") && page.contains("<option value=\"loop\">the start of route loop</option>"), "{page}");
-    assert_eq!(s.form("/simulator", "action=on&route=loop").header("Location"), Some("/?d=sim#top"));
-    assert_eq!(s.car.take_log(), vec!["sim on loop"]);
+    // The banner says what happened (it said "Simulator: done"); on again changes nothing.
+    assert_eq!(s.form("/simulator", "action=on&route=loop").header("Location"), Some("/?d=sim-on#top"));
+    assert!(s.get("/?d=sim-on").text().contains("Simulator on: emergency stop engaged (release it to drive the simulated car)"));
+    assert_eq!(s.form("/simulator", "action=on").header("Location"), Some("/?d=sim-unchanged#simulator"));
+    assert_eq!(s.car.take_log(), vec!["sim on loop", "sim on -"]);
+    // No simulated fix yet (the first comes within a second): not the phone's sky to blame.
+    let page = s.get("/").text();
+    assert!(page.contains("GPS (simulated): no fix yet") && !page.contains("open sky"), "{page}");
 
     // Simulating: the banner on top, the map and the obstacle buttons; the status's map.
     *s.car.sim.lock().unwrap() = Some(SimSnapshot {
@@ -1133,11 +1141,16 @@ fn the_simulator_section_buttons_and_api() {
     assert_eq!(st["speed"], 0.75);
     // Obstacles from the form (the distance in "value") and the API; off from both.
     assert_eq!(s.form("/simulator", "action=person&value=7.5").header("Location"), Some("/?d=sim#simulator"));
+    assert!(s.get("/?d=sim").text().contains("Simulator: virtual obstacles changed"));
     assert_eq!(s.api("/api/simulator", r#"{"action":"cone","value":3}"#).json()["ok"], true);
     assert_eq!(s.api("/api/simulator", r#"{"action":"clear"}"#).status, 200);
     assert_eq!(s.api("/api/simulator", r#"{"action":"fly"}"#).status, 409);
-    assert_eq!(s.form("/simulator", "action=off").header("Location"), Some("/?d=sim#top"));
+    assert_eq!(s.form("/simulator", "action=off").header("Location"), Some("/?d=sim-off#top"));
     assert_eq!(s.car.take_log(), vec!["sim person 7.5", "sim cone 3", "sim clear -", "sim fly -", "sim off -"]);
+    let page = s.get("/?d=sim-off").text();
+    assert!(page.contains("Simulator off: emergency stop engaged") && !page.contains("Simulator: done"));
+    // The real car without a fix: the phone's GPS, which needs the sky.
+    assert!(page.contains("GPS: no fix (the phone needs open sky)"), "{page}");
 
     // Only the page itself or a script with the header may post, as everywhere else.
     for (path, body) in [("/simulator", "action=off"), ("/api/simulator", r#"{"action":"off"}"#)] {

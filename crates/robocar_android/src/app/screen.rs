@@ -230,15 +230,17 @@ pub fn draw(c: &mut Canvas, m: &ScreenModel) -> Layout {
 
     // The emergency stop bar: the whole width and down to the bottom edge; its words in
     // its safe part, centred.
-    let big = (bar_h / 24).clamp(1, 3 * scale);
+    // (Taller than the safe part when that is small: the words go in the safe part.)
+    let (words_top, words_h) = (bar_top.max(sy), safe_bottom - bar_top.max(sy));
+    let big = (words_h / 24).clamp(1, 3 * scale);
     let (bg, fg, title) = if m.estop { (YELLOW, BLACK, "STOPPED - tap to RELEASE") } else { (RED, WHITE, "EMERGENCY STOP") };
     c.fill(0, bar_top, w, h - bar_top, bg);
     let mid = sx + sw / 2;
-    if 8 * big <= bar_h {
+    if 8 * big <= words_h {
         let title = ellipsize(title, (sw / (8 * big)) as usize);
-        c.text(mid - canvas::text_width(&title, big) / 2, bar_top + (bar_h - 8 * big) / 2, big, fg, None, &title);
+        c.text(mid - canvas::text_width(&title, big) / 2, words_top + (words_h - 8 * big) / 2, big, fg, None, &title);
     }
-    let hint_y = bar_top + (bar_h - 8 * big) / 2 + 8 * big + 2 * scale;
+    let hint_y = words_top + (words_h - 8 * big) / 2 + 8 * big + 2 * scale;
     if m.estop && m.estop_hint && hint_y + 8 * scale <= safe_bottom {
         let hint = ellipsize("released 3 s after the last tap", (sw / (8 * scale)) as usize);
         c.text(mid - canvas::text_width(&hint, scale) / 2, hint_y, scale, fg, None, &hint);
@@ -304,7 +306,7 @@ mod tests {
         let lines = vec!["teleop: LB to drive".to_string(), "!camera permission missing".to_string(), "x".repeat(500)];
         let mut buf = vec![0u32; w * h];
         let mut c = Canvas { px: &mut buf, width: w, height: h, stride: w };
-        let layout = draw(&mut c, &ScreenModel { image: Some((&img, 640, 480)), detections: Some(&d), lines: &lines, estop, estop_hint: true, sim: None });
+        let layout = draw(&mut c, &ScreenModel { image: Some((&img, 640, 480)), detections: Some(&d), lines: &lines, estop, estop_hint: true, sim: None, insets: Insets::default(), px_per_dp: 0.5 });
         (buf, layout)
     }
 
@@ -347,7 +349,7 @@ mod tests {
         let stride = w.div_ceil(64) * 64;
         let mut buf = vec![0x1234_5678u32; stride * h];
         let mut c = Canvas { px: &mut buf, width: w, height: h, stride };
-        let layout = draw(&mut c, &ScreenModel { image, detections: None, lines, estop, estop_hint: hint, sim: None });
+        let layout = draw(&mut c, &ScreenModel { image, detections: None, lines, estop, estop_hint: hint, sim: None, insets: Insets::default(), px_per_dp: 0.5 });
         (buf, stride, layout)
     }
 
@@ -454,7 +456,7 @@ mod tests {
         let img = vec![128u8; 64 * 48 * 3];
         let lines: Vec<String> = (0..60).map(|i| format!("line {i}")).collect();
         let mut c = Canvas { px: &mut buf, width: w, height: h, stride };
-        let layout = draw(&mut c, &ScreenModel { image: Some((&img, 64, 48)), detections: None, lines: &lines, estop: true, estop_hint: false, sim: Some(sim) });
+        let layout = draw(&mut c, &ScreenModel { image: Some((&img, 64, 48)), detections: None, lines: &lines, estop: true, estop_hint: false, sim: Some(sim), insets: Insets::default(), px_per_dp: 0.5 });
         (buf, stride, layout)
     }
 
@@ -527,5 +529,154 @@ mod tests {
         assert_eq!(text_scale(0), 1);
         assert_eq!(text_scale(-5), 1);
         assert_eq!(text_scale(4800), 10);
+    }
+
+    /// One frame as the app draws it: a window `win_w` x `win_h` at `dpi`, whose edges
+    /// `win_insets` (window pixels) are covered, drawn at half size.
+    struct Frame {
+        buf: Vec<u32>,
+        stride: usize,
+        layout: Layout,
+        geometry: Geometry,
+    }
+
+    fn frame(win_w: i32, win_h: i32, dpi: u32, win_insets: Insets, estop: bool, sim: Option<&SimSnapshot>) -> Frame {
+        let (w, h) = ((win_w / 2).max(1) as usize, (win_h / 2).max(1) as usize);
+        let stride = w.div_ceil(64) * 64;
+        let mut buf = vec![0x1234_5678u32; stride * h];
+        let geometry = Geometry::new(win_w, win_h, w as i32, h as i32, win_insets, Some(dpi));
+        let img = vec![128u8; 64 * 48 * 3];
+        let lines: Vec<String> = (0..60).map(|i| format!("!status line {i} {}", "x".repeat(i * 5))).collect();
+        let mut c = Canvas { px: &mut buf, width: w, height: h, stride };
+        let model = ScreenModel { image: Some((&img, 64, 48)), detections: None, lines: &lines, estop, estop_hint: true, sim, insets: geometry.insets, px_per_dp: geometry.px_per_dp };
+        let layout = draw(&mut c, &model);
+        Frame { buf, stride, layout, geometry }
+    }
+
+    /// Window sizes for the density tests: phones full screen in landscape and portrait,
+    /// split screen (half and a third of a phone), tablets, a freeform window.
+    const SIZES: [(i32, i32); 10] = [(2400, 1080), (1080, 2400), (3120, 1440), (2400, 540), (1080, 1180), (1200, 700), (2560, 1600), (1600, 2560), (1280, 800), (900, 600)];
+    const DPIS: [u32; 8] = [120, 160, 240, 320, 420, 480, 560, 640];
+
+    /// The system bars and cutouts a phone has, in window pixels at `dpi`: none, a status
+    /// bar with a gesture or a 3-button navigation bar, in landscape a cutout on the left
+    /// or on the right with the navigation bar on the other side, all sides at once.
+    fn inset_cases(dpi: u32) -> Vec<Insets> {
+        let p = |dp: i32| (dp as u32 * dpi).div_ceil(160) as i32;
+        vec![
+            Insets::default(),
+            Insets { top: p(24), bottom: p(24), ..Insets::default() },
+            Insets { top: p(32), bottom: p(48), ..Insets::default() },
+            Insets { left: p(32), top: p(24), bottom: p(24), ..Insets::default() },
+            Insets { right: p(32), top: p(24), bottom: p(24), ..Insets::default() },
+            Insets { left: p(32), right: p(48), top: p(24), ..Insets::default() },
+            Insets { left: p(48), right: p(32), top: p(24), ..Insets::default() },
+            Insets { left: p(40), top: p(40), right: p(40), bottom: p(40) },
+            Insets { top: p(80), bottom: p(80), ..Insets::default() },
+        ]
+    }
+
+    #[test]
+    fn nothing_is_drawn_under_the_system_bars_or_the_cutout() {
+        // Regression: with targetSdk 35 Android 15 lays the window under the status bar,
+        // the navigation bar and the cutout, and the status lines, the simulator's button
+        // and the ends of the bar's words were drawn there, under them.
+        let off = SimSnapshot { available: true, ..SimSnapshot::default() };
+        let on = SimSnapshot { active: true, available: true, car: Some((0.0, 1.0, 0.0)), route: vec![(0.0, 0.0), (0.0, 20.0)], ..SimSnapshot::default() };
+        let mut checked = 0;
+        for (ww, wh) in SIZES {
+            for dpi in [160, 420, 640] {
+                for win_insets in inset_cases(dpi) {
+                    for (estop, sim) in [(false, None), (true, Some(&off)), (true, Some(&on))] {
+                        let f = frame(ww, wh, dpi, win_insets, estop, sim);
+                        let (l, ins) = (f.layout, f.geometry.insets);
+                        let (w, h) = (l.width, l.height);
+                        let (x0, y0, x1, y1) = (ins.left, ins.top, w - ins.right, h - ins.bottom);
+                        let (bg, fg) = if estop { (YELLOW, BLACK) } else { (RED, WHITE) };
+                        let case = format!("{ww}x{wh} {dpi} dpi {win_insets:?} estop {estop} sim {}", sim.is_some());
+                        for y in 0..h {
+                            for x in 0..w {
+                                let p = f.buf[y as usize * f.stride + x as usize];
+                                let safe = x >= x0 && x < x1 && y >= y0 && y < y1;
+                                if l.in_bar(y) {
+                                    // The bar: its colour everywhere, its words in the safe part only.
+                                    assert!(p == bg || (p == fg && safe), "{case}: bar pixel {x},{y}");
+                                } else if !safe {
+                                    assert_eq!(p, BLACK, "{case}: drawn under a system bar at {x},{y}");
+                                }
+                            }
+                        }
+                        // The bar's own safe part: at least 64 dp of the window (the
+                        // window's rows on the bar that no system bar covers).
+                        let uncovered = |y: i32| (((y as f32 + 0.5) * h as f32 / wh as f32) as i32) < y1;
+                        let rows = (0..wh).filter(|&y| uncovered(y) && l.window_touch_in_bar(y as f32 + 0.5, wh)).count() as f32;
+                        assert!(rows >= 64.0 * dpi as f32 / 160.0 - 2.0, "{case}: {rows} rows of bar");
+                        // Its words are there (not cut away).
+                        assert!((l.bar_top.max(y0)..y1).any(|y| f.buf[y as usize * f.stride..][x0 as usize..x1 as usize].contains(&fg)), "{case}: no words on the bar");
+                        if let Some(b) = l.sim_button {
+                            assert!(b.x >= x0 && b.x + b.w <= x1 && b.y >= y0 && b.y + b.h <= l.bar_top, "{case}: {b:?}");
+                        }
+                        // The status lines are drawn (in the safe part), where there is room.
+                        let yellow = (y0..l.bar_top).any(|y| f.buf[y as usize * f.stride..][x0 as usize..x1 as usize].contains(&YELLOW));
+                        let room = l.sim_button.map_or(l.bar_top, |b| b.y) - y0;
+                        assert!(yellow || room < 24, "{case}: no status line in {room} rows");
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, SIZES.len() * 3 * 9 * 3);
+    }
+
+    #[test]
+    fn the_bar_and_the_buttons_are_big_enough_at_any_density() {
+        // Regression: the bar was a seventh of the window and at least 96 window pixels:
+        // 24 dp on a 640 dpi phone, less than 48 dp in split screen on any dense one.
+        let off = SimSnapshot { available: true, ..SimSnapshot::default() };
+        for (ww, wh) in SIZES {
+            for dpi in DPIS {
+                let f = frame(ww, wh, dpi, Insets::default(), false, Some(&off));
+                let l = f.layout;
+                let px_per_dp = dpi as f32 / 160.0;
+                let case = format!("{ww}x{wh} at {dpi} dpi");
+                let rows = (0..wh).filter(|&y| l.window_touch_in_bar(y as f32 + 0.5, wh)).count() as f32;
+                assert!(rows >= 64.0 * px_per_dp - 2.0, "{case}: the bar is {} dp", rows / px_per_dp);
+                // Not more than it needs to be: a seventh, or 64 dp, or 96 pixels.
+                let most = (wh as f32 / 7.0).max(64.0 * px_per_dp).max(96.0) + 4.0;
+                assert!(rows <= most, "{case}: the bar is {} dp", rows / px_per_dp);
+                // The simulator's button: 48 dp high at least, in any window 150 dp high.
+                match l.sim_button {
+                    Some(b) => {
+                        let win_rows = b.h as f32 * wh as f32 / l.height as f32;
+                        assert!(win_rows >= 48.0 * px_per_dp - 2.0, "{case}: the button is {} dp", win_rows / px_per_dp);
+                    }
+                    None => assert!((wh as f32) < 150.0 * px_per_dp, "{case}: no room for the simulator's button"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn insets_and_density_in_the_canvas_pixels() {
+        let none = Insets::default();
+        // Half size: halved, rounded up (a covered pixel is never used).
+        let g = Geometry::new(2400, 1080, 1200, 540, Insets { left: 101, top: 64, right: 0, bottom: 63 }, Some(420));
+        assert_eq!(g.insets, Insets { left: 51, top: 32, right: 0, bottom: 32 });
+        assert!((g.px_per_dp - 420.0 / 160.0 / 2.0).abs() < 1e-6);
+        // Unknown or nonsense density: Android's baseline.
+        for d in [None, Some(0), Some(5), Some(1_000_000)] {
+            assert_eq!(Geometry::new(2400, 1080, 1200, 540, none, d).px_per_dp, 0.5, "{d:?}");
+        }
+        // Insets larger than the window, negative, or meeting: none.
+        assert_eq!(Geometry::new(100, 100, 50, 50, Insets { left: 60, right: 60, top: -5, bottom: 1000 }, None).insets, none);
+        assert_eq!(Geometry::new(100, 100, 50, 50, Insets { top: 50, bottom: 50, left: 10, right: 0 }, None).insets, Insets { left: 5, ..none });
+        // No window: nothing.
+        assert_eq!(Geometry::new(0, 0, 1, 1, Insets { left: 9, top: 9, right: 9, bottom: 9 }, Some(420)).insets, none);
+        assert_eq!(dp(0.5, 48.0), 24);
+        assert_eq!(dp(1.3125, 64.0), 84);
+        assert_eq!(dp(f32::NAN, 64.0), 0);
+        // A window whose insets leave no room at all: the bar is all there is.
+        let f = frame(200, 200, 640, Insets { top: 90, bottom: 90, ..none }, false, None);
+        assert!(f.layout.in_bar(0) || f.layout.bar_top <= f.geometry.insets.top);
     }
 }

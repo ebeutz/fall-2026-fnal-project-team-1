@@ -168,6 +168,11 @@ impl Process {
         activity.on_event(event, &self.life)
     }
 
+    /// Whether the GNSS receiver's updates are wanted (an activity exists).
+    pub fn location_wanted(&self) -> bool {
+        self.life.location_wanted()
+    }
+
     /// Whether the controller's state goes to the car now.
     pub fn controller_live(&self, activity: &ActivityState) -> bool {
         activity.controller_live(&self.life)
@@ -186,6 +191,11 @@ struct NoVoice(String);
 impl Synthesizer for NoVoice {
     fn synthesize(&self, _: &str, _: &Path, _: &Voice) -> Result<(), Box<dyn std::error::Error>> {
         Err(self.0.clone().into())
+    }
+
+    /// The website says so instead of "Command accepted" for a message never heard.
+    fn unavailable(&self) -> Option<String> {
+        Some(self.0.clone())
     }
 }
 
@@ -339,7 +349,7 @@ fn start(app: &AndroidApp, process: &'static Process) -> Arc<Shared> {
     });
 
     let model = dirs.files.join("models").join(MODEL_ASSET.to_string_lossy().as_ref());
-    workers::spawn_all(&shared, app.clone(), detector_cfg, model);
+    workers::spawn_all(&shared, app.clone(), detector_cfg, model, move || process.location_wanted());
     let paused = Arc::new(PausedDrive { car: shared.car.clone(), paused: move || process.paused() });
     let drive = Arc::new(WithSimulator { drive: paused, sim: shared.sim.clone() });
     workers::spawn_web(&shared, drive, audio, routes, process.taps.clone());

@@ -1,5 +1,6 @@
-//! The Xbox controller as Android reports it (Bluetooth, the framework's input events)
-//! turned into [`Gamepad`], the state the ROS joy driver used to publish.
+//! A game controller as Android reports it (Bluetooth or USB, the framework's input
+//! events) turned into [`Gamepad`], the state the ROS joy driver used to publish. Where
+//! its right stick and triggers are depends on the controller ([`AxisLayout`]).
 //!
 //! On the Pi the joy node repeated the last state at 20 Hz for as long as the js device
 //! existed. Here the main loop does the same with [`PadState::publish`], and "the device
@@ -51,16 +52,101 @@ pub fn is_touchscreen(source: u32) -> bool {
     source & SOURCE_TOUCHSCREEN == SOURCE_TOUCHSCREEN
 }
 
+// android.view.MotionEvent axes.
+pub const AXIS_X: i32 = 0;
+pub const AXIS_Y: i32 = 1;
+pub const AXIS_Z: i32 = 11;
+pub const AXIS_RX: i32 = 12;
+pub const AXIS_RY: i32 = 13;
+pub const AXIS_RZ: i32 = 14;
+pub const AXIS_LTRIGGER: i32 = 17;
+pub const AXIS_RTRIGGER: i32 = 18;
+pub const AXIS_GAS: i32 = 22;
+pub const AXIS_BRAKE: i32 = 23;
+
+/// The axes whose presence (`InputDevice.getMotionRange`) tells a controller's layout.
+pub const LAYOUT_AXES: [i32; 8] = [AXIS_Z, AXIS_RZ, AXIS_RX, AXIS_RY, AXIS_LTRIGGER, AXIS_RTRIGGER, AXIS_BRAKE, AXIS_GAS];
+
+/// Which axes a controller's right stick is on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RightStick {
+    /// AXIS_Z / AXIS_RZ: Android's standard mapping (Xbox, PlayStation and most
+    /// controllers, through their key layout files; generic HID pads that report X, Y,
+    /// Z, Rz).
+    #[default]
+    ZRz,
+    /// AXIS_RX / AXIS_RY: Linux's own mapping, which Android passes on for a controller it
+    /// has no key layout file for (Generic.kl): Xbox-compatible pads (xpad), PlayStation
+    /// pads on newer kernels (hid-playstation), many generic ones.
+    RxRy,
+    /// No right stick.
+    Absent,
+}
+
+/// Which axes a controller's analog triggers are on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Triggers {
+    /// AXIS_LTRIGGER / AXIS_RTRIGGER or AXIS_BRAKE / AXIS_GAS (0 released, 1 pressed;
+    /// a controller may report both pairs: the larger counts).
+    #[default]
+    Dedicated,
+    /// AXIS_Z / AXIS_RZ, with the right stick on RX / RY (Linux's mapping): centred axes,
+    /// -1 released, 1 pressed.
+    ZRz,
+    /// Buttons only (L2 / R2 as keys), or none.
+    Absent,
+}
+
+/// Where a controller has its right stick and its triggers, told from which axes it
+/// reports (not from its name).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AxisLayout {
+    pub right: RightStick,
+    pub triggers: Triggers,
+}
+
+impl AxisLayout {
+    /// The layout of a controller that reports the axes for which `has` is true. Nothing
+    /// known (no device, or JNI failed): the standard mapping.
+    pub fn from_axes(has: impl Fn(i32) -> bool) -> AxisLayout {
+        if !LAYOUT_AXES.iter().any(|&a| has(a)) {
+            return AxisLayout::default();
+        }
+        let dedicated = (has(AXIS_LTRIGGER) || has(AXIS_BRAKE)) && (has(AXIS_RTRIGGER) || has(AXIS_GAS));
+        let z = has(AXIS_Z) && has(AXIS_RZ);
+        let r = has(AXIS_RX) && has(AXIS_RY);
+        // Both pairs: with triggers of their own, the standard mapping (RX/RY are extra);
+        // without, Linux's (Z/RZ are the triggers).
+        let right = match (z, r) {
+            (true, false) => RightStick::ZRz,
+            (true, true) if dedicated => RightStick::ZRz,
+            (_, true) => RightStick::RxRy,
+            (false, false) => RightStick::Absent,
+        };
+        let triggers = if dedicated {
+            Triggers::Dedicated
+        } else if z && right == RightStick::RxRy {
+            Triggers::ZRz
+        } else {
+            Triggers::Absent
+        };
+        AxisLayout { right, triggers }
+    }
+}
+
 /// The axis values of one joystick MotionEvent, as Android reports them: sticks -1..1
-/// with right and down positive, triggers 0..1.
+/// with right and down positive, triggers 0..1 (on Z / RZ: -1..1).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Axes {
     /// AXIS_X, AXIS_Y: the left stick.
     pub x: f32,
     pub y: f32,
-    /// AXIS_Z, AXIS_RZ: the right stick (Xbox controllers on Android).
+    /// AXIS_Z, AXIS_RZ: the right stick, or the triggers (see [`AxisLayout`]).
     pub z: f32,
     pub rz: f32,
+    /// AXIS_RX, AXIS_RY: the right stick on some controllers.
+    pub rx: f32,
+    pub ry: f32,
     /// AXIS_LTRIGGER / AXIS_BRAKE and AXIS_RTRIGGER / AXIS_GAS: a controller reports one
     /// pair or both.
     pub ltrigger: f32,
@@ -83,6 +169,8 @@ pub struct PadState {
     last_publish: Option<Instant>,
     /// A "disconnected" state is still to be sent once.
     send_disconnect: bool,
+    /// The layout of each controller seen (until it goes away).
+    layouts: Vec<(i32, AxisLayout)>,
     /// B went down since the last state sent: the next state says B, even if it was
     /// released in between (a press and release in one batch of events would otherwise
     /// never reach the car, and B is the emergency stop).
@@ -102,16 +190,36 @@ impl PadState {
         self.device
     }
 
+    /// Whether `device`'s layout is known (else find it out: [`Self::set_layout`]).
+    pub fn knows_layout(&self, device: i32) -> bool {
+        self.layouts.iter().any(|(d, _)| *d == device)
+    }
+
+    /// `device`'s layout, from the axes it reports.
+    pub fn set_layout(&mut self, device: i32, layout: AxisLayout) {
+        self.layouts.retain(|(d, _)| *d != device);
+        self.layouts.push((device, layout));
+    }
+
     /// A joystick MotionEvent from `device`.
     pub fn on_axes(&mut self, device: i32, a: Axes) {
         self.seen(device);
+        let layout = self.layouts.iter().find(|(d, _)| *d == device).map_or_else(AxisLayout::default, |(_, l)| *l);
         // Android: right and down positive. Gamepad (as ROS joy): left and up positive.
-        self.pad.left_x = -clean(a.x).clamp(-1.0, 1.0);
-        self.pad.left_y = -clean(a.y).clamp(-1.0, 1.0);
-        self.pad.right_x = -clean(a.z).clamp(-1.0, 1.0);
-        self.pad.right_y = -clean(a.rz).clamp(-1.0, 1.0);
-        self.pad.left_trigger = clean(a.ltrigger).max(clean(a.brake)).clamp(0.0, 1.0);
-        self.pad.right_trigger = clean(a.rtrigger).max(clean(a.gas)).clamp(0.0, 1.0);
+        let stick = |v: f32| -clean(v).clamp(-1.0, 1.0);
+        self.pad.left_x = stick(a.x);
+        self.pad.left_y = stick(a.y);
+        (self.pad.right_x, self.pad.right_y) = match layout.right {
+            RightStick::ZRz => (stick(a.z), stick(a.rz)),
+            RightStick::RxRy => (stick(a.rx), stick(a.ry)),
+            RightStick::Absent => (0.0, 0.0),
+        };
+        let centred = |v: f32| ((clean(v) + 1.0) / 2.0).clamp(0.0, 1.0);
+        (self.pad.left_trigger, self.pad.right_trigger) = match layout.triggers {
+            Triggers::Dedicated => (clean(a.ltrigger).max(clean(a.brake)).clamp(0.0, 1.0), clean(a.rtrigger).max(clean(a.gas)).clamp(0.0, 1.0)),
+            Triggers::ZRz => (centred(a.z), centred(a.rz)),
+            Triggers::Absent => (0.0, 0.0),
+        };
     }
 
     /// A KeyEvent from a controller. Returns whether it was one of the controller's
@@ -165,6 +273,7 @@ impl PadState {
     /// the state is shared, so either going away resets it: a button held on the one
     /// that went (LB, the dead-man) is not left held.
     pub fn check_devices(&mut self, present: &[i32]) {
+        self.layouts.retain(|(d, _)| present.contains(d));
         if self.devices.iter().any(|d| !present.contains(d)) {
             self.device_gone();
         }
@@ -501,5 +610,128 @@ mod tests {
         s.check_devices(&[]);
         s.device_gone();
         assert_eq!(s.publish(t0, true), None);
+    }
+
+    fn layout(axes: &[i32]) -> AxisLayout {
+        AxisLayout::from_axes(|a| axes.contains(&a))
+    }
+
+    /// The axes controllers report (InputDevice.getMotionRanges): through Android's key
+    /// layout files (Vendor_*.kl) or, for a controller it has none for, Generic.kl,
+    /// which passes Linux's axes on as they are.
+    const XBOX_BLUETOOTH: &[i32] = &[AXIS_X, AXIS_Y, AXIS_Z, AXIS_RZ, AXIS_BRAKE, AXIS_GAS];
+    const XBOX_NEWER: &[i32] = &[AXIS_X, AXIS_Y, AXIS_Z, AXIS_RZ, AXIS_BRAKE, AXIS_GAS, AXIS_LTRIGGER, AXIS_RTRIGGER];
+    const PLAYSTATION: &[i32] = &[AXIS_X, AXIS_Y, AXIS_Z, AXIS_RZ, AXIS_LTRIGGER, AXIS_RTRIGGER];
+    /// xpad clones and PlayStation pads on hid-playstation without their file: sticks on
+    /// ABS_X/Y and ABS_RX/RY, triggers on ABS_Z/RZ.
+    const LINUX: &[i32] = &[AXIS_X, AXIS_Y, AXIS_Z, AXIS_RX, AXIS_RY, AXIS_RZ];
+    /// Generic HID pads (X, Y, Z, Rz usages), triggers as buttons.
+    const HID_ZRZ: &[i32] = &[AXIS_X, AXIS_Y, AXIS_Z, AXIS_RZ];
+    const HID_RXRY: &[i32] = &[AXIS_X, AXIS_Y, AXIS_RX, AXIS_RY];
+    const RXRY_TRIGGERS: &[i32] = &[AXIS_X, AXIS_Y, AXIS_RX, AXIS_RY, AXIS_LTRIGGER, AXIS_RTRIGGER];
+
+    #[test]
+    fn layouts_from_the_axes_a_controller_reports() {
+        let l = |right, triggers| AxisLayout { right, triggers };
+        for (axes, want) in [
+            (XBOX_BLUETOOTH, l(RightStick::ZRz, Triggers::Dedicated)),
+            (XBOX_NEWER, l(RightStick::ZRz, Triggers::Dedicated)),
+            (PLAYSTATION, l(RightStick::ZRz, Triggers::Dedicated)),
+            (LINUX, l(RightStick::RxRy, Triggers::ZRz)),
+            (HID_ZRZ, l(RightStick::ZRz, Triggers::Absent)),
+            (HID_RXRY, l(RightStick::RxRy, Triggers::Absent)),
+            (RXRY_TRIGGERS, l(RightStick::RxRy, Triggers::Dedicated)),
+            (&[AXIS_X, AXIS_Y, AXIS_Z, AXIS_RX, AXIS_RY, AXIS_RZ, AXIS_LTRIGGER, AXIS_RTRIGGER], l(RightStick::ZRz, Triggers::Dedicated)),
+            (&[AXIS_X, AXIS_Y, AXIS_LTRIGGER, AXIS_RTRIGGER], l(RightStick::Absent, Triggers::Dedicated)),
+            (&[AXIS_X, AXIS_Y, AXIS_BRAKE, AXIS_RTRIGGER], l(RightStick::Absent, Triggers::Dedicated)),
+            // One stick and a D-pad, or nothing known (no device, JNI failed): standard.
+            (&[AXIS_X, AXIS_Y], AxisLayout::default()),
+            (&[], AxisLayout::default()),
+        ] {
+            assert_eq!(layout(axes), want, "{axes:?}");
+        }
+        assert_eq!(AxisLayout::default(), l(RightStick::ZRz, Triggers::Dedicated));
+    }
+
+    /// The state for one MotionEvent of a controller with `axes`.
+    fn state(axes: &[i32], a: Axes) -> Gamepad {
+        let mut s = PadState::default();
+        s.set_layout(4, layout(axes));
+        s.on_axes(4, a);
+        s.publish(Instant::now(), true).unwrap()
+    }
+
+    #[test]
+    fn a_linux_mapped_pad_at_rest_steers_straight() {
+        // Regression: the right stick was read from Z/RZ on every controller. A pad that
+        // Android maps as Linux does has its triggers there, at -1 when released: the car
+        // steered fully left whenever LB was held, and the right stick did nothing.
+        let rest = Axes { z: -1.0, rz: -1.0, ..Axes::default() };
+        let p = state(LINUX, rest);
+        assert_eq!((p.right_x, p.right_y, p.left_trigger, p.right_trigger), (0.0, 0.0, 0.0, 0.0));
+        let c = TeleopConfig::default();
+        let mut teleop = Teleop::default();
+        teleop.on_gamepad(Gamepad { lb: true, left_y: 0.5, ..p }, 0.0);
+        assert_eq!(teleop.tick(&c, 0.0).unwrap().steer, 0.0, "straight ahead");
+        // Its right stick steers.
+        let p = state(LINUX, Axes { rx: 1.0, ry: -0.5, ..rest });
+        assert_eq!((p.right_x, p.right_y), (-1.0, 0.5));
+        teleop.on_gamepad(Gamepad { lb: true, ..p }, 0.05);
+        assert!(teleop.tick(&c, 0.05).unwrap().steer < 0.0, "right");
+        // Its triggers: -1..1 is 0..1.
+        let p = state(LINUX, Axes { z: 0.0, rz: 1.0, ..Axes::default() });
+        assert_eq!((p.left_trigger, p.right_trigger, p.right_x), (0.5, 1.0, 0.0));
+    }
+
+    #[test]
+    fn every_layout_reads_its_own_axes() {
+        // Every axis at a value of its own: each layout takes the right ones and nothing
+        // else moves.
+        let a = Axes { x: 0.1, y: 0.2, z: 0.3, rz: 0.4, rx: 0.5, ry: 0.6, ltrigger: 0.7, rtrigger: 0.8, brake: 0.25, gas: 0.9 };
+        let sticks = |p: &Gamepad| (p.left_x, p.left_y, p.right_x, p.right_y);
+        let triggers = |p: &Gamepad| (p.left_trigger, p.right_trigger);
+        for axes in [XBOX_BLUETOOTH, XBOX_NEWER, PLAYSTATION] {
+            let p = state(axes, a);
+            assert_eq!(sticks(&p), (-0.1, -0.2, -0.3, -0.4), "{axes:?}");
+            assert_eq!(triggers(&p), (0.7, 0.9), "{axes:?}: the larger of LTRIGGER/BRAKE, RTRIGGER/GAS");
+        }
+        let p = state(LINUX, a);
+        assert_eq!(sticks(&p), (-0.1, -0.2, -0.5, -0.6));
+        assert_eq!(triggers(&p), (0.65, 0.7));
+        let p = state(HID_ZRZ, a);
+        assert_eq!((sticks(&p), triggers(&p)), ((-0.1, -0.2, -0.3, -0.4), (0.0, 0.0)));
+        let p = state(HID_RXRY, a);
+        assert_eq!((sticks(&p), triggers(&p)), ((-0.1, -0.2, -0.5, -0.6), (0.0, 0.0)));
+        let p = state(RXRY_TRIGGERS, a);
+        assert_eq!((sticks(&p), triggers(&p)), ((-0.1, -0.2, -0.5, -0.6), (0.7, 0.9)));
+        let p = state(&[AXIS_X, AXIS_Y, AXIS_LTRIGGER, AXIS_RTRIGGER], a);
+        assert_eq!((p.right_x, p.right_y), (0.0, 0.0), "no right stick");
+        // Out of range and not a number, on the RX/RY and Z/RZ readings too.
+        let p = state(LINUX, Axes { rx: f32::NAN, ry: 9.0, z: f32::INFINITY, rz: -9.0, ..Axes::default() });
+        assert_eq!((p.right_x, p.right_y, p.left_trigger, p.right_trigger), (0.0, -1.0, 0.5, 0.0));
+    }
+
+    #[test]
+    fn each_controller_keeps_its_layout_until_it_goes() {
+        let mut s = PadState::default();
+        assert!(!s.knows_layout(1));
+        s.set_layout(1, layout(LINUX));
+        s.set_layout(2, layout(PLAYSTATION));
+        assert!(s.knows_layout(1) && s.knows_layout(2));
+        // Two controllers at once: each read with its own.
+        s.on_axes(1, Axes { rx: 1.0, z: -1.0, rz: -1.0, ..Axes::default() });
+        assert_eq!(s.publish(Instant::now(), true).unwrap().right_x, -1.0);
+        s.on_axes(2, Axes { z: 0.5, rx: 1.0, ..Axes::default() });
+        assert_eq!(s.publish(Instant::now(), true).unwrap().right_x, -0.5);
+        // One without a layout yet: the standard one.
+        s.on_axes(3, Axes { z: 0.25, rx: 1.0, ..Axes::default() });
+        assert_eq!(s.publish(Instant::now(), true).unwrap().right_x, -0.25);
+        // Gone: forgotten (Android does not give its id to another device, but a
+        // controller that comes back is asked again).
+        s.check_devices(&[2, 3]);
+        assert!(!s.knows_layout(1) && s.knows_layout(2));
+        s.set_layout(2, layout(LINUX));
+        s.on_axes(2, Axes { rx: 1.0, z: -1.0, rz: -1.0, ..Axes::default() });
+        assert_eq!(s.publish(Instant::now(), true).unwrap().right_x, -1.0, "replaced");
     }
 }

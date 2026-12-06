@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use robocar_autonomy::codes::{nav as nav_mode, safety as safety_state};
 use robocar_autonomy::geo::{LatLon, LocalFrame};
-use robocar_autonomy::route::{self, Route};
+use robocar_autonomy::route::{self, Route, REVERSED_SUFFIX};
 use serde_json::{json, Value};
 use tiny_http::{Header, Method, Request, Response, Server};
 /// Limits on what one client can hold of the server (time, connections); see [`serve_with_limits`].
@@ -58,14 +58,21 @@ pub enum DriveOutcome {
     Failed,
     Recalibrating,
     ReleaseTooSoon,
-    /// The simulator did what it was asked (what, in its note).
+    /// The simulator is on (the emergency stop engaged by it).
+    SimOn,
+    /// The simulator is off (the emergency stop engaged by it).
+    SimOff,
+    /// Asked to turn it on or off, it already was.
+    SimUnchanged,
+    /// The simulator did something else it was asked: the virtual obstacles (what, in its
+    /// note).
     Simulated,
     /// It did not (why, in its note).
     SimRefused,
 }
 
 impl DriveOutcome {
-    const ALL: [DriveOutcome; 14] = [
+    const ALL: [DriveOutcome; 17] = [
         DriveOutcome::Sent,
         DriveOutcome::EStopOn,
         DriveOutcome::EStopOff,
@@ -78,6 +85,9 @@ impl DriveOutcome {
         DriveOutcome::Failed,
         DriveOutcome::Recalibrating,
         DriveOutcome::ReleaseTooSoon,
+        DriveOutcome::SimOn,
+        DriveOutcome::SimOff,
+        DriveOutcome::SimUnchanged,
         DriveOutcome::Simulated,
         DriveOutcome::SimRefused,
     ];
@@ -96,6 +106,9 @@ impl DriveOutcome {
             DriveOutcome::Failed => "failed",
             DriveOutcome::Recalibrating => "recalibrating",
             DriveOutcome::ReleaseTooSoon => "wait",
+            DriveOutcome::SimOn => "sim-on",
+            DriveOutcome::SimOff => "sim-off",
+            DriveOutcome::SimUnchanged => "sim-unchanged",
             DriveOutcome::Simulated => "sim",
             DriveOutcome::SimRefused => "sim-refused",
         }
@@ -119,14 +132,17 @@ impl DriveOutcome {
             DriveOutcome::Failed => "The car did not take the command",
             DriveOutcome::Recalibrating => "Camera calibration restarted",
             DriveOutcome::ReleaseTooSoon => "EMERGENCY STOP still engaged: wait 3 seconds after the last tap, then release it",
-            DriveOutcome::Simulated => "Simulator: done (see the Simulator section)",
+            DriveOutcome::SimOn => "Simulator on: emergency stop engaged (release it to drive the simulated car)",
+            DriveOutcome::SimOff => "Simulator off: emergency stop engaged",
+            DriveOutcome::SimUnchanged => "Simulator: nothing changed (it already was on, or off, as asked)",
+            DriveOutcome::Simulated => "Simulator: virtual obstacles changed (see the map in the Simulator section)",
             DriveOutcome::SimRefused => "The simulator did not do that: see why in the Simulator section",
         }
     }
 
     fn http_status(self) -> u16 {
         match self {
-            DriveOutcome::Sent | DriveOutcome::EStopOn | DriveOutcome::EStopOff | DriveOutcome::RouteSaved | DriveOutcome::RouteDeleted | DriveOutcome::Recalibrating | DriveOutcome::Simulated => 200,
+            DriveOutcome::Sent | DriveOutcome::EStopOn | DriveOutcome::EStopOff | DriveOutcome::RouteSaved | DriveOutcome::RouteDeleted | DriveOutcome::Recalibrating | DriveOutcome::SimOn | DriveOutcome::SimOff | DriveOutcome::SimUnchanged | DriveOutcome::Simulated => 200,
             DriveOutcome::UnknownRoute => 404,
             DriveOutcome::ReleaseTooSoon | DriveOutcome::SimRefused => 409,
             DriveOutcome::Failed => 500,
@@ -463,7 +479,9 @@ fn fill_template(template: &str, values: &[(&str, &str)]) -> String {
     out
 }
 
-/// Route names (file stems) in the routes directory, sorted, without duplicates.
+/// Route names (file stems) in the routes directory, sorted, without duplicates: "Loop"
+/// and "loop" are one route (they are one file on the phone's shared storage), and so are
+/// a name in composed and in decomposed Unicode (a file named on a Mac).
 pub fn list_routes(dir: &Path) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -474,11 +492,16 @@ pub fn list_routes(dir: &Path) -> Vec<String> {
         .filter(|p| p.is_file())
         .filter(|p| p.extension().and_then(|e| e.to_str()).is_some_and(|e| ROUTE_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str())))
         .filter_map(|p| p.file_stem().and_then(|s| s.to_str()).map(str::to_string))
-        .filter(|s| route::sanitize_name(s).as_deref() == Some(s.as_str()))
+        .filter_map(|s| route::sanitize_name(&s).filter(|n| route::same_name(n, &s)))
         .collect();
     names.sort();
-    names.dedup();
-    names
+    let mut unique: Vec<String> = Vec::with_capacity(names.len());
+    for n in names {
+        if !unique.iter().any(|u| route::same_name(u, &n)) {
+            unique.push(n);
+        }
+    }
+    unique
 }
 
 /// The files of the route `name` (so also "Campus.KML", copied to the phone by hand), in
@@ -493,7 +516,8 @@ fn route_files(dir: &Path, name: &str) -> Vec<PathBuf> {
     let (Some(stem), Ok(entries)) = (route::sanitize_name(name), std::fs::read_dir(dir)) else {
         return Vec::new();
     };
-    let mut found: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file() && p.file_stem().and_then(|s| s.to_str()) == Some(stem.as_str())).collect();
+    // Whatever the letter case and Unicode form, as the navigator (`route::same_name`).
+    let mut found: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file() && p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| route::same_name(s, &stem))).collect();
     found.sort();
     found
 }
@@ -507,9 +531,6 @@ pub fn load_route(dir: &Path, name: &str) -> Option<Route> {
     let text = std::fs::read_to_string(path).ok()?;
     route::parse(&text, name).ok()
 }
-
-/// What `Route::reversed` appends to the name of a route.
-const REVERSED_SUFFIX: &str = " (reversed)";
 
 /// The route the navigator reports by `name`: a stored one, or a stored one driven
 /// backwards ("loop (reversed)" after "Drive the route back to its start").
@@ -730,7 +751,8 @@ fn fmt_m(m: f64) -> String {
     }
 }
 
-fn drive_status_html(d: &DriveSnapshot) -> String {
+/// The Driving section; `simulating`: the simulator is on (its GPS, not the phone's).
+fn drive_status_html(d: &DriveSnapshot, simulating: bool) -> String {
     let mut s = String::new();
     if !d.nav_online {
         s += "<p class=\"warn\">Navigator not running.</p>";
@@ -751,6 +773,10 @@ fn drive_status_html(d: &DriveSnapshot) -> String {
     let gps = if d.fix && d.latitude.is_finite() && d.longitude.is_finite() {
         let heading = if d.heading.is_finite() { format!(", heading {:.0}°", d.heading) } else { ", heading unknown".to_string() };
         format!("GPS {:.6}, {:.6}{heading}", d.latitude, d.longitude)
+    } else if simulating {
+        // Just turned on (the simulated GPS gives a fix a second), or its fixes dropped out:
+        // the phone's sky has nothing to do with it.
+        "GPS (simulated): no fix yet, one comes every second".to_string()
     } else {
         "GPS: no fix (the phone needs open sky)".to_string()
     };
@@ -968,7 +994,16 @@ impl App {
             ("/simulator", Method::Post) => {
                 let body = body!();
                 let value = form_field(&body, "value").or_else(|| form_field(&body, "route"));
-                let outcome = match self.drive.simulator_action(&form_field(&body, "action").unwrap_or_default(), value.as_deref()) {
+                let action = form_field(&body, "action").unwrap_or_default();
+                let active = || self.drive.simulator().is_some_and(|s| s.active);
+                let was = active();
+                let outcome = match self.drive.simulator_action(&action, value.as_deref()) {
+                    // Say what happened, not "done": on or off (each engages the stop).
+                    Ok(_) if matches!(action.as_str(), "on" | "off" | "toggle") => match (was, active()) {
+                        (false, true) => DriveOutcome::SimOn,
+                        (true, false) => DriveOutcome::SimOff,
+                        _ => DriveOutcome::SimUnchanged,
+                    },
                     Ok(_) => DriveOutcome::Simulated,
                     Err(e) => {
                         log::info!("simulator: {e}");
@@ -976,7 +1011,7 @@ impl App {
                     }
                 };
                 // Turning it on or off engages the emergency stop: back to the top.
-                let anchor = if outcome == DriveOutcome::Simulated && matches!(form_field(&body, "action").as_deref(), Some("on" | "off")) { "top" } else { "simulator" };
+                let anchor = if matches!(outcome, DriveOutcome::SimOn | DriveOutcome::SimOff) { "top" } else { "simulator" };
                 redirect_drive(outcome, anchor)
             }
             ("/api/simulator", Method::Post) => {
@@ -1072,9 +1107,13 @@ impl App {
                 Some(t) => {
                     // A Google Maps link or "lat,lon": the last position in it (of a
                     // directions link, the destination).
-                    match route::parse(t, "goto").ok().and_then(|r| r.waypoints.last().copied()) {
-                        Some(p) => self.send(&format!("goto {:.7},{:.7}", p.lat, p.lon)),
-                        None => DriveOutcome::RouteInvalid,
+                    // One place is enough (`route::parse` wants two).
+                    match route::parse_destination(t) {
+                        Ok(p) => self.send(&format!("goto {:.7},{:.7}", p.lat, p.lon)),
+                        Err(e) => {
+                            log::info!("goto refused: {e}");
+                            DriveOutcome::RouteInvalid
+                        }
                     }
                 }
                 None => DriveOutcome::BadRequest,
@@ -1247,7 +1286,7 @@ fn render_page_with(status: &Status, d: &DriveSnapshot, sim: Option<&SimSnapshot
         routes
             .iter()
             .map(|r| {
-                let sel = if *r == d.route.trim_end_matches(REVERSED_SUFFIX) { " selected" } else { "" };
+                let sel = if route::same_name(r, d.route.trim_end_matches(REVERSED_SUFFIX)) { " selected" } else { "" };
                 let r = escape_html(r);
                 format!("<option value=\"{r}\"{sel}>{r}</option>")
             })
@@ -1315,7 +1354,7 @@ fn render_page_with(status: &Status, d: &DriveSnapshot, sim: Option<&SimSnapshot
             ("sim_banner", sim_banner),
             ("simulator", &simulator),
             ("estop_block", estop_block),
-            ("drive_status", &drive_status_html(d)),
+            ("drive_status", &drive_status_html(d, sim.is_some_and(|s| s.active))),
             ("route_options", &route_options),
             ("drive_disabled", drive_disabled),
             ("route_map", &route_map),

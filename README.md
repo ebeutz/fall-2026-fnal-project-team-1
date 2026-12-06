@@ -256,7 +256,9 @@ Uninstalling the app deletes this folder.
 ### The controller
 
 Any controller Android sees as a gamepad works; the Xbox Wireless Controller is the one on
-the car. Android maps its buttons and sticks itself, so there are no numbers to configure.
+the car. Android maps its buttons itself, and the app tells from the axes a controller
+reports where its right stick and triggers are (Z/RZ on Xbox, PlayStation and most pads,
+RX/RY on pads Android has no layout file for), so there are no numbers to configure.
 
 | Control | What it does |
 |---|---|
@@ -499,6 +501,13 @@ Accepted formats:
   `.gpx`, `.kml`, `.geojson`, `.json`, `.csv`, `.txt` or `.url`, up to 4 MB).
 - **Recording**: drive the car along the path (controller or by hand) with *Record* on the
   website; a waypoint is stored every `record_spacing` (2 m) and saved as GPX.
+
+A route needs at least 2 different points (one place is for *Go to*). A line, point or stop
+that is not a valid latitude and longitude (a word, `NaN`, out of range, `0,0`) refuses the
+whole file, and the website says which one, with the pasted text kept to correct it. Route
+names may be in any language (letters, digits and emoji of any script); spaces become `_`,
+and characters no file name can have are left out. Names that differ only in letter case are
+the same route, as they are to the phone's storage.
 
 *Start* drives the route from its nearest point; *Drive the route back* drives it in
 reverse order; *Go to* drives straight to one point (a `lat,lon` or a Google Maps link). A
@@ -758,7 +767,7 @@ start.
 
 **Announcements** are spoken by the phone's text-to-speech engine (`voice` is its language
 tag, `speech_rate` its speed), between the music, which pauses while the car speaks:
-"Starting the route to campus loop.", "Person ahead. Stopping.", "Thank you. The path is
+"Starting the route campus loop.", "Person ahead. Stopping.", "Thank you. The path is
 clear. Resuming.", "Obstacle ahead. Going around it.", "Stop sign ahead.", "Waiting for the
 camera.", "We have arrived at the destination.", "Emergency stop.". `announcements` and
 `announce_detections` (what the camera sees) switch them at start; the website switches them
@@ -1053,7 +1062,8 @@ computer.
     and the model running, and charge it between drives.
 28. **A slope and the dusk.** Drive a ramp: the slope line shows it (within about 3 %),
     and the car brakes earlier going down. At dusk the screen's light line goes to dusk and
-    night and the car slows to about 1 m/s; note the light at which it says "too dark".
+    night and the car slows to about 1 m/s (0.5 m/s once the exposure reaches its 67 ms);
+    note the light at which it says "too dark".
 
 ## Development
 
