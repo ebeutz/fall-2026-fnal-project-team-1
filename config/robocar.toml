@@ -207,7 +207,7 @@ require_people_check = true
 # avoid_distance (m; about 0.5 m more while the steering is limited to what the camera
 # sees, [safety] blind_turns).
 avoid_distance = 2.0
-# The speed while going around (m/s).
+# The speed while going around (m/s; never faster than the route's own speed).
 avoid_speed = 0.6
 # A detour goes no further from the route than this (m, by GPS: keep it above the GPS's
 # wandering error); beyond it the car waits for the way back to clear. Not while it is

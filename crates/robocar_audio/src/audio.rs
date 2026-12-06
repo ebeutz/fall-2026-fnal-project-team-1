@@ -992,6 +992,12 @@ mod tests {
         // A real track waits for the voice, as before.
         write_wav(&dir.join("song.wav"), 1.0);
         assert_eq!(a.play(Some("song.wav")), Outcome::SpeechInProgress);
+        // (The voice writes its files in the folder until it is done.)
+        let limit = Instant::now() + Duration::from_secs(5);
+        while a.status().speaking {
+            assert!(Instant::now() < limit, "still speaking");
+            thread::sleep(Duration::from_millis(10));
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -291,6 +291,35 @@ fn cone_on_the_route() {
     }
 }
 
+/// A slow route (`speed 0.45`, below `avoid_speed`) goes around a cone no faster than the
+/// route's own speed. (Finding the heading at the start still uses `acquire_speed`: the GPS
+/// course needs that speed to show which way the car points.)
+#[test]
+fn a_slow_route_goes_around_slowly() {
+    let (mut went_around, mut fastest_around) = (0, 0f64);
+    for seed in 1..=4 {
+        // Both below avoid_speed (0.6) and above the navigator's min_speed (0.4), its floor.
+        for speed in ["speed 0.45", "speed 0.5"] {
+            let limit: f64 = speed[6..].parse().unwrap();
+            let mut setup = on_straight(seed);
+            setup.obstacles = vec![Obstacle::cone((25.0, 0.0), 0.15)];
+            setup.events.insert(0, (0.5, Event::Command(speed)));
+            let mut sim = Sim::new(setup);
+            sim.run_to_arrival(240.0);
+            let around = sim.out.trace.iter().filter(|s| s.nav_mode == mode::AVOIDING).map(|s| s.v.abs()).fold(None, |m: Option<f64>, v| Some(m.unwrap_or(0.0).max(v)));
+            println!("{speed}, seed {seed}: around at most {around:?} m/s, gap {:.2} m: {}", sim.out.min_gap, sim.message());
+            assert!(sim.out.contact_speed.is_none() && sim.out.arrived_at.is_some(), "{speed}, seed {seed}: {}", sim.message());
+            if let Some(v) = around {
+                went_around += 1;
+                fastest_around = fastest_around.max(v / limit);
+                assert!(v <= limit + 0.03, "{speed}, seed {seed}: {v:.2} m/s going around");
+            }
+        }
+    }
+    assert!(went_around >= 4, "went around in only {went_around} of 8 drives");
+    println!("going around: at most {:.0} % of the route's speed", fastest_around * 100.0);
+}
+
 /// A parked car standing half a metre into the route from its left: around it like a cone,
 /// further out. (One square across the car's path, with the GPS a little to one side,
 /// can leave no way around it within the steering the camera sees: the car then stops

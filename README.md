@@ -657,7 +657,7 @@ holds its line (0.4°, 0.11 m) and learns no trim from it.
 **Detours.** A cone, a parked car or any other recognised object on the path within
 `avoid_distance` (2 m; 0.5 m more while the steering is limited to what the camera sees,
 see [Safety governor](#safety-governor)) makes the navigator leave the route at
-`avoid_speed`: it drives the free steering circle that turns least from the route, goes no
+`avoid_speed` (0.6 m/s, or the route's own speed if that is lower): it drives the free steering circle that turns least from the route, goes no
 further than `avoid_max_offset` (2.5 m) from it, and keeps `avoid_margin` (0.30 m) beside
 the car. An object leaves the camera's picture before the car has passed it, so the detour
 lasts until the car has driven (by odometry) past where the object was last seen, and until

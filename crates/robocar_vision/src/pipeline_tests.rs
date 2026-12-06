@@ -570,7 +570,8 @@ fn a_model_slower_than_the_camera_drops_frames_and_the_age_is_counted() {
     let mut speeds = Vec::new();
     for model_ms in [20u64, 150, 400] {
         // The camera: the newest frame and its capture time, as `Camera::wait_newer` has it.
-        let slot: Arc<(Mutex<Option<(Instant, u32)>>, std::sync::Condvar)> = Arc::default();
+        type Slot = (Mutex<Option<(Instant, u32)>>, std::sync::Condvar);
+        let slot: Arc<Slot> = Arc::default();
         let stop = Arc::new(AtomicBool::new(false));
         let camera = {
             let (slot, stop) = (slot.clone(), stop.clone());
@@ -687,7 +688,8 @@ fn pipeline_with_the_real_model() {
         return;
     };
     let threads = 4;
-    let mut engines: Vec<(String, Arc<dyn Fn() -> Box<dyn Engine> + Send + Sync>)> = Vec::new();
+    type Load = Arc<dyn Fn() -> Box<dyn Engine> + Send + Sync>;
+    let mut engines: Vec<(String, Load)> = Vec::new();
     let o = onnx.clone();
     engines.push(("tract".into(), Arc::new(move || Box::new(Tract::load(&o, threads).unwrap()) as Box<dyn Engine>)));
     let tflite_file = std::env::temp_dir().join(format!("robocar_vision_pipeline_{}.tflite", std::process::id()));
@@ -786,9 +788,9 @@ fn pipeline_with_the_real_model() {
     time("cone colour detector", 50, &mut || {
         std::hint::black_box(find_cones(&frame, &cfg));
     });
-    let mut d = Detector::new(DetectorConfig { max_rate: 1000.0, ..cfg }, None);
+    // A new detector each time: one kept would wait out its rate cap (60 frames/s at most).
     time("detector without the model (cones, placing)", 50, &mut || {
-        std::hint::black_box(d.process(&frame, Instant::now(), CameraPose { hfov_deg: Some(66.0), pitch_deg: Some(3.0) }));
+        std::hint::black_box(Detector::new(cfg.clone(), None).process(&frame, Instant::now(), CameraPose { hfov_deg: Some(66.0), pitch_deg: Some(3.0) }));
     });
     let _ = std::fs::remove_file(&tflite_file);
 }

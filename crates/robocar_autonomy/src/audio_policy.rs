@@ -538,8 +538,7 @@ mod tests {
             // Every change from one published state to another.
             for (n2, s2, c2) in navs.iter().flat_map(|n| safeties.iter().flat_map(move |s| [false, true].map(|c| (*n, *s, c)))) {
                 for (unwatched, fix) in [(false, false), (true, false), (false, true), (true, true)] {
-                    let mut a = Announcer::default();
-                    a.fix = fix;
+                    let mut a = Announcer { fix, ..Default::default() };
                     a.on_status(t0, Some(n1), Some(s1), c1, "");
                     a.unwatched = unwatched;
                     said.extend(a.on_status(t0 + Duration::from_secs(60), Some(n2), Some(s2), c2, ""));

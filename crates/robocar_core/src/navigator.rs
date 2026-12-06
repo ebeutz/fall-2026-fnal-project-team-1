@@ -900,7 +900,7 @@ impl Navigator {
                 None => {
                     // Heading unknown: drive straight until GPS shows which way the car points.
                     let free = lidar::free_along_arc(&points, 0.0, &geo, 10.0);
-                    let speed = if free > c.avoid_distance { c.acquire_speed.min(self.cruise(&c)) } else { 0.0 };
+                    let speed = if free > c.avoid_distance { c.acquire_speed } else { 0.0 };
                     self.hold_up(if speed == 0.0 { "finding the heading: blocked ahead, waiting" } else { "finding the heading: driving straight ahead" });
                     // Not for ever: without a GPS course or without odometry no heading
                     // comes, and the car would drive straight on until something stops it.
@@ -1729,24 +1729,6 @@ mod tests {
         assert_eq!(c.blind, 0.0);
         // 15 s of driving at acquire_speed, not 15 s of standing and driving.
         assert!((c.driven - 15.0 * 0.7).abs() < 1.5, "{:.1} m", c.driven);
-    }
-
-    /// The route's speed (`speed N`, or `cruise_speed`) also caps the speeds of finding the
-    /// heading and of going around: a slow route is slow throughout.
-    #[test]
-    fn a_slow_route_is_slow_while_finding_its_heading() {
-        let mut c = Car::new(NavConfig::default(), &[("r", vec![(0.0, 0.0), (60.0, 0.0)])]).at(0.0, 0.0, 0.3);
-        c.velocity = false;
-        c.run(2.0);
-        c.command("speed 0.4").unwrap();
-        c.command("start r").unwrap();
-        let mut fastest: f64 = 0.0;
-        for _ in 0..1600 {
-            c.step();
-            fastest = fastest.max(c.v);
-        }
-        assert!(c.driven > 1.0, "{}", c.driven);
-        assert!(fastest <= 0.4 + 1e-6, "{fastest:.2} m/s");
     }
 
     /// The fix lost for 6 s while the car drives straight to find its heading: the time it
