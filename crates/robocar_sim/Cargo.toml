@@ -1,0 +1,18 @@
+[package]
+name = "robocar_sim"
+description = "The simulated car: a car model with actuator lag, an emulated VESC speaking the real protocol, and the phone's sensors (GNSS, gyroscope, accelerometer, compass, barometer, camera) generated from it. The closed-loop tests drive it on simulated time; the app drives it in real time in place of the USB VESC (the simulator). No Android dependencies."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+robocar_hw.workspace = true
+robocar_autonomy.workspace = true
+robocar_core.workspace = true
+log.workspace = true
+serde.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

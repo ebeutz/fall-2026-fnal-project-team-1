@@ -2,20 +2,21 @@
 //!
 //! On the Pi every node read its own `[nodes.<name>.params]`. On the phone one file has a
 //! table per part: `[vesc] [teleop] [safety] [navigator]` (robocar_core), `[detector]`
-//! (robocar_vision), `[audio]` (robocar_audio), `[camera]` (the app's camera).
-//! robocar_core and robocar_audio pick their tables from the whole text themselves; the
-//! detector and camera tables are taken out here. Errors are collected for the screen; the
-//! part with the error then runs on its defaults.
+//! (robocar_vision), `[audio]` (robocar_audio), `[camera]` (the app's camera),
+//! `[simulator]` (robocar_sim). robocar_core and robocar_audio pick their tables from the
+//! whole text themselves; the detector, camera and simulator tables are taken out here.
+//! Errors are collected for the screen; the part with the error then runs on its defaults.
 
 use toml::Table;
 
 /// Every table the app knows.
-pub const ALL_TABLES: [&str; 7] = ["vesc", "teleop", "safety", "navigator", "detector", "audio", "camera"];
+pub const ALL_TABLES: [&str; 8] = ["vesc", "teleop", "safety", "navigator", "detector", "audio", "camera", "simulator"];
 
 #[derive(Debug, Default)]
 pub struct Split {
     pub detector: Table,
     pub camera: Table,
+    pub simulator: Table,
     /// Problems found while splitting (a syntax error, an unknown table).
     pub errors: Vec<String>,
 }
@@ -32,7 +33,7 @@ pub fn split(text: &str) -> Split {
             s.errors.push(format!("robocar.toml: unknown table [{key}] (ignored)"));
         }
     }
-    for (name, slot) in [("detector", &mut s.detector), ("camera", &mut s.camera)] {
+    for (name, slot) in [("detector", &mut s.detector), ("camera", &mut s.camera), ("simulator", &mut s.simulator)] {
         match doc.get(name) {
             None => {}
             Some(toml::Value::Table(t)) => *slot = t.clone(),
@@ -143,6 +144,24 @@ a = 1
         let cam: crate::media::camera::CameraConfig = toml::Value::Table(s.camera).try_into().unwrap();
         assert_eq!(cam, crate::media::camera::CameraConfig::default());
         assert!(!s.detector.is_empty());
+        // The shipped [simulator] is off, every key the default.
+        let (sim, errors) = robocar_sim::SimConfig::from_table(&s.simulator);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(sim, robocar_sim::SimConfig::default());
+        assert!(!sim.enabled);
+    }
+
+    #[test]
+    fn the_simulator_table() {
+        let s = split("[simulator]\nenabled = true\ngps_noise = -2\n[camera]\nfps = 10\n");
+        assert!(s.errors.is_empty(), "{:?}", s.errors);
+        let (sim, errors) = robocar_sim::SimConfig::from_table(&s.simulator);
+        assert!(sim.enabled && sim.gps_noise == 3.0);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("[simulator] gps_noise"), "{errors:?}");
+        let s = split("simulator = true\n");
+        assert_eq!(s.errors, vec!["robocar.toml: `simulator` must be a table ([simulator])"]);
+        assert!(s.simulator.is_empty());
     }
 
 

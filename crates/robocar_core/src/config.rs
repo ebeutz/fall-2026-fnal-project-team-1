@@ -286,6 +286,12 @@ pub struct SafetyConfig {
     /// it plans with two thirds of `decel`, and drives at most `max_speed` times the
     /// square root of that share (the same stopping distance as on the level).
     pub brake_capacity: f64,
+    /// Count the part of a turn the camera does not see as free, as before (true), or
+    /// not (false, shipped): turning, the speed is limited to what stops within the part
+    /// of the circle in the camera's view (about 1.8 m/s at 5° of steering, 0.7 m/s at
+    /// 10°, none from 13-15°). The navigator then steers no tighter than leaves
+    /// `avoid_min_free` of its circle in view.
+    pub blind_turns: bool,
 }
 
 impl Default for SafetyConfig {
@@ -322,6 +328,7 @@ impl Default for SafetyConfig {
             focal_px: 500.0,
             night_reaction_time: 0.3,
             brake_capacity: 3.0,
+            blind_turns: false,
         }
     }
 }

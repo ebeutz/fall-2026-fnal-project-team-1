@@ -35,7 +35,7 @@ fn assert_navigator_takes(cmds: &[String]) {
 // ---------------------------------------------------------------------------------------
 // Endpoints and methods
 
-const POST_ONLY: [&str; 10] = ["/speak", "/music", "/auto", "/drive", "/record", "/route", "/api/speak", "/api/music", "/api/drive", "/api/route"];
+const POST_ONLY: [&str; 12] = ["/speak", "/music", "/auto", "/drive", "/record", "/route", "/simulator", "/api/speak", "/api/music", "/api/drive", "/api/route", "/api/simulator"];
 
 #[test]
 fn every_endpoint_answers_its_methods_and_nothing_else() {
@@ -795,7 +795,7 @@ fn status_json_schema() {
     std::fs::write(s.music.join("idle/a.ogg"), b"").unwrap();
     let check = |st: &Value| {
         let top: Vec<&str> = st.as_object().unwrap().keys().map(String::as_str).collect();
-        let mut want = vec!["tracks", "track", "speaking", "volume", "playing", "paused", "auto_music", "announcements", "mood", "audio_device", "drive", "routes"];
+        let mut want = vec!["tracks", "track", "speaking", "volume", "playing", "paused", "auto_music", "announcements", "mood", "audio_device", "drive", "routes", "simulator"];
         want.sort();
         let mut got = top.clone();
         got.sort();
@@ -1071,4 +1071,77 @@ fn oversized_request_heads_are_refused_and_the_server_stays_up() {
     // One byte more on that line is refused.
     let over = format!("GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Long: {}\r\n\r\n", "b".repeat(8 * 1024 - 7));
     assert_eq!(status_while_sending(s.port, over.into_bytes()), Ok(431));
+}
+
+/// The simulator on the page and in the API: absent without one; its banner, map and
+/// buttons with one; on refused while a VESC is connected; posts from elsewhere refused.
+#[test]
+fn the_simulator_section_buttons_and_api() {
+    use robocar_core::drive::{SimObject, SimSnapshot};
+    let s = site("simulator");
+    std::fs::write(s.routes.join("loop.csv"), ROUTE_CSV).unwrap();
+    // No simulator: nothing on the page, null in the status, 404 from the API.
+    let page = s.get("/").text();
+    assert!(!page.contains("id=\"simulator\"") && !page.contains("SIMULATION"));
+    assert_eq!(s.status()["simulator"], Value::Null);
+    assert_eq!(s.api("/api/simulator", r#"{"action":"on"}"#).status, 404);
+    assert_eq!(s.form("/simulator", "action=on").header("Location"), Some("/?d=sim-refused#simulator"));
+    s.car.take_log();
+
+    // A VESC connected: the section says so, and on is refused.
+    *s.car.sim.lock().unwrap() = Some(SimSnapshot { real_camera: true, note: "a VESC is connected: no simulator".into(), ..SimSnapshot::default() });
+    let page = s.get("/").text();
+    assert!(page.contains("id=\"simulator\"") && page.contains("Only without a VESC") && !page.contains("value=\"on\""));
+    assert!(!page.contains("<p class=\"sim\">"));
+    assert_eq!(s.api("/api/simulator", r#"{"action":"on"}"#).status, 409);
+    assert_eq!(s.form("/simulator", "action=on&route=loop").header("Location"), Some("/?d=sim-refused#simulator"));
+    assert_eq!(s.car.take_log(), vec!["sim on -", "sim on loop"]);
+
+    // No VESC: the on button, with the routes to start at.
+    s.car.sim.lock().unwrap().as_mut().unwrap().available = true;
+    let page = s.get("/").text();
+    assert!(page.contains("value=\"on\"") && page.contains("<option value=\"loop\">the start of route loop</option>"), "{page}");
+    assert_eq!(s.form("/simulator", "action=on&route=loop").header("Location"), Some("/?d=sim#top"));
+    assert_eq!(s.car.take_log(), vec!["sim on loop"]);
+
+    // Simulating: the banner on top, the map and the obstacle buttons; the status's map.
+    *s.car.sim.lock().unwrap() = Some(SimSnapshot {
+        active: true,
+        available: true,
+        real_camera: true,
+        car: Some((1.234, -2.0, std::f64::consts::FRAC_PI_2)),
+        speed: 0.75,
+        route: vec![(0.0, 0.0), (0.0, 10.0)],
+        trail: vec![(0.0, 0.0), (1.0, -1.0)],
+        fixes: vec![(0.5, 0.5)],
+        obstacles: vec![SimObject { class: "person".into(), x: 0.0, y: 5.0, r: 0.25 }],
+        ..SimSnapshot::default()
+    });
+    let page = s.get("/").text();
+    let banner = page.find("<p class=\"sim\">SIMULATION").expect("banner");
+    assert!(banner < page.find("id=\"simulator\"").unwrap());
+    assert!(page.contains("<svg") && page.contains("value=\"person\"") && page.contains("value=\"off\""));
+    let st = s.status()["simulator"].clone();
+    for key in ["active", "available", "note", "real_camera", "speed", "car", "route", "trail", "fixes", "obstacles"] {
+        assert!(st.get(key).is_some(), "{key} missing: {st}");
+    }
+    assert_eq!(st["car"]["x"], 1.23);
+    assert_eq!(st["car"]["heading_deg"], 0.0);
+    assert_eq!(st["route"][1], json!([0.0, 10.0]));
+    assert_eq!(st["obstacles"][0]["class"], "person");
+    assert_eq!(st["speed"], 0.75);
+    // Obstacles from the form (the distance in "value") and the API; off from both.
+    assert_eq!(s.form("/simulator", "action=person&value=7.5").header("Location"), Some("/?d=sim#simulator"));
+    assert_eq!(s.api("/api/simulator", r#"{"action":"cone","value":3}"#).json()["ok"], true);
+    assert_eq!(s.api("/api/simulator", r#"{"action":"clear"}"#).status, 200);
+    assert_eq!(s.api("/api/simulator", r#"{"action":"fly"}"#).status, 409);
+    assert_eq!(s.form("/simulator", "action=off").header("Location"), Some("/?d=sim#top"));
+    assert_eq!(s.car.take_log(), vec!["sim person 7.5", "sim cone 3", "sim clear -", "sim fly -", "sim off -"]);
+
+    // Only the page itself or a script with the header may post, as everywhere else.
+    for (path, body) in [("/simulator", "action=off"), ("/api/simulator", r#"{"action":"off"}"#)] {
+        let r = raw(s.port, &request("POST", path, &[("Origin", "http://evil.example")], body.as_bytes()));
+        assert_eq!(r.status, 403, "{path}");
+    }
+    assert!(s.car.log().is_empty());
 }

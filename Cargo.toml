@@ -8,6 +8,7 @@ members = [
     "crates/robocar_audio",
     "crates/robocar_tflite",
     "crates/robocar_android",
+    "crates/robocar_sim",
     "tools/apkpack",
 ]
 # Vendored crates are patches, not members: their own dev-dependencies stay out of Cargo.lock.
@@ -21,6 +22,7 @@ default-members = [
     "crates/robocar_vision",
     "crates/robocar_audio",
     "crates/robocar_tflite",
+    "crates/robocar_sim",
     "tools/apkpack",
 ]
 
@@ -36,6 +38,7 @@ robocar_autonomy = { path = "crates/robocar_autonomy" }
 robocar_core = { path = "crates/robocar_core" }
 robocar_vision = { path = "crates/robocar_vision" }
 robocar_audio = { path = "crates/robocar_audio", default-features = false }
+robocar_sim = { path = "crates/robocar_sim" }
 anyhow = "1"
 libc = "0.2"
 log = "0.4"

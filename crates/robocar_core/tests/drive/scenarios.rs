@@ -293,7 +293,7 @@ fn cone_on_the_route() {
 
 /// A parked car standing half a metre into the route from its left: around it like a cone,
 /// further out. (One square across the car's path, with the GPS a little to one side,
-/// can leave no way around it with the steering's 1.3 m turning circle: the car then stops
+/// can leave no way around it within the steering the camera sees: the car then stops
 /// short of it and waits, as it did at a wall on the Pi.)
 #[test]
 fn parked_car_on_the_route() {

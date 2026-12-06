@@ -351,6 +351,21 @@ Every command to the VESC passes through it. Each cycle it takes the controller'
   by at most `free_growth_rate` (2 m/s) from one frame to the next, so one frame in which the
   model missed an object does not let the car lunge forward. `decel` and `reaction_time`
   are deliberately cautious: measure how the car really brakes before changing them.
+- **Turning: only what the camera sees counts as room.** The camera sees about 65° ahead,
+  so the more the wheels are turned the less of the car's circle is in the picture: from
+  about 13° of steering, none of it. Along that circle (the one the car's centre line
+  drives, for the steering asked, the steering the servo really reaches, and the circle the
+  gyroscope says it is driving) the room is no more than the part the camera sees, and the
+  speed fits that room as it fits the room to an obstacle: about 1.8 m/s at 5°, 0.7 m/s at
+  10°, stopped from about 14°, the same either way. By controller, tight turns are much
+  slower, and at full lock the car stands: the screen and the website say "turning blind:
+  straighten the wheels", the car says "Turning blind: straighten the wheels", and it drives
+  on the moment the wheels are turned back. On a route the navigator steers no tighter than
+  leaves `avoid_min_free` (1 m) of its circle in view (about 10.6°, a 1.8 m circle): it
+  takes tight corners wider and slower instead of standing in them at full lock, and starts
+  a detour 0.5 m earlier. The camera is taken to see 65°, from 0.40 m ahead of the rear
+  axle (`Control::set_camera_view` sets another). `blind_turns = true` under `[safety]`
+  counts the unseen part of a turn as free, as before (for measuring the turning circle).
 - **The last decimetres.** The VESC regulates no speed below its `s_pid_min_erpm` (900 by
   default, 0.195 m/s with the shipped gain) and brakes when asked for less. A limit at or
   below `min_speed` (0.2 m/s) is therefore a stop.
@@ -580,15 +595,20 @@ hunting. While the wheels slip, the correction is held. Across a 12 % side slope
 holds its line (0.4°, 0.11 m) and learns no trim from it.
 
 **Detours.** A cone, a parked car or any other recognised object on the path within
-`avoid_distance` (2 m) makes the navigator leave the route at `avoid_speed`: it drives the
-free steering circle that turns least from the route, goes no further than
-`avoid_max_offset` (2 m) from it, and keeps `avoid_margin` (0.30 m) beside the car. An
-object leaves the camera's picture before the car has passed it, so the detour lasts until
-the car has driven (by odometry) past where the object was last seen, and until then it
-does not steer towards the object's side. When there is no way around within
-`avoid_max_offset` the car stands ("blocked: no way around near the route, waiting") until
-the way clears, or until *Stop*, *Pause* and *Resume*, or *Start*. The navigator never
-reverses.
+`avoid_distance` (2 m; 0.5 m more while the steering is limited to what the camera sees,
+see [Safety governor](#safety-governor)) makes the navigator leave the route at
+`avoid_speed`: it drives the free steering circle that turns least from the route, goes no
+further than `avoid_max_offset` (2.5 m) from it, and keeps `avoid_margin` (0.30 m) beside
+the car. An object leaves the camera's picture before the car has passed it, so the detour
+lasts until the car has driven (by odometry) past where the object was last seen, and until
+then it does not steer towards the object's side, nor stops for `avoid_max_offset`. So
+along a row of objects across the route (cones, parked cars) a detour can follow the row
+further out than `avoid_max_offset`, to its end: in the simulation a row ending 5 m to the
+side was gone round 7.5 m from the route. It goes no further than `off_route_distance`
+(10 m), where the route pauses ("paused: the car is N m from the route"). When there is no
+way around within `avoid_max_offset` the car stands ("blocked: no way around near the
+route, waiting") until the way clears, or until *Stop*, *Pause* and *Resume*, or *Start*;
+before a long row it does that. The navigator never reverses.
 
 **People** are not driven around: the governor holds the car while a person is in the path
 (within `half_width` + `person_margin`, 0.60 m, of its centre line and 4 m ahead), the
@@ -797,10 +817,11 @@ What the software does not solve. Each is a decision for whoever drives the car.
   the car after `stall_time` against one, and the impact watch after hitting something
   hard. Neither prevents the touch.
 * **A phone without a gyroscope** steers by the steering angle between fixes: heading
-  errors grow faster, and in a bad GPS stretch the car waits sooner (in the simulation 3
-  routes in 4 arrived, up to 10 m off). Without a barometer the slope is not known (no
-  earlier braking downhill); without a magnetometer the car drives a few metres to find its
-  heading.
+  errors grow faster, and in a bad GPS stretch the car waits sooner (in the simulation 1
+  route in 4 arrived after a 50 s stretch, up to 10 m off; the others paused, too far from
+  the route to turn back on the circle the camera sees). Without a barometer the slope is
+  not known (no earlier braking downhill); without a magnetometer the car drives a few
+  metres to find its heading.
 * **Local magnetic fields** (rebar, manholes, a parked car, a steel post) bend the compass.
   The checks catch strong ones; a weak one beside the car at the start can still give a
   heading 10-20° off (a parked car alongside gave 17° in the simulation), which the GPS
@@ -816,9 +837,15 @@ What the software does not solve. Each is a decision for whoever drives the car.
 * **The phone runs on its own battery** while it is the USB host (see HARDWARE.md). A
   phone that dies or turns its screen off stops the car (emergency stop, then the VESC's
   timeout), possibly in the middle of a route.
-* **Turning hard is turning blind.** The camera sees about 65° ahead, so with more than
-  about 13° of steering none of the car's own path is in the picture, and the governor does
-  not slow down for it. Turn tightly only at a walking pace, by controller.
+* **Turning hard is turning blind, so the car turns slowly.** The camera sees about 65°
+  ahead, so with more than about 13° of steering none of the car's own path is in the
+  picture. The governor limits the speed to what stops within the part it sees (about
+  1.8 m/s at 5°, 0.7 m/s at 10°) and stands the car from about 14° until the wheels are
+  straightened: tight turns by controller are slow, and full lock does not drive at all.
+  Routes take corners on a 1.8 m circle instead of the 1.2 m the servo allows. Only the
+  centre of the car's path is asked to be in view: something on the inner side of a turn,
+  within half the car's width of that line, can still be out of the picture. With
+  `blind_turns = true` the governor does not slow down for it, as before.
 * **Objects close below the lens are forgotten.** A car that has stopped closer to
   something than the bottom of the picture reaches can drive on into it.
 * **VESC faults and a low battery are shown but not acted on.** Watch the voltage on the
@@ -897,9 +924,10 @@ computer.
 ### 3. On the floor, by controller
 
 14. **Measure the car.** Outline (`half_width`, `front_x`, `rear_x`), the turning radius at
-    full lock both ways (`max_steering`), the servo offset until it runs straight, and 5 m
-    driven against the speed shown (`speed_to_erpm_gain`). Measure `camera_x` and
-    `camera_height` (lens to floor).
+    full lock both ways (`max_steering`; with `blind_turns = true` under `[safety]` for
+    this, as the car does not drive at full lock otherwise), the servo offset until it runs
+    straight, and 5 m driven against the speed shown (`speed_to_erpm_gain`). Measure
+    `camera_x` and `camera_height` (lens to floor).
 15. **Distances.** A person and a cone at 1, 2 and 4 m straight ahead: the distances on the
     screen within about 10 %. If they are all too long or too short, check `camera_height`
     and the tilt. A cone 1 m to the left is placed left (yaw sign). A real cone is a
@@ -913,7 +941,8 @@ computer.
     steering", set `gyro_steering = false` (both tables) and check the gyroscope's sign
     (next step). Restart the app: the trim is still there.
 17. **Turning and the compass.** Away from cars and steel, on the website give `calibrate
-    compass` and drive one slow full circle each way by controller: "compass: good, ±N°"
+    compass` and drive one slow full circle each way by controller (less than half lock:
+    the car stands at full lock): "compass: good, ±N°"
     (the calibration is kept). The GPS heading, the gyroscope and the compass must agree
     while the car circles (a gyroscope or a compass whose sign is wrong makes routes swing:
     the closed-loop tests cannot see that). Then stand the car facing a known direction (a

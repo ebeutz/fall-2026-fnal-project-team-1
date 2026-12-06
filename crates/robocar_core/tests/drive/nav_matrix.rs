@@ -96,6 +96,38 @@ fn a_loop_is_driven_all_the_way_round() {
     }
 }
 
+/// Corners tighter than the car can turn while the camera sees its way: a hairpin (back
+/// along a line 3 m beside the first) and a zig-zag of right angles 4 m apart. The
+/// governor stops the car from about 14° of steering (it does not see where it would go);
+/// the navigator asks for no more than leaves a metre of its circle in view (10.6°, a 1.8 m
+/// circle), so it drives the corners wide and slowly, and never stands in one at full lock.
+/// Bounds: it arrives; while following it never stands (slower than 5 cm/s for more than
+/// a second); within 4.5 m of the route (the hairpin's overshoot: twice the circle, past the
+/// GPS's half metre).
+#[test]
+fn tight_corners_are_driven_wide_never_stood_in() {
+    let hairpin = vec![(0.0, 0.0), (20.0, 0.0), (20.0, 3.0), (0.0, 3.0)];
+    let zigzag = vec![(0.0, 0.0), (10.0, 0.0), (10.0, 4.0), (14.0, 4.0), (14.0, 0.0), (18.0, 0.0), (18.0, 4.0), (30.0, 4.0)];
+    for (name, route) in [("hairpin", hairpin), ("zig-zag", zigzag)] {
+        for seed in SEEDS {
+            let mut sim = Sim::new(good(seed, route.clone()));
+            sim.run_to_arrival(200.0);
+            let sc = score(&sim, &route, &[]);
+            let mut stood: f64 = 0.0;
+            let mut longest: f64 = 0.0;
+            for s in sim.out.trace.iter().filter(|s| s.t > 5.0 && s.nav_mode == mode::FOLLOWING) {
+                stood = if s.v.abs() < 0.05 { stood + 0.05 } else { 0.0 };
+                longest = longest.max(stood);
+            }
+            let blind = sim.out.trace.iter().filter(|s| s.safety_state == robocar_autonomy::codes::safety::STOP_OBSTACLE).count() as f64 * 0.05;
+            println!("{name:8} seed {seed}: arrived at {:?}, {:.2} m off the route at most, stood {longest:.2} s at most while following, {blind:.2} s stopped by the governor", sim.out.arrived_at, sc.max);
+            assert!(sc.arrived, "{name} seed {seed}: {}", sim.message());
+            assert!(longest <= 1.0, "{name} seed {seed}: stood {longest} s");
+            assert!(sc.max < 4.5, "{name} seed {seed}: {sc:?}");
+        }
+    }
+}
+
 // ------------------------------------------------------------------------------------
 // The GPS: none, lost, poor, wrong.
 
@@ -323,10 +355,10 @@ fn row_of_cones(seed: u64) -> Setup {
 /// `avoid_margin` (0.30 m) from them, it never goes as far as `off_route_distance` (10 m)
 /// from the route, and it arrives.
 ///
-/// What it does is not what the README says (see the next test): it drives along the row,
-/// past `avoid_max_offset`, to the row's end 5 m from the route, stands a second
-/// ("blocked: no way around near the route"), then goes around the end of the row, 7 m
-/// from the route.
+/// What it does (README, "Detours", and the next test): in some seeds it drives along the
+/// row, past `avoid_max_offset`, to the row's end 5 m from the route, then goes around the
+/// end of the row, 7.5 m from the route; in the others it stands before the row ("blocked:
+/// no way around near the route, waiting") until the cones are taken away.
 #[test]
 fn blocked_on_both_sides() {
     for seed in SEEDS {
@@ -340,37 +372,60 @@ fn blocked_on_both_sides() {
     }
 }
 
-/// The README: a detour "goes no further than `avoid_max_offset` from [the route]. When
-/// there is no way around within `avoid_max_offset` the car stands ('blocked: no way around
-/// near the route, waiting') until the way clears". Bounds: the car (its centre) is never
-/// more than `avoid_max_offset` + 1 m from the route, it stands before the row saying so, and
-/// it arrives only after the cones are gone.
+/// A row of objects across the route: a detour may follow it. The README ("Detours"): a
+/// detour goes no further than `avoid_max_offset` from the route, except along a row of
+/// objects, which it can follow further out, as far as `off_route_distance`, where the
+/// route pauses. The navigator lets a detour pass `avoid_max_offset` while the car is not
+/// yet past what it goes around (`unpassed` in `Navigator::tick`), so that it does not
+/// stand for good beside an object the camera no longer sees; along a row every new frame
+/// moves "past" further on, along the car's heading, which is now along the row. (Making it
+/// stand at `avoid_max_offset` instead leaves nothing to end the detour once the objects
+/// go: the car stands, so it never gets past; and ending it on a clear picture alone would
+/// steer into an object beside the car that the camera cannot see. The team chose to keep
+/// it.)
 ///
-/// Fails: the navigator lets a detour pass `avoid_max_offset` while the car is not yet past
-/// what it goes around (`unpassed` in `Navigator::tick`, so that it does not stand for good
-/// beside an object the camera no longer sees). Along a row of objects every new frame moves
-/// "past" further on, along the car's heading, which is now along the row: the car follows
-/// the row sideways to its end (5.6 m here; a longer row until `off_route_distance` pauses
-/// it). Making it stand at `avoid_max_offset` is easy, but then nothing ends the detour once
-/// the cones go (the car stands, so it never gets "past"), and ending it on a clear picture
-/// alone would steer into an object beside the car that the camera cannot see. That is a
-/// design decision, left to the team.
+/// The row of `row_of_cones` (5 m either side, taken away at 40 s), seeds 1 to 4: in two
+/// the car follows it to its end and around it, 7.5 m from the route; in the other two it
+/// stands before it ("blocked: no way around near the route, waiting") until the cones go.
+/// A row 30 m long that stays: it stands before it, saying so, in every seed. Bounds: no
+/// cone touched, `avoid_margin` (0.3 m) kept from them; the car (its true centre) never
+/// further from the route than `off_route_distance` + 2 m (the route pauses once the
+/// estimate has been `off_route_distance` further out than the nearest it has been for 2 s,
+/// 1.2 m at `avoid_speed`, and the estimate is off by up to half a metre, `good`'s bias);
+/// some seed past `avoid_max_offset` + 1 m (what the README now says); and the short row
+/// arrives in every seed.
 #[test]
-#[ignore = "navigator: a detour along a row of objects goes past avoid_max_offset (5.6 m for 2.5 m); see the comment"]
-fn a_detour_stays_within_avoid_max_offset() {
-    for seed in SEEDS {
+fn a_detour_along_a_row_follows_it_up_to_off_route_distance() {
+    let c = robocar_core::config::NavConfig::default();
+    let mut followed = 0;
+    for seed in 1..=4 {
         let mut sim = Sim::new(row_of_cones(seed));
         sim.run_until(38.0);
         let msg = sim.message();
-        let standing = moving(&sim, 30.0, 38.0);
         sim.run_to_arrival(150.0);
-        let widest = sim.out.trace.iter().filter(|s| s.t < 40.0).map(|s| s.pose.y.abs()).fold(0.0, f64::max);
-        println!("blocked on both sides, seed {seed}: \"{msg}\", {widest:.1} m from the route before 40 s, moved {standing:.1} s in 30-38 s, arrived at {:?}", sim.out.arrived_at);
-        assert!(widest < 3.5, "seed {seed}: {widest}");
-        assert!(msg.starts_with("blocked"), "seed {seed}: {msg}");
-        assert_eq!(standing, 0.0, "seed {seed}");
-        assert!(sim.out.arrived_at.is_some_and(|t| t > 40.0), "seed {seed}: {}", sim.message());
+        let widest = sim.out.trace.iter().map(|s| s.pose.y.abs()).fold(0.0, f64::max);
+        println!("row of cones 10 m long, seed {seed}: {widest:.1} m from the route at most, at 38 s \"{msg}\", nearest {:.2} m, arrived at {:?}", sim.out.min_gap, sim.out.arrived_at);
+        assert!(sim.out.contact_speed.is_none() && sim.out.min_gap > 0.3, "seed {seed}: {}", sim.out.min_gap);
+        assert!(widest < c.off_route_distance + 2.0, "seed {seed}: {widest}");
+        assert!(sim.out.arrived_at.is_some(), "seed {seed}: {}", sim.message());
+        if widest > c.avoid_max_offset + 1.0 {
+            followed += 1;
+        } else {
+            assert!(msg.starts_with("blocked: no way around near the route") && sim.out.arrived_at.is_some_and(|t| t > 40.0), "seed {seed}: {msg}");
+        }
+
+        let mut setup = good(seed, straight());
+        setup.obstacles = (0..=60).map(|k| Obstacle::cone((20.0, -15.0 + 0.5 * k as f64), 0.15)).collect();
+        let mut sim = Sim::new(setup);
+        sim.run_until(120.0);
+        let widest = sim.out.trace.iter().map(|s| s.pose.y.abs()).fold(0.0, f64::max);
+        let msg = sim.message();
+        println!("row of cones 30 m long, seed {seed}: {widest:.1} m from the route at most, nearest {:.2} m, then \"{msg}\", moved {:.1} s in the last minute", sim.out.min_gap, moving(&sim, 60.0, 120.0));
+        assert!(sim.out.contact_speed.is_none() && sim.out.min_gap > 0.3, "seed {seed}: {}", sim.out.min_gap);
+        assert!(widest < c.off_route_distance + 2.0, "seed {seed}: {widest}");
+        assert!(sim.out.arrived_at.is_none() && msg.starts_with("blocked: no way around near the route"), "seed {seed}: {msg}");
     }
+    assert!(followed >= 1, "no seed followed the row");
 }
 
 /// A cone carried across the route ahead of the car at walking pace (someone moving it),

@@ -14,4 +14,5 @@ serde.workspace = true
 toml.workspace = true
 
 [dev-dependencies]
+robocar_sim.workspace = true
 tempfile.workspace = true

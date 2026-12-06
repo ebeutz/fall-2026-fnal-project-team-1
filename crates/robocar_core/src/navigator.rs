@@ -21,6 +21,13 @@
 //! and the route resumes when they leave. While nobody looks for people (no frame the
 //! camera's model saw for a second) a route waits, unless `require_people_check` is off.
 //!
+//! Turning: the governor counts the part of a turn the camera does not see as no room
+//! (`[safety] blind_turns` off, as shipped), and stops the car from about 13° of steering.
+//! So the navigator asks for no more steering than leaves `avoid_min_free` of its circle
+//! in the camera's view ([`Navigator::set_view`]; about 10.5°, a circle of 1.8 m), on the
+//! route and on a detour alike: tight corners are driven wider, at the speed the governor
+//! allows for what the camera sees (about 0.65 m/s), instead of standing at full lock.
+//!
 //! Changes from the Pi: the obstacles are the camera's objects of its latest frame
 //! ([`crate::obstacles`]) instead of the lidar scan, the stereo depth and the cones kept
 //! for 600 ms; what the camera does not see (walls, kerbs, anything beside the car) is not
@@ -35,6 +42,7 @@
 
 use crate::config::NavConfig;
 use crate::msgs::{Cmd, Fix};
+use crate::safety::{visible_along_arc, CameraView};
 use robocar_autonomy::codes::{nav as mode, safety as sst};
 use robocar_autonomy::commands::{self, NavCommand};
 use robocar_autonomy::geo::{yaw_to_course, LatLon, LocalFrame};
@@ -53,6 +61,10 @@ const INPUT_TIMEOUT: f64 = 0.5;
 /// blocks the route, m: a parked car end-on. Only these points count towards where a
 /// detour has passed the object.
 const OBJECT_DEPTH: f64 = 2.0;
+
+/// Going around starts at most this much earlier than `avoid_distance` for a turning circle
+/// widened by what the camera sees, m.
+const MAX_EARLIER: f64 = 2.0;
 
 /// What the navigator is doing (was robocar_interfaces/NavStatus).
 #[derive(Clone, Debug, PartialEq)]
@@ -166,7 +178,17 @@ pub struct Navigator {
     unwatched: bool,
     remaining: f64,
     cross_track: f64,
+    /// What the camera sees of the way ahead, while turns it does not see are no room for
+    /// the governor (None: `blind_turns`, any steering).
+    view: Option<CameraView>,
+    /// The steering angles (right, left) whose circles the camera sees enough of, and what
+    /// they were worked out for (view, front_x, wheelbase, room).
+    seen_limits: Option<(SeenKey, (f64, f64))>,
 }
+
+/// What the seen steering limits were worked out for: the camera, front_x, wheelbase and
+/// the room asked for.
+type SeenKey = (CameraView, f64, f64, f64);
 
 /// What the navigator keeps of the camera's latest frame.
 struct Frame {
@@ -267,6 +289,8 @@ impl Navigator {
             unwatched: false,
             remaining: f64::NAN,
             cross_track: f64::NAN,
+            view: Some(CameraView::default()),
+            seen_limits: None,
         };
         if !initial.is_empty() {
             match load_route(&n.dir, &initial) {
@@ -470,6 +494,57 @@ impl Navigator {
         }
     }
 
+    /// What the camera sees of the way ahead, while the governor counts the part of a
+    /// turn it does not see as no room; None when it does not (`[safety] blind_turns`):
+    /// then any steering up to the lock.
+    pub fn set_view(&mut self, view: Option<CameraView>) {
+        self.view = view;
+    }
+
+    /// The room along its circle that the camera must see for the navigator to steer that
+    /// tight, m: `avoid_min_free`, at least half a metre (the governor needs that much
+    /// for a crawl) and at most 3 m.
+    fn seen_room(&self) -> f64 {
+        let r = self.cfg.avoid_min_free;
+        if r.is_nan() {
+            1.0
+        } else {
+            r.clamp(0.5, 3.0)
+        }
+    }
+
+    /// The steering limits (right, left) for driving: the lock and the learnt reach, and
+    /// no tighter than leaves [`Self::seen_room`] of the circle in the camera's view. A
+    /// car stopped at full lock never straightens: the governor would stop it in a corner
+    /// for good, the pursuit still asking for full lock.
+    fn turn_limits(&mut self) -> (f64, f64) {
+        let (right, left) = self.steering_limits();
+        let Some(view) = self.view else { return (right, left) };
+        let c = &self.cfg;
+        let key = (view, c.front_x, c.wheelbase, self.seen_room());
+        let seen = match self.seen_limits {
+            Some((k, limits)) if k == key => limits,
+            _ => {
+                let (front_x, wheelbase, room) = (key.1, key.2.max(0.05), key.3);
+                // Turning more sees less: the largest angle each way that still sees
+                // `room`, in steps of a seventh of a degree.
+                let widest = |side: f64| {
+                    let mut ok = 0.0;
+                    let mut a: f64 = 0.0025;
+                    while a <= 1.0 && visible_along_arc(side * a.tan() / wheelbase, &view, front_x, 10.0) >= room {
+                        ok = a;
+                        a += 0.0025;
+                    }
+                    ok
+                };
+                let limits = (-widest(-1.0), widest(1.0));
+                self.seen_limits = Some((key, limits));
+                limits
+            }
+        };
+        (right.max(seen.0), left.min(seen.1))
+    }
+
     /// Pause the route for a reason found elsewhere (the car stalled).
     pub fn pause_for(&mut self, why: &str) {
         if self.active() {
@@ -652,13 +727,23 @@ impl Navigator {
         self.last_tick = Some(now).filter(|t| t.is_finite()).or(self.last_tick);
         let c = self.cfg.clone();
         let fix_ok = self.fix.is_some_and(|(_, t)| now - t <= c.fix_timeout);
+        let turn = self.turn_limits();
+        // Going around starts as much earlier as the tightest circle the camera sees enough
+        // of is wider than the lock's: 0.5 m with the shipped settings. (At `avoid_distance`
+        // a parked car half a metre into the route could no longer be got round.)
+        let avoid_distance = {
+            let lock = { let (r, l) = self.steering_limits(); (-r).min(l) };
+            let seen = (-turn.0).min(turn.1);
+            let radius = |a: f64| if a > 1e-3 { c.wheelbase.max(0.05) / a.tan() } else { 0.0 };
+            c.avoid_distance + if seen > 1e-3 && lock > seen { (radius(seen) - radius(lock)).min(MAX_EARLIER) } else { 0.0 }
+        };
         let pp = PursuitParams {
             wheelbase: c.wheelbase,
             lookahead_min: c.lookahead_min,
             lookahead_gain: c.lookahead_gain,
             lookahead_max: c.lookahead_max,
             max_steer: {
-                let (r, l) = self.steering_limits();
+                let (r, l) = turn;
                 (-r).min(l)
             },
             cruise_speed: self.speed_override.unwrap_or(c.cruise_speed),
@@ -796,7 +881,7 @@ impl Navigator {
                     } else {
                         let k = pc.steer.tan() / pp.wheelbase.max(0.05);
                         let free_path = lidar::free_along_arc(&points, k, &geo, 10.0);
-                        let blocked = free_path < c.avoid_distance;
+                        let blocked = free_path < avoid_distance;
                         // A detour keeps `avoid_margin` beside the car, and is over when
                         // the way along the route is clear by as much.
                         let around = CarGeometry { margin: geo.margin.max(c.avoid_margin), ..geo };
@@ -826,6 +911,13 @@ impl Navigator {
                             }
                         }
                         let unpassed = self.mode == mode::AVOIDING && self.avoid_pass.is_some_and(|(at, _)| self.travelled < at);
+                        // Beside something not yet passed the detour does not wait for the
+                        // way back (below): standing, the car would never pass it, and the
+                        // detour never end. (A detour that had gone as far as it may, and
+                        // then met something new, stood there for good.)
+                        if unpassed {
+                            self.avoid_far = false;
+                        }
                         if self.mode == mode::AVOIDING {
                             if clear_again && !unpassed {
                                 let since = *self.avoid_clear_since.get_or_insert(now);
@@ -872,7 +964,7 @@ impl Navigator {
                             } else {
                                 // Not towards an object the car has not passed: once out
                                 // of the picture nothing would stop that.
-                                let (right, left) = self.steering_limits();
+                                let (right, left) = turn;
                                 let (lo, hi) = match self.avoid_pass.filter(|_| unpassed) {
                                     Some((_, side)) if side > 0.0 => (right, 0.0),
                                     Some(_) => (0.0, left),
@@ -1487,6 +1579,35 @@ mod tests {
             c.n.on_fix(&Fix { accuracy: 3.0, ..Fix::new(Instant::now(), p.lat, p.lon) }, k as f64, k as f64);
         }
         assert_eq!(c.n.status(30.0).recorded_points, 15);
+    }
+
+    /// The steering the navigator asks for leaves `avoid_min_free` of its circle in the
+    /// camera's view: about 10.6° either way with the phone's 65° (the governor stops the car
+    /// from about 14°); a wider camera, or `blind_turns` (no view), allows the lock; a camera
+    /// aimed to one side allows more that way. Never more than the lock or the learnt reach.
+    #[test]
+    fn it_steers_no_tighter_than_the_camera_sees() {
+        let mut n = Navigator::new(NavConfig::default(), std::env::temp_dir());
+        let (r, l) = n.turn_limits();
+        assert!((r + l).abs() < 1e-9 && (10.0..11.0).contains(&l.to_degrees()), "{r} {l}");
+        assert!(visible_along_arc(l.tan() / 0.33, &CameraView::default(), 0.45, 10.0) >= 1.0);
+        assert!(visible_along_arc((l + 0.01).tan() / 0.33, &CameraView::default(), 0.45, 10.0) < 1.0);
+        n.set_view(Some(CameraView::new(120.0, 0.40, 0.0)));
+        assert_eq!(n.turn_limits(), (-0.26, 0.26));
+        n.set_view(None);
+        assert_eq!(n.turn_limits(), (-0.26, 0.26));
+        n.set_view(Some(CameraView::new(65.0, 0.40, 10.0)));
+        let (r, l) = n.turn_limits();
+        assert!(l > -r, "{r} {l}");
+        n.set_view(Some(CameraView::default()));
+        n.set_steering_reach(Some((-0.1, 0.3)));
+        let (r, l) = n.turn_limits();
+        assert!(r == -0.1 && (10.0..11.0).contains(&l.to_degrees()), "{r} {l}");
+        // More room asked for, less steering; nonsense is 1 m.
+        n.cfg.avoid_min_free = 2.0;
+        assert!(n.turn_limits().1 < l);
+        n.cfg.avoid_min_free = f64::NAN;
+        assert_eq!(n.turn_limits().1, l);
     }
 
     /// A receiver at 10 Hz, at 1 Hz, and one whose fixes are 2.5 s late: each arrives. One

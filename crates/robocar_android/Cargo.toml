@@ -16,6 +16,8 @@ path = "src/lib.rs"
 # `cargo test -p robocar_android` checks on the host.
 [dependencies]
 robocar_core.workspace = true
+# The simulated car (the [simulator] table, and on the phone the simulator itself).
+robocar_sim.workspace = true
 font8x8 = { version = "0.3", default-features = false }
 libc.workspace = true
 log.workspace = true

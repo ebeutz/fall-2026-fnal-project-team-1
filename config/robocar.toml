@@ -132,6 +132,13 @@ blur_px = 4.0
 blur_distance = 4.0
 focal_px = 500.0
 night_reaction_time = 0.3
+# Turning, the camera (about 65 degrees wide) sees less of the car's way; from about 13
+# degrees of steering none of it. false: the part of a turn it does not see is no room, and
+# the speed is limited to what stops within the part it sees (about 1.8 m/s at 5 degrees,
+# 0.7 m/s at 10, stopped from about 14: "turning blind: straighten the wheels"); routes
+# steer no tighter than leaves avoid_min_free of the circle in view. true: unseen is free,
+# as before (only to measure the turning circle at full lock).
+blind_turns = false
 
 [navigator]
 # Route files (GPX/KML/GeoJSON/links/lat,lon lists) live in
@@ -186,13 +193,19 @@ off_route_distance = 10.0
 # controller is not affected.
 require_people_check = true
 # Going around obstacles (traffic cones, parked cars) found on the path within
-# avoid_distance (m).
+# avoid_distance (m; about 0.5 m more while the steering is limited to what the camera
+# sees, [safety] blind_turns).
 avoid_distance = 2.0
 avoid_speed = 0.6
 # A detour goes no further from the route than this (m, by GPS: keep it above the GPS's
-# wandering error); beyond it the car waits for the way back to clear.
+# wandering error); beyond it the car waits for the way back to clear. Not while it is
+# beside something it has not passed yet: along a row of objects it can follow the row
+# further out, up to off_route_distance, where the route pauses.
 avoid_max_offset = 2.5
 avoid_horizon = 4.0
+# The least free room along a detour's circle (m); also how much of its circle the camera
+# must see for the navigator to steer that tight (with blind_turns = false: 1.0 allows
+# about 10.6 degrees, a 1.8 m circle, at about 0.65 m/s).
 avoid_min_free = 1.0
 record_spacing = 2.0
 half_width = 0.15

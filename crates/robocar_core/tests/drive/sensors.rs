@@ -183,7 +183,7 @@ fn the_compass_gives_the_heading_at_the_start() {
 #[test]
 fn the_compass_calibrates_itself_and_ignores_disturbances() {
     fn circle(t: f64) -> Option<(f64, f64)> {
-        (1.0..30.0).contains(&t).then_some((0.8, 0.4))
+        (1.0..30.0).contains(&t).then_some((0.8, 0.17))
     }
     let mag = MagModel { enabled: true, calibrated: false, anomalies: vec![((3.0, 6.0), 1.5, [20.0, -15.0, 25.0])], ..Default::default() };
     let truth = mag.hard_iron;

@@ -28,9 +28,17 @@
 //! learnt it (the servo's stops through the learnt trim and gain, so a car with a trim
 //! turns tighter one way than the other), and the one the gyroscope says it is driving
 //! now (a loose linkage, a slide), each checked for room.
+//!
+//! Turning, the camera sees less of the car's way (about 65° ahead, [`CameraView`]): from
+//! about 13° of steering it sees none of the circle the car drives. Unless `blind_turns`
+//! is on, the room along each circle is also no more than the part of it the camera sees
+//! ([`visible_along_arc`]): what has not been looked at is not counted as free. The speed
+//! then fits that room as it fits the room to an obstacle (about 1.8 m/s at 5°, 0.7 m/s at
+//! 10°, stopped from 13-15°), and the status says to straighten the wheels.
 
 use crate::config::SafetyConfig;
 use crate::msgs::Cmd;
+use std::f64::consts::{PI, TAU};
 use robocar_autonomy::codes::safety as st;
 use robocar_autonomy::lidar::{self, CarGeometry};
 use robocar_autonomy::safety::{govern, Decision, PersonLatch, SafetyParams, Situation};
@@ -59,6 +67,121 @@ pub const RESTART_FRAMES: u64 = 5;
 
 /// The car's outline and wheelbase beyond this are a typo, not this car, m.
 const MAX_OUTLINE: f64 = 5.0;
+
+/// What the camera sees of the ground ahead: its horizontal field of view, where it sits
+/// and where it looks. The governor and the navigator count only this part of the car's
+/// way as looked at (see [`visible_along_arc`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CameraView {
+    /// The horizontal field of view, rad.
+    pub hfov: f64,
+    /// The camera's position ahead of the rear axle, m (on the car's centre line).
+    pub x: f64,
+    /// Where it looks, rad (+ = left of straight ahead).
+    pub yaw: f64,
+}
+
+impl Default for CameraView {
+    /// The phone as shipped: about 65° wide (the narrower end of what phones report;
+    /// `[detector] hfov_deg` is 66), 0.40 m ahead of the rear axle, looking straight ahead.
+    fn default() -> Self {
+        CameraView { hfov: 65f64.to_radians(), x: 0.40, yaw: 0.0 }
+    }
+}
+
+impl CameraView {
+    /// A view from the camera's field of view (degrees), its position ahead of the rear
+    /// axle (m) and its aim (degrees, + = left). A value that is not a number, or makes no
+    /// sense (a field of view of 0 or of 180° and more, an aim beyond 80°, a position
+    /// further than the car's outline can be) is the shipped one, and said in the log.
+    pub fn new(hfov_deg: f64, x: f64, yaw_deg: f64) -> CameraView {
+        let d = CameraView::default();
+        let ok = |name: &str, v: f64, good: bool, shipped: f64| {
+            if good {
+                v
+            } else {
+                log::warn!("camera {name} = {v} makes no sense: using {shipped}");
+                shipped
+            }
+        };
+        CameraView {
+            hfov: ok("field of view", hfov_deg, hfov_deg > 0.0 && hfov_deg < 180.0, d.hfov.to_degrees()).to_radians(),
+            x: ok("position", x, x.is_finite() && x.abs() <= MAX_OUTLINE, d.x),
+            yaw: ok("aim", yaw_deg, yaw_deg.abs() <= 80.0, d.yaw.to_degrees()).to_radians(),
+        }
+    }
+}
+
+/// The ground nearer the lens than this is below the picture (m), straight ahead as much
+/// as in a turn: those points of the car's way are not asked to be in view. (The phone
+/// 0.2 m up, tilted a little down, sees the ground from about 0.3 m on; the simulated
+/// detector finds nothing nearer.)
+pub const CAMERA_NEAR: f64 = 0.3;
+
+/// How much of the circle of `curvature` (1/m, + = left) the car can drive with every
+/// point of it in the camera's view: the room ahead of the front bumper (`front_x`) along
+/// the circle the car's centre line drives at the rear axle (the inner of its two centre
+/// tracks), up to where that circle leaves the picture. Capped at `range` (returned when it
+/// stays in view all the way). Points nearer the lens than [`CAMERA_NEAR`] are not asked
+/// to be in view.
+///
+/// Only the centre line: asking for the car's whole width would allow nothing beyond
+/// about 5° of steering (the inner side of the band leaves the 65° at once), and the cones
+/// that are a hazard on a turn are those on the circle the car drives.
+pub fn visible_along_arc(curvature: f64, view: &CameraView, front_x: f64, range: f64) -> f64 {
+    let half = view.hfov / 2.0;
+    let seen = |s: f64| {
+        let (px, py) = if curvature.abs() < 1e-9 {
+            (s, 0.0)
+        } else {
+            let a = curvature * s;
+            (a.sin() / curvature, (1.0 - a.cos()) / curvature)
+        };
+        let (dx, dy) = (px - view.x, py);
+        if dx.hypot(dy) < CAMERA_NEAR {
+            return true;
+        }
+        let bearing = (dy.atan2(dx) - view.yaw + PI).rem_euclid(TAU) - PI;
+        bearing.abs() <= half
+    };
+    if !(half > 0.0) || !curvature.is_finite() {
+        return 0.0;
+    }
+    // Straight ahead with the camera looking ahead: all of it.
+    if curvature.abs() < 1e-9 && view.yaw.abs() <= half {
+        return range;
+    }
+    let limit = if range.is_finite() { range.max(0.0) } else { 50.0 };
+    // The circle crosses each edge of the picture at most twice: samples 5 cm apart, then
+    // the crossing between two of them to a millimetre.
+    const STEP: f64 = 0.05;
+    let mut seen_to = 0.0;
+    let mut i = 0;
+    loop {
+        let room = (i as f64 * STEP).min(limit);
+        if !seen(front_x + room) {
+            if i == 0 {
+                return 0.0;
+            }
+            // Where between the last sample in view and this one it leaves the picture.
+            let (mut lo, mut hi) = (seen_to, room);
+            for _ in 0..6 {
+                let mid = 0.5 * (lo + hi);
+                if seen(front_x + mid) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            return lo;
+        }
+        if room >= limit {
+            return range;
+        }
+        seen_to = room;
+        i += 1;
+    }
+}
 
 /// The largest radius given to an object, m. `obstacle_points` keeps its outline's points
 /// 0.1 m apart up to about 16 m; a bigger circle would leave gaps the car fits through.
@@ -151,6 +274,11 @@ pub struct SafetyOut {
     pub status: SafetyStatus,
     /// Free distance along the commanded arc, as the governor saw it (None: no camera).
     pub arc: Option<f64>,
+    /// How much of the arc ahead the camera sees (None: no camera, or `blind_turns`).
+    pub visible: Option<f64>,
+    /// The speed is limited (or the car stopped) because the camera does not see enough
+    /// of the turn, not by an obstacle or a person.
+    pub blind: bool,
 }
 
 /// The obstacles of the latest camera frame.
@@ -195,6 +323,8 @@ pub struct Governor {
     /// is driving now by the gyroscope (1/m), if known.
     reach: Option<(f64, f64)>,
     driven: Option<f64>,
+    /// What the camera sees of the way ahead.
+    view: CameraView,
 }
 
 /// Stopped for something in the way.
@@ -232,7 +362,17 @@ impl Governor {
             driven: None,
             light: (f64::INFINITY, 0.0, String::new()),
             estop_why: String::new(),
+            view: CameraView::default(),
         }
+    }
+
+    /// The camera's field of view, position and aim (see [`CameraView::new`]).
+    pub fn set_camera(&mut self, view: CameraView) {
+        self.view = view;
+    }
+
+    pub fn camera(&self) -> CameraView {
+        self.view
     }
 
     /// The road's slope ahead (rise over run, + uphill), None when not known.
@@ -396,6 +536,16 @@ impl Governor {
         let mut circles = vec![asked, reached];
         circles.extend(self.driven);
         let arc = points.map(|p| circles.iter().map(|&k| lidar::free_along_arc(p, k, &geo, range)).fold(range, f64::min));
+        // Ahead, no more room than the camera sees of each circle (unless `blind_turns`).
+        let visible = points.filter(|_| !c.blind_turns).map(|_| {
+            let mut v = range;
+            for (i, &k) in circles.iter().enumerate() {
+                if !circles[..i].contains(&k) {
+                    v = v.min(visible_along_arc(k, &self.view, c.front_x, range));
+                }
+            }
+            v
+        });
         // Backing up, the car follows the same circle the other way.
         let behind = points.map(|p| circles.iter().map(|&k| lidar::free_behind_arc(p, k, &geo, range)).fold(range, f64::min));
         // Not more room than a moment ago plus `free_growth_rate`: an object missing from
@@ -462,7 +612,17 @@ impl Governor {
             },
             None => situation,
         };
-        let mut d = govern(requested, &situation, &p, c.person_stop_distance);
+        // The part of the turn the camera does not see is no room. Not part of the room
+        // that grows at `free_growth_rate` or of the restart above: it is geometry, not a
+        // detection that comes and goes, and it is back the moment the wheels straighten.
+        let unseen = Situation { free_ahead: situation.free_ahead.map(|f| visible.map_or(f, |v| f.min(v))), ..situation };
+        let mut d = govern(requested, &unseen, &p, c.person_stop_distance);
+        // Whether that is what holds the car back: with all of the turn in view it could go
+        // faster.
+        let blind = requested >= 0.0
+            && unseen.free_ahead < situation.free_ahead
+            && matches!(d.state, st::STOP_OBSTACLE | st::SLOW)
+            && govern(requested, &situation, &p, c.person_stop_distance).limit > d.limit;
         if let Some(Stopped { state, free_since, .. }) = held {
             if d.limit > 0.0 && matches!(d.state, st::CLEAR | st::SLOW | st::IDLE) {
                 let since = free_since.unwrap_or((now, self.frames));
@@ -476,7 +636,7 @@ impl Governor {
                 s.free_since = None;
             }
         }
-        if matches!(d.state, st::STOP_OBSTACLE | st::STOP_PERSON) && self.stopped.is_none_or(|s| s.direction != direction || s.free_since.is_none()) {
+        if matches!(d.state, st::STOP_OBSTACLE | st::STOP_PERSON) && !blind && self.stopped.is_none_or(|s| s.direction != direction || s.free_since.is_none()) {
             self.stopped = Some(Stopped { direction, state: d.state, free_since: None });
         }
 
@@ -504,12 +664,14 @@ impl Governor {
             st::STOP_PERSON => format!("person {:.1} m ahead in the path", person.unwrap_or(f64::NAN)),
             st::STOP_OBSTACLE if requested < 0.0 => format!("obstacle {:.2} m behind", behind.unwrap_or(0.0)),
             st::SLOW if requested < 0.0 => format!("obstacle {:.1} m behind: limited to {:.2} m/s", behind.unwrap_or(0.0), d.limit),
+            st::STOP_OBSTACLE if blind => format!("turning blind: straighten the wheels (the camera sees {:.1} m of this turn)", visible.unwrap_or(0.0)),
             st::STOP_OBSTACLE => format!("obstacle {:.2} m ahead", arc.unwrap_or(0.0)),
             // The light's limit is what holds the car back, not the obstacle.
             st::SLOW if requested.abs() > self.light.0 + 1e-9 && (d.limit - self.light.0).abs() < 1e-6 => format!("{}: limited to {:.1} m/s", self.light.2, self.light.0),
             st::SLOW if person.is_some() => {
                 format!("person {:.1} m and obstacle {:.1} m ahead: limited to {:.2} m/s", person.unwrap_or(f64::NAN), arc.unwrap_or(0.0), d.limit)
             }
+            st::SLOW if blind => format!("turning: the camera sees {:.1} m of this turn: limited to {:.2} m/s", visible.unwrap_or(0.0), d.limit),
             st::SLOW => format!("obstacle {:.1} m ahead: limited to {:.2} m/s", arc.unwrap_or(0.0), d.limit),
             st::NO_SCAN if d.limit > 0.0 => format!("the camera is not running: obstacles are not seen, limited to {:.2} m/s", d.limit),
             st::NO_SCAN => "the camera is not running: obstacles are not seen, not driving".to_string(),
@@ -530,7 +692,7 @@ impl Governor {
             estop: self.estop,
             reason,
         };
-        SafetyOut { cmd: out, decision: d, status, arc }
+        SafetyOut { cmd: out, decision: d, status, arc, visible, blind }
     }
 }
 
@@ -568,11 +730,13 @@ mod tests {
     /// A car that can steer only 3° left (a worn servo, as learnt) cannot turn away from
     /// something 2 m ahead however hard it is told to: the governor checks the circle it
     /// can drive, and the one the gyroscope says it drives, not only the one asked for.
+    /// (With `blind_turns`: the camera sees none of the full-lock circle, which alone would
+    /// stop the car; that is `the_speed_in_a_turn_is_what_the_camera_sees_of_it`.)
     #[test]
     fn the_circles_are_what_the_car_really_drives() {
         let points: Vec<(f64, f64)> = (-3..=3).map(|i| (2.0, i as f64 * 0.05)).collect();
         let speed = |reach: Option<(f64, f64)>, driven: Option<f64>| {
-            let mut g = gov();
+            let mut g = Governor::new(SafetyConfig { blind_turns: true, ..SafetyConfig::default() });
             for i in 0..=10 {
                 let t = i as f64 * 0.1;
                 g.on_frame(points.clone(), None, true, t, t);
@@ -1312,5 +1476,241 @@ mod tests {
         }
         let first = first.expect("never set off once the cone was gone");
         assert!(first >= 10 + RESTART_FRAMES as u32 - 1, "set off at frame {first}");
+    }
+}
+
+#[cfg(test)]
+mod turning_blind {
+    //! The part of a turn the camera does not see is no room (`blind_turns` off, shipped).
+    use super::*;
+    use crate::config::Config;
+
+    /// Frames from a camera that runs, every 50 ms up to 1 s, each 0.2 s old when it
+    /// arrives (the simulated camera's latency and frame interval), with these points.
+    fn seen(g: &mut Governor, points: &[(f64, f64)]) {
+        for i in 0..=20 {
+            let t = i as f64 * 0.05;
+            g.on_frame(points.to_vec(), None, true, t - 0.2, t);
+        }
+    }
+
+    /// What the governor makes of the controller asking `speed` at `deg` of steering at 1 s.
+    fn ask(g: &mut Governor, speed: f64, deg: f64) -> SafetyOut {
+        g.on_teleop(Cmd { speed, steer: deg.to_radians() }, 1.0);
+        g.tick(1.0)
+    }
+
+    fn speed_at(cfg: SafetyConfig, view: CameraView, deg: f64) -> SafetyOut {
+        let mut g = Governor::new(cfg);
+        g.set_camera(view);
+        seen(&mut g, &[]);
+        ask(&mut g, 3.0, deg)
+    }
+
+    /// The table the team agreed to (README, "Safety governor"): about 1.8 m/s at 5° of
+    /// steering, 0.7 m/s at 10°, stopped from about 14° (the camera's 65° see none of the
+    /// circle), the same turning either way, slower the more the wheels are turned; and
+    /// straight ahead nothing changes. The status says why. The steering is never changed.
+    #[test]
+    fn the_speed_in_a_turn_is_what_the_camera_sees_of_it() {
+        let c = SafetyConfig::default();
+        let view = CameraView::default();
+        let mut last = f64::INFINITY;
+        for tenth in 0..=250 {
+            let deg = tenth as f64 * 0.1;
+            let left = speed_at(c.clone(), view, deg);
+            let right = speed_at(c.clone(), view, -deg);
+            let (vl, vr) = (left.cmd.unwrap().speed, right.cmd.unwrap().speed);
+            assert!((vl - vr).abs() < 1e-9, "{deg}°: {vl} left, {vr} right");
+            assert!(vl <= last + 1e-9, "{deg}°: {vl} after {last}");
+            assert_eq!(left.cmd.unwrap().steer, deg.to_radians());
+            last = vl;
+            // The room is the part of the circle in view: the speed fits it as it fits the
+            // room to an obstacle (0.2 s of frame age on top of the reaction time).
+            let room = left.visible.unwrap();
+            let fits = robocar_autonomy::safety::stopping_speed(room - c.stop_distance, c.decel, c.reaction_time + 0.2);
+            assert!(vl <= fits + 1e-9, "{deg}°: {vl} for {room} m");
+            if tenth % 10 == 0 {
+                println!("{deg:4.1}°: the camera sees {room:5.2} m of the circle, {vl:.2} m/s: \"{}\"", left.status.reason);
+            }
+        }
+        let at = |deg: f64| speed_at(c.clone(), view, deg);
+        assert_eq!(at(0.0).cmd.unwrap().speed, 3.0);
+        assert_eq!(at(0.0).visible, Some(c.max_range));
+        let five = at(5.0);
+        assert!((3.2..3.6).contains(&five.visible.unwrap()), "{five:?}");
+        assert!((1.65..2.0).contains(&five.cmd.unwrap().speed), "{five:?}");
+        assert_eq!(five.status.state, st::SLOW);
+        assert!(five.blind && five.status.reason.starts_with("turning: the camera sees 3.4 m of this turn: limited to"), "{}", five.status.reason);
+        let ten = at(10.0);
+        assert!((1.0..1.3).contains(&ten.visible.unwrap()), "{ten:?}");
+        assert!((0.6..0.85).contains(&ten.cmd.unwrap().speed), "{ten:?}");
+        for deg in [14.0, 15.0, 18.0, 23.0, 45.0, -14.0, -15.0, -18.0] {
+            let o = at(deg);
+            assert_eq!((o.cmd.unwrap().speed, o.status.state), (0.0, st::STOP_OBSTACLE), "{deg}°");
+            assert!(o.blind && o.status.reason.starts_with("turning blind: straighten the wheels"), "{deg}°: {}", o.status.reason);
+        }
+    }
+
+    /// The angle is the one the car will have: a stick asking for little while the
+    /// gyroscope says the car is turning hard (a slide, a loose linkage) is limited for the
+    /// circle driven; one asking for more than the servo reaches, for what it reaches.
+    #[test]
+    fn the_angle_is_the_one_the_car_really_has() {
+        let mut g = gov_seen();
+        g.set_steering(None, Some(20f64.to_radians().tan() / 0.33));
+        assert_eq!(ask(&mut g, 2.0, 2.0).cmd.unwrap().speed, 0.0, "driving a 20° circle");
+        // Asked 40°, the servo reaches 9° that way: the limit of 9°, not of 40°.
+        let mut g = gov_seen();
+        g.set_steering(Some((-0.26, 9f64.to_radians())), None);
+        let v = ask(&mut g, 3.0, 40.0).cmd.unwrap().speed;
+        let nine = speed_at(SafetyConfig::default(), CameraView::default(), 9.0).cmd.unwrap().speed;
+        // The circle asked for (40°) is checked too: none of it in view.
+        assert_eq!(v, 0.0);
+        assert!(nine > 0.8);
+    }
+
+    fn gov_seen() -> Governor {
+        let mut g = Governor::new(SafetyConfig::default());
+        seen(&mut g, &[]);
+        g
+    }
+
+    /// Another camera, or one mounted otherwise: a wider picture sees more of the turn (at
+    /// 90° the car still drives at 15°), a narrower one less; a camera aimed to the left
+    /// sees more of a left turn than of a right one. Changing it changes the limit at once.
+    #[test]
+    fn another_camera_sees_another_part_of_the_turn() {
+        let c = SafetyConfig::default();
+        let v = |view: CameraView, deg: f64| speed_at(c.clone(), view, deg).cmd.unwrap().speed;
+        let normal = CameraView::default();
+        let wide = CameraView::new(90.0, 0.40, 0.0);
+        let narrow = CameraView::new(40.0, 0.40, 0.0);
+        for deg in [3.0, 5.0, 8.0, 10.0, 12.0] {
+            assert!(v(wide, deg) > v(normal, deg) && v(normal, deg) > v(narrow, deg) || v(narrow, deg) == 0.0, "{deg}°: {} {} {}", v(wide, deg), v(normal, deg), v(narrow, deg));
+        }
+        assert!(v(wide, 15.0) > 0.5, "{}", v(wide, 15.0));
+        assert_eq!(v(narrow, 10.0), 0.0, "{}", v(narrow, 8.0));
+        let aimed_left = CameraView::new(65.0, 0.40, 10.0);
+        assert!(v(aimed_left, 10.0) > v(aimed_left, -10.0), "{} {}", v(aimed_left, 10.0), v(aimed_left, -10.0));
+        // Set on a running governor: the next cycle.
+        let mut g = gov_seen();
+        assert_eq!(ask(&mut g, 2.0, 15.0).cmd.unwrap().speed, 0.0);
+        g.set_camera(wide);
+        assert!(ask(&mut g, 2.0, 15.0).cmd.unwrap().speed > 0.5);
+        assert_eq!(g.camera(), wide);
+        // Further back on the car the camera looks along the circle from behind and sees
+        // more of it; further forward, less.
+        assert!(v(CameraView::new(65.0, 0.0, 0.0), 10.0) > v(normal, 10.0));
+        assert!(v(CameraView::new(65.0, 0.45, 0.0), 10.0) < v(normal, 10.0));
+    }
+
+    /// Full lock by hand, the stick held: the car stands and says to straighten the
+    /// wheels; it is not "stopped for an obstacle", so it goes in the very cycle the
+    /// steering is reduced (no wait for the room to stay clear), and stops again at full
+    /// lock. Reversing at full lock is not limited by it (the camera sees nothing behind
+    /// either way, as before).
+    #[test]
+    fn full_lock_stops_and_straightening_goes_at_once() {
+        let mut g = gov_seen();
+        let o = ask(&mut g, 1.0, 23.0);
+        assert_eq!((o.cmd.unwrap().speed, o.cmd.unwrap().steer), (0.0, 23f64.to_radians()));
+        assert_eq!(o.status.reason, "turning blind: straighten the wheels (the camera sees 0.2 m of this turn)");
+        assert!(g.stopped.is_none());
+        let mut t = 1.0;
+        for (deg, moving) in [(23.0, false), (8.0, true), (8.0, true), (-23.0, false), (-3.0, true), (15.0, false), (0.0, true)] {
+            t += 0.05;
+            g.on_frame(Vec::new(), None, true, t - 0.2, t);
+            g.on_teleop(Cmd { speed: 1.0, steer: f64::to_radians(deg) }, t);
+            let v = g.tick(t).cmd.unwrap().speed;
+            assert_eq!(v > 0.0, moving, "{deg}° at {t}: {v}");
+        }
+        // Backing up at full lock: max_reverse, as before.
+        assert_eq!(ask(&mut g, -0.8, 23.0).cmd.unwrap().speed, -0.8);
+    }
+
+    /// Something on the circle nearer than the part the camera sees: the obstacle is what
+    /// limits, and the status says so; the turn's limit and the obstacle's never add up to
+    /// more than either allows.
+    #[test]
+    fn an_obstacle_nearer_than_the_turn_seen_is_what_limits() {
+        let c = SafetyConfig::default();
+        let deg: f64 = 5.0;
+        let k = deg.to_radians().tan() / c.wheelbase;
+        // A cone on the circle, its near side about 1.2 m ahead of the bumper.
+        let a = (c.front_x + 1.2 + 0.2) * k;
+        let cone = lidar::obstacle_points(a.sin() / k, (1.0 - a.cos()) / k, 0.2);
+        let speed = |blind_turns: bool| {
+            let mut g = Governor::new(SafetyConfig { blind_turns, ..c.clone() });
+            seen(&mut g, &cone);
+            ask(&mut g, 3.0, deg)
+        };
+        let (on, off) = (speed(false), speed(true));
+        assert!(on.arc.unwrap() < on.visible.unwrap() && on.arc.unwrap() < 1.3, "{on:?}");
+        assert_eq!(on.cmd.unwrap().speed, off.cmd.unwrap().speed);
+        assert!(!on.blind && on.status.reason.starts_with("obstacle"), "{}", on.status.reason);
+        // The cone further round than the camera sees: the turn limits.
+        let a = (c.front_x + 5.0) * k;
+        let far = lidar::obstacle_points(a.sin() / k, (1.0 - a.cos()) / k, 0.2);
+        let mut g = Governor::new(c.clone());
+        seen(&mut g, &far);
+        let o = ask(&mut g, 3.0, deg);
+        assert!(o.blind && o.visible.unwrap() < o.arc.unwrap(), "{o:?}");
+        let fits = robocar_autonomy::safety::stopping_speed(o.visible.unwrap() - c.stop_distance, c.decel, c.reaction_time + 0.2);
+        assert!(o.cmd.unwrap().speed <= fits + 1e-9);
+    }
+
+    /// `blind_turns = true` is the governor as it was: full speed on a full-lock circle the
+    /// camera does not see, limited only by what it does see.
+    #[test]
+    fn blind_turns_on_restores_the_old_behaviour() {
+        let c = SafetyConfig { blind_turns: true, ..SafetyConfig::default() };
+        for deg in [0.0, 5.0, 10.0, 15.0, 23.0, -15.0] {
+            let o = speed_at(c.clone(), CameraView::default(), deg);
+            assert_eq!((o.cmd.unwrap().speed, o.visible, o.blind), (3.0, None, false), "{deg}°");
+        }
+        let mut g = Governor::new(c.clone());
+        seen(&mut g, &[]);
+        assert_eq!(ask(&mut g, 1.0, 23.0).status.reason, "");
+        let (cfg, errors) = Config::from_toml_tables("[safety]\nblind_turns = true\n");
+        assert!(errors.is_empty() && cfg.safety.blind_turns);
+        assert!(!Config::from_toml("").unwrap().safety.blind_turns, "shipped off");
+    }
+
+    /// Nonsense for the setting is an error naming it, and `[safety]` runs on its defaults
+    /// (`blind_turns` off: the unseen part of a turn is no room). Nonsense for the camera's
+    /// view is the shipped view (said in the log): never a view that sees all of a turn.
+    #[test]
+    fn nonsense_for_the_turn_settings() {
+        for bad in ["1", "0", "\"yes\"", "\"false\"", "nan", "inf", "[true]", "{ on = true }"] {
+            let text = format!("[safety]\ndecel = 1.5\nblind_turns = {bad}\n");
+            let (cfg, errors) = Config::from_toml_tables(&text);
+            assert!(errors.len() == 1 && errors[0].contains("blind_turns"), "{bad}: {errors:?}");
+            assert!(!cfg.safety.blind_turns && cfg.safety.decel == SafetyConfig::default().decel, "{bad}");
+        }
+        let d = CameraView::default();
+        for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 0.0, 180.0, 1e9, -1e9] {
+            assert_eq!(CameraView::new(v, 0.40, 0.0).hfov, d.hfov, "field of view {v}");
+            if !(v.is_finite() && v.abs() <= MAX_OUTLINE) {
+                assert_eq!(CameraView::new(65.0, v, 0.0).x, d.x, "position {v}");
+            }
+            if !(v.abs() <= 80.0) {
+                assert_eq!(CameraView::new(65.0, 0.40, v).yaw, d.yaw, "aim {v}");
+            }
+            // (A camera 1 m behind the rear axle is a camera there: it sees the start of a
+            // tight circle from behind.)
+            let views = [CameraView::new(v, 0.40, 0.0), CameraView::new(65.0, v, 0.0), CameraView::new(65.0, 0.40, v)];
+            for view in views.into_iter().filter(|w| w.x >= 0.0) {
+                let o = speed_at(SafetyConfig::default(), view, 23.0);
+                assert_eq!(o.cmd.unwrap().speed, 0.0, "{view:?} at full lock");
+                let straight = speed_at(SafetyConfig::default(), view, 0.0).cmd.unwrap().speed;
+                assert!(straight.is_finite() && straight <= 3.0, "{view:?}");
+            }
+        }
+        // A curvature or range that is not a number: no room, or the range as it is.
+        assert_eq!(visible_along_arc(f64::NAN, &d, 0.45, 10.0), 0.0);
+        assert_eq!(visible_along_arc(0.0, &d, 0.45, 10.0), 10.0);
+        assert!(visible_along_arc(0.5, &d, 0.45, f64::INFINITY) < 2.0);
+        assert!(visible_along_arc(0.5, &CameraView { hfov: f64::NAN, ..d }, 0.45, 10.0) == 0.0);
     }
 }

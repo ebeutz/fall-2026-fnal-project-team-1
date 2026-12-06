@@ -124,6 +124,19 @@ impl Canvas<'_> {
         cx - x
     }
 
+    /// A straight line from (x0, y0) to (x1, y1) (canvas pixels, any values: the part on the
+    /// canvas is drawn, nothing for non-finite ends), `t` pixels thick.
+    pub fn line(&mut self, x0: f64, y0: f64, x1: f64, y1: f64, t: i32, color: u32) {
+        let t = t.max(1);
+        let Some((x0, y0, x1, y1)) = clip(x0, y0, x1, y1, self.width as f64, self.height as f64, t as f64) else { return };
+        let steps = (x1 - x0).abs().max((y1 - y0).abs()).ceil().max(1.0) as i32;
+        for i in 0..=steps {
+            let k = i as f64 / steps as f64;
+            let (x, y) = (x0 + (x1 - x0) * k, y0 + (y1 - y0) * k);
+            self.fill(x.round() as i32 - t / 2, y.round() as i32 - t / 2, t, t, color);
+        }
+    }
+
     /// Draw a packed RGB image (3 bytes per pixel, `iw` x `ih`) into `f`, nearest
     /// neighbour.
     pub fn image(&mut self, rgb_px: &[u8], iw: u32, ih: u32, f: Fit) {
@@ -153,6 +166,33 @@ impl Canvas<'_> {
             }
         }
     }
+}
+
+/// The part of a segment inside the canvas widened by `pad` (Liang-Barsky), or None.
+fn clip(x0: f64, y0: f64, x1: f64, y1: f64, w: f64, h: f64, pad: f64) -> Option<(f64, f64, f64, f64)> {
+    if ![x0, y0, x1, y1].iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let (dx, dy) = (x1 - x0, y1 - y0);
+    if !dx.is_finite() || !dy.is_finite() {
+        return None;
+    }
+    let (mut t0, mut t1) = (0.0f64, 1.0f64);
+    for (p, q) in [(-dx, x0 + pad), (dx, w + pad - x0), (-dy, y0 + pad), (dy, h + pad - y0)] {
+        if p == 0.0 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                t0 = t0.max(r);
+            } else {
+                t1 = t1.min(r);
+            }
+        }
+    }
+    (t0 <= t1).then(|| (x0 + t0 * dx, y0 + t0 * dy, x0 + t1 * dx, y0 + t1 * dy))
 }
 
 #[cfg(test)]
@@ -277,6 +317,30 @@ mod tests {
         c.text(-100, 500, 2, 7, Some(7), "far away");
         assert_eq!(buf.iter().filter(|&&p| p == 7).count(), 0);
         assert!(lit > 0);
+    }
+
+    #[test]
+    fn lines_are_clipped_and_odd_ends_draw_nothing() {
+        let mut buf = vec![0u32; 10 * 10];
+        let mut c = canvas(&mut buf, 10, 10);
+        c.line(0.0, 0.0, 9.0, 9.0, 1, 1);
+        assert!((0..10).all(|i| buf[i * 10 + i] == 1));
+        assert_eq!(buf.iter().filter(|&&p| p == 1).count(), 10);
+        let mut buf = vec![0u32; 10 * 10];
+        let mut c = canvas(&mut buf, 10, 10);
+        // Far outside, crossing from far away, non-finite, a point.
+        c.line(-1e300, 5.0, 1e300, 5.0, 1, 2);
+        c.line(100.0, 100.0, 200.0, 300.0, 3, 3);
+        for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            c.line(v, 0.0, 5.0, 5.0, 1, 3);
+            c.line(0.0, 0.0, 5.0, v, 1, 3);
+        }
+        c.line(f64::MAX, 0.0, -f64::MAX, 0.0, 1, 3);
+        c.line(2.0, 2.0, 2.0, 2.0, i32::MAX, 4);
+        assert!((0..10).all(|x| buf[5 * 10 + x] == 2 || buf[5 * 10 + x] == 4));
+        assert!(!buf.contains(&3));
+        let mut empty: Vec<u32> = Vec::new();
+        canvas(&mut empty, 0, 0).line(0.0, 0.0, 5.0, 5.0, 2, 1);
     }
 
     #[test]

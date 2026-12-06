@@ -31,7 +31,7 @@ use crate::config::Config;
 use crate::msgs::{Cmd, Detections, Fix, Gamepad, Imu, Lighting, Magnetic, MagneticReference};
 use crate::navigator::{NavStatus, Navigator};
 use crate::obstacles::{self, Radii};
-use crate::safety::{Governor, SafetyStatus};
+use crate::safety::{CameraView, Governor, SafetyStatus};
 use crate::teleop::Teleop;
 use robocar_autonomy::compass::{Compass, CompassParams, Reference};
 use robocar_autonomy::grade::Grade;
@@ -79,7 +79,12 @@ pub struct Control {
     side: SideSlope,
     /// The gyroscope's readings since the last cycle: sum and count.
     gyro_sum: (f64, u32),
+    /// When the driver was last told to straighten the wheels (turning blind).
+    blind_said: Option<f64>,
 }
+
+/// "Turning blind: straighten the wheels" is said again after this long at the soonest, s.
+const BLIND_REPEAT: f64 = 10.0;
 
 /// The servo's reach as steering angles (right, left), rad, from its stops.
 fn servo_reach(v: &crate::config::VescConfig) -> (f64, f64) {
@@ -115,7 +120,11 @@ impl Control {
             epoch,
             teleop: Teleop::default(),
             governor: Governor::new(cfg.safety.clone()),
-            navigator: Navigator::new(cfg.navigator.clone(), routes),
+            navigator: {
+                let mut n = Navigator::new(cfg.navigator.clone(), routes);
+                n.set_view((!cfg.safety.blind_turns).then(CameraView::default));
+                n
+            },
             radii: Radii::from(&cfg.safety),
             gyro: None,
             safety: SafetyStatus::default(),
@@ -142,8 +151,20 @@ impl Control {
             hold: HeadingHold::default(),
             side: SideSlope::default(),
             gyro_sum: (0.0, 0),
+            blind_said: None,
             cfg,
         }
+    }
+
+    /// What the camera sees: its horizontal field of view (degrees), where it sits ahead of
+    /// the rear axle (m) and where it looks (degrees, + = left), as the detector uses them
+    /// ([`CameraView::new`]). The governor counts the part of a turn outside it as no room
+    /// and the navigator steers no tighter than it sees (unless `[safety] blind_turns`).
+    /// Until this is called: 65°, 0.40 m, straight ahead.
+    pub fn set_camera_view(&mut self, hfov_deg: f64, x: f64, yaw_deg: f64) {
+        let view = CameraView::new(hfov_deg, x, yaw_deg);
+        self.governor.set_camera(view);
+        self.navigator.set_view((!self.cfg.safety.blind_turns).then_some(view));
     }
 
     /// Something to tell the people around (the voice, the screen, the website).
@@ -397,6 +418,18 @@ impl Control {
                 out.status.speed = 0.0;
                 out.status.reason = "stalled: let go of the throttle to drive again".into();
             }
+        }
+        // Stopped by hand at a steering angle whose circle the camera does not see: say
+        // so (the screen and the website show the reason too). The car goes again as soon
+        // as the wheels are straighter.
+        if out.blind
+            && out.status.source == "teleop"
+            && out.status.requested_speed > 0.0
+            && out.status.speed == 0.0
+            && self.blind_said.is_none_or(|t| now - t >= BLIND_REPEAT || now < t)
+        {
+            self.blind_said = Some(now);
+            self.alert("Turning blind: straighten the wheels.".into());
         }
         if let Some(c) = &mut out.cmd {
             c.steer = self.steer(c.steer, out.status.source == "teleop", speed, yaw_rate, now);

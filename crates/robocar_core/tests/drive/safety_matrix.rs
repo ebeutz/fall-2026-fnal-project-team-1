@@ -333,13 +333,12 @@ fn turning_at_cones_on_the_circle() {
 }
 
 /// Full lock at a cone on the circle the car really drives. The camera's 65° see none of a
-/// circle tighter than about 13° of steering (1.4 m): the cone stays 37-56° off the
-/// camera's axis right up to the bumper, the governor never hears of it, and allows full
-/// speed. The servo reaches 15° right and 18° left. Limiting the speed to what stops within
-/// the part of the circle the camera sees would mean no driving at all beyond 13° (and no
-/// detours at the navigator's `max_steering`): a decision for the team, not a fix here.
+/// circle tighter than about 13° of steering (1.4 m): the cone would stay 37-56° off the
+/// camera's axis right up to the bumper and never be seen. The governor counts the part of
+/// the circle it does not see as no room (`[safety] blind_turns` off): at full lock (15°
+/// right, 18° left, as the servo reaches) the car does not set off, says "Turning blind:
+/// straighten the wheels", and never reaches the cone.
 #[test]
-#[ignore = "design: the camera sees none of a circle tighter than ~13° of steering; the governor allows full speed along it (see the report)"]
 fn full_lock_at_a_cone_on_the_circle() {
     fn right(t: f64) -> Option<(f64, f64)> {
         (t >= 1.0).then_some((1.0, -0.4))
@@ -356,8 +355,124 @@ fn full_lock_at_a_cone_on_the_circle() {
             let setup = Setup { teleop: Some(stick), gyro: true_gyro(), obstacles: vec![Obstacle::cone(at, 0.15)], ..Default::default() };
             let mut sim = Sim::new(setup);
             sim.run_until(15.0);
-            println!("full lock {name} at 1 m/s, a cone {deg}° round the {:.2} m circle: nearest {:.2} m, touched at {:?}", r.abs(), sim.out.min_gap, sim.out.contact_speed);
+            let reason = sim.control.safety_status().reason.clone();
+            println!("full lock {name} at 1 m/s, a cone {deg}° round the {:.2} m circle: moved {:.2} m, nearest {:.2} m, touched at {:?}; \"{reason}\", said {:?}", r.abs(), sim.out.distance, sim.out.min_gap, sim.out.contact_speed, sim.out.alerts);
             assert!(sim.out.contact_speed.is_none(), "{name} {deg}: {:?}", sim.out.contact_speed);
+            assert!(sim.out.distance < 0.05, "{name} {deg}: {}", sim.out.distance);
+            assert!(reason.starts_with("turning blind: straighten the wheels"), "{reason}");
+            assert_eq!(sim.out.alerts.iter().filter(|(_, a)| a == "Turning blind: straighten the wheels.").count(), 2, "said at once and again after 10 s: {:?}", sim.out.alerts);
+        }
+    }
+}
+
+/// Driving circles by hand with turbo (2.5 m/s asked), each way: the speed the car
+/// settles at is what stops within the part of the circle the camera sees. The table the
+/// team agreed to: about 1.8 m/s at 5° of steering, 0.7 m/s at 10°, standing from 15°;
+/// straight ahead, the speed asked.
+#[test]
+fn turning_by_hand_the_car_is_as_fast_as_the_camera_sees() {
+    fn s(deg: f64) -> f64 {
+        deg.to_radians()
+    }
+    fn l0(t: f64) -> Option<(f64, f64)> {
+        (t >= 1.0).then_some((2.5, 0.0))
+    }
+    fn l5(t: f64) -> Option<(f64, f64)> {
+        (t >= 1.0).then_some((2.5, s(5.0)))
+    }
+    fn r5(t: f64) -> Option<(f64, f64)> {
+        (t >= 1.0).then_some((2.5, -s(5.0)))
+    }
+    fn l10(t: f64) -> Option<(f64, f64)> {
+        (t >= 1.0).then_some((2.5, s(10.0)))
+    }
+    fn r10(t: f64) -> Option<(f64, f64)> {
+        (t >= 1.0).then_some((2.5, -s(10.0)))
+    }
+    fn l15(t: f64) -> Option<(f64, f64)> {
+        (t >= 1.0).then_some((2.5, s(15.0)))
+    }
+    fn r15(t: f64) -> Option<(f64, f64)> {
+        (t >= 1.0).then_some((2.5, -s(15.0)))
+    }
+    for (deg, stick, want) in [
+        (0.0f64, l0 as Stick, 2.4..2.6),
+        (5.0, l5, 1.6..2.0),
+        (-5.0, r5, 1.6..2.0),
+        (10.0, l10, 0.6..0.85),
+        (-10.0, r10, 0.6..0.85),
+        (15.0, l15, 0.0..0.01),
+        (-15.0, r15, 0.0..0.01),
+    ] {
+        let mut sim = Sim::new(Setup { teleop: Some(stick), gyro: true_gyro(), ..Default::default() });
+        sim.run_until(12.0);
+        let steady = fastest(&sim, 6.0, 12.0);
+        println!("by hand at {deg:5.1}° of steering, 2.5 m/s asked: {steady:.2} m/s; \"{}\"", sim.control.safety_status().reason);
+        assert!(want.contains(&steady), "{deg}°: {steady}");
+        if deg.abs() > 12.0 {
+            assert!(said(&sim, "Turning blind").is_some(), "{deg}°: {:?}", sim.out.alerts);
+        } else {
+            assert!(said(&sim, "Turning blind").is_none(), "{deg}°: {:?}", sim.out.alerts);
+        }
+    }
+}
+
+/// The stick at full lock stands the car; turning the wheels back to 8° sets it off in the
+/// same moment (no wait as after a stop for an obstacle), and straight it speeds up to what
+/// is asked. Then full lock again: it stops. Each way.
+#[test]
+fn full_lock_stands_and_straightening_drives_on() {
+    fn left(t: f64) -> Option<(f64, f64)> {
+        let steer = match t {
+            t if t < 1.0 => return None,
+            t if t < 4.0 => 0.4,
+            t if t < 8.0 => 0.14,
+            t if t < 11.0 => 0.0,
+            _ => 0.4,
+        };
+        Some((1.0, steer))
+    }
+    fn right(t: f64) -> Option<(f64, f64)> {
+        left(t).map(|(v, s)| (v, -s))
+    }
+    for (name, stick) in [("left", left as Stick), ("right", right)] {
+        let mut sim = Sim::new(Setup { teleop: Some(stick), gyro: true_gyro(), ..Default::default() });
+        sim.run_until(3.9);
+        let reason = sim.control.safety_status().reason.clone();
+        sim.run_until(15.0);
+        let off = sim.out.trace.iter().find(|s| s.t >= 4.0 && s.v > 0.05).map(|s| s.t);
+        let turning = fastest(&sim, 6.0, 8.0);
+        let straight = fastest(&sim, 9.5, 11.0);
+        println!("full lock {name}, then 8° at 4 s, straight at 8 s, full lock at 11 s: stood {:.2} m in 1-4 s (\"{reason}\"), moving at {off:?}, {turning:.2} m/s at 8°, {straight:.2} m/s straight, {:.2} m/s from 12 s", moved(&sim, 1.0, 4.0), fastest(&sim, 12.5, 15.0));
+        assert!(moved(&sim, 1.0, 4.0) < 0.02 && reason.starts_with("turning blind"), "{name}: {reason}");
+        assert!(off.is_some_and(|t| t < 4.4), "{name}: {off:?}");
+        assert!((0.9..1.01).contains(&turning) && straight > 0.95, "{name}: {turning} {straight}");
+        assert!(fastest(&sim, 12.5, 15.0) < 0.01, "{name}");
+    }
+}
+
+/// A camera with a wider picture (90°, as the app sets it from the phone's lens): the car
+/// sees more of the turn, so it drives at 15° (slowly), and stops for a cone on that
+/// circle that the camera now sees.
+#[test]
+fn a_wider_camera_drives_tighter_turns() {
+    fn stick(t: f64) -> Option<(f64, f64)> {
+        (t >= 1.0).then_some((1.0, 15f64.to_radians()))
+    }
+    for cone in [false, true] {
+        let r = 0.33 / 15f64.to_radians().tan();
+        let a = 120f64.to_radians();
+        let obstacles = if cone { vec![Obstacle::cone((r * a.sin(), r * (1.0 - a.cos())), 0.15)] } else { Vec::new() };
+        let camera = CameraModel { hfov_deg: 90.0, ..Default::default() };
+        let mut sim = Sim::new(Setup { teleop: Some(stick), gyro: true_gyro(), camera, obstacles, ..Default::default() });
+        sim.control.set_camera_view(90.0, sim.setup.car.camera_x, 0.0);
+        sim.run_until(15.0);
+        println!("90° camera, 15° by hand, cone on the circle {cone}: {:.2} m/s at most, moved {:.2} m, nearest {:.2} m, touched {:?}", fastest(&sim, 1.0, 15.0), sim.out.distance, sim.out.min_gap, sim.out.contact_speed);
+        assert!(sim.out.contact_speed.is_none());
+        if cone {
+            assert!(sim.out.distance > 0.5 && sim.v == 0.0, "{}", sim.out.distance);
+        } else {
+            assert!(fastest(&sim, 5.0, 15.0) > 0.3 && sim.out.distance > 5.0, "{}", sim.out.distance);
         }
     }
 }
@@ -434,11 +549,16 @@ fn a_fast_tight_turn_is_not_an_impact() {
     }
     for (name, stick) in [("left", turn as Stick), ("right", turn_right)] {
         for seed in 1..=3 {
-            let mut sim = Sim::new(Setup { seed, teleop: Some(stick), imu: imu(), ..Default::default() });
+            // As shipped (`blind_turns` off) the car does not drive this turn at all (the
+            // camera sees none of it); the impact watch must not take it for one when it is.
+            let mut setup = Setup { seed, teleop: Some(stick), imu: imu(), ..Default::default() };
+            setup.cfg.safety.blind_turns = true;
+            let mut sim = Sim::new(setup);
             sim.run_until(10.0);
             let lateral = sim.out.trace.iter().filter(|s| s.t > 3.0 && s.t < 6.0).map(|s| s.v * s.v * s.steer.tan().abs() / 0.33).fold(0.0, f64::max);
             println!("full lock {name} at 3 m/s, seed {seed}, then let go: sideways {lateral:.1} m/s², alerts {:?}", sim.out.alerts);
             assert!(said(&sim, "Impact").is_none() && !sim.control.governor.estop(), "{:?}", sim.out.alerts);
+            assert!(lateral > 6.0, "{lateral}");
         }
     }
 }

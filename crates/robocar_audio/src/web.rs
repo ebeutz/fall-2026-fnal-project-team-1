@@ -28,7 +28,7 @@ use serde_json::{json, Value};
 use tiny_http::{Header, Method, Request, Response, Server};
 
 use crate::audio::{Audio, Outcome, Status};
-use robocar_core::drive::{Drive, DriveSnapshot};
+use robocar_core::drive::{Drive, DriveSnapshot, SimSnapshot};
 
 const MAX_BODY_BYTES: u64 = 16 * 1024;
 const MAX_UPLOAD_BYTES: u64 = 4 * 1024 * 1024;
@@ -56,10 +56,14 @@ pub enum DriveOutcome {
     Failed,
     Recalibrating,
     ReleaseTooSoon,
+    /// The simulator did what it was asked (what, in its note).
+    Simulated,
+    /// It did not (why, in its note).
+    SimRefused,
 }
 
 impl DriveOutcome {
-    const ALL: [DriveOutcome; 12] = [
+    const ALL: [DriveOutcome; 14] = [
         DriveOutcome::Sent,
         DriveOutcome::EStopOn,
         DriveOutcome::EStopOff,
@@ -72,6 +76,8 @@ impl DriveOutcome {
         DriveOutcome::Failed,
         DriveOutcome::Recalibrating,
         DriveOutcome::ReleaseTooSoon,
+        DriveOutcome::Simulated,
+        DriveOutcome::SimRefused,
     ];
 
     pub fn code(self) -> &'static str {
@@ -88,6 +94,8 @@ impl DriveOutcome {
             DriveOutcome::Failed => "failed",
             DriveOutcome::Recalibrating => "recalibrating",
             DriveOutcome::ReleaseTooSoon => "wait",
+            DriveOutcome::Simulated => "sim",
+            DriveOutcome::SimRefused => "sim-refused",
         }
     }
 
@@ -109,14 +117,16 @@ impl DriveOutcome {
             DriveOutcome::Failed => "The car did not take the command",
             DriveOutcome::Recalibrating => "Camera calibration restarted",
             DriveOutcome::ReleaseTooSoon => "EMERGENCY STOP still engaged: wait 3 seconds after the last tap, then release it",
+            DriveOutcome::Simulated => "Simulator: done (see the Simulator section)",
+            DriveOutcome::SimRefused => "The simulator did not do that: see why in the Simulator section",
         }
     }
 
     fn http_status(self) -> u16 {
         match self {
-            DriveOutcome::Sent | DriveOutcome::EStopOn | DriveOutcome::EStopOff | DriveOutcome::RouteSaved | DriveOutcome::RouteDeleted | DriveOutcome::Recalibrating => 200,
+            DriveOutcome::Sent | DriveOutcome::EStopOn | DriveOutcome::EStopOff | DriveOutcome::RouteSaved | DriveOutcome::RouteDeleted | DriveOutcome::Recalibrating | DriveOutcome::Simulated => 200,
             DriveOutcome::UnknownRoute => 404,
-            DriveOutcome::ReleaseTooSoon => 409,
+            DriveOutcome::ReleaseTooSoon | DriveOutcome::SimRefused => 409,
             DriveOutcome::Failed => 500,
             _ => 400,
         }
@@ -581,6 +591,107 @@ pub fn maps_link(r: &Route) -> String {
     format!("https://www.google.com/maps/dir/{}", stops.join("/"))
 }
 
+/// Finite points only.
+fn finite(points: &[(f64, f64)]) -> impl Iterator<Item = (f64, f64)> + '_ {
+    points.iter().copied().filter(|(x, y)| x.is_finite() && y.is_finite())
+}
+
+/// The simulator's map as inline SVG, north up: the route (blue), where the car has been
+/// (green), the GPS fixes it was given (orange dots), the virtual obstacles and the car
+/// (an arrow along its heading).
+pub fn sim_svg(s: &SimSnapshot) -> String {
+    let car = s.car.filter(|c| c.0.is_finite() && c.1.is_finite());
+    let obstacles: Vec<_> = s.obstacles.iter().filter(|o| o.x.is_finite() && o.y.is_finite()).collect();
+    let all = finite(&s.route).chain(finite(&s.trail)).chain(finite(&s.fixes)).chain(car.map(|c| (c.0, c.1))).chain(obstacles.iter().map(|o| (o.x, o.y)));
+    let (mut x0, mut x1, mut y0, mut y1) = (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
+    for (x, y) in all {
+        x0 = x0.min(x);
+        x1 = x1.max(x);
+        y0 = y0.min(y);
+        y1 = y1.max(y);
+    }
+    if x0 > x1 {
+        (x0, x1, y0, y1) = (0.0, 0.0, 0.0, 0.0);
+    }
+    let span = (x1 - x0).max(y1 - y0).clamp(10.0, 1e7);
+    let (w, h, pad) = (320.0, 240.0, 16.0);
+    let scale = ((w - 2.0 * pad) / span).min((h - 2.0 * pad) / span);
+    let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+    let map = |(x, y): (f64, f64)| (w / 2.0 + (x - cx) * scale, h / 2.0 - (y - cy) * scale);
+    let line = |pts: &[(f64, f64)]| finite(pts).map(|p| map(p)).map(|(x, y)| format!("{x:.1},{y:.1}")).collect::<Vec<_>>().join(" ");
+    let mut out = format!("<svg viewBox=\"0 0 {w} {h}\" width=\"100%\" role=\"img\" aria-label=\"Simulator map\" style=\"background:#0b1220;border-radius:10px\">");
+    let _ = write!(out, "<polyline points=\"{}\" fill=\"none\" stroke=\"#6ea8fe\" stroke-width=\"3\" stroke-linejoin=\"round\"/>", line(&s.route));
+    let _ = write!(out, "<polyline points=\"{}\" fill=\"none\" stroke=\"#3ecf6e\" stroke-width=\"2\"/>", line(&s.trail));
+    for p in finite(&s.fixes) {
+        let (x, y) = map(p);
+        let _ = write!(out, "<circle cx=\"{x:.1}\" cy=\"{y:.1}\" r=\"2\" fill=\"#ffa94d\"/>");
+    }
+    for o in &obstacles {
+        let (x, y) = map((o.x, o.y));
+        let r = (o.r * scale).clamp(3.0, 40.0);
+        let color = match o.class.as_str() {
+            "person" => "#ff5c5c",
+            "traffic cone" => "#ff922b",
+            _ => "#adb5bd",
+        };
+        let _ = write!(out, "<circle cx=\"{x:.1}\" cy=\"{y:.1}\" r=\"{r:.1}\" fill=\"{color}\"><title>{}</title></circle>", escape_html(&o.class));
+    }
+    if let Some((x, y, yaw)) = car {
+        let (px, py) = map((x, y));
+        // SVG rotation is clockwise from up; the yaw counter-clockwise from east.
+        let rot = if yaw.is_finite() { 90.0 - yaw.to_degrees() } else { 0.0 };
+        let _ = write!(out, "<g transform=\"translate({px:.1},{py:.1}) rotate({rot:.0})\"><polygon points=\"0,-11 7,8 0,4 -7,8\" fill=\"#ffd43b\" stroke=\"#000\"/></g>");
+    }
+    let _ = write!(out, "<text x=\"8\" y=\"{:.0}\" fill=\"#8899aa\" font-size=\"11\">{:.0} m across</text></svg>", h - 8.0, span);
+    out
+}
+
+/// The simulator's section of the page.
+fn simulator_html(s: &SimSnapshot, routes: &[String]) -> String {
+    let mut out = String::from("<section id=\"simulator\"><h2>Simulator</h2><p>Try the app with the phone alone: the car's own code drives a simulated car, with a simulated VESC, GPS and motion sensors. The camera stays real: someone in front of the phone stops the simulated car. Turning it on or off engages the emergency stop.</p>");
+    if !s.note.is_empty() {
+        let _ = write!(out, "<p class=\"msg\">{}</p>", escape_html(&s.note));
+    }
+    if s.active {
+        let speed = if s.speed.is_finite() { s.speed } else { 0.0 };
+        let _ = write!(out, "<p><b>SIMULATING</b> · simulated speed {speed:.1} m/s · {} the real camera</p>", if s.real_camera { "with" } else { "without" });
+        out += &sim_svg(s);
+        out += "<form method=\"post\" action=\"/simulator\"><input name=\"value\" type=\"number\" min=\"0\" max=\"50\" step=\"0.5\" value=\"5\" aria-label=\"Metres ahead of the simulated car\"><div class=\"row\"><button name=\"action\" value=\"person\">Person ahead</button><button name=\"action\" value=\"cone\">Cone ahead</button><button name=\"action\" value=\"car\">Parked car ahead</button></div><button name=\"action\" value=\"clear\">Remove the obstacles</button></form>";
+        out += "<form method=\"post\" action=\"/simulator\"><button class=\"primary\" name=\"action\" value=\"off\">Turn the simulator off</button></form>";
+    } else if s.available {
+        let options: String = std::iter::once("<option value=\"\">where the phone is (or [simulator] start)</option>".to_string())
+            .chain(routes.iter().map(|r| {
+                let r = escape_html(r);
+                format!("<option value=\"{r}\">the start of route {r}</option>")
+            }))
+            .collect();
+        let _ = write!(out, "<form method=\"post\" action=\"/simulator\"><select name=\"route\" aria-label=\"Where the simulated car starts\">{options}</select><button class=\"primary\" name=\"action\" value=\"on\">Turn the simulator on</button></form>");
+    } else {
+        out += "<p>Only without a VESC connected.</p>";
+    }
+    out += "</section>";
+    out
+}
+
+/// The simulator's state for /api/status: the map in metres east and north of where the
+/// simulated car started.
+fn sim_json(s: &SimSnapshot) -> Value {
+    let num = |v: f64| if v.is_finite() { json!((v * 100.0).round() / 100.0) } else { Value::Null };
+    let pts = |p: &[(f64, f64)]| finite(p).map(|(x, y)| json!([num(x), num(y)])).collect::<Vec<_>>();
+    json!({
+        "active": s.active,
+        "available": s.available,
+        "note": s.note,
+        "real_camera": s.real_camera,
+        "speed": num(s.speed),
+        "car": s.car.map_or(Value::Null, |(x, y, yaw)| json!({"x": num(x), "y": num(y), "heading_deg": num(robocar_autonomy::geo::yaw_to_course(yaw))})),
+        "route": pts(&s.route),
+        "trail": pts(&s.trail),
+        "fixes": pts(&s.fixes),
+        "obstacles": s.obstacles.iter().map(|o| json!({"class": o.class, "x": num(o.x), "y": num(o.y), "r": num(o.r)})).collect::<Vec<_>>(),
+    })
+}
+
 fn fmt_m(m: f64) -> String {
     if !m.is_finite() {
         "–".into()
@@ -818,6 +929,31 @@ impl App {
                 }
                 drive_json(self.drive_action(&action, s("route").as_deref(), s("speed").as_deref(), s("target").as_deref()))
             }
+            ("/simulator", Method::Post) => {
+                let body = body!();
+                let value = form_field(&body, "value").or_else(|| form_field(&body, "route"));
+                let outcome = match self.drive.simulator_action(&form_field(&body, "action").unwrap_or_default(), value.as_deref()) {
+                    Ok(_) => DriveOutcome::Simulated,
+                    Err(e) => {
+                        log::info!("simulator: {e}");
+                        DriveOutcome::SimRefused
+                    }
+                };
+                // Turning it on or off engages the emergency stop: back to the top.
+                let anchor = if outcome == DriveOutcome::Simulated && matches!(form_field(&body, "action").as_deref(), Some("on" | "off")) { "top" } else { "simulator" };
+                redirect_drive(outcome, anchor)
+            }
+            ("/api/simulator", Method::Post) => {
+                let data: Value = serde_json::from_str(&body!()).unwrap_or(Value::Null);
+                let s = |k: &str| data.get(k).filter(|v| !v.is_null()).map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()));
+                if self.drive.simulator().is_none() {
+                    return json_reply(404, &json!({ "error": "there is no simulator here" }));
+                }
+                match self.drive.simulator_action(&s("action").unwrap_or_default(), s("value").as_deref()) {
+                    Ok(m) => json_reply(200, &json!({ "ok": true, "result": m })),
+                    Err(e) => json_reply(409, &json!({ "error": e })),
+                }
+            }
             ("/api/route", Method::Post) => {
                 let name = form_field(query, "name");
                 let body = match read_bytes(request, MAX_UPLOAD_BYTES) {
@@ -830,7 +966,7 @@ impl App {
                     Err(e) => e,
                 })
             }
-            ("/" | "/api/status" | "/speak" | "/music" | "/auto" | "/drive" | "/record" | "/route" | "/api/speak" | "/api/music" | "/api/drive" | "/api/route", _) => {
+            ("/" | "/api/status" | "/speak" | "/music" | "/auto" | "/drive" | "/record" | "/route" | "/simulator" | "/api/speak" | "/api/music" | "/api/drive" | "/api/route" | "/api/simulator", _) => {
                 text(405, "Method not allowed")
             }
             _ => text(404, "Not found"),
@@ -967,7 +1103,7 @@ impl App {
     fn page(&self, query: &str) -> Reply {
         let outcome = form_field(query, "r").and_then(|code| Outcome::from_code(&code));
         let drive_outcome = form_field(query, "d").and_then(|code| DriveOutcome::from_code(&code));
-        let html = render_page(&self.audio.status(), &self.drive.snapshot(), &self.routes_dir, outcome, drive_outcome);
+        let html = render_page_with(&self.audio.status(), &self.drive.snapshot(), self.drive.simulator().as_ref(), &self.routes_dir, outcome, drive_outcome);
         Response::from_string(html)
             .with_header(header("Content-Type", "text/html; charset=utf-8"))
             .with_header(header("Cache-Control", "no-store"))
@@ -1023,12 +1159,18 @@ impl App {
                     "alert": d.alert,
                 },
                 "routes": list_routes(&self.routes_dir),
+                "simulator": self.drive.simulator().map_or(Value::Null, |s| sim_json(&s)),
             }),
         )
     }
 }
 
+#[cfg(test)]
 fn render_page(status: &Status, d: &DriveSnapshot, routes_dir: &Path, outcome: Option<Outcome>, drive_outcome: Option<DriveOutcome>) -> String {
+    render_page_with(status, d, None, routes_dir, outcome, drive_outcome)
+}
+
+fn render_page_with(status: &Status, d: &DriveSnapshot, sim: Option<&SimSnapshot>, routes_dir: &Path, outcome: Option<Outcome>, drive_outcome: Option<DriveOutcome>) -> String {
     let track_options = if status.tracks.is_empty() {
         "<option value=\"\">No music on the phone yet (see below)</option>".to_owned()
     } else {
@@ -1122,9 +1264,17 @@ fn render_page(status: &Status, d: &DriveSnapshot, routes_dir: &Path, outcome: O
     let audio_warning = if status.device { "" } else { "<p class=\"warn\">No sound output: the phone's speaker could not be opened. Restart the app.</p>" };
     let drive_disabled = if d.nav_online { "" } else { " disabled" };
 
+    let sim_banner = match sim {
+        Some(s) if s.active => "<p class=\"sim\">SIMULATION: no car is driven. The VESC, the GPS and the motion sensors are simulated (see <a href=\"#simulator\">Simulator</a>).</p>",
+        _ => "",
+    };
+    let simulator = sim.map(|s| simulator_html(s, &routes)).unwrap_or_default();
+
     fill_template(
         PAGE_TEMPLATE,
         &[
+            ("sim_banner", sim_banner),
+            ("simulator", &simulator),
             ("estop_block", estop_block),
             ("drive_status", &drive_status_html(d)),
             ("route_options", &route_options),
@@ -1218,6 +1368,37 @@ mod tests {
         assert_eq!(delete_route(&dir, "lab"), DriveOutcome::RouteDeleted);
         assert_eq!(delete_route(&dir, "lab"), DriveOutcome::UnknownRoute);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The simulator's map with nothing, one point, nonsense and a lot.
+    #[test]
+    fn the_simulator_map_with_odd_data() {
+        use robocar_core::drive::SimObject;
+        let empty = SimSnapshot::default();
+        let svg = sim_svg(&empty);
+        assert!(svg.starts_with("<svg") && svg.ends_with("</svg>") && svg.contains("10 m across"));
+        assert!(!svg.contains("NaN") && !svg.contains("inf"));
+        let odd = SimSnapshot {
+            active: true,
+            car: Some((f64::NAN, 1.0, f64::INFINITY)),
+            route: vec![(f64::NAN, 0.0), (1e300, -1e300), (0.0, 0.0), (0.0, 0.0)],
+            trail: vec![(f64::INFINITY, 0.0)],
+            fixes: vec![(5.0, 5.0)],
+            obstacles: vec![SimObject { class: "<b>".into(), x: f64::NAN, y: 0.0, r: 0.2 }, SimObject { class: "person".into(), x: 3.0, y: 0.0, r: f64::INFINITY }],
+            ..SimSnapshot::default()
+        };
+        let svg = sim_svg(&odd);
+        assert!(!svg.contains("NaN") && !svg.contains("inf") && !svg.contains("<b>"), "{svg}");
+        let many = SimSnapshot { car: Some((0.0, 0.0, 1.0)), trail: (0..5000).map(|i| (i as f64, (i as f64).sin())).collect(), ..SimSnapshot::default() };
+        assert!(sim_svg(&many).contains("rotate(33)"));
+        let page = simulator_html(&odd, &["<x>".to_string()]);
+        assert!(page.contains("SIMULATING") && !page.contains("<x>"));
+        let off = simulator_html(&SimSnapshot { available: true, ..SimSnapshot::default() }, &["loop".to_string()]);
+        assert!(off.contains("value=\"on\"") && off.contains("the start of route loop"));
+        let refused = simulator_html(&SimSnapshot::default(), &[]);
+        assert!(!refused.contains("value=\"on\"") && refused.contains("Only without a VESC"));
+        assert_eq!(sim_json(&odd)["car"]["x"], Value::Null);
+        assert_eq!(sim_json(&odd)["route"].as_array().unwrap().len(), 3);
     }
 
     struct FakeDrive(Mutex<Vec<String>>);

@@ -1413,6 +1413,7 @@ dependencies = [
  "log",
  "robocar_autonomy",
  "robocar_hw",
+ "robocar_sim",
  "serde",
  "tempfile",
  "toml",
@@ -1421,6 +1422,19 @@ dependencies = [
 [[package]]
 name = "robocar_hw"
 version = "0.1.0"
+
+[[package]]
+name = "robocar_sim"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "robocar_autonomy",
+ "robocar_core",
+ "robocar_hw",
+ "serde",
+ "tempfile",
+ "toml",
+]
 
 [[package]]
 name = "robocar_tflite"

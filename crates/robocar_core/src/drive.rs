@@ -92,6 +92,41 @@ impl Default for DriveSnapshot {
     }
 }
 
+/// Something on the simulator's map.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SimObject {
+    /// As the camera names it: "person", "traffic cone", "car".
+    pub class: String,
+    /// Where, m east and north of the map's origin, and how big (radius, m).
+    pub x: f64,
+    pub y: f64,
+    pub r: f64,
+}
+
+/// The simulator (`robocar_sim`): the car driven in the phone with no VESC, for the website
+/// and the screen. The map is in metres, x east and y north of where the simulated car
+/// started.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SimSnapshot {
+    /// Simulating now: the VESC, the GPS and the motion sensors are made up.
+    pub active: bool,
+    /// It can be turned on now (no real VESC connected).
+    pub available: bool,
+    /// One line on what it does or why it cannot ("" if nothing to say).
+    pub note: String,
+    /// The real camera's detections go to the car (else only the virtual obstacles').
+    pub real_camera: bool,
+    /// The simulated car: x, y (m) and heading (rad, counter-clockwise from east).
+    pub car: Option<(f64, f64, f64)>,
+    pub speed: f64,
+    /// The route the navigator has, where the car has been, the GPS fixes it was given.
+    pub route: Vec<(f64, f64)>,
+    pub trail: Vec<(f64, f64)>,
+    pub fixes: Vec<(f64, f64)>,
+    /// The virtual obstacles.
+    pub obstacles: Vec<SimObject>,
+}
+
 pub trait Drive: Send + Sync {
     fn snapshot(&self) -> DriveSnapshot;
     /// Send a robocar-navigator command (`start campus`, `stop`, ...).
@@ -100,4 +135,13 @@ pub trait Drive: Send + Sync {
     fn set_estop(&self, on: bool) -> Result<(), String>;
     /// Make the camera forget its calibration and learn it again.
     fn recalibrate_camera(&self) -> Result<(), String>;
+    /// The simulator's state; None where there is none (the default).
+    fn simulator(&self) -> Option<SimSnapshot> {
+        None
+    }
+    /// A simulator action: "on" (`value`: a route to start at), "off", "cone", "person" or
+    /// "car" (`value`: metres ahead of the simulated car) and "clear". Ok: what happened.
+    fn simulator_action(&self, _action: &str, _value: Option<&str>) -> Result<String, String> {
+        Err("there is no simulator here".into())
+    }
 }

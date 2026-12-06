@@ -114,6 +114,8 @@ pub struct Car {
     shutdown: AtomicBool,
     recalibrate: AtomicBool,
     announce_detections: AtomicBool,
+    /// The simulator drives (see [`Car::set_simulation`]); changed under the control lock.
+    simulating: AtomicBool,
     data: PathBuf,
 }
 
@@ -152,6 +154,7 @@ impl Car {
             shutdown: AtomicBool::new(false),
             recalibrate: AtomicBool::new(false),
             announce_detections: AtomicBool::new(true),
+            simulating: AtomicBool::new(false),
             data: dirs.data,
         });
         let c = car.clone();
@@ -178,7 +181,12 @@ impl Car {
                 let nav = due(&mut last_nav, now, 200).then(|| c.nav_status(now));
                 let sensors = nav.is_some().then(|| (c.sensor_lines(now), c.compass_line(), c.light_line(now), c.steering_line()));
                 let t = c.secs(now);
-                (cmd, safety, nav, c.take_alerts(), (c.compass.take_learned(), c.steering.take_learned(t)), sensors)
+                let mut learned = (c.compass.take_learned(), c.steering.take_learned(t));
+                // What is learnt from a simulated car is not this car's: not kept.
+                if self.simulating.load(Ordering::SeqCst) {
+                    learned = (None, None);
+                }
+                (cmd, safety, nav, c.take_alerts(), learned, sensors)
             };
             if let Some(o) = learned.0 {
                 log::info!("compass: calibrated ({:.1}, {:.1}, {:.1} µT)", o[0], o[1], o[2]);
@@ -359,6 +367,13 @@ impl Car {
         self.announce_detections.store(on, Ordering::Relaxed);
     }
 
+    /// What the camera sees (see [`Control::set_camera_view`]): its horizontal field of
+    /// view (degrees), where it sits ahead of the rear axle (m) and where it looks (degrees,
+    /// + = left). Until this is called: 65°, 0.40 m, straight ahead.
+    pub fn set_camera_view(&self, hfov_deg: f64, x: f64, yaw_deg: f64) {
+        lock(&self.control).set_camera_view(hfov_deg, x, yaw_deg);
+    }
+
     /// The camera's calibration, for the website.
     pub fn set_camera_calibration(&self, summary: String) {
         lock(&self.reported).calibration = summary;
@@ -367,6 +382,47 @@ impl Car {
     /// True once after the website asked for the camera to be calibrated again.
     pub fn take_recalibrate_request(&self) -> bool {
         self.recalibrate.swap(false, Ordering::SeqCst)
+    }
+
+    /// Say `text` (the voice, and the alert line on the screen and the website).
+    pub fn announce(&self, text: &str) {
+        log::warn!("{text}");
+        self.audio.announce(text);
+        lock(&self.reported).alert = Some((text.to_string(), Instant::now()));
+    }
+
+    /// The simulator (`robocar_sim`) drives in place of the car (`true`), or no longer.
+    /// While it does, the screen says so and what the compass and the steering learn is
+    /// not saved; when it ends, both are back to what their files say (as at the start).
+    pub fn set_simulation(&self, on: bool) {
+        let mut c = lock(&self.control);
+        if self.simulating.swap(on, Ordering::SeqCst) == on || on {
+            return;
+        }
+        match load_compass(&self.data) {
+            Some(o) => c.compass.set_offset(o),
+            None => c.compass.restart_calibration(),
+        }
+        let _ = c.compass.take_learned();
+        match load_steering(&self.data).filter(|_| c.cfg.vesc.learn_trim) {
+            Some((trim, gain)) => c.steering.set_learned(trim, gain),
+            None => {
+                c.steering.reset();
+                let t = c.secs(Instant::now());
+                let _ = c.steering.take_learned(t);
+            }
+        }
+    }
+
+    /// Whether the simulator drives.
+    pub fn simulating(&self) -> bool {
+        self.simulating.load(Ordering::SeqCst)
+    }
+
+    /// The compass's hard-iron offset (µT), if calibrated: the simulator's magnetometer
+    /// adds it, so the calibration the car has fits.
+    pub fn compass_offset(&self) -> Option<[f64; 3]> {
+        lock(&self.control).compass.offset()
     }
 
     /// Engage (true) or release (false) the emergency stop.
@@ -431,6 +487,10 @@ impl Car {
         let now = Instant::now();
         let r = lock(&self.reported);
         let mut lines = Vec::new();
+        let simulating = self.simulating();
+        if simulating {
+            lines.push("!SIMULATION: no car; the VESC, the GPS and the motion sensors are simulated".to_string());
+        }
         match &r.nav {
             Some((n, _)) if n.message.is_empty() => lines.push(nav_mode::name(n.mode).to_string()),
             Some((n, _)) => lines.push(format!("{}: {}", nav_mode::name(n.mode), n.message)),
@@ -455,6 +515,8 @@ impl Car {
         });
         let vesc = if !self.vesc_connected() {
             "VESC: not connected".to_string()
+        } else if simulating {
+            "VESC: simulated".to_string()
         } else {
             match &r.vesc_volts {
                 Some((v, t)) if fresh(*t, now, 1.0) => format!("VESC {v:.1} V{}", r.firmware.as_ref().map(|f| format!(", firmware {f}")).unwrap_or_default()),

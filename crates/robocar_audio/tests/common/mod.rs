@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use robocar_audio::audio::{Audio, Synthesizer, Voice};
 use robocar_audio::web::{self, App, EstopTaps};
-use robocar_core::drive::{Drive, DriveSnapshot};
+use robocar_core::drive::{Drive, DriveSnapshot, SimSnapshot};
 use rodio::mixer::Mixer;
 
 /// A folder of its own under the system temp directory, removed when dropped.
@@ -50,6 +50,8 @@ pub struct FakeCar {
     pub estop: AtomicBool,
     /// Commands fail (the car's channel is gone).
     pub broken: AtomicBool,
+    /// The simulator's state (None: the app has none).
+    pub sim: Mutex<Option<SimSnapshot>>,
 }
 
 impl FakeCar {
@@ -89,6 +91,31 @@ impl Drive for FakeCar {
     fn recalibrate_camera(&self) -> Result<(), String> {
         self.log.lock().unwrap().push("recalibrate camera".into());
         Ok(())
+    }
+
+    fn simulator(&self) -> Option<SimSnapshot> {
+        self.sim.lock().unwrap().clone()
+    }
+
+    /// Records "sim <action> <value>"; "on" refuses while a VESC is connected (not
+    /// available), as the simulator does.
+    fn simulator_action(&self, action: &str, value: Option<&str>) -> Result<String, String> {
+        self.log.lock().unwrap().push(format!("sim {action} {}", value.unwrap_or("-")));
+        let mut sim = self.sim.lock().unwrap();
+        let Some(s) = sim.as_mut() else { return Err("there is no simulator here".into()) };
+        match action {
+            "on" if !s.available => Err("a VESC is connected".into()),
+            "on" => {
+                s.active = true;
+                Ok("on".into())
+            }
+            "off" => {
+                s.active = false;
+                Ok("off".into())
+            }
+            "cone" | "person" | "car" | "clear" if s.active => Ok(action.into()),
+            _ => Err(format!("no {action}")),
+        }
     }
 }
 
