@@ -566,16 +566,16 @@ fn api_versions(path: &Path) -> BTreeMap<String, ApiClass> {
     for line in text.lines().map(str::trim) {
         if line.starts_with("<class ") {
             let name = attr(line, "name").unwrap();
-            let since = attr(line, "since").map_or(1, |s| s.parse().unwrap());
-            let removed = attr(line, "removed").map(|s| s.parse().unwrap());
+            let since = attr(line, "since").map_or(1, |s| api_level(&s));
+            let removed = attr(line, "removed").map(|s| api_level(&s));
             out.entry(name.clone()).or_default().members.insert(String::new(), (since, removed));
             class = Some((name, since));
         } else if line.starts_with("</class") {
             class = None;
         } else if let Some((c, class_since)) = &class {
             if line.starts_with("<method ") || line.starts_with("<field ") {
-                let since = attr(line, "since").map_or(*class_since, |s| s.parse().unwrap());
-                let removed = attr(line, "removed").map(|s| s.parse().unwrap());
+                let since = attr(line, "since").map_or(*class_since, |s| api_level(&s));
+                let removed = attr(line, "removed").map(|s| api_level(&s));
                 out.get_mut(c).unwrap().members.insert(attr(line, "name").unwrap(), (since, removed));
             } else if line.starts_with("<extends ") || line.starts_with("<implements ") {
                 out.get_mut(c).unwrap().parents.push(attr(line, "name").unwrap());
@@ -583,6 +583,20 @@ fn api_versions(path: &Path) -> BTreeMap<String, ApiClass> {
         }
     }
     out
+}
+
+/// An API level as api-versions.xml writes it: "28", or, from SDK 36 on, with a minor
+/// version ("36.1"), whose major part is the level a `Build.VERSION.SDK_INT` check sees.
+fn api_level(s: &str) -> u32 {
+    let major = s.split(['.', ':']).next().unwrap_or(s);
+    major.trim().parse().unwrap_or_else(|e| panic!("API level {s:?}: {e}"))
+}
+
+#[test]
+fn api_levels_with_minor_versions_are_read() {
+    assert_eq!(api_level("28"), 28);
+    assert_eq!(api_level("36.1"), 36);
+    assert_eq!(api_level("37.2"), 37);
 }
 
 /// `key` in `class` or, if the class does not list it, in what it extends or implements.
