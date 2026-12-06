@@ -1,11 +1,14 @@
 //! What the phone's own screen shows: the camera picture with the detected objects, the
-//! car's status lines, and the emergency stop bar at the bottom.
+//! car's status lines, and the emergency stop bar at the bottom; with the simulator, its
+//! button, and while simulating a SIMULATION banner and the simulated car's map.
 //!
 //! The Pi had no screen; the website was the only view. The phone on the car is the
 //! obvious place to see what the car sees and to stop it.
 
 use super::canvas::{self, ellipsize, fit, Canvas, BLACK, GREY, RED, WHITE, YELLOW};
 use super::estop::bar_height;
+use super::map::{self, Area};
+use robocar_core::drive::SimSnapshot;
 use robocar_core::msgs::Detections;
 
 /// Everything drawn in one frame.
@@ -17,6 +20,8 @@ pub struct ScreenModel<'a> {
     pub estop: bool,
     /// "Wait 3 s" after a refused release.
     pub estop_hint: bool,
+    /// The simulator, if the app has one.
+    pub sim: Option<&'a SimSnapshot>,
 }
 
 /// Where things ended up (for touches).
@@ -26,6 +31,8 @@ pub struct Layout {
     pub height: i32,
     /// Top of the emergency stop bar; it reaches the bottom of the screen.
     pub bar_top: i32,
+    /// The simulator's on/off button, when shown.
+    pub sim_button: Option<Area>,
 }
 
 impl Layout {
@@ -42,6 +49,18 @@ impl Layout {
         }
         let by = (y * self.height as f32 / win_h as f32).floor() as i32;
         self.in_bar(by)
+    }
+
+    /// Whether a touch at window pixel (`x`, `y`) of a window `win_w` x `win_h` is on the
+    /// simulator's button (never when it is on the bar).
+    pub fn window_touch_on_sim_button(&self, x: f32, y: f32, win_w: i32, win_h: i32) -> bool {
+        let Some(b) = self.sim_button else { return false };
+        if win_w <= 0 || win_h <= 0 || !x.is_finite() || !y.is_finite() || self.window_touch_in_bar(y, win_h) {
+            return false;
+        }
+        let bx = (x * self.width as f32 / win_w as f32).floor() as i32;
+        let by = (y * self.height as f32 / win_h as f32).floor() as i32;
+        bx >= b.x && bx < b.x + b.w && by >= b.y && by < b.y + b.h
     }
 }
 
@@ -67,11 +86,22 @@ pub fn draw(c: &mut Canvas, m: &ScreenModel) -> Layout {
     let scale = text_scale(w.min(h).max(1) * 4 / 3);
     let line_h = 10 * scale;
 
-    // Camera picture: the top half in portrait, the left 60 % in landscape.
+    // Camera picture: the top half in portrait, the left 60 % in landscape. While
+    // simulating it shares that place with the map: the picture the first half of it.
     let landscape = w > h;
     let (iw_area, ih_area) = if landscape { (w * 3 / 5, bar_top) } else { (w, bar_top / 2) };
+    let simulating = m.sim.is_some_and(|s| s.active);
+    let (pw, ph) = match (simulating, landscape) {
+        (false, _) => (iw_area, ih_area),
+        (true, true) => (iw_area, ih_area / 2),
+        (true, false) => (iw_area / 2, ih_area),
+    };
+    if let Some(s) = m.sim.filter(|s| s.active) {
+        let a = if landscape { Area { x: 0, y: ph, w: iw_area, h: ih_area - ph } } else { Area { x: pw, y: 0, w: iw_area - pw, h: ih_area } };
+        map::draw(c, a, s, scale);
+    }
     if let Some((px, iw, ih)) = m.image {
-        if let Some(f) = fit(iw, ih, 0, 0, iw_area, ih_area) {
+        if let Some(f) = fit(iw, ih, 0, 0, pw, ph) {
             c.image(px, iw, ih, f);
             if let Some(d) = m.detections {
                 draw_boxes(c, d, iw, ih, f, scale);
@@ -81,12 +111,33 @@ pub fn draw(c: &mut Canvas, m: &ScreenModel) -> Layout {
         c.text(4 * scale, 4 * scale, scale, GREY, None, "no camera picture");
     }
 
+    if simulating {
+        let banner = ellipsize("SIMULATION", (pw / (8 * scale) - 1).max(1) as usize);
+        c.text(2 * scale, 2 * scale, scale, BLACK, Some(YELLOW), &banner);
+    }
+
     // Status lines beside or below the picture.
     let (tx, ty) = if landscape { (iw_area + 4 * scale, 4 * scale) } else { (4 * scale, ih_area + 4 * scale) };
     let max_chars = ((w - tx - 2 * scale) / (8 * scale)).max(1) as usize;
+    // The simulator's button at the bottom of the text, above the bar: a good finger's
+    // size (about 48 window pixels at least, drawn at half resolution).
+    let sim_button = m.sim.filter(|s| s.active || s.available).and_then(|s| {
+        let bh = (bar_h / 2).max(3 * line_h).max(24);
+        let (bx, bw) = (tx, w - tx - 4 * scale);
+        let by = bar_top - bh - 2 * scale;
+        if bw < 8 * scale || by < ty {
+            return None;
+        }
+        let (bg, fg, label) = if s.active { (YELLOW, BLACK, "SIMULATOR OFF") } else { (GREY, WHITE, "SIMULATOR ON (no car)") };
+        c.fill(bx, by, bw, bh, bg);
+        let label = ellipsize(label, (bw / (8 * scale)).max(1) as usize);
+        c.text(bx + (bw - canvas::text_width(&label, scale)) / 2, by + (bh - 8 * scale) / 2, scale, fg, None, &label);
+        Some(Area { x: bx, y: by, w: bw, h: bh })
+    });
+    let text_bottom = sim_button.map_or(bar_top, |b| b.y - scale);
     let mut y = ty;
     for line in m.lines {
-        if y + line_h > bar_top {
+        if y + line_h > text_bottom {
             break;
         }
         let color = if line.starts_with('!') { YELLOW } else { WHITE };
@@ -106,7 +157,7 @@ pub fn draw(c: &mut Canvas, m: &ScreenModel) -> Layout {
         let hw = canvas::text_width(&hint, scale);
         c.text((w - hw) / 2, bar_top + (bar_h - 8 * big) / 2 + 8 * big + 2 * scale, scale, fg, None, &hint);
     }
-    Layout { width: w, height: h, bar_top }
+    Layout { width: w, height: h, bar_top, sim_button }
 }
 
 fn draw_boxes(c: &mut Canvas, d: &Detections, iw: u32, ih: u32, f: canvas::Fit, scale: i32) {
@@ -167,7 +218,7 @@ mod tests {
         let lines = vec!["teleop: LB to drive".to_string(), "!camera permission missing".to_string(), "x".repeat(500)];
         let mut buf = vec![0u32; w * h];
         let mut c = Canvas { px: &mut buf, width: w, height: h, stride: w };
-        let layout = draw(&mut c, &ScreenModel { image: Some((&img, 640, 480)), detections: Some(&d), lines: &lines, estop, estop_hint: true });
+        let layout = draw(&mut c, &ScreenModel { image: Some((&img, 640, 480)), detections: Some(&d), lines: &lines, estop, estop_hint: true, sim: None });
         (buf, layout)
     }
 
@@ -210,7 +261,7 @@ mod tests {
         let stride = w.div_ceil(64) * 64;
         let mut buf = vec![0x1234_5678u32; stride * h];
         let mut c = Canvas { px: &mut buf, width: w, height: h, stride };
-        let layout = draw(&mut c, &ScreenModel { image, detections: None, lines, estop, estop_hint: hint });
+        let layout = draw(&mut c, &ScreenModel { image, detections: None, lines, estop, estop_hint: hint, sim: None });
         (buf, stride, layout)
     }
 
@@ -273,7 +324,7 @@ mod tests {
         assert!(!l.window_touch_in_bar(1079.0, 0), "no window size known");
         assert!(!l.window_touch_in_bar(1079.0, -5));
         // The same layout, full resolution (no scaling).
-        let l = Layout { width: 100, height: 100, bar_top: 80 };
+        let l = Layout { width: 100, height: 100, bar_top: 80, sim_button: None };
         assert!(l.window_touch_in_bar(80.0, 100) && !l.window_touch_in_bar(79.99, 100));
     }
 
@@ -308,6 +359,75 @@ mod tests {
                 assert_eq!(l.height, (wh / 2).max(1));
             }
         }
+    }
+
+    fn with_sim(win_w: i32, win_h: i32, sim: &SimSnapshot) -> (Vec<u32>, usize, Layout) {
+        let (w, h) = ((win_w / 2).max(1) as usize, (win_h / 2).max(1) as usize);
+        let stride = w.div_ceil(64) * 64;
+        let mut buf = vec![0x1234_5678u32; stride * h];
+        let img = vec![128u8; 64 * 48 * 3];
+        let lines: Vec<String> = (0..60).map(|i| format!("line {i}")).collect();
+        let mut c = Canvas { px: &mut buf, width: w, height: h, stride };
+        let layout = draw(&mut c, &ScreenModel { image: Some((&img, 64, 48)), detections: None, lines: &lines, estop: true, estop_hint: false, sim: Some(sim) });
+        (buf, stride, layout)
+    }
+
+    /// The simulator's button is drawn where a touch finds it, never on the bar; it is
+    /// there only when the simulator can be turned on or off; while simulating the banner
+    /// and the map are drawn.
+    #[test]
+    fn the_simulator_button_banner_and_map() {
+        use robocar_core::drive::SimObject;
+        let off = SimSnapshot { available: true, ..SimSnapshot::default() };
+        let on = SimSnapshot {
+            active: true,
+            available: true,
+            car: Some((0.0, 5.0, 1.0)),
+            route: vec![(0.0, 0.0), (0.0, 30.0)],
+            trail: vec![(0.0, 0.0), (0.0, 5.0)],
+            obstacles: vec![SimObject { class: "cone".into(), x: 0.0, y: 10.0, r: 0.15 }],
+            ..SimSnapshot::default()
+        };
+        let none = SimSnapshot::default();
+        for (ww, wh) in WINDOWS {
+            for s in [&off, &on, &none] {
+                let (buf, stride, l) = with_sim(ww, wh, s);
+                let Some(b) = l.sim_button else {
+                    // Only too small a screen has no room for it, or nothing to turn on.
+                    assert!(!(s.active || s.available) || wh < 400, "{ww}x{wh}");
+                    continue;
+                };
+                assert!(s.active || s.available);
+                assert!(b.y + b.h <= l.bar_top && b.w > 0 && b.h >= 24, "{ww}x{wh}: {b:?}");
+                let bg = if s.active { YELLOW } else { GREY };
+                let mut hits = 0;
+                for y in (0..wh).step_by(3) {
+                    for x in (0..ww).step_by(7) {
+                        if l.window_touch_on_sim_button(x as f32 + 0.5, y as f32 + 0.5, ww, wh) {
+                            hits += 1;
+                            let (bx, by) = (((x as f32 + 0.5) * l.width as f32 / ww as f32) as usize, ((y as f32 + 0.5) * l.height as f32 / wh as f32) as usize);
+                            assert!(!l.window_touch_in_bar(y as f32 + 0.5, wh));
+                            let p = buf[by * stride + bx];
+                            assert!(p == bg || p == if s.active { BLACK } else { WHITE }, "{ww}x{wh}: touch at {x},{y} not on the drawn button");
+                        }
+                    }
+                }
+                assert!(hits > 0, "{ww}x{wh}");
+            }
+        }
+        // The banner and the map while simulating, on a phone in landscape.
+        let (buf, stride, l) = with_sim(2400, 1080, &on);
+        assert_eq!(buf[2 * stride + 2], YELLOW, "the banner's background at the top left");
+        let map_rows = &buf[(l.bar_top as usize / 2 + 5) * stride..(l.bar_top as usize - 5) * stride];
+        assert!(map_rows.contains(&canvas::GREEN) && map_rows.contains(&RED), "the map below the picture");
+        let (buf, _, _) = with_sim(2400, 1080, &off);
+        assert_ne!(buf[2 * stride + 2], YELLOW);
+        // Nonsense touches.
+        let l = with_sim(2400, 1080, &off).2;
+        for (x, y) in [(f32::NAN, 10.0), (10.0, f32::INFINITY), (-1.0, -1.0), (1e9, 1e9)] {
+            assert!(!l.window_touch_on_sim_button(x, y, 2400, 1080));
+        }
+        assert!(!l.window_touch_on_sim_button(2000.0, 900.0, 0, 0));
     }
 
     #[test]

@@ -204,6 +204,8 @@ pub struct CameraModel {
     /// Capture to detections, s (exposure, the model).
     pub latency: f64,
     pub hfov_deg: f64,
+    /// Where it looks, degrees left of straight ahead.
+    pub yaw_deg: f64,
     /// Objects further than this are not found, m.
     pub range: f64,
     /// Nearer than this to the lens the object's foot is below the image: no distance.
@@ -218,7 +220,7 @@ pub struct CameraModel {
 
 impl Default for CameraModel {
     fn default() -> Self {
-        CameraModel { enabled: true, rate_hz: 10.0, latency: 0.15, hfov_deg: 65.0, range: 15.0, min_range: 0.3, range_noise: 0.05, bearing_noise: 0.01, miss: 0.1 }
+        CameraModel { enabled: true, rate_hz: 10.0, latency: 0.15, hfov_deg: 65.0, yaw_deg: 0.0, range: 15.0, min_range: 0.3, range_noise: 0.05, bearing_noise: 0.01, miss: 0.1 }
     }
 }
 

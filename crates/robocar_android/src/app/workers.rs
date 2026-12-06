@@ -1,5 +1,7 @@
 //! The threads that feed the car: camera → detector, the motion sensors (accelerometer,
 //! gyroscope, magnetometer, barometer), VESC, GNSS, the website, and the status lines.
+//! While the simulator runs (`Shared::sim`), it feeds the car's VESC link, GNSS and motion
+//! sensors instead; the camera stays real (see `robocar_sim::Simulator`).
 
 use super::net;
 use super::start::{prepare_model, Shared};
@@ -65,6 +67,10 @@ fn detector_loop(s: Arc<Shared>, app: AndroidApp, cfg: DetectorConfig, model: Pa
         }
     };
     drop(app);
+    // What the camera sees, for the governor and the navigator (and the simulator's
+    // virtual camera): told again when the lens's field of view becomes known.
+    let (cfg_hfov, camera_x, camera_yaw) = (cfg.hfov_deg, cfg.camera_x, cfg.camera_yaw_deg);
+    let mut view: Option<f64> = None;
     let mut detector = Detector::new(cfg, model);
     let mut camera: Option<Camera> = None;
     let mut last_stamp: Option<Instant> = None;
@@ -89,20 +95,35 @@ fn detector_loop(s: Arc<Shared>, app: AndroidApp, cfg: DetectorConfig, model: Pa
             s.status().model = detector.model_status();
             // No camera: the light sensor alone, so the car knows it cannot judge the light
             // from the picture (and routes wait in the dark).
-            s.car.on_lighting(&lighting_without_camera(s.light.ambient_lux(), Instant::now()));
+            if s.sim.real_lighting() {
+                s.car.on_lighting(&lighting_without_camera(s.light.ambient_lux(), Instant::now()));
+            }
             thread::sleep(Duration::from_millis(200));
             continue;
         };
         // How light it is, with every frame (the car's night rules want 2 a second or more,
         // and the torch decides from the light sensor's reading passed here).
-        s.car.on_lighting(&cam.lighting(s.light.ambient_lux(), Instant::now()));
+        if s.sim.real_lighting() {
+            s.car.on_lighting(&cam.lighting(s.light.ambient_lux(), Instant::now()));
+        }
         let rotation = s.sensors.image_rotation(cam.sensor_orientation());
         cam.set_rotation(rotation);
         if let Some(frame) = cam.wait_newer(last_stamp, Duration::from_millis(200)) {
             last_stamp = Some(frame.stamp);
             let pose = CameraPose { hfov_deg: cam.hfov_deg(frame.rotation), pitch_deg: s.sensors.camera_pitch_deg() };
+            let hfov = pose.hfov_deg.filter(|f| f.is_finite() && (20.0..=150.0).contains(f)).unwrap_or(cfg_hfov);
+            if view != Some(hfov) {
+                view = Some(hfov);
+                log::info!("camera view: {hfov:.1}°, {camera_x:.2} m ahead of the rear axle, {camera_yaw:.1}° left");
+                s.car.set_camera_view(hfov, camera_x, camera_yaw);
+                s.sim.set_camera_view(hfov, camera_x, camera_yaw);
+            }
             let d = detector.process(&frame.rgb, frame.stamp, pose);
-            s.car.on_detections(&d);
+            // While simulating: with the virtual obstacles the camera would see (or
+            // nothing, when the simulator makes the frames itself).
+            if let Some(for_car) = s.sim.for_car(&d) {
+                s.car.on_detections(&for_car);
+            }
             let mut view = s.view();
             view.frame = Some(frame.rgb.clone());
             view.detections = Some(d);
@@ -134,6 +155,15 @@ fn yaw_loop(s: Arc<Shared>) {
     let mut last: Option<Instant> = None;
     loop {
         let imu = s.sensors.take_imu();
+        if !s.sim.real_sensors() {
+            // Simulating: the simulator gives the car its motion sensors; the phone's are
+            // read and dropped.
+            s.sensors.take_magnetic();
+            s.sensors.take_pressure();
+            s.status().sensors = format!("{} (simulated for the car)", s.sensors.status());
+            thread::sleep(Duration::from_millis(20));
+            continue;
+        }
         if !imu.is_empty() {
             s.car.on_imu(&imu);
         } else if let Some((rate, stamp)) = s.sensors.yaw_rate() {
@@ -163,6 +193,7 @@ fn vesc_loop(s: Arc<Shared>) {
             match UsbHost::new() {
                 Ok(h) => host = Some(h),
                 Err(e) => {
+                    s.sim.set_real_vesc(false);
                     set(format!("!VESC: no USB host ({e})"));
                     thread::sleep(Duration::from_secs(5));
                     continue;
@@ -170,7 +201,16 @@ fn vesc_loop(s: Arc<Shared>) {
             }
         }
         let Some(h) = host.as_mut() else { continue };
-        match h.find() {
+        let found = h.find();
+        // A VESC plugged in (allowed or not) ends a simulation, with the emergency stop
+        // engaged, before its link opens; none found lets the simulator be turned on.
+        match &found {
+            Ok(Found::None) => s.sim.set_real_vesc(false),
+            Ok(Found::NoPermission { .. } | Found::Ready { .. }) => s.sim.set_real_vesc(true),
+            Err(_) => {}
+        }
+        match found {
+            Ok(Found::None) if s.sim.active() => set("VESC: simulated (no VESC connected)".into()),
             Ok(Found::None) => set("!VESC: not connected (USB OTG)".into()),
             Ok(Found::NoPermission { name }) => set(format!("!VESC {name}: allow USB access in the dialog (replug to ask again)")),
             Ok(Found::Ready { name, device }) => match h.open(&device) {
@@ -222,6 +262,11 @@ fn gnss_loop(s: Arc<Shared>) {
         thread::sleep(Duration::from_millis(50));
         tick = tick.wrapping_add(1);
         let now = Instant::now();
+        if s.sim.active() {
+            // The simulator sets the field where the simulated car is: the real one again
+            // at the first real fix after it.
+            magnetic_reference = false;
+        }
         let Some(g) = gnss.as_mut() else {
             if tick % (2 * TICKS_PER_S) == 0 || tick == 1 {
                 match Gnss::new() {
@@ -249,9 +294,13 @@ fn gnss_loop(s: Arc<Shared>) {
         match g.last() {
             Ok(Some(loc)) => {
                 if let Some(fix) = fixes.on_location(&loc, boottime_ns(), now) {
-                    s.car.on_fix(fix);
-                    if !magnetic_reference {
-                        magnetic_reference = set_magnetic_reference(&s, &fix);
+                    // While simulating the simulated GPS goes to the car; the real fix is
+                    // kept as the place to start a simulation at.
+                    if s.sim.on_real_fix(&fix) {
+                        s.car.on_fix(fix);
+                        if !magnetic_reference {
+                            magnetic_reference = set_magnetic_reference(&s, &fix);
+                        }
                     }
                 }
             }

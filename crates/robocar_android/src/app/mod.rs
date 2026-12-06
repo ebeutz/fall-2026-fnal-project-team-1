@@ -16,6 +16,8 @@
 //!   fixes a second); the first fix also sets the earth's field (`set_magnetic_reference`);
 //! - `web`: the website (robocar_audio::web) on port 8000;
 //! - `status`: permissions and addresses for the screen, once a second;
+//! - `sim-vesc`, `sim-sensors` (robocar_sim): the simulated VESC and sensors, idle until
+//!   the simulator is turned on;
 //! - plus those of the car, the sensors, the camera and the sound.
 
 pub mod assets;
@@ -24,6 +26,7 @@ pub mod config;
 pub mod estop;
 pub mod gamepad;
 pub mod lifecycle;
+pub mod map;
 pub mod net;
 pub mod screen;
 

@@ -18,6 +18,7 @@ use robocar_autonomy::audio_policy::Mood;
 use robocar_core::car::{Car, Dirs};
 use robocar_core::drive::Drive;
 use robocar_core::msgs::Detections;
+use robocar_sim::{Hooks, SimConfig, Simulator, WithSimulator};
 use robocar_vision::DetectorConfig;
 use std::ffi::CStr;
 use std::io::Read;
@@ -63,6 +64,9 @@ pub struct Shared {
     pub view: Mutex<View>,
     pub camera_cfg: CameraConfig,
     pub listen: String,
+    /// The simulated car, VESC and sensors (`[simulator]`), for trying the app without the
+    /// car: on only when turned on, and only while no real VESC is connected.
+    pub sim: Arc<Simulator>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -260,6 +264,8 @@ fn start(app: &AndroidApp, process: &'static Process) -> Arc<Shared> {
         errors.push(format!("robocar.toml [camera]: {e}"));
         CameraConfig::default()
     });
+    let (sim_cfg, sim_errors) = SimConfig::from_table(&split.simulator);
+    errors.extend(sim_errors);
     for e in &errors {
         log::error!("{e}");
     }
@@ -297,8 +303,20 @@ fn start(app: &AndroidApp, process: &'static Process) -> Arc<Shared> {
     // What the car learns (the compass's calibration) goes to the app's private files: it
     // survives updates, and nobody deletes it by tidying the shared folder.
     let car_dirs = Dirs { routes: routes.clone(), data: dirs.files.clone() };
+    let vesc_cfg = core_cfg.vesc.clone();
     let car = Car::start(core_cfg, car_dirs, Arc::new(AudioHandle(audio.clone())));
     car.set_announce_detections(audio_cfg.announce_detections);
+    // The simulator engages the emergency stop as a tap on its button does (the release
+    // waits 3 s), and takes the earth's field at its start from Android.
+    let hooks = Hooks {
+        engage_estop: Box::new(move || process.taps.engage_with(Instant::now(), || process.engage_estop())),
+        field_at: Box::new(|lat, lon| {
+            let unix_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+            aj::gnss::geomagnetic_field(lat, lon, unix_ms).ok().flatten()
+        }),
+    };
+    let sim = Simulator::new(car.clone(), sim_cfg, vesc_cfg, routes.clone(), hooks);
+    sim.spawn();
 
     let shared = Arc::new(Shared {
         car,
@@ -308,11 +326,13 @@ fn start(app: &AndroidApp, process: &'static Process) -> Arc<Shared> {
         view: Mutex::new(View::default()),
         camera_cfg,
         listen: audio_cfg.listen.clone(),
+        sim,
     });
 
     let model = dirs.files.join("models").join(MODEL_ASSET.to_string_lossy().as_ref());
     workers::spawn_all(&shared, app.clone(), detector_cfg, model);
-    let drive = Arc::new(PausedDrive { car: shared.car.clone(), paused: move || process.paused() });
+    let paused = Arc::new(PausedDrive { car: shared.car.clone(), paused: move || process.paused() });
+    let drive = Arc::new(WithSimulator { drive: paused, sim: shared.sim.clone() });
     workers::spawn_web(&shared, drive, audio, routes, process.taps.clone());
     shared
 }

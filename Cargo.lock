@@ -1379,6 +1379,7 @@ dependencies = [
  "robocar_audio",
  "robocar_autonomy",
  "robocar_core",
+ "robocar_sim",
  "robocar_vision",
  "serde",
  "toml",

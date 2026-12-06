@@ -1,4 +1,5 @@
 /target/
+/target-*/
 *.swp
 # APKs (scripts/build-apk.sh writes target/robocar.apk, caches in target/apk-cache/).
 *.apk

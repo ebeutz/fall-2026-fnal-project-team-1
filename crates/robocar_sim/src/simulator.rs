@@ -73,6 +73,8 @@ struct State {
     runs: u64,
     /// The route on the map: its name and its points in the run's frame.
     route: Option<(String, Vec<(f64, f64)>)>,
+    /// What the phone's camera sees (hfov, x, yaw; see [`Simulator::set_camera_view`]).
+    view: Option<(f64, f64, f64)>,
 }
 
 pub struct Simulator {
@@ -175,7 +177,10 @@ impl Simulator {
         st.runs += 1;
         let reference = (self.hooks.field_at)(start.lat, start.lon);
         let epoch = Instant::now();
-        let engine = Engine::new(start, &self.cfg, self.vesc.clone(), reference, self.car.compass_offset(), st.runs, epoch);
+        let mut engine = Engine::new(start, &self.cfg, self.vesc.clone(), reference, self.car.compass_offset(), st.runs, epoch);
+        if let Some(v) = st.view {
+            apply_view(&mut engine, v);
+        }
         self.car.set_magnetic_reference(engine.reference());
         self.car.set_simulation(true);
         let frame = engine.frame();
@@ -203,6 +208,25 @@ impl Simulator {
         self.car.set_simulation(false);
         log::warn!("simulator off: {why}");
         true
+    }
+
+    /// What the phone's camera sees, as the car is told (`Car::set_camera_view`): its
+    /// horizontal field of view (degrees), where it sits ahead of the rear axle (m) and
+    /// where it looks (degrees, + = left). The virtual obstacles are seen through the same
+    /// view. Values that make no sense are ignored.
+    pub fn set_camera_view(&self, hfov_deg: f64, x: f64, yaw_deg: f64) {
+        if !(hfov_deg.is_finite() && (1.0..=179.0).contains(&hfov_deg) && x.is_finite() && x.abs() < 10.0 && yaw_deg.is_finite()) {
+            return;
+        }
+        let v = (hfov_deg, x, yaw_deg);
+        let mut st = lock(&self.st);
+        if st.view == Some(v) {
+            return;
+        }
+        st.view = Some(v);
+        if let Some(run) = &st.run {
+            apply_view(&mut lock(&run.engine), v);
+        }
     }
 
     /// Turn the simulation off. Engages the emergency stop.
@@ -464,6 +488,12 @@ impl Simulator {
             _ => Err(format!("unknown simulator action '{action}'")),
         }
     }
+}
+
+fn apply_view(e: &mut Engine, (hfov_deg, x, yaw_deg): (f64, f64, f64)) {
+    e.camera.hfov_deg = hfov_deg;
+    e.camera.yaw_deg = yaw_deg;
+    e.car.camera_x = x;
 }
 
 /// The website's view of the car with the simulator: the car's own (`drive`, an `Arc` of

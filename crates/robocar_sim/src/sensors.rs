@@ -171,7 +171,7 @@ impl SensorGen {
             let bearing = cy.atan2(fwd);
             // The detector places the object where its box meets the ground: the near side.
             let near = fwd.hypot(cy) - o.r;
-            if fwd <= 0.0 || bearing.abs() > half_fov || near > c.range || near < c.min_range || self.rng.uniform() < c.miss {
+            if fwd <= 0.0 || (bearing - c.yaw_deg.to_radians()).abs() > half_fov || near > c.range || near < c.min_range || self.rng.uniform() < c.miss {
                 continue;
             }
             let near = near * (1.0 + c.range_noise * self.rng.gauss());
@@ -242,5 +242,9 @@ mod tests {
         assert!(seen[0].in_path && (seen[0].distance - 2.85).abs() < 0.3);
         // Without the model: cones only.
         assert!(s.camera(&cam, &car, pose, &obstacles, false).is_empty());
+        // A camera looking 45° left does not see straight ahead with 65°; with 120° it does.
+        let left = CameraModel { yaw_deg: 45.0, ..cam.clone() };
+        assert!(s.camera(&left, &car, pose, &obstacles, true).is_empty());
+        assert_eq!(s.camera(&CameraModel { hfov_deg: 120.0, ..left }, &car, pose, &obstacles, true).len(), 1);
     }
 }
