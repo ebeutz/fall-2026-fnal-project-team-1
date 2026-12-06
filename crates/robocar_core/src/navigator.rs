@@ -106,7 +106,8 @@ struct Recording {
 
 /// A recorded point further from the last one than this speed (m/s) allows is a fix that
 /// jumped (multipath, 10-40 m off for a few seconds), not the car: it is left out. The
-/// car drives at 3 m/s at most and is carried at walking pace.
+/// car drives at `[safety] max_speed` at most (2 m/s as shipped) and is carried at walking
+/// pace.
 const RECORD_MAX_SPEED: f64 = 5.0;
 
 pub struct Navigator {

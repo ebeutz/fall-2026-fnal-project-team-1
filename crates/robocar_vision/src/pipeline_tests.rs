@@ -368,11 +368,16 @@ fn seen(d: &mut Detector, img: &Arc<RgbImage>, pose: CameraPose) -> Detections {
 }
 
 /// The car's speed for the controller's full turbo with these detections, after a second of
-/// them at 20 Hz: (speed, governor state, its reason).
+/// them at 20 Hz: (speed, governor state, its reason). Turbo is 2.5 m/s and the governor's
+/// limit 3 m/s here (not the shipped 2 m/s for both), so an open road is told from one
+/// that slows the car to 2 m/s.
 fn governed(d: &Detections, hfov: f64) -> (f64, u8, String) {
     let dir = std::env::temp_dir().join(format!("robocar_vision_pipeline_{}", std::process::id()));
     let t0 = Instant::now();
-    let mut c = Control::new(Config::default(), dir, t0);
+    let mut config = Config::default();
+    config.teleop.turbo_speed = 2.5;
+    config.safety.max_speed = 3.0;
+    let mut c = Control::new(config, dir, t0);
     let cfg = DetectorConfig::default();
     c.set_camera_view(hfov, cfg.camera_x, cfg.camera_yaw_deg);
     let pad = Gamepad { connected: true, lb: true, rb: true, left_y: 1.0, ..Default::default() };

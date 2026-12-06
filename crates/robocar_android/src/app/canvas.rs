@@ -77,6 +77,61 @@ pub fn ellipsize(text: &str, max_chars: usize) -> String {
     s
 }
 
+/// The rows of `text` wrapped at spaces to at most `cols` characters each, the rows after
+/// the first `indent` characters in (so they hold `cols - indent`; no indent when that
+/// leaves nothing). A word longer than a row is cut; the spaces at a break are dropped, and
+/// a text of spaces has no rows. Slices of `text`, nothing allocated.
+pub fn wrap(text: &str, cols: usize, indent: usize) -> Wrap<'_> {
+    Wrap { rest: text, cols, indent: if indent < cols { indent } else { 0 }, first: true }
+}
+
+/// The rows of [`wrap`].
+#[derive(Clone, Debug)]
+pub struct Wrap<'a> {
+    rest: &'a str,
+    cols: usize,
+    indent: usize,
+    first: bool,
+}
+
+impl<'a> Iterator for Wrap<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<&'a str> {
+        loop {
+            let avail = if self.first { self.cols } else { self.cols - self.indent };
+            if !self.first {
+                self.rest = self.rest.trim_start_matches(' ');
+            }
+            if self.rest.is_empty() || avail == 0 {
+                return None;
+            }
+            self.first = false;
+            // Where the row's `avail` characters end, and the last space in them (or right
+            // after them) to break at.
+            let (mut end, mut space) = (self.rest.len(), None);
+            for (n, (i, c)) in self.rest.char_indices().enumerate() {
+                if n == avail {
+                    end = i;
+                    if c == ' ' {
+                        space = Some(i);
+                    }
+                    break;
+                }
+                if c == ' ' && n > 0 {
+                    space = Some(i);
+                }
+            }
+            let cut = if end == self.rest.len() { end } else { space.unwrap_or(end) };
+            let row = self.rest[..cut].trim_end_matches(' ');
+            self.rest = &self.rest[cut..];
+            if !row.is_empty() {
+                return Some(row);
+            }
+        }
+    }
+}
+
 impl Canvas<'_> {
     /// Fill a rectangle, clipped to the canvas.
     pub fn fill(&mut self, x: i32, y: i32, w: i32, h: i32, color: u32) {
@@ -108,20 +163,47 @@ impl Canvas<'_> {
         if let Some(bg) = bg {
             self.fill(x, y, text_width(text, scale), 8 * scale, bg);
         }
+        let (cw, ch) = (8 * scale, 8 * scale);
+        let on_rows = y.saturating_add(ch) > 0 && y < self.height as i32;
         let mut cx = x;
         for c in text.chars() {
-            let g = glyph(c);
-            for (row, bits) in g.iter().enumerate() {
-                for col in 0..8 {
-                    // Bit 0 is the leftmost pixel of the row.
-                    if bits >> col & 1 == 1 {
-                        self.fill(cx + col * scale, y + row as i32 * scale, scale, scale, color);
+            // Only the glyphs on the canvas; one fill per run of lit pixels in a row (the
+            // screen is redrawn ~12 times a second, in software).
+            if on_rows && cx.saturating_add(cw) > 0 && cx < self.width as i32 {
+                for (row, &bits) in glyph(c).iter().enumerate() {
+                    let mut col = 0;
+                    while col < 8 {
+                        // Bit 0 is the leftmost pixel of the row.
+                        if bits >> col & 1 == 0 {
+                            col += 1;
+                            continue;
+                        }
+                        let start = col;
+                        while col < 8 && bits >> col & 1 == 1 {
+                            col += 1;
+                        }
+                        self.fill(cx + start * scale, y + row as i32 * scale, (col - start) * scale, scale, color);
                     }
                 }
             }
-            cx += 8 * scale;
+            cx = cx.saturating_add(cw);
         }
         cx - x
+    }
+
+    /// The part of the canvas in the rectangle (`x`, `y`, `w`, `h`), clipped to the canvas,
+    /// as a canvas of its own, and where its top-left corner is: whatever is drawn into it
+    /// stays inside the rectangle. None when nothing of it is on the canvas.
+    pub fn sub(&mut self, x: i32, y: i32, w: i32, h: i32) -> Option<(Canvas<'_>, i32, i32)> {
+        let (cw, ch) = (self.width as i32, self.height as i32);
+        let (x0, y0) = (x.clamp(0, cw), y.clamp(0, ch));
+        let (x1, y1) = (x.saturating_add(w.max(0)).clamp(0, cw), y.saturating_add(h.max(0)).clamp(0, ch));
+        if x0 >= x1 || y0 >= y1 {
+            return None;
+        }
+        let start = y0 as usize * self.stride + x0 as usize;
+        let sub = Canvas { px: &mut self.px[start..], width: (x1 - x0) as usize, height: (y1 - y0) as usize, stride: self.stride };
+        Some((sub, x0, y0))
     }
 
     /// A straight line from (x0, y0) to (x1, y1) (canvas pixels, any values: the part on the
@@ -362,6 +444,102 @@ mod tests {
         assert_eq!(glyph('é'), LATIN_LEGACY[0xe9 - 0xa0]);
         assert_eq!(glyph('ÿ'), LATIN_LEGACY[0xff - 0xa0]);
         assert_eq!(glyph(' '), BASIC_LEGACY[0x20]);
+    }
+
+    #[test]
+    fn wrap_breaks_at_words_and_indents() {
+        let rows = |t, cols, indent| wrap(t, cols, indent).collect::<Vec<_>>();
+        assert_eq!(rows("GPS 41.840000, -88.260000 ±3 m", 16, 2), ["GPS 41.840000,", "-88.260000 ±3", "m"]);
+        assert_eq!(rows("short", 16, 2), ["short"]);
+        // A word longer than a row is cut; spaces at the breaks are dropped.
+        assert_eq!(rows("abcdefghij kl", 4, 1), ["abcd", "efg", "hij", "kl"]);
+        assert_eq!(rows("ab   cd", 3, 0), ["ab", "cd"]);
+        assert_eq!(rows("ab cd", 2, 0), ["ab", "cd"]);
+        // A space right after a full row is a break too.
+        assert_eq!(rows("abc def", 3, 0), ["abc", "def"]);
+        // Nothing: no room, no text, only spaces. An indent as wide as the row: none.
+        assert!(rows("abc", 0, 0).is_empty());
+        assert!(rows("", 5, 0).is_empty());
+        assert!(rows("     ", 2, 0).is_empty());
+        assert_eq!(rows("abcd", 2, 2), ["ab", "cd"]);
+        assert_eq!(rows("  lead", 3, 1), ["le", "ad"]);
+        // Characters, not bytes.
+        assert_eq!(rows("°±° é😀 x", 3, 0), ["°±°", "é😀", "x"]);
+    }
+
+    #[test]
+    fn wrapped_rows_never_exceed_the_width_and_keep_every_word() {
+        let texts: [String; 6] = [
+            "!Permission missing: camera, location (tap here to ask)".into(),
+            "following route: waypoint 3 of 12, 41.2 m to go, cross-track 0.4 m".into(),
+            "x".repeat(300),
+            "a b c d e f g h i j k l m n o p q r s t u v w x y z".into(),
+            "°±é ß → 😀 \u{0301}\u{200b}\t\r\n\0  trailing   ".into(),
+            String::new(),
+        ];
+        for t in &texts {
+            for cols in 1..40 {
+                for indent in [0, 1, 2, 5] {
+                    let rows: Vec<&str> = wrap(t, cols, indent).collect();
+                    let room = |i: usize| if i == 0 || indent >= cols { cols } else { cols - indent };
+                    for (i, r) in rows.iter().enumerate() {
+                        assert!(r.chars().count() <= room(i) && !r.is_empty(), "{t:?} {cols} {indent}: {rows:?}");
+                    }
+                    // Only spaces are lost.
+                    let kept: String = rows.concat().chars().filter(|&c| c != ' ').collect();
+                    assert_eq!(kept, t.chars().filter(|&c| c != ' ').collect::<String>());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_sub_canvas_keeps_drawing_inside() {
+        let (w, h, stride) = (10usize, 6usize, 13usize);
+        for (x, y, sw, sh) in [(2, 1, 5, 3), (-3, -3, 6, 6), (8, 4, 50, 50), (0, 0, 10, 6), (i32::MAX, 0, 5, 5), (3, 3, -2, 4), (3, 3, 0, 0)] {
+            let mut buf = vec![0u32; stride * h];
+            let mut c = Canvas { px: &mut buf, width: w, height: h, stride };
+            let inside = |px: usize, py: usize| {
+                let (px, py) = (px as i64, py as i64);
+                px < w as i64 && px >= x as i64 && px < x as i64 + sw as i64 && py >= y as i64 && py < y as i64 + sh as i64
+            };
+            if let Some((mut sub, ox, oy)) = c.sub(x, y, sw, sh) {
+                assert_eq!((ox, oy), (x.clamp(0, w as i32), y.clamp(0, h as i32)));
+                sub.fill(-100, -100, 1000, 1000, 1);
+                sub.text(-3, -2, 3, 2, None, "WWWWWWWWWWWW");
+                sub.line(-50.0, -50.0, 50.0, 50.0, 3, 3);
+            }
+            for py in 0..h {
+                for px in 0..stride {
+                    assert_eq!(buf[py * stride + px] != 0, inside(px, py), "{x},{y} {sw}x{sh}: pixel {px},{py}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn text_in_runs_draws_the_same_pixels() {
+        // Every glyph at scales 1-3, partly off the canvas: the same as one fill per bit.
+        let text: String = (0x20u8..0x7f).map(char::from).chain("°±éÿ😀".chars()).collect();
+        for scale in 1..=3 {
+            for (x, y) in [(0, 0), (-5, -3), (7, 2)] {
+                let (w, h) = (900usize, 30usize);
+                let mut fast = vec![0u32; w * h];
+                Canvas { px: &mut fast, width: w, height: h, stride: w }.text(x, y, scale, 1, None, &text);
+                let mut slow = vec![0u32; w * h];
+                let mut c = Canvas { px: &mut slow, width: w, height: h, stride: w };
+                for (i, ch) in text.chars().enumerate() {
+                    for (row, bits) in glyph(ch).iter().enumerate() {
+                        for col in 0..8 {
+                            if bits >> col & 1 == 1 {
+                                c.fill(x + (i as i32 * 8 + col) * scale, y + row as i32 * scale, scale, scale, 1);
+                            }
+                        }
+                    }
+                }
+                assert!(fast == slow, "scale {scale} at {x},{y}");
+            }
+        }
     }
 
     #[test]

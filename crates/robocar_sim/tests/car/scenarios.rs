@@ -6,6 +6,7 @@
 use crate::rig::*;
 use robocar_autonomy::codes::{nav as nav_mode, safety as safety_state};
 use robocar_autonomy::pursuit::Path;
+use robocar_core::config::Config;
 use robocar_core::drive::Drive;
 use robocar_hw::vesc::{self as proto, Command};
 use robocar_sim::world::{Kind, Obstacle};
@@ -79,9 +80,14 @@ fn max_offset(r: &Rig, route: &[(f64, f64)], from: f64) -> f64 {
 /// By controller: forward, turning, turbo, reverse, let go. The speeds are the stick's
 /// share of `max_speed` (or `turbo_speed`), the turns within what the camera sees, the
 /// reverse within `max_reverse`; letting go stops the car. The odometry is the distance.
+/// Turbo at 2.5 m/s under a governor that allows 3 m/s, so that it is `turbo_speed` that
+/// limits (the shipped 2 m/s for both would not tell them apart).
 #[test]
 fn driving_by_controller() {
-    let mut r = armed(Opts::default(), None);
+    let mut core = Config::default();
+    core.teleop.turbo_speed = 2.5;
+    core.safety.max_speed = 3.0;
+    let mut r = armed(Opts { core, ..Opts::default() }, None);
     assert!(r.car.screen_lines().iter().any(|l| l == "VESC: simulated"), "{:?}", r.car.screen_lines());
     assert!(r.car.screen_lines().iter().any(|l| l.starts_with("controller connected")), "{:?}", r.car.screen_lines());
     let t0 = r.t();

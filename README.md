@@ -204,9 +204,13 @@ The app keeps the screen on, and holds the landscape orientation (either way rou
 
 ### The screen
 
-The left part shows the camera picture with the objects found: red boxes are in the car's
-path, yellow ones are not, each with its distance. Beside it are the status lines; yellow
-ones say what is wrong. They show the route and the
+The left part (in portrait, the top) shows the camera picture with the objects found: red
+boxes are in the car's path, yellow ones are not, each with its distance. Beside it (below
+it) are the status lines; yellow ones say what is wrong. The text is sized for reading at
+arm's length (about 12-14 dp a character, the bar's words at least 16 dp), so long lines
+wrap, and when there is no room for all the least important go first: alerts and the
+simulation stay, then driving, safety, GPS, sensors, and device details. They show the
+route and the
 safety governor's state, the GPS fix and its accuracy, the camera's frame rate, the VESC's
 battery voltage and firmware (or why it is not connected), the controller, the sensors,
 problems in `robocar.toml`, and `Website: http://192.168.1.23:8000` for each network the

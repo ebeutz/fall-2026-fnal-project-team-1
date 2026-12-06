@@ -5,7 +5,7 @@
 
 use super::canvas::Canvas;
 use super::estop::ScreenEstop;
-use super::screen::{self, Geometry, Insets, Layout, ScreenModel};
+use super::screen::{self, Geometry, Insets, Layout, Line, Priority, ScreenModel};
 use super::start::{Process, Shared};
 use ndk::hardware_buffer_format::HardwareBufferFormat;
 use ndk::native_window::NativeWindow;
@@ -106,46 +106,48 @@ fn run(process: &'static Process, screen: Arc<Screen>) {
     }
 }
 
-/// The status lines, most important first. Lines starting with '!' are drawn yellow.
-fn lines(process: &Process, shared: Option<&Shared>, estop: bool) -> Vec<String> {
+/// The status lines with their priorities (the screen shows the most important when it has
+/// no room for all). Lines starting with '!' are drawn yellow.
+fn lines(process: &Process, shared: Option<&Shared>, estop: bool) -> Vec<Line> {
+    use Priority::*;
     let mut v = Vec::new();
     if process.stopped_by_pause(estop) {
-        v.push("!The app was in the background: emergency stop engaged".to_string());
+        v.push(Line::new(Alert, "!The app was in the background: emergency stop engaged"));
     }
     let Some(shared) = shared else {
-        v.push(format!("{}...", lock(&process.starting)));
+        v.push(Line::new(Driving, format!("{}...", lock(&process.starting))));
         if estop {
-            v.push("!Emergency stop: engaged as soon as the car has started".into());
+            v.push(Line::new(Alert, "!Emergency stop: engaged as soon as the car has started"));
         }
         return v;
     };
     let st = shared.status();
     if !st.missing.is_empty() {
-        v.push(format!("!Permission missing: {} (tap here to ask)", st.missing.join(", ")));
+        v.push(Line::new(Alert, format!("!Permission missing: {} (tap here to ask)", st.missing.join(", "))));
     }
     for e in &st.config_errors {
-        v.push(format!("!{e}"));
+        v.push(Line::new(Alert, format!("!{e}")));
     }
     let sim = shared.sim.snapshot();
     if !sim.note.is_empty() && (sim.active || sim.available) {
-        v.push(format!("Simulator: {}", sim.note));
+        v.push(Line::new(Simulation, format!("Simulator: {}", sim.note)));
     }
-    v.extend(shared.car.screen_lines());
+    v.extend(screen::car_lines(shared.car.screen_lines()));
     let vesc = match (shared.car.vesc_connected(), sim.active) {
         (true, true) => "VESC: simulated".to_string(),
         (true, false) => "VESC: connected".to_string(),
         (false, _) => st.vesc.clone(),
     };
-    for s in [&vesc, &st.gps, &st.camera, &st.model, &st.calibration, &st.sensors, &st.web] {
+    for (priority, s) in [(Device, &vesc), (Gps, &st.gps), (Device, &st.camera), (Device, &st.model), (Device, &st.calibration), (Sensors, &st.sensors), (Device, &st.web)] {
         if !s.is_empty() {
-            v.push(s.clone());
+            v.push(Line::new(priority, s.clone()));
         }
     }
     if st.urls.is_empty() {
-        v.push("!Website: no network (Wi-Fi or hotspot)".into());
+        v.push(Line::new(Device, "!Website: no network (Wi-Fi or hotspot)"));
     }
     for u in &st.urls {
-        v.push(format!("Website: {u}"));
+        v.push(Line::new(Device, format!("Website: {u}")));
     }
     v
 }

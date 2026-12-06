@@ -732,7 +732,7 @@ mod tests {
 
     #[test]
     fn downhill_brakes_earlier_and_drives_slower() {
-        let mut g = gov();
+        let mut g = Governor::new(SafetyConfig { max_speed: 3.0, ..SafetyConfig::default() });
         assert_eq!(g.braking(1.0), 1.0);
         // 10 % down ahead: gravity takes 0.98 of the 3 m/s², a third.
         g.set_grade(Some(-0.10));
@@ -1055,11 +1055,11 @@ mod tests {
     /// fits, and is zero rather than below `min_speed`.
     #[test]
     fn the_speed_always_fits_the_room() {
-        let c = SafetyConfig::default();
+        let c = SafetyConfig { max_speed: 3.0, ..SafetyConfig::default() };
         for k in 0..=120 {
             let gap = k as f64 * 0.05;
             for ask in [0.1, 0.3, 0.6, 1.0, 1.5, 2.0, 2.5, 3.0, 5.0] {
-                let mut g = gov();
+                let mut g = Governor::new(c.clone());
                 seen(&mut g, &cone(gap, 0.0), None, 1.0);
                 g.on_teleop(Cmd { speed: ask, steer: 0.0 }, 1.0);
                 let o = g.tick(1.0);
@@ -1084,7 +1084,7 @@ mod tests {
                     assert_eq!((v, o.status.state), (0.0, st::STOP_OBSTACLE), "gap {gap}: {ask}");
                 }
                 // The same cone behind the car, reversing.
-                let mut g = gov();
+                let mut g = Governor::new(c.clone());
                 let behind: Vec<(f64, f64)> = cone(gap, 0.0).into_iter().map(|(x, y)| (-(x - c.front_x) - c.rear_x, y)).collect();
                 seen(&mut g, &behind, None, 1.0);
                 let v = sent(&mut g, -ask, 0.0, 1.0);
@@ -1100,7 +1100,7 @@ mod tests {
     fn each_class_blocks_the_band_its_radius_reaches() {
         use crate::msgs::{Detection, Detections};
         use crate::obstacles::{points, Radii};
-        let c = SafetyConfig::default();
+        let c = SafetyConfig { max_speed: 3.0, ..SafetyConfig::default() };
         let radii = Radii::from(&c);
         let band = c.half_width + c.margin;
         for class in ["person", "car", "truck", "bicycle", "traffic cone", "dog", "stop sign", ""] {
@@ -1115,7 +1115,7 @@ mod tests {
                         inference_ms: 50.0,
                         objects: vec![Detection { class_name: class.into(), score: 0.9, x1: 0.0, y1: 0.0, x2: 1.0, y2: 1.0, distance: 4.0, bearing: 0.0, x: 4.0, y: (side * y) as f32, in_path: false }],
                     };
-                    let mut g = gov();
+                    let mut g = Governor::new(c.clone());
                     seen(&mut g, &points(&d, &radii), None, 1.0);
                     let o = {
                         g.on_teleop(Cmd { speed: 3.0, steer: 0.0 }, 1.0);
@@ -1213,7 +1213,7 @@ mod tests {
     fn a_sudden_object_close_ahead_stops_the_next_cycle() {
         for gap in [0.0, 0.1, 0.3, 0.5, 0.8] {
             for ask in [0.5, 1.0, 2.5, 3.0] {
-                let mut g = gov();
+                let mut g = Governor::new(SafetyConfig { max_speed: 3.0, ..SafetyConfig::default() });
                 seen(&mut g, &[], None, 1.0);
                 assert_eq!(sent(&mut g, ask, 0.0, 1.0), ask);
                 g.on_frame(cone(gap, 0.0), None, true, 1.02, 1.05);
@@ -1236,7 +1236,7 @@ mod tests {
     #[test]
     fn room_beyond_max_range_is_max_range() {
         for max_range in [10.0, 4.0, 2.0] {
-            let c = SafetyConfig { max_range, ..SafetyConfig::default() };
+            let c = SafetyConfig { max_range, max_speed: 3.0, ..SafetyConfig::default() };
             let speed = |points: Vec<(f64, f64)>| {
                 let mut g = Governor::new(c.clone());
                 seen(&mut g, &points, None, 1.0);
@@ -1540,7 +1540,7 @@ mod turning_blind {
     /// why. The steering is never changed.
     #[test]
     fn the_speed_in_a_turn_is_what_the_camera_sees_of_it() {
-        let c = SafetyConfig::default();
+        let c = SafetyConfig { max_speed: 3.0, ..SafetyConfig::default() };
         let view = CameraView::default();
         let mut last = f64::INFINITY;
         for tenth in 0..=250 {
@@ -1608,7 +1608,7 @@ mod turning_blind {
     /// sees more of a left turn than of a right one. Changing it changes the limit at once.
     #[test]
     fn another_camera_sees_another_part_of_the_turn() {
-        let c = SafetyConfig::default();
+        let c = SafetyConfig { max_speed: 3.0, ..SafetyConfig::default() };
         let v = |view: CameraView, deg: f64| speed_at(c.clone(), view, deg).cmd.unwrap().speed;
         let normal = CameraView::default();
         let wide = CameraView::new(90.0, 0.40, 0.0);
@@ -1691,7 +1691,7 @@ mod turning_blind {
     /// camera does not see, limited only by what it does see.
     #[test]
     fn blind_turns_on_restores_the_old_behaviour() {
-        let c = SafetyConfig { blind_turns: true, ..SafetyConfig::default() };
+        let c = SafetyConfig { blind_turns: true, max_speed: 3.0, ..SafetyConfig::default() };
         for deg in [0.0, 5.0, 10.0, 15.0, 23.0, -15.0] {
             let o = speed_at(c.clone(), CameraView::default(), deg);
             assert_eq!((o.cmd.unwrap().speed, o.visible, o.blind), (3.0, None, false), "{deg}°");
@@ -1731,7 +1731,7 @@ mod turning_blind {
                 let o = speed_at(SafetyConfig::default(), view, 23.0);
                 assert_eq!(o.cmd.unwrap().speed, 0.0, "{view:?} at full lock");
                 let straight = speed_at(SafetyConfig::default(), view, 0.0).cmd.unwrap().speed;
-                assert!(straight.is_finite() && straight <= 3.0, "{view:?}");
+                assert!(straight.is_finite() && straight <= SafetyConfig::default().max_speed, "{view:?}");
             }
         }
         // A curvature or range that is not a number: no room, or the range as it is.

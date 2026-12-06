@@ -58,15 +58,8 @@ impl View {
 /// Draw the map into `a` (clipped to it: nothing is drawn outside). `scale` is the text's.
 pub fn draw(c: &mut Canvas, a: Area, s: &SimSnapshot, scale: i32) {
     // Only the area: a canvas of the rows and columns it covers.
-    let (x0, y0) = (a.x.max(0) as usize, a.y.max(0) as usize);
-    let x1 = (a.x.saturating_add(a.w)).clamp(0, c.width as i32) as usize;
-    let y1 = (a.y.saturating_add(a.h)).clamp(0, c.height as i32) as usize;
-    if x0 >= x1 || y0 >= y1 {
-        return;
-    }
-    let stride = c.stride;
-    let mut sub = Canvas { px: &mut c.px[y0 * stride + x0..], width: x1 - x0, height: y1 - y0, stride };
-    let local = Area { x: a.x - x0 as i32, y: a.y - y0 as i32, w: a.w, h: a.h };
+    let Some((mut sub, x0, y0)) = c.sub(a.x, a.y, a.w, a.h) else { return };
+    let local = Area { x: a.x - x0, y: a.y - y0, w: a.w, h: a.h };
     draw_in(&mut sub, local, s, scale.max(1));
 }
 

@@ -76,7 +76,8 @@ pub struct Setup {
     pub model_off: Vec<(f64, f64)>,
     /// The controller: Some((speed, steering)) while LB is held, as stick positions times
     /// `max_speed` (or `turbo_speed`, set to 3 m/s here, for more than 1 m/s) and
-    /// `max_steering`.
+    /// `max_steering`. The governor's `[safety] max_speed` is set to 3 m/s here too (the
+    /// shipped 2 m/s would cap every test of driving faster).
     pub teleop: Option<Stick>,
     pub imu: ImuModel,
     pub mag: MagModel,
@@ -95,6 +96,7 @@ impl Default for Setup {
     fn default() -> Self {
         let mut cfg = Config::default();
         cfg.teleop.turbo_speed = 3.0;
+        cfg.safety.max_speed = 3.0;
         Setup {
             seed: 1,
             start: Pose::default(),

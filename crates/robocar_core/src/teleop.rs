@@ -33,7 +33,7 @@ fn joy_timeout(c: &TeleopConfig) -> f64 {
 
 /// A stick's axis as a number in -1..=1. Some drivers report a little beyond 1, and a
 /// broken one anything: that must not ask for more than the full-stick speed (the governor
-/// would allow up to its own `max_speed`, 3 m/s). An axis that is not a number is centred.
+/// would allow up to its own `max_speed`, 2 m/s as shipped). An axis that is not a number is centred.
 fn axis(a: f32) -> f64 {
     if a.is_finite() {
         (a as f64).clamp(-1.0, 1.0)
@@ -102,7 +102,7 @@ mod tests {
 
     #[test]
     fn dead_man_turbo_and_one_zero_on_release() {
-        let c = TeleopConfig::default();
+        let c = TeleopConfig { turbo_speed: 2.5, ..TeleopConfig::default() };
         let mut t = Teleop::default();
         assert_eq!(t.tick(&c, 0.0), None);
         let pad = Gamepad { connected: true, lb: true, left_y: 0.5, right_x: -1.0, ..Default::default() };

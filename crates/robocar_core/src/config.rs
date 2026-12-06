@@ -471,7 +471,7 @@ mod tests {
         assert_eq!((c.safety.decel, c.safety.cone_radius, c.safety.stop_distance), (1.5, 0.25, 0.35));
         assert_eq!(c.navigator.route, "campus");
         assert!(!c.navigator.require_people_check);
-        assert_eq!(c.teleop.turbo_speed, 2.5);
+        assert_eq!(c.teleop.turbo_speed, 2.0);
         let empty = Config::from_toml("").unwrap();
         assert_eq!(empty.safety.blind_speed, 0.0);
     }
