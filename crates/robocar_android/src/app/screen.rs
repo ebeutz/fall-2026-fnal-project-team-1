@@ -22,6 +22,79 @@ pub struct ScreenModel<'a> {
     pub estop_hint: bool,
     /// The simulator, if the app has one.
     pub sim: Option<&'a SimSnapshot>,
+    /// What the system bars and the display cutout cover, in canvas pixels: nothing but
+    /// the stop bar's colour is drawn there (see [`Geometry`]).
+    pub insets: Insets,
+    /// Canvas pixels per dp: touch targets are sized in dp.
+    pub px_per_dp: f32,
+}
+
+/// The edges of the window that the system bars (status, navigation) and the display
+/// cutout cover: from Android 15 on (targetSdk 35) the app's window reaches under them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Insets {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+/// Android's baseline density (`DisplayMetrics.DENSITY_DEFAULT`): 1 px per dp.
+pub const DENSITY_DEFAULT: u32 = 160;
+
+/// The emergency stop bar's height outside the insets, at least.
+pub const BAR_MIN_DP: f32 = 64.0;
+/// Every other button's height, at least (Android's touch target size).
+pub const BUTTON_MIN_DP: f32 = 48.0;
+
+/// The window's insets and density turned into the canvas's terms (it is drawn at a
+/// smaller size and scaled up by the compositor).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Geometry {
+    pub insets: Insets,
+    pub px_per_dp: f32,
+}
+
+impl Geometry {
+    /// A window `win_w` x `win_h` whose edges `win_insets` (window pixels) are covered,
+    /// at `density_dpi` (AConfiguration's density; the baseline if unknown), drawn into a
+    /// `buf_w` x `buf_h` canvas. Insets are rounded up (a covered pixel is never used) and
+    /// limited to the window; nonsense comes out as no inset.
+    pub fn new(win_w: i32, win_h: i32, buf_w: i32, buf_h: i32, win_insets: Insets, density_dpi: Option<u32>) -> Geometry {
+        let scale = |v: i32, buf: i32, win: i32| -> i32 {
+            if win <= 0 || buf <= 0 || v <= 0 {
+                return 0;
+            }
+            let v = (v as i64).min(win as i64);
+            ((v * buf as i64 + win as i64 - 1) / win as i64) as i32
+        };
+        let mut insets = Insets {
+            left: scale(win_insets.left, buf_w, win_w),
+            top: scale(win_insets.top, buf_h, win_h),
+            right: scale(win_insets.right, buf_w, win_w),
+            bottom: scale(win_insets.bottom, buf_h, win_h),
+        };
+        // Two insets that meet leave nothing: keep half the window between them rather.
+        if insets.left + insets.right >= buf_w {
+            (insets.left, insets.right) = (0, 0);
+        }
+        if insets.top + insets.bottom >= buf_h {
+            (insets.top, insets.bottom) = (0, 0);
+        }
+        let dpi = density_dpi.filter(|d| (60..=2000).contains(d)).unwrap_or(DENSITY_DEFAULT);
+        let px_per_dp = if win_h > 0 && buf_h > 0 { dpi as f32 / DENSITY_DEFAULT as f32 * buf_h as f32 / win_h as f32 } else { 1.0 };
+        Geometry { insets, px_per_dp }
+    }
+}
+
+/// `dp` in canvas pixels, rounded up.
+pub fn dp(px_per_dp: f32, dp: f32) -> i32 {
+    let v = (dp * px_per_dp).ceil();
+    if v.is_finite() {
+        v.clamp(0.0, 100_000.0) as i32
+    } else {
+        0
+    }
 }
 
 /// Where things ended up (for touches).
@@ -81,15 +154,23 @@ pub fn label(class: &str, distance: f32) -> String {
 pub fn draw(c: &mut Canvas, m: &ScreenModel) -> Layout {
     let (w, h) = (c.width as i32, c.height as i32);
     c.fill(0, 0, w, h, BLACK);
-    let bar_h = bar_height(h);
-    let bar_top = h - bar_h;
-    let scale = text_scale(w.min(h).max(1) * 4 / 3);
+    // What the system bars and the cutout leave (the insets clamped to the canvas).
+    let ins = m.insets;
+    let (sx, sy) = (ins.left.clamp(0, w), ins.top.clamp(0, h));
+    let (sw, sh) = ((w - sx - ins.right.max(0)).max(0), (h - sy - ins.bottom.max(0)).max(0));
+    let (safe_right, safe_bottom) = (sx + sw, sy + sh);
+    // The bar: its safe part at least BAR_MIN_DP high, and below it the bottom inset down
+    // to the edge (a tap there, where the system lets one through, stops the car too).
+    let bar_h = bar_height(sh, m.px_per_dp);
+    let bar_top = safe_bottom - bar_h;
+    let scale = text_scale(sw.min(sh).max(1) * 4 / 3);
     let line_h = 10 * scale;
 
     // Camera picture: the top half in portrait, the left 60 % in landscape. While
     // simulating it shares that place with the map: the picture the first half of it.
-    let landscape = w > h;
-    let (iw_area, ih_area) = if landscape { (w * 3 / 5, bar_top) } else { (w, bar_top / 2) };
+    let landscape = sw > sh;
+    let content_h = (bar_top - sy).max(0);
+    let (iw_area, ih_area) = if landscape { (sw * 3 / 5, content_h) } else { (sw, content_h / 2) };
     let simulating = m.sim.is_some_and(|s| s.active);
     let (pw, ph) = match (simulating, landscape) {
         (false, _) => (iw_area, ih_area),
@@ -97,33 +178,35 @@ pub fn draw(c: &mut Canvas, m: &ScreenModel) -> Layout {
         (true, false) => (iw_area / 2, ih_area),
     };
     if let Some(s) = m.sim.filter(|s| s.active) {
-        let a = if landscape { Area { x: 0, y: ph, w: iw_area, h: ih_area - ph } } else { Area { x: pw, y: 0, w: iw_area - pw, h: ih_area } };
+        let a = if landscape { Area { x: sx, y: sy + ph, w: iw_area, h: ih_area - ph } } else { Area { x: sx + pw, y: sy, w: iw_area - pw, h: ih_area } };
         map::draw(c, a, s, scale);
     }
     if let Some((px, iw, ih)) = m.image {
-        if let Some(f) = fit(iw, ih, 0, 0, pw, ph) {
+        if let Some(f) = fit(iw, ih, sx, sy, pw, ph) {
             c.image(px, iw, ih, f);
             if let Some(d) = m.detections {
                 draw_boxes(c, d, iw, ih, f, scale);
             }
         }
-    } else {
-        c.text(4 * scale, 4 * scale, scale, GREY, None, "no camera picture");
+    } else if 12 * scale <= pw {
+        // (Below the picture's place the bar, drawn last, covers what does not fit.)
+        let text = ellipsize("no camera picture", ((pw - 4 * scale) / (8 * scale)) as usize);
+        c.text(sx + 4 * scale, sy + 4 * scale, scale, GREY, None, &text);
     }
 
-    if simulating {
-        let banner = ellipsize("SIMULATION", (pw / (8 * scale) - 1).max(1) as usize);
-        c.text(2 * scale, 2 * scale, scale, BLACK, Some(YELLOW), &banner);
+    if simulating && 10 * scale <= pw {
+        let banner = ellipsize("SIMULATION", (pw / (8 * scale) - 1) as usize);
+        c.text(sx + 2 * scale, sy + 2 * scale, scale, BLACK, Some(YELLOW), &banner);
     }
 
     // Status lines beside or below the picture.
-    let (tx, ty) = if landscape { (iw_area + 4 * scale, 4 * scale) } else { (4 * scale, ih_area + 4 * scale) };
-    let max_chars = ((w - tx - 2 * scale) / (8 * scale)).max(1) as usize;
-    // The simulator's button at the bottom of the text, above the bar: a good finger's
-    // size (about 48 window pixels at least, drawn at half resolution).
+    let (tx, ty) = if landscape { (sx + iw_area + 4 * scale, sy + 4 * scale) } else { (sx + 4 * scale, sy + ih_area + 4 * scale) };
+    let max_chars = ((safe_right - tx - 2 * scale) / (8 * scale)).max(0) as usize;
+    // The simulator's button at the bottom of the text, above the bar: a finger's size
+    // (BUTTON_MIN_DP at least).
     let sim_button = m.sim.filter(|s| s.active || s.available).and_then(|s| {
-        let bh = (bar_h / 2).max(3 * line_h).max(24);
-        let (bx, bw) = (tx, w - tx - 4 * scale);
+        let bh = dp(m.px_per_dp, BUTTON_MIN_DP).max(3 * line_h).max(24);
+        let (bx, bw) = (tx, safe_right - tx - 4 * scale);
         let by = bar_top - bh - 2 * scale;
         if bw < 8 * scale || by < ty {
             return None;
