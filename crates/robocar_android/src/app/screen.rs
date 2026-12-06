@@ -235,6 +235,8 @@ pub struct Layout {
     /// Where the status lines are drawn (nothing of them outside), and their font scale.
     pub text: Area,
     pub text_scale: i32,
+    /// The detections' labels' scale.
+    pub label_scale: i32,
     /// The scale of the bar's words as drawn (0: none drawn).
     pub bar_scale: i32,
     /// How many status lines were drawn, in priority order (the rest had no room), and
@@ -461,11 +463,16 @@ pub fn draw(c: &mut Canvas, m: &ScreenModel) -> Layout {
     if let (Some(s), Some(a)) = (m.sim.filter(|s| s.active), map_area) {
         map::draw(c, a, s, ts);
     }
+    // The SIMULATION banner at the top left of the picture's place: where it goes is known
+    // first, so that no detection's label is put under it.
+    let banner = simulating.then(|| banner(picture, big)).flatten();
+    let label_scale = ts;
     if let Some((px, iw, ih)) = m.image {
         if let Some(f) = fit(iw, ih, picture.x, picture.y, picture.w, picture.h) {
             c.image(px, iw, ih, f);
             if let (Some(d), Some((mut sub, ox, oy))) = (m.detections, c.sub(f.x, f.y, f.w, f.h)) {
-                draw_boxes(&mut sub, d, iw, ih, canvas::Fit { x: f.x - ox, y: f.y - oy, ..f }, ts);
+                let avoid = banner.as_ref().map(|b| Area { x: b.0.x - ox, y: b.0.y - oy, ..b.0 });
+                draw_boxes(&mut sub, d, iw, ih, canvas::Fit { x: f.x - ox, y: f.y - oy, ..f }, ts, avoid);
             }
         }
     } else {
@@ -473,21 +480,9 @@ pub fn draw(c: &mut Canvas, m: &ScreenModel) -> Layout {
         let a = Area { x: picture.x + pad, y: picture.y + pad, w: picture.w - 2 * pad, h: picture.h - 2 * pad };
         draw_lines(c, a, ts, &[&none]);
     }
-    if simulating {
-        if let Some((mut sub, _, _)) = c.sub(picture.x, picture.y, picture.w, picture.h) {
-            let (aw, ah) = (sub.width as i32, sub.height as i32);
-            let banner = "SIMULATION";
-            match (1..=big).rev().find(|&s| canvas::text_width(banner, s) + 2 * s <= aw && 10 * s <= ah) {
-                Some(s) => {
-                    sub.fill(0, 0, canvas::text_width(banner, s) + 2 * s, 10 * s, YELLOW);
-                    sub.text(s, s, s, BLACK, None, banner);
-                }
-                None => {
-                    let banner = ellipsize(banner, cols(aw, 1));
-                    sub.text(0, 0, 1, BLACK, Some(YELLOW), &banner);
-                }
-            }
-        }
+    if let Some((a, s, margin, text)) = banner {
+        c.fill(a.x, a.y, a.w, a.h, YELLOW);
+        c.text(a.x + margin, a.y + margin, s, BLACK, None, &text);
     }
 
     // The status lines, and the simulator's button at their bottom, above the bar: a
@@ -558,15 +553,45 @@ pub fn draw(c: &mut Canvas, m: &ScreenModel) -> Layout {
             None => {}
         }
     }
-    Layout { width: w, height: h, bar_top, sim_button, text: lines_area, text_scale: ts, bar_scale, lines_shown, last_cut }
+    Layout { width: w, height: h, bar_top, sim_button, text: lines_area, text_scale: ts, label_scale, bar_scale, lines_shown, last_cut }
+}
+
+/// The SIMULATION banner in the top left corner of `a`: its box, font scale, margin and
+/// text. As large as fits up to `big` (with a margin of one font pixel), else shortened at
+/// the font's own size; None without room.
+fn banner(a: Area, big: i32) -> Option<(Area, i32, i32, String)> {
+    let text = "SIMULATION";
+    if let Some(s) = (1..=big).rev().find(|&s| canvas::text_width(text, s) + 2 * s <= a.w && 10 * s <= a.h) {
+        return Some((Area { x: a.x, y: a.y, w: canvas::text_width(text, s) + 2 * s, h: 10 * s }, s, s, text.into()));
+    }
+    let text = ellipsize(text, cols(a.w, 1));
+    (!text.is_empty() && a.h >= 8).then(|| (Area { x: a.x, y: a.y, w: canvas::text_width(&text, 1), h: 8 }, 1, 0, text))
+}
+
+/// Where a box's label (`lw` x `lh`) goes: above the box, or else just inside its top;
+/// anywhere it would be under `avoid` (the banner), just below that, or below the box.
+/// Always inside the picture `f` (as far as it fits).
+fn label_at(x: i32, y: i32, bh: i32, (lw, lh): (i32, i32), gap: i32, f: Area, avoid: Option<Area>) -> (i32, i32) {
+    let lx = x.clamp(f.x, (f.x + f.w - lw).max(f.x));
+    let inside = |ly: i32| ly.clamp(f.y, (f.y + f.h - lh).max(f.y));
+    let free = |ly: i32| avoid.is_none_or(|a| lx >= a.x + a.w || lx + lw <= a.x || ly >= a.y + a.h || ly + lh <= a.y);
+    let above = y - lh - gap;
+    let mut candidates = vec![if above >= f.y { above } else { inside(y + gap) }];
+    if let Some(a) = avoid {
+        candidates.push(inside(a.y + a.h + gap));
+    }
+    candidates.push(inside(y + bh + gap));
+    let ly = candidates.iter().copied().find(|&ly| free(ly)).unwrap_or(candidates[0]);
+    (lx, ly)
 }
 
 /// The detected objects' boxes and labels on the picture `f` (the canvas is the picture's
-/// own: nothing is drawn outside it).
-fn draw_boxes(c: &mut Canvas, d: &Detections, iw: u32, ih: u32, f: canvas::Fit, scale: i32) {
+/// own: nothing is drawn outside it); no label under `avoid` (the banner, drawn later).
+fn draw_boxes(c: &mut Canvas, d: &Detections, iw: u32, ih: u32, f: canvas::Fit, scale: i32, avoid: Option<Area>) {
     // The boxes are in the detector's image; normally the same size as the picture.
     let sx = if d.width > 0 { iw as f32 / d.width as f32 } else { 1.0 } * f.scale;
     let sy = if d.height > 0 { ih as f32 / d.height as f32 } else { 1.0 } * f.scale;
+    let pic = Area { x: f.x, y: f.y, w: f.w, h: f.h };
     for o in &d.objects {
         let finite = [o.x1, o.y1, o.x2, o.y2].iter().all(|v| v.is_finite());
         if !finite {
@@ -582,8 +607,8 @@ fn draw_boxes(c: &mut Canvas, d: &Detections, iw: u32, ih: u32, f: canvas::Fit, 
         let color = if o.in_path { RED } else { YELLOW };
         c.outline(x, y, bw, bh, scale.max(2), color);
         let text = label(&o.class_name, o.distance);
-        let ty = if y - 9 * scale >= f.y { y - 9 * scale } else { y + scale };
-        c.text(x, ty, scale, BLACK, Some(color), &text);
+        let (lx, ly) = label_at(x, y, bh, (canvas::text_width(&text, scale), 8 * scale), scale, pic, avoid);
+        c.text(lx, ly, scale, BLACK, Some(color), &text);
     }
 }
 
@@ -731,7 +756,7 @@ mod tests {
         assert!(!l.window_touch_in_bar(1079.0, 0), "no window size known");
         assert!(!l.window_touch_in_bar(1079.0, -5));
         // The same layout, full resolution (no scaling).
-        let l = Layout { width: 100, height: 100, bar_top: 80, sim_button: None, text: Area { x: 0, y: 0, w: 0, h: 0 }, text_scale: 1, bar_scale: 1, lines_shown: 0, last_cut: false };
+        let l = Layout { width: 100, height: 100, bar_top: 80, sim_button: None, text: Area { x: 0, y: 0, w: 0, h: 0 }, text_scale: 1, label_scale: 1, bar_scale: 1, lines_shown: 0, last_cut: false };
         assert!(l.window_touch_in_bar(80.0, 100) && !l.window_touch_in_bar(79.99, 100));
     }
 
@@ -862,13 +887,18 @@ mod tests {
     }
 
     fn frame_with(win_w: i32, win_h: i32, dpi: u32, win_insets: Insets, estop: bool, sim: Option<&SimSnapshot>, lines: &[Line]) -> Frame {
+        let img = vec![128u8; 64 * 48 * 3];
+        frame_seeing(win_w, win_h, dpi, win_insets, estop, sim, lines, (&img, 64, 48), None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn frame_seeing(win_w: i32, win_h: i32, dpi: u32, win_insets: Insets, estop: bool, sim: Option<&SimSnapshot>, lines: &[Line], image: (&[u8], u32, u32), detections: Option<&Detections>) -> Frame {
         let (w, h) = ((win_w / 2).max(1) as usize, (win_h / 2).max(1) as usize);
         let stride = w.div_ceil(64) * 64;
         let mut buf = vec![0x1234_5678u32; stride * h];
         let geometry = Geometry::new(win_w, win_h, w as i32, h as i32, win_insets, Some(dpi));
-        let img = vec![128u8; 64 * 48 * 3];
         let mut c = Canvas { px: &mut buf, width: w, height: h, stride };
-        let model = ScreenModel { image: Some((&img, 64, 48)), detections: None, lines, estop, estop_hint: true, sim, insets: geometry.insets, px_per_dp: geometry.px_per_dp };
+        let model = ScreenModel { image: Some(image), detections, lines, estop, estop_hint: true, sim, insets: geometry.insets, px_per_dp: geometry.px_per_dp };
         let layout = draw(&mut c, &model);
         Frame { buf, stride, layout, geometry }
     }
@@ -1169,6 +1199,53 @@ mod tests {
         assert_eq!(checked, SIZES.len() * DPIS.len() * 3 * 3);
         // Most of them are phone-sized or larger (not only tiny windows).
         assert!(big_windows > checked / 2, "{big_windows} of {checked}");
+    }
+
+    #[test]
+    fn no_overlay_hides_a_label() {
+        // Regression: in landscape the SIMULATION banner (drawn after the boxes) covered the
+        // label of a box at the top of the picture. Each layout is drawn twice, the box with
+        // its label and the same box with none: the pixels that differ are the label's
+        // visible part, and every lit pixel of its glyphs must be among them.
+        let on = SimSnapshot { active: true, available: true, car: Some((0.0, 1.0, 0.0)), route: vec![(0.0, 0.0), (0.0, 20.0)], ..SimSnapshot::default() };
+        let img = vec![128u8; 640 * 480 * 3];
+        let seen = |name: &str, x1: f32, x2: f32| Detections {
+            stamp: Instant::now(),
+            width: 640,
+            height: 480,
+            inference_ms: 50.0,
+            objects: vec![Detection { class_name: name.into(), x1, y1: 0.0, x2, y2: 300.0, distance: if name.is_empty() { 0.0 } else { 3.25 }, ..detection() }],
+        };
+        let lines = driving_lines();
+        let text = label("person", 3.25);
+        let mut checked = 0;
+        for (ww, wh) in SIZES {
+            for dpi in DPIS {
+                for insets in some_insets(dpi) {
+                    // At the top left (under the banner), the top middle, the top right.
+                    for (x1, x2) in [(0.0, 200.0), (220.0, 420.0), (500.0, 640.0)] {
+                        let case = format!("{ww}x{wh} {dpi} dpi {insets:?} box at x {x1}");
+                        let with = frame_seeing(ww, wh, dpi, insets, true, Some(&on), &lines, (&img, 640, 480), Some(&seen("person", x1, x2)));
+                        let without = frame_seeing(ww, wh, dpi, insets, true, Some(&on), &lines, (&img, 640, 480), Some(&seen("", x1, x2)));
+                        let s = with.layout.label_scale;
+                        let (lw, lh) = (canvas::text_width(&text, s), 8 * s);
+                        let mut glyphs = vec![0u32; (lw * lh) as usize];
+                        Canvas { px: &mut glyphs, width: lw as usize, height: lh as usize, stride: lw as usize }.text(0, 0, s, 1, None, &text);
+                        let lit = glyphs.iter().filter(|&&p| p == 1).count();
+                        let diff = with.buf.iter().zip(&without.buf).filter(|(a, b)| a != b).count();
+                        // Where the picture is narrower than the label, its end is cut off
+                        // (the picture's own edge, not an overlay).
+                        let picture_w = (0..with.layout.height as usize).map(|y| with.buf[y * with.stride..][..with.layout.width as usize].iter().filter(|&&p| p == canvas::rgb(128, 128, 128)).count()).max().unwrap_or(0);
+                        if picture_w as i32 >= lw {
+                            assert!(diff >= lit, "{case}: {diff} of the label's {lit} glyph pixels visible");
+                            checked += 1;
+                        }
+                        assert!(diff <= (lw * lh) as usize, "{case}: {diff} pixels differ");
+                    }
+                }
+            }
+        }
+        assert!(checked > SIZES.len() * DPIS.len() * 3 * 3 / 2, "{checked}");
     }
 
     #[test]
