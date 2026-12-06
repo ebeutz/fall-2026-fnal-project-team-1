@@ -969,6 +969,30 @@ fn the_rate_limit_at_its_edges() {
     }
 }
 
+/// The rate limit's wait comes before the frame is fetched (`wait_turn`), not after:
+/// a frame fetched after the wait is processed at once, so the wait adds nothing to its age.
+#[test]
+fn the_rate_limit_waits_before_the_frame_not_after() {
+    let mut d = Detector::new(DetectorConfig { max_rate: 5.0, cone_detector: false, ..DetectorConfig::default() }, None);
+    let img = Arc::new(RgbImage::new(32, 24));
+    d.process(&img, Instant::now(), CameraPose::default());
+    for _ in 0..3 {
+        let t = Instant::now();
+        d.wait_turn();
+        let waited = t.elapsed();
+        assert!(waited >= Duration::from_millis(150), "{waited:?}");
+        // The frame is fetched now, after the wait: processing it waits no more.
+        let fetched = Instant::now();
+        d.process(&img, fetched, CameraPose::default());
+        assert!(fetched.elapsed() < Duration::from_millis(50), "{:?} added to the frame's age", fetched.elapsed());
+    }
+    // Without wait_turn, process keeps the rate itself.
+    let t = Instant::now();
+    d.process(&img, Instant::now(), CameraPose::default());
+    d.process(&img, Instant::now(), CameraPose::default());
+    assert!(t.elapsed() >= Duration::from_millis(350), "{:?}", t.elapsed());
+}
+
 #[test]
 fn config_values_that_cannot_be_used_get_their_defaults() {
     let cfg: DetectorConfig = toml::from_str("conf = nan\ncamera_height = -0.2\nhfov_deg = inf\nmax_rate = nan\nperson_margin = nan\ncone_sat_min = nan").unwrap();

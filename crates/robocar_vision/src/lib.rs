@@ -235,6 +235,8 @@ pub struct Detector {
     geometry: Geometry,
     /// When the last frame was processed (for `max_rate`).
     last: Option<Instant>,
+    /// `wait_turn` was called for the next frame (its wait is done).
+    turn_taken: bool,
     /// The model's time per frame, smoothed, ms.
     model_ms: Option<f64>,
     stats: Stats,
@@ -254,7 +256,20 @@ impl Detector {
             log::info!("no model: cone colour detector only");
         }
         let geometry = configured_geometry(&cfg, None, None);
-        Detector { cfg, classes, names, model, pitch: None, geometry, last: None, model_ms: None, stats: Stats { since: Instant::now(), frames: 0, model_frames: 0, model_ms: 0.0 } }
+        Detector { cfg, classes, names, model, pitch: None, geometry, last: None, turn_taken: false, model_ms: None, stats: Stats { since: Instant::now(), frames: 0, model_frames: 0, model_ms: 0.0 } }
+    }
+
+    /// Waits as long as `max_rate` asks since the previous frame. Call it before fetching
+    /// the next frame, so the frame is as fresh as can be when `process` gets it (a wait
+    /// after fetching it would only make it older); `process` then does not wait again.
+    /// Without it, `process` waits itself.
+    pub fn wait_turn(&mut self) {
+        let min_period = Duration::from_secs_f64(1.0 / self.cfg.max_rate.clamp(0.5, 60.0));
+        if let Some(wait) = self.last.and_then(|t| min_period.checked_sub(t.elapsed())) {
+            std::thread::sleep(wait);
+        }
+        self.last = Some(Instant::now());
+        self.turn_taken = true;
     }
 
     /// The objects in one frame. `rgb` is the upright image, `stamp` when it was taken.
@@ -263,11 +278,10 @@ impl Detector {
     pub fn process(&mut self, rgb: &Arc<RgbImage>, stamp: Instant, pose: CameraPose) -> Detections {
         // The phone has no more frames to give than the camera makes, but the model would
         // keep its CPU or GPU busy (and warm) on every one of them.
-        let min_period = Duration::from_secs_f64(1.0 / self.cfg.max_rate.clamp(0.5, 60.0));
-        if let Some(wait) = self.last.and_then(|t| min_period.checked_sub(t.elapsed())) {
-            std::thread::sleep(wait);
+        if !std::mem::take(&mut self.turn_taken) {
+            self.wait_turn();
+            self.turn_taken = false;
         }
-        self.last = Some(Instant::now());
 
         self.geometry = self.geometry_for(stamp, pose);
         let (w, h) = rgb.dimensions();

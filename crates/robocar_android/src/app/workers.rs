@@ -110,6 +110,8 @@ fn detector_loop(s: Arc<Shared>, app: AndroidApp, cfg: DetectorConfig, model: Pa
         }
         let rotation = s.sensors.image_rotation(cam.sensor_orientation());
         cam.set_rotation(rotation);
+        // The rate limit's wait comes before fetching the frame, so that it is fresh.
+        detector.wait_turn();
         if let Some(frame) = cam.wait_newer(last_stamp, Duration::from_millis(200)) {
             last_stamp = Some(frame.stamp);
             let pose = CameraPose { hfov_deg: cam.hfov_deg(frame.rotation), pitch_deg: s.sensors.camera_pitch_deg() };
