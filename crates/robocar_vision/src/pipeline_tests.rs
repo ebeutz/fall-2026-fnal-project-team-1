@@ -53,6 +53,8 @@ enum Kind {
     Person,
     /// An orange cone with a white band, `wide` at its foot.
     Cone,
+    /// A tall one (70 cm) with two white bands.
+    TallCone,
     /// The photo's person, stretched over the board.
     Photo,
 }
@@ -121,8 +123,9 @@ fn render(cam: Cam, w: u32, h: u32, things: &[Thing], photo: Option<&RgbImage>) 
                     }
                     let colour = match t.kind {
                         Kind::Person if across.abs() <= t.wide / 2.0 => MAGENTA.map(f64::from),
-                        Kind::Cone if across.abs() <= t.wide / 2.0 * (1.0 - up / t.tall) => {
-                            if (0.45..0.62).contains(&(up / t.tall)) {
+                        Kind::Cone | Kind::TallCone if across.abs() <= t.wide / 2.0 * (1.0 - up / t.tall) => {
+                            let bands: &[std::ops::Range<f64>] = if matches!(t.kind, Kind::Cone) { &[0.45..0.62] } else { &[0.42..0.55, 0.64..0.72] };
+                            if bands.iter().any(|b| b.contains(&(up / t.tall))) {
                                 [235.0, 235.0, 235.0]
                             } else {
                                 ORANGE.map(f64::from)
@@ -779,15 +782,32 @@ fn pipeline_with_the_real_model() {
     let _ = std::fs::remove_file(&tflite_file);
 }
 
+/// Real cones have white reflective bands (one on a 45 cm cone, two on a 70 cm one), which
+/// cut their orange into parts. The parts above a band were placed as cones of their own
+/// standing where the band is, far behind the real one (one 4.8 m away was reported at
+/// 10.7 m by a camera 50 cm up tilted 15°, and the part below, wide and low, was no cone
+/// shape at all). Each cone is now one cone, at its foot.
 #[test]
-fn zz_debug_banded_cone() {
+fn a_cone_with_white_bands_is_one_cone_at_its_foot() {
     let hfov = LENS.hfov_deg(STREAM, 0).unwrap();
-    for (height, pitch, ahead) in [(0.5, 15.0, 4.8), (0.5, 15.0, 3.0), (0.5, 15.0, 2.0), (0.3, 8.0, 4.8), (0.3, 8.0, 3.0), (0.2, 0.0, 4.8), (0.2, 0.0, 3.0)] {
-        let things = [cone(ahead, -0.5)];
-        let img = render(Cam { height, pitch_deg: pitch, hfov_deg: hfov }, 640, 480, &things, None);
-        let loose = ConeParams { min_cells: 1, min_fill: 0.0, min_aspect: 0.0, max_aspect: 100.0, ..ConeParams::default() };
-        let raw = vision::find_cones(img.as_raw(), 640, 480, &loose);
-        let strict = vision::find_cones(img.as_raw(), 640, 480, &ConeParams::default());
-        eprintln!("{height} {pitch} {ahead}: raw {:?}\n   strict {:?}", raw.iter().map(|b| (b.bbox, b.cells, b.fill)).collect::<Vec<_>>(), strict.iter().map(|b| (b.bbox, b.cells)).collect::<Vec<_>>());
+    for (height, pitch) in [(0.5, 15.0), (0.3, 8.0), (0.2, 0.0), (0.2, 5.0)] {
+        for ahead in [1.0, 1.5, 2.0, 3.0, 4.0, 4.8] {
+            for (kind, wide, tall) in [(Kind::Cone, 0.3, 0.45), (Kind::TallCone, 0.36, 0.7)] {
+                let thing = Thing { kind, ahead, left: -0.3, wide, tall };
+                let img = Arc::new(render(Cam { height, pitch_deg: pitch, hfov_deg: hfov }, 640, 480, &[thing], None));
+                let cfg = DetectorConfig { max_rate: 1000.0, camera_height: height, ..DetectorConfig::default() };
+                let out = Detector::new(cfg, None).process(&img, Instant::now(), CameraPose { hfov_deg: Some(hfov), pitch_deg: Some(pitch) });
+                let what = format!("{kind:?} {ahead} m ahead, camera {height} m up, tilted {pitch}°");
+                let foot_rows = 320.0 / (hfov / 2.0).to_radians().tan() * (((height / ahead).atan() + pitch.to_radians()).tan() - pitch.to_radians().tan());
+                // Too far and low to see (a few cells): nothing, which is no false cone.
+                if out.objects.is_empty() && foot_rows < 25.0 {
+                    continue;
+                }
+                assert_eq!(out.objects.len(), 1, "{what}: {}", summary(&out));
+                let c = &out.objects[0];
+                let truth = ahead.hypot(0.3);
+                assert!((c.distance as f64 / truth - 1.0).abs() < 0.03 + 4.5 / foot_rows, "{what}: {c:?}");
+            }
+        }
     }
 }

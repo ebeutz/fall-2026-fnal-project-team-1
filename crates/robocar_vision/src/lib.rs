@@ -398,11 +398,62 @@ fn find_cones(img: &RgbImage, cfg: &DetectorConfig) -> Vec<Found> {
         min_cells: cfg.cone_min_cells.max(1),
         ..ConeParams::default()
     };
+    // Every orange patch, whatever its shape: the shape is judged once the parts of one
+    // cone are put together.
+    let any = ConeParams { min_cells: 1, min_fill: 0.0, min_aspect: 0.0, max_aspect: f32::INFINITY, ..p };
     let (w, h) = img.dimensions();
-    vision::find_cones(img.as_raw(), w as usize, h as usize, &p)
+    let parts = vision::find_cones(img.as_raw(), w as usize, h as usize, &any);
+    let mut cones = join_banded(parts.into_iter().map(|b| (b.bbox, b.cells)).collect());
+    // The biggest first, as robocar_autonomy lists them.
+    cones.sort_by_key(|c| std::cmp::Reverse(c.1));
+    cones
         .into_iter()
-        .map(|b| Found { class: "traffic cone".into(), score: b.score, bbox: b.bbox, by_colour: true })
+        .filter_map(|(bbox, cells)| cone_shaped(bbox, cells, &p))
+        .map(|(bbox, score)| Found { class: "traffic cone".into(), score, bbox, by_colour: true })
         .collect()
+}
+
+/// A traffic cone's white reflective band cuts its orange in two (two bands, in three):
+/// patches stacked on one another, each above narrower than the one below and over it,
+/// with a gap no taller than the part above, are one cone. Without this the part above the
+/// band was taken for a cone of its own standing where the band is, far behind the real
+/// one (4.8 m away was 10.7 m), and the part below, wide and low, was often no cone shape
+/// at all: the cone was seen only that far off.
+fn join_banded(mut parts: Vec<(BBox, usize)>) -> Vec<(BBox, usize)> {
+    loop {
+        let mut joined = false;
+        'outer: for i in 0..parts.len() {
+            for j in 0..parts.len() {
+                let (a, b) = (parts[i].0, parts[j].0);
+                // `a` above `b`, its middle over `b`, no wider, the gap no taller than `a`.
+                let gap = b.y1 - a.y2;
+                if i != j && gap >= 0.0 && gap <= a.height() && (b.x1..=b.x2).contains(&a.center_x()) && a.width() <= b.width() + 4.0 {
+                    let cells = parts[i].1 + parts[j].1;
+                    parts[j] = (BBox { x1: a.x1.min(b.x1), y1: a.y1, x2: a.x2.max(b.x2), y2: b.y2 }, cells);
+                    parts.swap_remove(i);
+                    joined = true;
+                    break 'outer;
+                }
+            }
+        }
+        if !joined {
+            return parts;
+        }
+    }
+}
+
+/// The box and score of a patch of `cells` (in `p.step` cells) that has a cone's size and
+/// shape (as `robocar_autonomy::vision::find_cones` judges them), else None.
+fn cone_shaped(bbox: BBox, cells: usize, p: &ConeParams) -> Option<(BBox, f32)> {
+    let s = p.step.max(1) as f32;
+    let (bw, bh) = ((bbox.width() / s).round().max(1.0), (bbox.height() / s).round().max(1.0));
+    let fill = cells as f32 / (bw * bh);
+    let aspect = bh / bw;
+    if cells < p.min_cells || fill < p.min_fill || aspect < p.min_aspect || aspect > p.max_aspect {
+        return None;
+    }
+    let size_score = (cells as f32 / (p.min_cells as f32 * 4.0)).min(1.0);
+    Some((bbox, 0.4 + 0.3 * size_score + 0.3 * (fill / 0.6).min(1.0)))
 }
 
 /// Distance, bearing, car-frame position and `in_path` of each object in a `w` x `h` frame.
