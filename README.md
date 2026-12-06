@@ -159,9 +159,10 @@ cargo run -p apkpack -- keygen ~/.config/robocar
 
 ### CI
 
-[`.github/workflows/apk.yml`](.github/workflows/apk.yml) runs on pushes to `main`, on pull
-requests, on `v*` tags and by hand (changes to Markdown files alone do not trigger it). The
-*test* job runs `cargo test --locked` on Ubuntu. The *apk* job builds the APK with
+[`.github/workflows/apk.yml`](.github/workflows/apk.yml) runs on pushes to `main` and
+`android-backup`, on pull requests, on `v*` tags and by hand (changes to Markdown files alone
+do not trigger it). The *test* job runs `cargo test --locked` and the app's own tests
+(`-p robocar_android`) on Ubuntu. The *apk* job builds the APK with
 `scripts/build-apk.sh`, checks it with the SDK's own `aapt2`, `apksigner` and `zipalign`,
 and uploads it as the run's **`robocar-apk`** artifact. A `v*` tag also attaches it to that
 tag's GitHub release.

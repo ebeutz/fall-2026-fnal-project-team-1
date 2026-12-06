@@ -1,6 +1,8 @@
 # Tests the workspace on the host and builds the Android app (target/robocar.apk, arm64-v8a)
-# with scripts/build-apk.sh. The APK is uploaded as the run's `robocar-apk` artifact and, for
-# version tags (v*), attached to the GitHub release of that tag.
+# with scripts/build-apk.sh, on every push to main or android-backup (the Android port's
+# branch), on pull requests, and by hand (Run workflow). The APK is uploaded as the run's
+# `robocar-apk` artifact and, for version tags (v*), attached to the GitHub release of that
+# tag.
 #
 # Signing: with the repository secrets ROBOCAR_SIGNING_KEY (PKCS#8 PEM, ECDSA P-256 or RSA)
 # and ROBOCAR_SIGNING_CERT (its certificate, PEM) every build is signed with that key.
@@ -15,7 +17,7 @@ name: apk
 
 on:
   push:
-    branches: [main]
+    branches: [main, android-backup]
     tags: ["v*"]
     paths-ignore: ["**.md"]
   pull_request:
