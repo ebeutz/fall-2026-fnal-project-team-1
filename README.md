@@ -528,7 +528,7 @@ error, each with its uncertainty:
 - *Standing still* (accelerometer quiet, wheels at rest) the gyroscope's reading is its
   bias, and the position does not drift.
 
-The screen shows `position ±x m, heading ±y°, gyro bias`.
+The screen shows `position ±x m, heading ±y°, gyro bias` (`heading unknown` while the heading is lost).
 
 **The heading at the start.** With a calibrated compass (below) the car knows which way it
 points before it moves, and sets off along the route. Without one (or when the compass is

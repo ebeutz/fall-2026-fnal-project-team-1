@@ -1579,4 +1579,73 @@ mod tests {
         assert!(early.checked_sub(Duration::from_secs(10)).is_none_or(|t| stamp <= t), "{:?}", early - stamp);
         assert!(frame_stamp(i64::MIN, i64::MAX, now, true) <= now - Duration::from_secs(10));
     }
+
+    /// What the camera's auto exposure does in light `lux` (the torch's included): the
+    /// exposure (ms, at most `max_ms`) and ISO (100..3200) that bring the picture to mid
+    /// grey, and the picture's brightness once both have run out.
+    fn auto_exposure(lux: f32, max_ms: f32) -> (f32, f32, i32) {
+        let product = CAMERA_LUX_K * 0.45 / lux.max(1e-6);
+        let exposure = (product / 100.0).min(max_ms);
+        let iso = (product / exposure).clamp(100.0, 3200.0);
+        let brightness = (lux * exposure * iso / CAMERA_LUX_K).min(0.45);
+        (brightness, exposure, iso as i32)
+    }
+
+    /// Dusk to night and back over 20 minutes each way, the light flickering by 15 % every
+    /// reading (street lamps, the car's own shadow), the camera at 15 fps (exposures up to
+    /// 67 ms) and the torch adding 20 lux to the scene ahead once lit: the camera's meter,
+    /// the torch policy and robocar_core's light classes together, as the app runs them.
+    /// The torch lights once and goes out once (no flicker at either threshold), the class
+    /// goes day → dusk → night and back one step at a time, and it is never "too dark"
+    /// while the torch is lit; without a flash the night does get too dark.
+    #[test]
+    fn a_night_falls_and_ends_with_the_torch_and_the_light_classes() {
+        use robocar_core::config::Config;
+        use robocar_core::control::Control;
+        let run = |flash: bool| {
+            let t0 = Instant::now();
+            let dir = std::env::temp_dir().join(format!("robocar_android_night_{}_{flash}", std::process::id()));
+            let mut car = Control::new(Config::default(), dir, t0);
+            let mut policy = auto();
+            let mut meter = Meter::default();
+            let mut seed = 12345u64;
+            let (mut switches, mut classes) = (Vec::new(), Vec::<&'static str>::new());
+            let mut lit = false;
+            let (mut dark_while_lit, mut max_exposure) = (false, 0f32);
+            let steps = 2 * 20 * 60 * 4;
+            for k in 0..steps {
+                let t = t0 + Duration::from_millis(250 * k as u64);
+                // 2000 lux down to 0.05 lux and back up, on a log scale.
+                let x = 1.0 - (2.0 * k as f64 / steps as f64 - 1.0).abs();
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let flicker = 1.0 + 0.15 * (((seed >> 33) as f64 / (1u64 << 31) as f64) * 2.0 - 1.0);
+                let scene = (10f64.powf(3.3 - x * 4.6) * flicker) as f32;
+                let torch = lit && flash;
+                let (brightness, exposure, iso) = auto_exposure(scene + if torch { 20.0 } else { 0.0 }, 1000.0 / 15.0);
+                max_exposure = max_exposure.max(exposure);
+                meter.on_frame(Some(brightness), t);
+                meter.on_result(Some(exposure), Some(iso), Some(torch), t);
+                let now_lit = policy.update(meter.camera_lux(t), None, t);
+                if now_lit != lit {
+                    switches.push((k, now_lit));
+                    lit = now_lit;
+                }
+                car.on_lighting(&meter.lighting(None, t));
+                let class = car.light(t).map_or("unknown", |c| c.name());
+                if classes.last() != Some(&class) {
+                    classes.push(class);
+                }
+                dark_while_lit |= torch && class == "too dark";
+            }
+            (switches, classes, dark_while_lit, max_exposure)
+        };
+        let (switches, classes, dark_while_lit, max_exposure) = run(true);
+        assert_eq!(switches.iter().map(|s| s.1).collect::<Vec<_>>(), [true, false], "{switches:?}");
+        assert_eq!(classes, ["day", "dusk", "night", "dusk", "day"]);
+        assert!(!dark_while_lit);
+        assert!(max_exposure <= 66.7, "{max_exposure}");
+        // No flash: the torch is asked for but lights nothing, and the night gets too dark.
+        let (_, classes, _, _) = run(false);
+        assert_eq!(classes, ["day", "dusk", "night", "too dark", "night", "dusk", "day"]);
+    }
 }

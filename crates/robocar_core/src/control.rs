@@ -483,7 +483,8 @@ impl Control {
         let est = self.navigator.estimator();
         let mut lines = Vec::new();
         if est.position().is_some() {
-            lines.push(format!("position ±{:.1} m, heading ±{:.0}°, gyro bias {:+.2}°/s", est.position_error(), est.yaw_sigma().to_degrees().min(999.0), est.gyro_bias().to_degrees()));
+            let heading = heading_text(est.yaw(), est.yaw_sigma());
+            lines.push(format!("position ±{:.1} m, heading {heading}, gyro bias {:+.2}°/s", est.position_error(), est.gyro_bias().to_degrees()));
         }
         lines.push(self.compass.quality().describe());
         lines.push(self.steering.describe());
@@ -520,10 +521,31 @@ impl Control {
     }
 }
 
+/// The heading's uncertainty for the screen: "±y°", or "unknown" once the estimator has
+/// lost it (no heading, or an uncertainty that is not a number or beyond a half turn).
+pub fn heading_text(yaw: Option<f64>, sigma_rad: f64) -> String {
+    let sigma = sigma_rad.to_degrees();
+    if yaw.is_some() && sigma.is_finite() && sigma <= 180.0 {
+        format!("±{sigma:.0}°")
+    } else {
+        "unknown".to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use robocar_autonomy::codes::safety as st;
+
+    #[test]
+    fn a_lost_heading_is_shown_as_unknown_not_as_999_degrees() {
+        assert_eq!(heading_text(Some(0.3), 5f64.to_radians()), "±5°");
+        assert_eq!(heading_text(Some(0.3), std::f64::consts::PI), "±180°");
+        for sigma in [f64::INFINITY, f64::NAN, 4.0, 100.0] {
+            assert_eq!(heading_text(Some(0.3), sigma), "unknown", "{sigma}");
+        }
+        assert_eq!(heading_text(None, 0.1), "unknown");
+    }
     use std::time::Duration;
 
     #[test]
