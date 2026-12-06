@@ -228,17 +228,20 @@ pub fn draw(c: &mut Canvas, m: &ScreenModel) -> Layout {
         y += line_h;
     }
 
-    // The emergency stop bar.
+    // The emergency stop bar: the whole width and down to the bottom edge; its words in
+    // its safe part, centred.
     let big = (bar_h / 24).clamp(1, 3 * scale);
     let (bg, fg, title) = if m.estop { (YELLOW, BLACK, "STOPPED - tap to RELEASE") } else { (RED, WHITE, "EMERGENCY STOP") };
-    c.fill(0, bar_top, w, bar_h, bg);
-    let title = ellipsize(title, (w / (8 * big)).max(1) as usize);
-    let tw = canvas::text_width(&title, big);
-    c.text((w - tw) / 2, bar_top + (bar_h - 8 * big) / 2, big, fg, None, &title);
-    if m.estop && m.estop_hint {
-        let hint = ellipsize("released 3 s after the last tap", max_chars.max(10));
-        let hw = canvas::text_width(&hint, scale);
-        c.text((w - hw) / 2, bar_top + (bar_h - 8 * big) / 2 + 8 * big + 2 * scale, scale, fg, None, &hint);
+    c.fill(0, bar_top, w, h - bar_top, bg);
+    let mid = sx + sw / 2;
+    if 8 * big <= bar_h {
+        let title = ellipsize(title, (sw / (8 * big)) as usize);
+        c.text(mid - canvas::text_width(&title, big) / 2, bar_top + (bar_h - 8 * big) / 2, big, fg, None, &title);
+    }
+    let hint_y = bar_top + (bar_h - 8 * big) / 2 + 8 * big + 2 * scale;
+    if m.estop && m.estop_hint && hint_y + 8 * scale <= safe_bottom {
+        let hint = ellipsize("released 3 s after the last tap", (sw / (8 * scale)) as usize);
+        c.text(mid - canvas::text_width(&hint, scale) / 2, hint_y, scale, fg, None, &hint);
     }
     Layout { width: w, height: h, bar_top, sim_button }
 }
