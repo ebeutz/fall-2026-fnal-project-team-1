@@ -606,12 +606,18 @@ fn a_model_slower_than_the_camera_drops_frames_and_the_age_is_counted() {
         let mut d = with_engine(DetectorConfig { max_rate: 15.0, ..DetectorConfig::default() }, move || Box::new(Slow(Duration::from_millis(model_ms))));
         let dir = std::env::temp_dir().join(format!("robocar_vision_slow_{}", std::process::id()));
         let t0 = Instant::now();
-        let mut car = Control::new(Config::default(), dir, t0);
+        // Faster than the shipped 2 m/s limits, so that the speed shows the frames' age.
+        let mut cfg = Config::default();
+        cfg.teleop.turbo_speed = 2.5;
+        cfg.safety.max_speed = 3.0;
+        let mut car = Control::new(cfg, dir, t0);
         let (mut last, mut used, mut ages) = (None, Vec::new(), Vec::new());
         let end = Instant::now() + Duration::from_millis(2500);
         let pad = Gamepad { connected: true, lb: true, rb: true, left_y: 1.0, ..Default::default() };
         let mut v = 0.0;
         while Instant::now() < end {
+            // As the app does: the rate limit's wait before fetching the frame, not after.
+            d.wait_turn();
             let (stamp, n) = wait_newer(last);
             last = Some(stamp);
             let out = d.process(&img, stamp, pose);
@@ -634,7 +640,8 @@ fn a_model_slower_than_the_camera_drops_frames_and_the_age_is_counted() {
         let skipped = used.windows(2).filter(|w| w[1] > w[0] + 1).count();
         let max_age = ages.iter().max().unwrap();
         eprintln!("model {model_ms} ms: {} frames used of {}, {skipped} gaps, ages up to {max_age:?}, speed {v:.2} m/s", used.len(), used.last().unwrap() + 1);
-        // Waiting for the frame, the rate limit (one frame of 15 a second) and the model.
+        // Waiting for the frame (at most a camera period), the model, and a period and 60 ms
+        // to spare for a loaded machine (a CI runner).
         let bound = Duration::from_millis(model_ms) + 2 * period + Duration::from_millis(60);
         assert!(*max_age < bound, "model {model_ms} ms: frames up to {max_age:?} old (bound {bound:?})");
         if model_ms > 100 {
