@@ -611,7 +611,7 @@ fn a_model_slower_than_the_camera_drops_frames_and_the_age_is_counted() {
         cfg.teleop.turbo_speed = 2.5;
         cfg.safety.max_speed = 3.0;
         let mut car = Control::new(cfg, dir, t0);
-        let (mut last, mut used, mut ages) = (None, Vec::new(), Vec::new());
+        let (mut last, mut used, mut ages, mut waited) = (None, Vec::new(), Vec::new(), Vec::new());
         let end = Instant::now() + Duration::from_millis(2500);
         let pad = Gamepad { connected: true, lb: true, rb: true, left_y: 1.0, ..Default::default() };
         let mut v = 0.0;
@@ -619,12 +619,16 @@ fn a_model_slower_than_the_camera_drops_frames_and_the_age_is_counted() {
             // As the app does: the rate limit's wait before fetching the frame, not after.
             d.wait_turn();
             let (stamp, n) = wait_newer(last);
+            let fetched = Instant::now();
             last = Some(stamp);
             let out = d.process(&img, stamp, pose);
             let now = Instant::now();
+            // The age is counted from the capture, not from when the frame was fetched.
+            assert_eq!(out.stamp, stamp);
             if out.people_checked() {
                 used.push(n);
                 ages.push(now - out.stamp);
+                waited.push(fetched - stamp);
             }
             car.on_detections(&out, now);
             car.on_gamepad(pad, now);
@@ -638,12 +642,15 @@ fn a_model_slower_than_the_camera_drops_frames_and_the_age_is_counted() {
         // Each frame once, in order; frames dropped while the model ran.
         assert!(used.windows(2).all(|w| w[0] < w[1]), "{used:?}");
         let skipped = used.windows(2).filter(|w| w[1] > w[0] + 1).count();
-        let max_age = ages.iter().max().unwrap();
-        eprintln!("model {model_ms} ms: {} frames used of {}, {skipped} gaps, ages up to {max_age:?}, speed {v:.2} m/s", used.len(), used.last().unwrap() + 1);
-        // Waiting for the frame (at most a camera period), the model, and a period and 60 ms
-        // to spare for a loaded machine (a CI runner).
-        let bound = Duration::from_millis(model_ms) + 2 * period + Duration::from_millis(60);
-        assert!(*max_age < bound, "model {model_ms} ms: frames up to {max_age:?} old (bound {bound:?})");
+        let (max_age, max_waited) = (ages.iter().max().unwrap(), waited.iter().max().unwrap());
+        eprintln!("model {model_ms} ms: {} frames used of {}, {skipped} gaps, ages up to {max_age:?} ({max_waited:?} of it before processing), speed {v:.2} m/s", used.len(), used.last().unwrap() + 1);
+        // A frame is the newest when it is taken: at most a camera period old then (with 100 ms
+        // to spare for a loaded machine). The time to process it depends on the machine (a CI
+        // runner's debug build is several times slower than a phone's release build), so it
+        // is not bounded here; it is counted in the age the car gets, whatever it is.
+        let bound = period + Duration::from_millis(100);
+        assert!(*max_waited < bound, "model {model_ms} ms: frames up to {max_waited:?} old when taken (bound {bound:?})");
+        assert!(*max_age >= Duration::from_millis(model_ms), "model {model_ms} ms: {max_age:?}");
         if model_ms > 100 {
             assert!(skipped * 2 >= used.len() - 1, "{model_ms} ms: frames must be dropped: {used:?}");
         }
