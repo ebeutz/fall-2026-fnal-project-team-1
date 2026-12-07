@@ -240,7 +240,10 @@ fn settles(secs: f64, f: impl Fn() -> bool) -> bool {
 #[test]
 fn the_stream_is_multipart_jpeg_scaled_down_with_the_boxes_drawn() {
     let (s, frames) = feed_site("mjpeg", FeedConfig::default(), None);
-    let _cam = Camera::run(frames, 20.0);
+    let cam = Camera::run(frames, 20.0);
+    // A stream opened before the first frame starts with the "no camera picture" placeholder
+    // (a busy machine can start the camera thread late).
+    assert!(settles(5.0, || cam.frames() > 0), "the test camera never sent a frame");
     let mut st = Stream::open(s.port, &[]).unwrap();
     assert_eq!(st.head.header("Content-Type"), Some("multipart/x-mixed-replace; boundary=robocarframe"));
     assert_eq!(st.head.header("Cache-Control"), Some("no-store"));
