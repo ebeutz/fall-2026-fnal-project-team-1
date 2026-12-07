@@ -72,7 +72,8 @@ slowly, with someone holding the controller.
 | `crates/robocar_hw` | The VESC's serial protocol (framing, commands, telemetry), without I/O |
 | `crates/robocar_vision` | The detector: LibreYOLO9t, YOLOv9-T (TensorFlow Lite on the phone, tract on any other machine) and the cone colour detector; distances from where an object meets the ground |
 | `crates/robocar_tflite` | TensorFlow Lite from Rust: loads `libtensorflowlite_c.so` at run time with the NPU (NNAPI), GPU or CPU (XNNPACK), and `onnx2tflite`, which converts the ONNX model at build time |
-| `crates/robocar_audio` | Situation music, voice announcements and the website; grown from [Autonomous-Robocar-Sound](https://github.com/ebeutz/Autonomous-Robocar-Sound) |
+| `crates/robocar_audio` | Situation music, voice announcements and the website (its Settings page: `src/settings`, `src/web/settings_pages.rs`); grown from [Autonomous-Robocar-Sound](https://github.com/ebeutz/Autonomous-Robocar-Sound) |
+| `crates/robocar_config` | `robocar.toml` as the app reads it, in one place for the app and the Settings page: each table's loader, the check before a save, the defaults, which keys apply while running, and putting a new file in force |
 | `tools/apkpack` | Builds and signs the APK in Rust (manifest, icon, zip alignment, APK Signature Scheme v2 and v3), in place of aapt2, zipalign and apksigner |
 | `scripts/build-apk.sh` | Builds `target/robocar.apk` |
 | `scripts/ci-signing-key.sh` | Gives CI a stable signing key (repository secrets), run once on your machine |
@@ -257,17 +258,25 @@ Android/data/edu.ucsd.robocar/files/
     music/idle/  manual/  cruise/  caution/  stopped/  arrived/
 ```
 
-Connect the phone to a computer with a USB cable, choose *File transfer* on the phone, and
-copy files there. (The VESC uses the same port: unplug it first.) Some file manager apps on
-the phone itself cannot open `Android/data` on Android 11 and newer; a computer can.
+**The website does all of it**: the [Settings](#settings) page edits every key of
+`robocar.toml` (or the whole file, or downloads and uploads it) and uploads, lists and
+deletes music; the main page uploads, records and deletes routes. No cable, no text editor,
+no *Force stop* for most settings.
+
+Over USB, as an alternative: connect the phone to a computer with a USB cable, choose
+*File transfer* on the phone, and copy files there. (The VESC uses the same port: unplug it
+first.) Some file manager apps on the phone itself cannot open `Android/data` on Android 11
+and newer; a computer can.
 
 `robocar.toml` is copied out of the APK at the first start and never overwritten after
-that: an update keeps your edits (and does not bring new defaults; compare with
-`config/robocar.toml`). **Restart the app after editing it**: Settings → Apps → Robocar →
-*Force stop*, then open it again. The file is read once per process: closing the app's
-screen leaves the car's threads running with the old settings. Every key is optional and documented in the file; an unknown
-key or a value of the wrong type is shown on the screen, and that table runs on its
-defaults. Music and routes are picked up without a restart.
+that: an update keeps your edits (and does not bring new defaults; the Settings page shows
+each key's default and marks the ones that differ). The file is read once per process:
+after editing it **over USB**, restart the app (Settings → Apps → Robocar → *Force stop*,
+then open it again; closing the app's screen leaves the car's threads running with the old
+settings). Saved on the Settings page, it is checked first and applied with *Apply*. Every
+key is optional and documented in the file; an unknown key or a value of the wrong type is
+shown on the screen, and that table runs on its defaults. Music and routes are picked up
+without a restart.
 
 Uninstalling the app deletes this folder.
 
@@ -331,7 +340,8 @@ The page has:
   car's latest alert (an impact, a stall, the light changing);
 - typed messages to speak, quick phrases, and an on/off switch for announcements;
 - music: situation music on/off, a track list, play/pause/stop, volume;
-- the **Simulator** (below): on/off, a map of the simulated car, virtual obstacles.
+- the **Simulator** (below): on/off, a map of the simulated car, virtual obstacles;
+- *Settings*: every key of `robocar.toml`, the music files (see [Settings](#settings)).
 
 It asks for no password: anyone on the same network can use it, the E-STOP and the routes
 included, **and watch the phone's camera**. Use a network only the team is on. Only the page itself (or a client that sends
@@ -411,6 +421,59 @@ One address may hold 64 connections at once; a connection idle for 20 s, or whos
 header takes over 15 s to arrive, is closed. A client flooding the server from one address
 cannot keep the E-STOP from the others. `cargo run -p robocar_audio --example web_sim` serves
 the website on the host in front of the real car code and the simulator (port 8000).
+
+### Settings
+
+**http://\<phone's address\>:8000/settings** (*Settings* on the main page) edits
+`robocar.toml` from the browser, so nothing needs a USB cable, a text editor or *Force
+stop*. Like the main page it has no script: every button is a form.
+
+- **One section per table**, every key with its value, an input of its type (a checkbox, a
+  number, a list of choices, one entry a line), its unit, the help from the shipped file's
+  comments, and the code's default; a value that differs from the default is green and says
+  "(changed)". Optional keys without a default (`start_lat`, `start_lon`, `start_heading`
+  under `[simulator]`) are empty until set; emptied, they are removed again.
+- **Save** checks the whole file with the same loaders the app uses at its start. Anything
+  they would refuse or replace (`nan`, `inf`, a value out of range, a wrong type, an
+  unknown key) is not saved: the page comes back with the problem next to its key and what
+  was typed still in the fields, and the file is untouched. A valid save changes only the
+  values that changed: comments and layout stay as they were. It is written to a temporary
+  file, flushed to disk and renamed over `robocar.toml`, so a crash leaves the old file or
+  the new one, never half of one; the previous file is kept as `robocar.toml.bak`.
+- **Apply** (or *Save and apply*) puts the saved file in force while the app runs. It
+  first **engages the emergency stop**, waits up to 5 s for the wheels to stand (and
+  refuses, changing nothing, if they do not, or while a route is being recorded), then
+  rebuilds the car's control with the new values. The stop stays engaged: release it on the
+  main page or the screen, 3 s after the last tap as always. What the car has learnt stays
+  (the compass's calibration, the steering's trim and gain, the slope, the light); a loaded
+  route is loaded again; a route being driven must be started again. The USB link to the
+  VESC, the camera and the website keep running.
+  - **In force at once**: all of `[vesc]`, `[teleop]`, `[safety]` and `[navigator]`;
+    `[detector]` except the keys below; `[audio]` `volume`, `auto_music`,
+    `announcements`, `announce_detections`, `voice` and `speech_rate`.
+  - **After a restart** (marked "applies after the app restarts" on the page, and listed
+    as "Saved, in force after the app restarts" until then): `[detector]` `accelerator`,
+    `threads`, `class_names`, `camera_x`, `camera_yaw_deg` and `hfov_deg`; `[audio]`
+    `listen` and the camera view's `camera_feed*`; all of `[camera]` and `[simulator]`.
+    Android gives an app no clean way to restart itself, so the page says how: Settings →
+    Apps → Robocar → *Force stop*, then open the app again.
+- **Learnt values**: *Calibrate compass*, *Reset steering trim* and *Recalibrate camera*
+  (they are not in `robocar.toml`, and no setting change resets them).
+- **Music files**: upload (several at once), list and delete, folder by folder (`idle`,
+  `manual`, `cruise`, `caution`, `stopped`, `arrived`, or the top folder for any situation).
+  Only mp3, ogg, wav and flac, at most 30 MB a file; a name is cleaned as route names are
+  (spaces become `_`, letters of any script stay, ASCII punctuation but `-`, `_` and `.` is
+  dropped), any folder part in it is dropped, and a file of the same name is replaced.
+- **The file**: download it, upload one (checked as a save is), *Restore the shipped*
+  values of one table or of the whole file (a confirmation page lists what changes first),
+  and an *Advanced* text box with the whole file, checked the same way.
+
+**Anyone who can reach the phone's website can change its settings**, as they can drive
+the car: there is no password or pairing code. Run the car on a hotspot only you can join
+(the car's phone's own hotspot with a password of your own). Only the Settings page itself
+can post: another site's page open in the same browser (another `Origin`, a cross-site
+`Sec-Fetch-Site`, or none of these headers), and a request naming the phone by a public DNS
+name, get 403 and change nothing. `X-Car-Request: 1` is not enough here.
 
 ### Simulator: trying the app without the car
 
@@ -870,6 +933,10 @@ obstacle radii), `[navigator]` (cruising, pursuit, GPS, detours, recording), `[d
 website's address and its camera view), `[camera]` (stream size and rate) and `[simulator]` (trying the app
 without the car). `config/robocar.toml` is the
 shipped one, with every key documented; the defaults in the code are the same values.
+Edit it on the website's [Settings](#settings) page (checked before it is saved, applied
+without restarting the app for most keys), or over USB (see [Files on the phone](#files-on-the-phone)).
+On the PC, `robocar_config` is the one place that reads it as the app does (`load`, `check`,
+`defaults`, and `live`: which keys can change while the app runs).
 
 **Calibrate before driving.** `speed_to_erpm_gain`, `steering_angle_to_servo_gain/offset`
 and `servo_min/max` start from common F1TENTH values, not measurements of this car. The car
@@ -1045,7 +1112,8 @@ computer.
 3. **Model.** The model line reaches `ready: <device>, N ms`. Note which device (an NNAPI
    accelerator, the GPU delegate, or XNNPACK CPU), how many operations it took, and the
    time: routes are only sensible at a few frames a second. Try `accelerator = "gpu"` and
-   `"cpu"` too and keep the fastest that works. Stand 2 m in front of it: a red `person 2.0
+   `"cpu"` too (on the website's Settings page, under `[detector]`; it needs *Force stop*)
+   and keep the fastest that works. Stand 2 m in front of it: a red `person 2.0
    m` box.
 4. **GNSS.** Outdoors: `GPS: <lat>, <lon> ±N m` within a minute, a speed when walking with
    the phone. "GPS: off" means Location is off in Android's settings. In logcat, note how
@@ -1059,8 +1127,10 @@ computer.
    drives a few metres to find its heading). Outdoors, after the first fix, the compass line
    says "not calibrated, turn a full circle": that is right until it is calibrated on the
    car (step 18).
-6. **Sound.** A quick phrase on the website is spoken in the chosen voice; music plays
-   from `music/idle`.
+6. **Sound and Settings.** A quick phrase on the website is spoken in the chosen voice;
+   music uploaded on the Settings page into `idle` plays. On the Settings page change
+   `[audio] volume` and *Save and apply*: the emergency stop engages, the new volume is heard
+   at once, and `robocar.toml.bak` appears next to `robocar.toml` (over USB).
 7. **Background.** Press home and come back: the bar is yellow, "The app was in the
    background", and the website refuses Release until the app is back.
 8. **Simulator.** With no VESC, tap `SIMULATOR ON (no car)` (or use the website; see

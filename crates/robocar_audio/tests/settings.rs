@@ -102,7 +102,7 @@ const FORM: (&str, &str) = ("Content-Type", "application/x-www-form-urlencoded")
 
 impl Rig {
     fn get(&self, path: &str) -> Reply {
-        raw(self.port, &request("GET", path, &[], b""))
+        dechunked(raw(self.port, &request("GET", path, &[], b"")))
     }
 
     /// A form posted from the Settings page itself (same origin, no code of any kind).
@@ -363,9 +363,9 @@ fn a_save_changes_only_what_was_changed_and_keeps_the_comments() {
     r.submit("/settings", &page_form(&page, &[("teleop.max_speed", "0.8")]));
     assert_eq!(std::fs::read_to_string(r.backup()).unwrap(), text);
     // An optional key set, then emptied: absent again (a comment as shipped).
-    r.submit("/settings", &page_form(&page, &[("simulator.start_lat", "32.88")]));
+    r.submit("/settings", &page_form(&page, &[("simulator.start_lat", "32.88"), ("simulator.start_lon", "-117.23")]));
     assert_eq!(r.file_text().parse::<toml::Table>().unwrap()["simulator"]["start_lat"].as_float(), Some(32.88));
-    r.submit("/settings", &page_form(&r.get("/settings").text(), &[("simulator.start_lat", "")]));
+    r.submit("/settings", &page_form(&r.get("/settings").text(), &[("simulator.start_lat", ""), ("simulator.start_lon", "")]));
     assert!(r.file_text().parse::<toml::Table>().unwrap()["simulator"].get("start_lat").is_none());
 }
 
@@ -399,9 +399,9 @@ fn values_the_app_would_refuse_are_not_saved() {
     // The text editor: an unknown key, a wrong type, not TOML.
     let shipped = robocar_config::SHIPPED;
     for (text, says) in [
-        (shipped.replacen("[teleop]\n", "[teleop]\nmax_sped = 1.0\n", 1), "max_sped"),
+        (shipped.replacen("\n[teleop]\n", "\n[teleop]\nmax_sped = 1.0\n", 1), "max_sped"),
         (shipped.replacen("max_speed = 1.0", "max_speed = \"fast\"", 1), "max_speed"),
-        (shipped.replacen("[teleop]", "[teleop", 1), "robocar.toml"),
+        (shipped.replacen("\n[teleop]\n", "\n[teleop\n", 1), "robocar.toml"),
         (format!("{shipped}\n[nodes]\nx = 1\n"), "nodes"),
     ] {
         let after = r.submit("/settings/text", &format!("text={}", enc(&text)));
@@ -563,7 +563,7 @@ fn applied_settings_take_effect_in_the_simulated_car() {
     assert!(before > 0.75, "at the shipped limit (1 m/s): {before}");
 
     let page = r.get("/settings").text();
-    r.submit("/settings", &page_form(&page, &[("teleop.max_speed", "0.5"), ("camera.fps", "15")]));
+    r.submit("/settings", &page_form(&page, &[("teleop.max_speed", "0.5"), ("camera.fps", "20")]));
     let page = r.get("/settings").text();
     assert!(page.contains("[teleop] max_speed") && page.contains("[camera] fps"), "pending, on the page");
     assert!(field(&page, "camera", "fps").contains("saved: in force after a restart"));
@@ -627,7 +627,8 @@ fn music_is_uploaded_listed_and_deleted_within_its_folders() {
     assert!(msg.starts_with("Music saved: "), "{msg}");
     let cruise: Vec<String> = std::fs::read_dir(r.music.join("cruise")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
     assert_eq!(cruise.len(), 2, "{cruise:?}");
-    assert!(cruise.iter().all(|n| n.is_ascii() && !n.contains('/') && !n.contains("..") && !n.contains('?')), "{cruise:?}");
+    assert!(cruise.contains(&"escape.mp3".to_string()), "the name without its path: {cruise:?}");
+    assert!(cruise.iter().all(|n| !n.contains('/') && !n.contains("..") && !n.contains('?')), "{cruise:?}");
     assert!(cruise.iter().any(|n| n.to_lowercase().ends_with(".wav")));
     assert!(!r.music.parent().unwrap().join("escape.mp3").exists() && !r.music.join("escape.mp3").exists());
     for n in &cruise {
@@ -643,11 +644,17 @@ fn music_is_uploaded_listed_and_deleted_within_its_folders() {
     assert_eq!(std::fs::read_dir(r.music.join("cruise")).unwrap().count(), 2);
     assert!(!r.music.parent().unwrap().join("routes").join("a.wav").exists());
 
-    // Too large: refused before it is stored.
+    // Too large: a byte over the limit is not stored; far over it, not even read.
     let big = vec![0u8; MAX_MUSIC_BYTES as usize + 1];
     let reply = r.multipart("/settings/music", &[("folder", None, b"idle"), ("file", Some("big.mp3"), &big)]);
+    assert_eq!(reply.status, 303);
+    let msg = shown_message(&r.get("/settings?r=1").text());
+    assert!(msg.starts_with("Music not saved") && r.get("/settings?r=1").text().contains("is larger than 30 MB"), "{msg}");
+    let bigger = vec![0u8; MAX_MUSIC_BYTES as usize + 200 * 1024];
+    let reply = r.multipart("/settings/music", &[("folder", None, b"idle"), ("file", Some("big.mp3"), &bigger)]);
     assert_eq!(reply.status, 413);
     assert!(!r.music.join("idle").join("big.mp3").exists());
+    assert!(std::fs::read_dir(r.music.join("idle")).map_or(true, |d| d.count() == 0), "no part file left");
 
     // Delete: only a listed file, in its folder.
     std::fs::write(r.dir_file("keep.txt"), b"x").unwrap();
@@ -670,4 +677,25 @@ impl Rig {
     fn dir_file(&self, name: &str) -> PathBuf {
         self.music.parent().unwrap().join(name)
     }
+}
+
+/// A reply sent in chunks (a large page), put back together.
+fn dechunked(mut r: Reply) -> Reply {
+    if !r.header("Transfer-Encoding").is_some_and(|t| t.eq_ignore_ascii_case("chunked")) {
+        return r;
+    }
+    let mut out = Vec::new();
+    let mut rest = &r.body[..];
+    loop {
+        let line_end = rest.windows(2).position(|w| w == b"\r\n").expect("a chunk size");
+        let size = usize::from_str_radix(String::from_utf8_lossy(&rest[..line_end]).split(';').next().unwrap().trim(), 16).expect("a hex chunk size");
+        rest = &rest[line_end + 2..];
+        if size == 0 {
+            break;
+        }
+        out.extend_from_slice(&rest[..size]);
+        rest = &rest[size + 2..];
+    }
+    r.body = out;
+    r
 }

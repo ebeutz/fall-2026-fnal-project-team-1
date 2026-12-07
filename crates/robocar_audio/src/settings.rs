@@ -257,7 +257,8 @@ impl Settings {
         Ok(Some(match self.kind(table, doc) {
             Kind::Bool => toml::Value::Boolean(matches!(t, "true" | "on" | "1")),
             Kind::Int => toml::Value::Integer(t.parse().map_err(|_| format!("{name}: \"{t}\" is not a whole number"))?),
-            Kind::Float => toml::Value::Float(t.parse().map_err(|_| format!("{name}: \"{t}\" is not a number"))?),
+            // Not inf or nan: a form has no use for them, whatever a loader lets through.
+            Kind::Float => toml::Value::Float(t.parse().ok().filter(|f: &f64| f.is_finite()).ok_or_else(|| format!("{name}: \"{t}\" is not a number"))?),
             Kind::Text | Kind::Choice(_) => toml::Value::String(text.trim_matches(['\r', '\n']).to_string()),
             Kind::List => toml::Value::Array(t.split(['\n', ',']).map(str::trim).filter(|s| !s.is_empty()).map(|s| toml::Value::String(s.to_string())).collect()),
             Kind::Raw if t.is_empty() => return Err(format!("{name}: a value is needed")),

@@ -77,6 +77,11 @@ impl App {
         };
         let method = request.method().clone();
         let is_get = matches!(method, Method::Get | Method::Head);
+        // Only this page's own forms: `X-Car-Request` (enough for the main page's API) is
+        // not, since nothing but a form changes settings.
+        if method == Method::Post && !same_origin(request) {
+            return text(403, "Forbidden");
+        }
         macro_rules! body {
             ($limit:expr) => {
                 match read_bytes(request, $limit) {
