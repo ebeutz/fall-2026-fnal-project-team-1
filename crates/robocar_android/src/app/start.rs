@@ -13,13 +13,14 @@ use crate::media::sensors::Sensors;
 use android_activity::AndroidApp;
 use image::RgbImage;
 use robocar_audio::camera::{CameraFeed, LatestFrame};
+use robocar_audio::settings::Settings;
 use robocar_audio::web::EstopTaps;
-use robocar_audio::{Audio, AudioConfig, AudioHandle, Speaker, Synthesizer, Voice};
+use robocar_audio::{Audio, AudioHandle, Speaker, Synthesizer, Voice};
 use robocar_autonomy::audio_policy::Mood;
 use robocar_core::car::{Car, Dirs};
 use robocar_core::drive::Drive;
 use robocar_core::msgs::Detections;
-use robocar_sim::{Hooks, SimConfig, Simulator, WithSimulator};
+use robocar_sim::{Hooks, Simulator, WithSimulator};
 use robocar_vision::DetectorConfig;
 use std::ffi::CStr;
 use std::io::Read;
@@ -71,6 +72,9 @@ pub struct Shared {
     /// The simulated car, VESC and sensors (`[simulator]`), for trying the app without the
     /// car: on only when turned on, and only while no real VESC is connected.
     pub sim: Arc<Simulator>,
+    /// `[detector]` settings applied on the website's Settings page, for the detector
+    /// thread to take before its next frame.
+    pub new_detector_cfg: Arc<Mutex<Option<DetectorConfig>>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -222,7 +226,7 @@ fn read_asset(app: &AndroidApp, name: &CStr) -> Option<String> {
 }
 
 /// robocar.toml: the user's copy in the shared folder (put there from the APK at the
-/// first start, so it can be edited over USB), else the APK's.
+/// first start, so it can be edited on the website's Settings page or over USB), else the APK's.
 fn load_config_text(app: &AndroidApp, dirs: &AppDirs, errors: &mut Vec<String>) -> String {
     let path = dirs.user().join("robocar.toml");
     match copy_default_config(app, &path) {
@@ -268,30 +272,11 @@ fn start(app: &AndroidApp, process: &'static Process) -> Arc<Shared> {
     // Configuration: each part parses its own tables; a part with an error runs on its
     // defaults and the error is shown on the screen.
     let mut errors = Vec::new();
+    // (`robocar_config::load`: the same loaders the website's Settings page checks with.)
     let text = load_config_text(app, &dirs, &mut errors);
-    let split = config::split(&text);
-    errors.extend(split.errors.iter().cloned());
-    let core_cfg = config::core_config(&text, &mut errors);
-    let audio_cfg = AudioConfig::from_toml(&text).unwrap_or_else(|e| {
-        errors.push(e);
-        AudioConfig::default()
-    });
-    // Camera view values it cannot use: their defaults, and on the screen.
-    let (audio_cfg, audio_errors) = audio_cfg.checked();
-    errors.extend(audio_errors);
-    let detector_cfg: DetectorConfig = toml::Value::Table(split.detector.clone()).try_into().unwrap_or_else(|e| {
-        errors.push(format!("robocar.toml [detector]: {e}"));
-        DetectorConfig::default()
-    });
-    // Values it cannot use (nan, a camera not above the ground): on the screen, as above.
-    let (detector_cfg, detector_errors) = detector_cfg.checked();
-    errors.extend(detector_errors);
-    let camera_cfg: CameraConfig = toml::Value::Table(split.camera.clone()).try_into().unwrap_or_else(|e| {
-        errors.push(format!("robocar.toml [camera]: {e}"));
-        CameraConfig::default()
-    });
-    let (sim_cfg, sim_errors) = SimConfig::from_table(&split.simulator);
-    errors.extend(sim_errors);
+    let loaded = robocar_config::load(&text);
+    errors.extend(loaded.errors.iter().cloned());
+    let robocar_config::Loaded { core: core_cfg, audio: audio_cfg, detector: detector_cfg, camera: camera_cfg, sim: sim_cfg, .. } = loaded;
     for e in &errors {
         log::error!("{e}");
     }
@@ -344,6 +329,18 @@ fn start(app: &AndroidApp, process: &'static Process) -> Arc<Shared> {
     let sim = Simulator::new(car.clone(), sim_cfg, vesc_cfg, routes.clone(), hooks);
     sim.spawn();
 
+    // The website's Settings page: the file in the shared folder, put in force here (the
+    // car rebuilt, the sound and the detector told) without restarting the app.
+    let new_detector_cfg: Arc<Mutex<Option<DetectorConfig>>> = Arc::default();
+    let to_detector = new_detector_cfg.clone();
+    let live = robocar_config::Live {
+        car: car.clone(),
+        audio: audio.clone(),
+        detector: Some(Box::new(move |cfg| *lock(&to_detector) = Some(cfg))),
+        restart_how: "Android cannot restart the app cleanly from here: Settings → Apps → Robocar → Force stop, then open the app again.".into(),
+    };
+    let settings = Arc::new(Settings::new(user.join("robocar.toml"), robocar_config::SHIPPED.to_string(), text, Box::new(live)));
+
     let shared = Arc::new(Shared {
         car,
         sensors: Sensors::start(),
@@ -354,6 +351,7 @@ fn start(app: &AndroidApp, process: &'static Process) -> Arc<Shared> {
         camera_cfg,
         listen: audio_cfg.listen.clone(),
         sim,
+        new_detector_cfg,
     });
 
     let model = dirs.files.join("models").join(MODEL_ASSET.to_string_lossy().as_ref());
@@ -362,7 +360,7 @@ fn start(app: &AndroidApp, process: &'static Process) -> Arc<Shared> {
     let drive = Arc::new(WithSimulator { drive: paused, sim: shared.sim.clone() });
     // The website's camera view ends its streams while the app is in the background.
     let camera = Arc::new(CameraFeed::new(audio_cfg.feed(), shared.frames.clone()).with_paused(move || process.paused()));
-    workers::spawn_web(&shared, drive, audio, routes, process.taps.clone(), camera);
+    workers::spawn_web(&shared, drive, audio, routes, process.taps.clone(), camera, settings);
     shared
 }
 

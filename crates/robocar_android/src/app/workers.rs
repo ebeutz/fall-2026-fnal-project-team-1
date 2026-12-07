@@ -11,6 +11,7 @@ use crate::jni::usb::{Found, UsbHost};
 use crate::media::camera::{lighting_without_camera, Camera};
 use android_activity::AndroidApp;
 use robocar_audio::camera::CameraFeed;
+use robocar_audio::settings::Settings;
 use robocar_audio::{web, Audio};
 use robocar_core::drive::Drive;
 use robocar_core::msgs::Fix;
@@ -45,11 +46,11 @@ pub fn spawn_all(shared: &Arc<Shared>, app: AndroidApp, detector_cfg: DetectorCo
 
 /// The website, as robocar-audio served it on the Pi. Anyone on the phone's network (its
 /// Wi-Fi or hotspot) can reach it.
-pub fn spawn_web(shared: &Arc<Shared>, drive: Arc<dyn Drive>, audio: Arc<Audio>, routes_dir: PathBuf, estop_taps: Arc<web::EstopTaps>, camera: Arc<CameraFeed>) {
+pub fn spawn_web(shared: &Arc<Shared>, drive: Arc<dyn Drive>, audio: Arc<Audio>, routes_dir: PathBuf, estop_taps: Arc<web::EstopTaps>, camera: Arc<CameraFeed>, settings: Arc<Settings>) {
     let s = shared.clone();
     spawn("web", move || {
         let listen = s.listen.clone();
-        let app = web::App { audio, drive, routes_dir, estop_taps, results: Default::default(), camera };
+        let app = web::App { audio, drive, routes_dir, estop_taps, results: Default::default(), camera, settings: Some(settings) };
         s.status().web = format!("website on port {}", net::listen_port(&listen));
         if let Err(e) = web::serve(app, &listen, 4) {
             log::error!("website on {listen}: {e}");
@@ -144,6 +145,11 @@ fn detector_loop(s: Arc<Shared>, app: AndroidApp, cfg: DetectorConfig, model: Pa
         if s.car.take_recalibrate_request() {
             log::info!("camera: recalibrating (asked on the website)");
             detector.recalibrate();
+        }
+        // Settings applied on the website (its thresholds and geometry; the model stays).
+        let new_cfg = s.new_detector_cfg.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(new_cfg) = new_cfg {
+            detector.reconfigure(new_cfg);
         }
         let calibration = detector.calibration_summary();
         s.car.set_camera_calibration(calibration.clone());

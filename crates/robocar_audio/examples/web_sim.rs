@@ -1,7 +1,9 @@
 //! The phone website against the real car (`robocar_core::car::Car`) driving the app's
 //! simulator (`robocar_sim::Simulator`), wired as `robocar_android`'s `app::start` wires
 //! them, without the phone: for driving the website from a browser (by hand, or with a
-//! browser automation script) and watching the simulated car react.
+//! browser automation script) and watching the simulated car react. The drive page,
+//! `/drive`, drives the simulated car by joystick or keys (turn the simulator on and release
+//! the emergency stop first, on the main page).
 //!
 //! ```text
 //! cargo run -p robocar_audio --example web_sim
@@ -22,15 +24,19 @@
 //! - `quit`.
 //!
 //! Environment: `LISTEN` (default `127.0.0.1:8000`), `DATA_DIR` (default: a folder under
-//! the system temp directory; routes in `routes/`, music in `music/`).
+//! the system temp directory; routes in `routes/`, music in `music/`, and the settings in
+//! `files/robocar.toml`, a copy of the shipped file made at the first start, read as the
+//! app reads it and edited on the website's Settings page; its `[audio] listen` is not
+//! used here, `LISTEN` is). Without `start_lat`/`start_lon` under `[simulator]` the
+//! simulated car starts on the UCSD campus.
 
 use image::{Rgb, RgbImage};
 use robocar_audio::audio::{Audio, AudioHandle, Synthesizer, Voice};
-use robocar_audio::camera::{self, CameraFeed, FeedConfig, LatestFrame};
+use robocar_audio::camera::{self, CameraFeed, LatestFrame};
 use robocar_audio::web::{self, EstopTaps};
 use robocar_autonomy::audio_policy::Mood;
 use robocar_core::car::{Car, Dirs};
-use robocar_core::config::Config;
+use robocar_audio::settings::Settings;
 use robocar_core::drive::{Drive, DriveSnapshot, RemoteInput, RemoteView};
 use robocar_core::msgs::{Detection, Detections};
 use robocar_sim::{Hooks, SimConfig, Simulator, WithSimulator};
@@ -212,8 +218,25 @@ fn main() {
         std::fs::create_dir_all(music.join(m.folder())).expect("music folder");
     }
 
-    let audio = Arc::new(Audio::new(Some(virtual_device()), music, Voice::default(), 0.6, true, true, Box::new(PrintSynth), cache));
-    let car = Car::start(Config::default(), Dirs { routes: routes.clone(), data: learnt }, Arc::new(AudioHandle(audio.clone())));
+    // The settings, as on the phone: the shipped file copied once, then read as the app
+    // reads it (a table with an error runs on its defaults, and the error is printed).
+    let config_file = data.join("files").join("robocar.toml");
+    if !config_file.exists() {
+        std::fs::create_dir_all(data.join("files")).expect("files folder");
+        std::fs::write(&config_file, robocar_config::SHIPPED).expect("robocar.toml");
+    }
+    let config_text = std::fs::read_to_string(&config_file).unwrap_or_else(|e| {
+        say(&format!("{}: {e}; using the shipped robocar.toml", config_file.display()));
+        robocar_config::SHIPPED.to_string()
+    });
+    let loaded = robocar_config::load(&config_text);
+    for e in &loaded.errors {
+        say(&format!("config error: {e}"));
+    }
+    let a = &loaded.audio;
+    let audio = Arc::new(Audio::new(Some(virtual_device()), music, a.voice(), a.volume, a.auto_music, a.announcements, Box::new(PrintSynth), cache));
+    let car = Car::start(loaded.core.clone(), Dirs { routes: routes.clone(), data: learnt }, Arc::new(AudioHandle(audio.clone())));
+    car.set_announce_detections(a.announce_detections);
     let taps = Arc::new(EstopTaps::default());
     let hooks = {
         let (car, taps) = (car.clone(), taps.clone());
@@ -225,8 +248,11 @@ fn main() {
             field_at: Box::new(|_, _| None),
         }
     };
-    let sim_cfg = SimConfig { start_lat: Some(32.8801), start_lon: Some(-117.2340), start_heading: Some(90.0), ..SimConfig::default() };
-    let sim = Simulator::new(car.clone(), sim_cfg, Config::default().vesc.clone(), routes.clone(), hooks);
+    let mut sim_cfg: SimConfig = loaded.sim.clone();
+    if sim_cfg.start().is_none() {
+        (sim_cfg.start_lat, sim_cfg.start_lon, sim_cfg.start_heading) = (Some(32.8801), Some(-117.2340), sim_cfg.start_heading.or(Some(90.0)));
+    }
+    let sim = Simulator::new(car.clone(), sim_cfg, loaded.core.vesc.clone(), routes.clone(), hooks);
     sim.spawn();
     // The app has looked for a VESC and found none.
     sim.set_real_vesc(false);
@@ -276,11 +302,15 @@ fn main() {
     }
 
     let in_background = background.clone();
+    // The Settings page: the file above, the app's loaders, applied to this car.
+    let live = robocar_config::Live { car: car.clone(), audio: audio.clone(), detector: None, restart_how: "Here: stop web_sim (Ctrl+C) and run it again. On the phone: Settings → Apps → Robocar → Force stop, then open the app.".into() };
+    let settings = Arc::new(Settings::new(config_file.clone(), robocar_config::SHIPPED.to_string(), config_text, Box::new(live)));
+    say(&format!("settings page on http://{listen}/settings, file {}", config_file.display()));
     let drive = Arc::new(WithSimulator { drive: Arc::new(Paused { car, background }), sim });
     say(&format!("website on http://{listen}, data in {}", data.display()));
     say(&format!("drive page (hold to drive, no code needed) on http://{listen}/drive"));
-    let camera = Arc::new(CameraFeed::new(FeedConfig::default(), frames).with_paused(move || in_background.load(Ordering::SeqCst)));
-    let app = web::App { audio, drive, routes_dir: routes, estop_taps: taps, results: Default::default(), camera };
+    let camera = Arc::new(CameraFeed::new(loaded.audio.feed(), frames).with_paused(move || in_background.load(Ordering::SeqCst)));
+    let app = web::App { audio, drive, routes_dir: routes, estop_taps: taps, results: Default::default(), camera, settings: Some(settings) };
     if let Err(e) = web::serve(app, &listen, 4) {
         eprintln!("website: {e}");
         std::process::exit(1);

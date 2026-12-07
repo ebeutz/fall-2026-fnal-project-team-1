@@ -99,7 +99,7 @@
       .then(({ ok, j }) => {
         if (!ok) {
           refused = true;
-          setText('net', j.error || 'The car refused the command.');
+          setText('net', 'Not driving: ' + (j.error || 'the car refused the command') + '. Let go, and try again later.');
         } else {
           setText('net', '');
         }

@@ -35,6 +35,9 @@ use crate::audio::{Audio, Outcome, Status};
 use crate::camera::{self, CameraFeed, Overlay};
 use robocar_core::drive::{Drive, DriveSnapshot, SimSnapshot};
 
+/// The Settings page (`/settings`): robocar.toml, the music files, the learnt values.
+mod settings_pages;
+
 const MAX_BODY_BYTES: u64 = 16 * 1024;
 const MAX_UPLOAD_BYTES: u64 = 4 * 1024 * 1024;
 /// Requests announcing a larger body than this are refused unread (see `App::handle`).
@@ -286,6 +289,9 @@ pub struct App {
     pub results: Results,
     /// The live camera view (`camera.rs`); `Default::default()`: on, with no camera.
     pub camera: Arc<CameraFeed>,
+    /// The Settings page's file and the app's loaders (`crate::settings`);
+    /// `Default::default()`: none (the page says so).
+    pub settings: Option<Arc<crate::settings::Settings>>,
 }
 
 /// Serve requests on `addr`, taking them off the listener with `workers` threads. Blocks
@@ -1029,6 +1035,8 @@ impl App {
         match (path, method) {
             ("/", Method::Get | Method::Head) => self.page(query, client),
             ("/api/status", Method::Get | Method::Head) => self.status_json(),
+            // The Settings page and its forms (`settings_pages.rs`).
+            (p, _) if settings_pages::handles(p) => self.settings_route(request, p, query, client),
             // The drive page and its endpoints (`remote.rs`).
             (p, m) if crate::remote::handles(p, &m) => crate::remote::reply(&*self.drive, request, client),
             (camera::STILL_PATH | camera::STREAM_PATH, _) if !self.camera.enabled() => text(404, "The camera view is turned off (camera_feed = false under [audio] in robocar.toml)"),
@@ -1670,7 +1678,7 @@ mod tests {
         save_route(&dir, Some("loop"), None, "32.88,-117.23\n32.881,-117.231").unwrap();
         let drive = Arc::new(FakeDrive(Mutex::new(Vec::new())));
         let audio = Arc::new(Audio::new(None, dir.clone(), Default::default(), 0.5, true, true, Box::new(Espeak), dir.join("tmp")));
-        let app = App { audio, drive: drive.clone(), routes_dir: dir.clone(), estop_taps: Default::default(), results: Default::default(), camera: Default::default() };
+        let app = App { audio, drive: drive.clone(), routes_dir: dir.clone(), estop_taps: Default::default(), results: Default::default(), camera: Default::default(), settings: Default::default() };
         assert_eq!(app.drive_action("start", Some("loop"), None, None), DriveOutcome::Sent);
         assert_eq!(app.drive_action("start", Some("nope"), None, None), DriveOutcome::UnknownRoute);
         assert_eq!(app.drive_action("estop", None, None, None), DriveOutcome::EStopOn);
@@ -1709,7 +1717,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let drive = Arc::new(FakeDrive(Mutex::new(Vec::new())));
         let audio = Arc::new(Audio::new(None, dir.clone(), Default::default(), 0.5, true, true, Box::new(Espeak), dir.join("tmp")));
-        let app = App { audio, drive: drive.clone(), routes_dir: dir.clone(), estop_taps: Default::default(), results: Default::default(), camera: Default::default() };
+        let app = App { audio, drive: drive.clone(), routes_dir: dir.clone(), estop_taps: Default::default(), results: Default::default(), camera: Default::default(), settings: Default::default() };
         (app, drive, dir)
     }
 
@@ -1779,7 +1787,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let car = Arc::new(SlowRelease { estop: true.into(), releasing: Mutex::new(Some(tx)) });
         let (plain, _, dir) = test_app("estop-race");
-        let app = Arc::new(App { audio: plain.audio.clone(), drive: car.clone(), routes_dir: dir.clone(), estop_taps: Default::default(), results: Default::default(), camera: Default::default() });
+        let app = Arc::new(App { audio: plain.audio.clone(), drive: car.clone(), routes_dir: dir.clone(), estop_taps: Default::default(), results: Default::default(), camera: Default::default(), settings: Default::default() });
         let releasing = {
             let app = app.clone();
             thread::spawn(move || app.drive_action("release", None, None, None))
@@ -2016,7 +2024,7 @@ mod tests {
         let (plain, _, dir) = test_app("fuzz");
         save_route(&dir, Some("loop"), None, "32.88,-117.23\n32.881,-117.231").unwrap();
         let car = Arc::new(SetDrive(Mutex::new(DriveSnapshot::default()), Mutex::new(None)));
-        let app = App { audio: plain.audio.clone(), drive: car.clone(), routes_dir: dir.clone(), estop_taps: Default::default(), results: Default::default(), camera: Default::default() };
+        let app = App { audio: plain.audio.clone(), drive: car.clone(), routes_dir: dir.clone(), estop_taps: Default::default(), results: Default::default(), camera: Default::default(), settings: Default::default() };
         let numbers = [0.0, -0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e300, -1e300, 1e-300, 32.88, -117.23, 4.5, f64::MAX, f64::MIN_POSITIVE];
         let texts = ["", "ünïcødé 🚗 \u{2028}\u{2029}", "<script>alert(1)</script>", "\"'&<>{{status}}{{", "\u{0}\u{1}\u{1f}\u{7f}", "loop", "loop (reversed)", "x\ny\r\nz\t"];
         let long = "é".repeat(5000);

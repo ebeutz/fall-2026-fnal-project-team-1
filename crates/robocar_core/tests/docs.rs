@@ -162,7 +162,7 @@ const TABLES: [(&str, &str, &str); 8] = [
     ("navigator", "NavConfig", include_str!("../src/config.rs")),
     ("detector", "DetectorConfig", include_str!("../../robocar_vision/src/lib.rs")),
     ("audio", "AudioConfig", include_str!("../../robocar_audio/src/config.rs")),
-    ("camera", "CameraConfig", include_str!("../../robocar_android/src/media/camera.rs")),
+    ("camera", "CameraConfig", include_str!("../../robocar_config/src/camera.rs")),
     ("simulator", "SimConfig", include_str!("../../robocar_sim/src/config.rs")),
 ];
 
@@ -175,7 +175,7 @@ fn the_shipped_file_names_every_field_of_every_table() {
     let doc: toml::Table = SHIPPED.parse().unwrap();
     let tables: BTreeSet<&str> = doc.keys().map(String::as_str).collect();
     assert_eq!(tables, TABLES.iter().map(|t| t.0).collect(), "the tables of config/robocar.toml");
-    let app = include_str!("../../robocar_android/src/app/config.rs");
+    let app = include_str!("../../robocar_config/src/split.rs");
     for (table, _, _) in TABLES {
         assert!(app.contains(&format!("\"{table}\"")), "the app does not know [{table}]");
     }

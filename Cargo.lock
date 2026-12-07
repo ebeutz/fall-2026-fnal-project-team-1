@@ -1378,6 +1378,7 @@ dependencies = [
  "ndk-sys",
  "robocar_audio",
  "robocar_autonomy",
+ "robocar_config",
  "robocar_core",
  "robocar_sim",
  "robocar_vision",
@@ -1395,6 +1396,7 @@ dependencies = [
  "libc",
  "log",
  "robocar_autonomy",
+ "robocar_config",
  "robocar_core",
  "robocar_sim",
  "rodio",
@@ -1402,6 +1404,7 @@ dependencies = [
  "serde_json",
  "tiny_http",
  "toml",
+ "toml_edit",
 ]
 
 [[package]]
@@ -1410,6 +1413,19 @@ version = "0.1.0"
 dependencies = [
  "serde_json",
  "unicode-normalization",
+]
+
+[[package]]
+name = "robocar_config"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "robocar_audio",
+ "robocar_core",
+ "robocar_sim",
+ "robocar_vision",
+ "serde",
+ "toml",
 ]
 
 [[package]]
@@ -1928,6 +1944,7 @@ dependencies = [
  "indexmap",
  "toml_datetime 1.1.3+spec-1.1.0",
  "toml_parser",
+ "toml_writer",
  "winnow 1.0.5",
 ]
 

@@ -63,7 +63,10 @@ fn every_endpoint_answers_its_methods_and_nothing_else() {
 
     // Posting endpoints refuse other methods, even from a trusted client.
     for path in POST_ONLY {
-        assert_eq!(s.get(path).status, 405, "GET {path}");
+        // GET /drive is the drive page (website_driving.rs); this car has no website
+        // driving, so it is not there.
+        let get = if path == "/drive" { 404 } else { 405 };
+        assert_eq!(s.get(path).status, get, "GET {path}");
         for method in ["PUT", "DELETE", "PATCH", "OPTIONS"] {
             let r = raw(s.port, &request(method, path, &[("X-Car-Request", "1")], b""));
             assert_eq!(r.status, 405, "{method} {path}");
@@ -761,14 +764,16 @@ fn every_echoed_string_is_escaped_on_the_page_and_exact_in_the_status() {
     let s = site("injection");
     // A music file whose name is markup (copied over USB).
     std::fs::write(s.music.join("<b onmouseover=alert(6)>x'\".mp3"), b"").unwrap();
-    let base_forms = s.page().matches("<form").count();
+    let base_page = s.page();
+    let base_forms = base_page.matches("<form").count();
     for p in HOSTILE {
         *s.car.snapshot.lock().unwrap() = hostile_snapshot(p);
         let page = s.page();
         // ("{{...}}" has nothing to escape: it must show as itself, checked below.)
         assert!(!p.contains(['<', '"', '\'']) || !page.contains(p), "{p:?} is on the page as markup");
+        // (The page's own tags only: the camera view is an <img>.)
         for tag in ["<script", "<img", "<svg", "<b onmouseover", "<a href=\"javascript", "'onmouseover='"] {
-            assert!(!page.contains(tag), "{tag} from {p:?} reached the page");
+            assert!(page.matches(tag).count() <= base_page.matches(tag).count(), "{tag} from {p:?} reached the page");
         }
         assert!(page.contains("&lt;") || page.contains("&#39;") || p.starts_with("{{"), "{p:?}: nothing escaped?");
         // The template is filled in once: text that looks like a placeholder stays text.

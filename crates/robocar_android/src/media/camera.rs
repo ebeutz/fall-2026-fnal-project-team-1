@@ -23,46 +23,10 @@
 
 use super::orientation::LensGeometry;
 use robocar_core::msgs::Lighting;
-use serde::Deserialize;
 use std::time::{Duration, Instant};
 
-/// The `[camera]` table of robocar.toml.
-#[derive(Deserialize, Clone, Debug, PartialEq)]
-#[serde(default, deny_unknown_fields)]
-pub struct CameraConfig {
-    /// Wanted stream size in the sensor's own (usually landscape) orientation; the nearest
-    /// size the camera offers is used.
-    pub width: u32,
-    pub height: u32,
-    /// Frames per second handed to the detector; the camera is asked for a frame-rate range
-    /// near this and extra frames are dropped before conversion.
-    pub fps: u32,
-    /// The phone's flashlight as a headlight: lit when the scene is dark ("auto"), always
-    /// while the camera streams ("on"), or never ("off").
-    pub torch: TorchMode,
-    /// "auto" lights the torch once the scene is darker than `torch_on_lux` and puts it out
-    /// once it is brighter than `torch_off_lux` (lux, as the camera estimates them, see
-    /// `camera_lux`). The gap is wide because the torch brightens the picture it is judged
-    /// by; `torch_off_lux` is taken as at least twice `torch_on_lux`.
-    pub torch_on_lux: f32,
-    pub torch_off_lux: f32,
-}
-
-impl Default for CameraConfig {
-    fn default() -> Self {
-        CameraConfig { width: 640, height: 480, fps: 15, torch: TorchMode::Auto, torch_on_lux: 5.0, torch_off_lux: 50.0 }
-    }
-}
-
-/// `[camera] torch`.
-#[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum TorchMode {
-    #[default]
-    Auto,
-    On,
-    Off,
-}
+/// The `[camera]` table of robocar.toml (in robocar_config, which the website's checks use).
+pub use robocar_config::camera::{CameraConfig, TorchMode};
 
 /// The offered size nearest to `want`, comparing width and height ratios on a log scale (so
 /// 1280x960 and 320x240 are equally far from 640x480, and a different aspect ratio counts).

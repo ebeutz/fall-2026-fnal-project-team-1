@@ -169,9 +169,22 @@ fn numbers_parse_whatever_their_size() {
             _ => continue,
         };
         for v in vals {
+            // The one range the parser checks: the website's dead-man timeout (a decision:
+            // a lost phone must not drive on for long, nor Wi-Fi hiccups stop the car).
+            if (t, key.as_str()) == ("teleop", "web_timeout") {
+                let e = Config::from_toml(&one(t, &key, v)).unwrap_err();
+                assert!(e.contains("web_timeout") && e.contains("0.2 to 1"), "{e}");
+                continue;
+            }
             Config::from_toml(&one(t, &key, v)).unwrap_or_else(|e| panic!("[{t}] {key} = {v}: {e}"));
         }
     }
+    for ok in ["0.2", "0.4", "1.0"] {
+        assert!(Config::from_toml(&one("teleop", "web_timeout", ok)).is_ok(), "{ok}");
+    }
+    // A table with an error runs on its defaults, as any.
+    let (c, errors) = Config::from_toml_tables("[teleop]\nmax_speed = 0.5\nweb_timeout = 5.0\n");
+    assert_eq!((errors.len(), c.teleop.max_speed, c.teleop.web_timeout), (1, 1.0, 0.4));
     let c = Config::from_toml("[safety]\nmax_speed = 1e300\ndecel = -1.0\n[navigator]\ncruise_speed = 0.0\n").unwrap();
     assert_eq!((c.safety.max_speed, c.safety.decel, c.navigator.cruise_speed), (1e300, -1.0, 0.0));
 }

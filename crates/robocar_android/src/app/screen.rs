@@ -80,7 +80,8 @@ impl Line {
 
 /// The priorities of `Car::screen_lines` (robocar_core), which come in a known order: the
 /// simulation notice, the navigation line (the first without a '!'), the safety governor,
-/// the GPS, the camera, the VESC, the controller, the phone's sensors, the car's alert.
+/// the GPS, the camera, the VESC, the controller, who drives from the website, the phone's
+/// sensors, the car's alert.
 pub fn car_lines(lines: Vec<String>) -> impl Iterator<Item = Line> {
     let mut nav_seen = false;
     lines.into_iter().map(move |text| {
@@ -95,7 +96,7 @@ pub fn car_lines(lines: Vec<String>) -> impl Iterator<Item = Line> {
             Priority::Safety
         } else if text.starts_with("GPS") {
             Priority::Gps
-        } else if text.starts_with("VESC") || text.starts_with("controller") {
+        } else if text.starts_with("VESC") || text.starts_with("controller") || text.starts_with("website driving") {
             Priority::Driving
         } else {
             Priority::Sensors
@@ -1073,6 +1074,37 @@ mod tests {
         // The navigation line is the first one, whatever its words ("waiting for GPS fix").
         let l: Vec<Line> = car_lines(vec!["waiting for GPS fix".into(), "GPS: no fix".into(), "safety clear".into()]).collect();
         assert_eq!(l.iter().map(|l| l.priority).collect::<Vec<_>>(), [Driving, Gps, Safety]);
+    }
+
+    /// Someone driving from the website: the real car's screen line says who, it is a
+    /// driving line (as the controller's), and a phone draws it among the first.
+    #[test]
+    fn the_website_driver_is_on_the_screen() {
+        use robocar_core::car::{Car, Dirs};
+        use robocar_core::drive::{Drive, RemoteInput};
+        let dir = std::env::temp_dir().join(format!("robocar-screen-web-{}", std::process::id()));
+        let dirs = Dirs { routes: dir.join("routes"), data: dir.join("data") };
+        let car = Car::start(robocar_core::Config::default(), dirs, std::sync::Arc::new(robocar_core::platform::Silent));
+        let held = Some(RemoteInput { throttle: 0.5, steer: 0.0, turbo: false });
+        let until = Instant::now() + std::time::Duration::from_secs(3);
+        let mut lines = Vec::new();
+        while Instant::now() < until && !lines.iter().any(|l: &String| l.starts_with("website driving")) {
+            car.remote_drive("browser", "192.168.1.23", held).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            lines = car.screen_lines();
+        }
+        car.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut lines: Vec<Line> = car_lines(lines).collect();
+        let web = lines.iter().find(|l| l.text == "website driving: 192.168.1.23").unwrap_or_else(|| panic!("{lines:?}"));
+        assert_eq!(web.priority, Priority::Driving);
+        // As the app shows it, among its own lines: in the lines a phone in portrait draws.
+        lines.extend(driving_lines().into_iter().skip(2));
+        let f = frame_with(1080, 2400, 420, Insets::default(), false, None, &lines);
+        let mut sorted: Vec<&Line> = lines.iter().collect();
+        sorted.sort_by_key(|l| l.priority);
+        let at = sorted.iter().position(|l| l.text.starts_with("website driving")).unwrap();
+        assert!(at < f.layout.lines_shown, "line {at} of {} shown", f.layout.lines_shown);
     }
 
     #[test]

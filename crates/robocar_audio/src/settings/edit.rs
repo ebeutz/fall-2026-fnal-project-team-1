@@ -54,7 +54,13 @@ pub fn float_text(f: f64) -> String {
     if !f.is_finite() {
         return if f.is_nan() { "nan".into() } else if f > 0.0 { "inf".into() } else { "-inf".into() };
     }
-    let short = if (f as f32) as f64 == f && f.abs() < 1e30 { format!("{}", f as f32) } else { format!("{f}") };
+    let short = if f != 0.0 && !(1e-4..1e16).contains(&f.abs()) {
+        format!("{f:e}")
+    } else if (f as f32) as f64 == f {
+        format!("{}", f as f32)
+    } else {
+        format!("{f}")
+    };
     if short.contains(['.', 'e', 'E']) {
         short
     } else {

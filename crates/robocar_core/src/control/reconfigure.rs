@@ -63,3 +63,44 @@ impl Control {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::msgs::{Detections, Gamepad};
+    use std::time::Duration;
+
+    /// Refused while the stop is released or the wheels turn; once in force the new limit
+    /// holds, the stop stays engaged and what was learnt stays.
+    #[test]
+    fn new_settings_only_with_the_stop_engaged_and_the_car_standing() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = Instant::now();
+        let at = |s: f64| t0 + Duration::from_secs_f64(s);
+        let mut c = Control::new(Config::default(), dir.path().to_path_buf(), t0);
+        let mut slower = Config::default();
+        slower.teleop.max_speed = 0.5;
+        assert!(c.reconfigure(slower.clone(), at(0.0)).unwrap_err().contains("emergency stop"));
+        c.set_estop(true, at(0.1));
+        c.on_odometry(1.0, 0.0, at(0.2));
+        assert!(!c.standing(at(0.2)));
+        assert!(c.reconfigure(slower.clone(), at(0.2)).unwrap_err().contains("moving"));
+        assert_eq!(c.cfg.teleop.max_speed, Config::default().teleop.max_speed, "nothing changed");
+        c.on_odometry(0.0, 0.0, at(0.3));
+        c.steering.set_learned(0.02, 1.1);
+        c.reconfigure(slower, at(0.3)).unwrap();
+        assert!(c.governor.estop(), "the stop stays engaged");
+        assert_eq!(c.cfg.teleop.max_speed, 0.5);
+        assert_eq!((c.steering.trim(), c.steering.gain()), (0.02, 1.1), "the steering's learnt trim and gain stay");
+
+        // Released: the controller at full throttle asks for the new limit.
+        c.set_estop(false, at(0.4));
+        let pad = Gamepad { connected: true, lb: true, left_y: 1.0, ..Default::default() };
+        let frame = Detections { stamp: at(0.4), width: 640, height: 480, inference_ms: 80.0, objects: Vec::new() };
+        c.on_detections(&frame, at(0.45));
+        c.on_gamepad(pad, at(0.45));
+        let cmd = c.tick(at(0.45)).unwrap();
+        assert_eq!(cmd.speed, 0.5);
+        assert!(cmd.steer != 0.0, "the learnt trim is used: {cmd:?}");
+    }
+}

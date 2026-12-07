@@ -7,6 +7,7 @@ pub mod audio;
 pub mod camera;
 pub mod config;
 pub mod remote;
+pub mod settings;
 pub mod speaker;
 pub mod web;
 

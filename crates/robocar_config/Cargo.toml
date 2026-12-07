@@ -1,0 +1,18 @@
+[package]
+name = "robocar_config"
+description = "robocar.toml as the app reads it: the tables split between the crates, every table loaded and checked as at the app's start, the code's defaults, and the settings put in force while running (for the website's Settings page)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+# Every machine: the app (robocar_android) and the PC harness (robocar_audio's web_sim) load
+# and check the file with the same code.
+[dependencies]
+robocar_audio.workspace = true
+robocar_core.workspace = true
+robocar_sim.workspace = true
+robocar_vision.workspace = true
+log.workspace = true
+serde.workspace = true
+toml.workspace = true

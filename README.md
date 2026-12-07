@@ -51,7 +51,8 @@ and measure where it sits (`camera_x`, `camera_height` in `robocar.toml`).
 **Drive.** Hold **LB** to drive (dead-man button), left stick up/down is the throttle,
 right stick left/right the steering, **RB** is turbo, **B** is the emergency stop. Routes,
 music and the emergency stop are on the website: **http://\<phone's Wi-Fi address\>:8000**
-(the phone's screen shows the address).
+(the phone's screen shows the address); its drive page, **/drive**, drives the car from the
+browser while a finger or a key is held ([Driving from the website](#driving-from-the-website)).
 
 Before the first drive on the ground, go through
 [First drive](#first-drive-what-only-the-car-can-settle): wheels off the ground first, then
@@ -289,7 +290,7 @@ RX/RY on pads Android has no layout file for), so there are no numbers to config
 
 `invert_throttle` and `invert_steering` under `[teleop]` flip a direction. Releasing LB
 gives one stop command, and the navigator may drive again. The controller wins over a route
-while LB is held.
+and over the website's drive page while LB is held.
 
 The steering stick asks for a circle, and the gyroscope makes the car drive it (see
 [Steering by the gyroscope](#steering-by-the-gyroscope)): the same stick turns the car the
@@ -315,6 +316,8 @@ The page has:
 
 - a large **EMERGENCY STOP** button, the E-STOP (then *Release emergency stop*, with the
   3-second rule above);
+- *Drive by joystick*: the drive page, to drive the car from the browser (see
+  [Driving from the website](#driving-from-the-website));
 - the route buttons *Start route*, *Pause*, *Resume*, *Stop* and *Drive the route back to
   its start* (called *Start*, *Pause*, ... below), cruise speed, *Go to* a point (*Drive
   straight there*), a route map and a Google Maps link, route upload, recording and
@@ -356,6 +359,53 @@ while someone watches, however many do. To keep the camera private, set
 replies are `Cache-Control: no-store` and `Cross-Origin-Resource-Policy: same-origin` (a page
 from another site cannot even show it), and a request naming the phone by a public DNS name
 gets 403, as for the rest of the website.
+
+#### Driving from the website
+
+**http://\<phone's address\>:8000/drive** (*Drive by joystick* on the main page) drives the
+car from a browser: a phone, a tablet or a laptop on the same network. The page has the
+**EMERGENCY STOP** button (a plain form: it works without JavaScript too), the live camera
+view, the car's speed, the governor's reason, the emergency stop's state and who is driving,
+and a joystick to drag with a finger or the mouse. On a laptop the arrow keys or WASD drive
+too (Space lets go, Esc is the emergency stop), and so does a controller plugged into the
+laptop, with LB held as on the car (B is the emergency stop). It is the one page of the
+website with JavaScript: one small file from the car (`/drive.js`); its Content Security
+Policy allows that file and nothing else, and every other page stays script-free.
+
+- **Hold to drive.** The car moves only while a finger, the mouse button, a key or LB is
+  held. While held, the page sends the stick 10 times a second; letting go sends a stop.
+- **Dead-man by time.** A command counts for `web_timeout` (0.4 s) under `[teleop]` (0.2
+  to 1.0; any other value is refused, and the table runs on its defaults). After that the
+  car stops, as when LB is let go, and says "Website driver gone. Stopping.": a tab hidden
+  or closed, a browser in the background, a lost Wi-Fi, a locked phone. The page also lets
+  go by itself when it is hidden or loses the focus.
+- **The controller's limits.** Full stick is `max_speed` (1.0 m/s) and `max_steering`
+  under `[teleop]`, with its `deadzone`; no turbo unless `web_turbo = true`. The governor
+  limits the speed as for the controller (obstacles, people, the camera, turning blind, the
+  dark), and the emergency stop holds whoever asks.
+- **Who wins.** The controller with LB held, then the website, then a route. Driving from
+  the page while a route runs takes over from it, and letting go (or going quiet) hands
+  back, as the controller does. When the controller takes over, the page waits until its
+  stick is let go or centred before it drives again.
+- **One driver at a time.** The page gives each browser a random session cookie (HttpOnly,
+  SameSite=Strict; it ends when the browser closes, and is worth nothing after the app
+  restarts). The first browser to drive holds the car until it has sent nothing for 5 s;
+  another one sees "Someone else (192.168.1.23) is driving" and can still press EMERGENCY
+  STOP.
+- **No code, no password.** Anyone who can reach the website can drive the car from it.
+  Use a network only the team is on, or turn it off: `web_driving = false` under
+  `[teleop]` (the page then answers 404; the main page's E-STOP stays). Commands are taken
+  only from the car's own page: the Host must name the phone (no public DNS name), the
+  `Origin` must be the page's own (or, from a browser that sends none,
+  `Sec-Fetch-Site: same-origin`), and the session cookie must be there. The E-STOP stays
+  open to everyone, as on the main page.
+- **What the car shows and says.** The car says "Website driving." when a browser starts
+  driving; its screen shows "website driving: 192.168.1.23" while it does, the main page
+  "driven from the website", and the status JSON's `driver` is `web`.
+
+The JSON behind the page: `GET /drive/status`, and `POST /drive/command` with
+`{"throttle": -1..1, "steer": -1..1}` (steer + = right; `"turbo": true` where allowed) or
+`{"release": true}`.
 
 One address may hold 64 connections at once; a connection idle for 20 s, or whose request
 header takes over 15 s to arrive, is closed. A client flooding the server from one address
@@ -938,9 +988,14 @@ What the software does not solve. Each is a decision for whoever drives the car.
 * **A silent controller is not a released controller.** A controller that goes out of range
   keeps its input device until Android drops the Bluetooth link; until then its last state,
   LB and throttle included, stays in force. Try it (first drive) and know how long it takes.
-* **The website is not a dead-man's switch.** A phone that loses the Wi-Fi does not stop a
-  route. And it has no password: anyone on the same network can drive the car from it, and
-  watch its camera (`camera_feed = false` under `[audio]` turns the camera view off).
+* **The website is a dead-man's switch for driving by joystick, not for routes.** The drive
+  page stops the car within `web_timeout` when it goes quiet, but a route started from the
+  website drives on when the phone that started it loses the Wi-Fi. A browser that keeps
+  sending while its user looks away (a key held down by something on the keyboard, a
+  stuck mouse button) keeps driving, as a controller with LB taped down would. And the
+  website has no password: anyone on the same network can drive the car from it (the drive
+  page or a route) and watch its camera (`web_driving = false` under `[teleop]` turns the
+  drive page off, `camera_feed = false` under `[audio]` the camera view).
 * **A VESC that hears nothing lets go.** If the app dies or the USB cable comes off, the
   firmware keeps the last command for its timeout (1 s by default) and then releases the
   motor without braking. A shorter timeout with a brake current is set in VESC Tool.
@@ -1094,7 +1149,10 @@ computer.
     is worse than 6 m, and on by itself after; note how often it waits and raise
     `max_position_error` only if the paths are wide enough.
 25. **E-STOP on the route**, then walk the website's phone out of Wi-Fi range while the car
-    drives: it keeps driving. The website is not a dead-man's switch; the controller's LB is.
+    drives: it keeps driving. The website is not a dead-man's switch for routes; the
+    controller's LB is. Then drive from the drive page (`/drive`) on a phone and walk it out
+    of Wi-Fi range, or lock it, while holding the joystick: the car stops within
+    `web_timeout` (0.4 s) and says "Website driver gone. Stopping.".
 26. **Cone on the route**, then a parked car beside it: round it and back, about 0.3 m from
     it.
 27. **Battery.** Note how fast the phone's battery drains while driving with the screen on

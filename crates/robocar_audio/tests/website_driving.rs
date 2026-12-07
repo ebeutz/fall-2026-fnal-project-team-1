@@ -90,7 +90,7 @@ fn rig(tag: &str, cfg: Config) -> Rig {
     }
     let audio = Arc::new(Audio::new(None, dir.path().join("music"), Voice::default(), 0.5, true, true, Box::new(SharedSynth(FakeSynth::new(SynthMode::Ok))), dir.path().join("cache")));
     let drive = Arc::new(WithSimulator { drive: car.clone(), sim: sim.clone() });
-    let app = App { audio, drive, routes_dir: dirs.routes, estop_taps: Arc::new(EstopTaps::default()), results: Default::default(), camera: Default::default() };
+    let app = App { audio, drive, routes_dir: dirs.routes, estop_taps: Arc::new(EstopTaps::default()), results: Default::default(), camera: Default::default(), settings: Default::default() };
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     thread::spawn(move || web::serve(app, &format!("127.0.0.1:{port}"), 2));
     for _ in 0..250 {
