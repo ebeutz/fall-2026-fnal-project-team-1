@@ -2,11 +2,11 @@
 *{box-sizing:border-box}body{font:16px system-ui;background:#101722;color:#eef3fa;margin:auto;max-width:560px;padding:16px}section{background:#1c2736;border:1px solid #344356;border-radius:16px;padding:16px;margin:14px 0}h1{margin:0 0 4px}h2{font-size:19px;margin:0 0 10px}p{color:#aabbd0;margin:6px 0}a{color:#8fb8f5}b{color:#eef3fa}code{color:#ffd43b;overflow-wrap:anywhere}ul{margin:4px 0;padding-left:20px}
 textarea,select,input,button{font:inherit;border-radius:9px;padding:11px;border:1px solid #52647c;color:inherit;background:#26364a}textarea,select,input{width:100%;margin:4px 0}::placeholder{color:#9aabbf;opacity:1}input[type=file]{padding:8px}input[type=range]{padding:0;height:44px}button{cursor:pointer;margin:4px 0}button.primary{background:#2f6bc8;width:100%;border:0;font-weight:bold}button:disabled{opacity:.5}
 button.estop{width:100%;background:#d62828;color:#fff;border:3px solid #ff8787;font-size:22px;font-weight:bold;padding:18px;letter-spacing:1px}button.release{width:100%;background:#25783a;border:0;font-weight:bold;padding:14px}.estop-on{color:#ff8787;font-weight:bold;font-size:20px;text-align:center}
-.sim{background:#7048e8;color:#fff;font-weight:bold;text-align:center;padding:10px;border-radius:10px}.warn{color:#ffa94d}.msg{color:#ffd43b}.row{display:flex;gap:8px}.row>*{flex:1}#status{min-height:24px;font-weight:bold}#status.notice{position:sticky;top:0;z-index:1;background:#26364a;border:1px solid #52647c;border-radius:10px;padding:10px;color:#ffd43b}section{scroll-margin-top:72px}nav{display:flex;flex-wrap:wrap;gap:4px 14px}nav a{display:inline-block;padding:8px 0;min-height:24px}</style>
+.sim{background:#7048e8;color:#fff;font-weight:bold;text-align:center;padding:10px;border-radius:10px}.warn{color:#ffa94d}.msg{color:#ffd43b}.row{display:flex;gap:8px}.row>*{flex:1}#status{min-height:24px;font-weight:bold}#status.notice{position:sticky;top:0;z-index:1;background:#26364a;border:1px solid #52647c;border-radius:10px;padding:10px;color:#ffd43b}section{scroll-margin-top:72px}nav{display:flex;flex-wrap:wrap;gap:4px 14px}nav a{display:inline-block;padding:8px 0;min-height:24px}.cam{display:block;width:100%;height:auto;background:#0b1220;border-radius:10px}.k-person{color:#ff5c5c}.k-vehicle{color:#4dabf7}.k-cone{color:#ff922b}.k-other{color:#adb5bd}</style>
 <h1 id="top">Robocar</h1><p>Autonomous car control · <a href="/">Refresh status</a></p>
 <p id="status" role="status"{{status_class}}>{{status}}</p>
 {{sim_banner}}{{estop_block}}
-<nav><a href="#drive">Driving</a>{{sim_nav}}<a href="#routes">Routes</a><a href="#camera">Camera</a><a href="#sensors">Sensors</a><a href="#speech">Speech</a><a href="#music">Music</a></nav>
+<nav><a href="/drive"><b>Drive by joystick</b></a><a href="#drive">Driving</a>{{sim_nav}}<a href="#routes">Routes</a><a href="#camera">Camera</a><a href="#sensors">Sensors</a><a href="#speech">Speech</a><a href="#music">Music</a></nav>
 
 <section id="drive"><h2>Driving</h2>{{drive_status}}
 <form method="post" action="/drive"><select name="route" aria-label="Route">{{route_options}}</select>
@@ -25,7 +25,7 @@ button.estop{width:100%;background:#d62828;color:#fff;border:3px solid #ff8787;f
 <h2>Record a route</h2><p>Drive (or push) the car along the path with GPS fix; {{record_spacing}}.</p>{{record_block}}
 {{delete_block}}</section>
 
-<section id="camera"><h2>Camera sees</h2>{{seen}}{{camera_calibration}}
+<section id="camera"><h2>Camera</h2>{{camera_feed}}<h2>Camera sees</h2>{{seen}}{{camera_calibration}}
 <form method="post" action="/drive"><button name="action" value="recalibrate_camera">Recalibrate camera</button></form><p>The camera's field of view and tilt come from the phone itself (its lens data and its tilt sensor); recalibrate after moving the phone in its mount.</p></section>
 
 <section id="sensors"><h2>Phone sensors</h2>{{sensors}}

@@ -12,7 +12,7 @@
 //!   next activity, which finds the same state; the GNSS receiver's location updates stop
 //!   while no activity exists ([`Lifecycle::location_wanted`]).
 
-use robocar_core::drive::{Drive, DriveSnapshot};
+use robocar_core::drive::{Drive, DriveSnapshot, RemoteInput, RemoteView};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
@@ -235,6 +235,18 @@ impl<D: Drive + ?Sized, P: Fn() -> bool + Send + Sync> Drive for PausedDrive<D, 
 
     fn recalibrate_camera(&self) -> Result<(), String> {
         self.car.recalibrate_camera()
+    }
+
+    fn remote_drive(&self, id: &str, client: &str, input: Option<RemoteInput>) -> Result<RemoteView, String> {
+        // Let go is always passed on; driving waits for the app to be on the screen.
+        if input.is_some() && (self.paused)() {
+            return Err("the car's app is not on the phone's screen: open it first".into());
+        }
+        self.car.remote_drive(id, client, input)
+    }
+
+    fn remote_view(&self, id: &str) -> RemoteView {
+        self.car.remote_view(id)
     }
 }
 

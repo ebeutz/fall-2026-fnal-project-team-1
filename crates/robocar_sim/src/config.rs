@@ -1,10 +1,10 @@
 //! The `[simulator]` table of robocar.toml.
 
 use crate::models::{CarModel, GnssModel};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// The simulator's settings. Every key is optional.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct SimConfig {
     /// Simulate from the start (no real VESC must be connected). The screen's and the

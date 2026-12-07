@@ -26,7 +26,7 @@ use crate::world::Kind;
 use robocar_autonomy::geo::{course_to_yaw, LatLon, LocalFrame};
 use robocar_core::car::Car;
 use robocar_core::config::VescConfig;
-use robocar_core::drive::{Drive, DriveSnapshot, SimSnapshot};
+use robocar_core::drive::{Drive, DriveSnapshot, RemoteInput, RemoteView, SimSnapshot};
 use robocar_core::msgs::{Detections, Fix, MagneticReference};
 use robocar_core::navigator::load_route;
 use std::path::PathBuf;
@@ -536,6 +536,14 @@ where
 
     fn recalibrate_camera(&self) -> Result<(), String> {
         self.drive.recalibrate_camera()
+    }
+
+    fn remote_drive(&self, id: &str, client: &str, input: Option<RemoteInput>) -> Result<RemoteView, String> {
+        self.drive.remote_drive(id, client, input)
+    }
+
+    fn remote_view(&self, id: &str) -> RemoteView {
+        self.drive.remote_view(id)
     }
 
     fn simulator(&self) -> Option<SimSnapshot> {

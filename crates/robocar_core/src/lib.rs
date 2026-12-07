@@ -3,7 +3,7 @@
 //! On the Raspberry Pi every part was a ROS 2 node. On the phone they are threads of the
 //! app, and the topics they used are plain method calls and the types in [`msgs`]. The
 //! decisions themselves are still in `robocar_autonomy`; this crate holds what the nodes
-//! added around them: the controller ([`teleop`]), the safety governor's command mux and
+//! added around them: the controller ([`teleop`]), the website's drive page ([`remote`]), the safety governor's command mux and
 //! freshness checks ([`safety`]), the navigator's state machine with its route files and
 //! recording ([`navigator`]), the VESC driver ([`vesc`]), and the obstacles the camera
 //! gives in place of the lidar ([`obstacles`]). [`control::Control`] ties them together
@@ -27,6 +27,7 @@ pub mod msgs;
 pub mod navigator;
 pub mod obstacles;
 pub mod platform;
+pub mod remote;
 pub mod safety;
 pub mod teleop;
 pub mod vesc;

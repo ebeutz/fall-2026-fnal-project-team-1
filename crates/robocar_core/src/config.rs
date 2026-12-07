@@ -12,9 +12,9 @@
 //! know inside one of its own tables is an error that names the key, so that a typo does
 //! not silently leave a safety setting at its default.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Deserialize, Clone, Debug, Default)]
+#[derive(Deserialize, Serialize, Clone, Debug, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub vesc: VescConfig,
@@ -59,7 +59,7 @@ impl Config {
             };
             let read = match name {
                 "vesc" => parse(name, table).map(|t| cfg.vesc = t),
-                "teleop" => parse(name, table).map(|t| cfg.teleop = t),
+                "teleop" => parse::<TeleopConfig>(name, table).and_then(TeleopConfig::validated).map(|t| cfg.teleop = t),
                 "safety" => parse(name, table).map(|t| cfg.safety = t),
                 _ => parse(name, table).map(|t| cfg.navigator = t),
             };
@@ -100,7 +100,7 @@ fn has_nan(v: &toml::Value) -> bool {
 }
 
 /// `[vesc]`: the motor controller and the steering servo.
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 #[serde(default, deny_unknown_fields)]
 pub struct VescConfig {
     /// ERPM per m/s. Calibrate for the car.
@@ -170,7 +170,7 @@ impl Default for VescConfig {
 }
 
 /// `[teleop]`: driving with the game controller (hold LB; RB for turbo).
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 #[serde(default, deny_unknown_fields)]
 pub struct TeleopConfig {
     /// Speed at full stick, m/s.
@@ -192,6 +192,14 @@ pub struct TeleopConfig {
     /// With the stick centred and the car driving straight, keep its heading (a side slope,
     /// a crosswind, a bump do not turn it) until the stick moves.
     pub heading_hold: bool,
+    /// Driving from the website's drive page (`/drive`, see [`crate::remote`]): hold to
+    /// drive, within `max_speed`, `max_steering` and `deadzone`, as with LB held.
+    pub web_driving: bool,
+    /// The website's driver counts as gone after this long without a command, s (the page
+    /// sends 10 a second while held): from `WEB_TIMEOUT_RANGE`, 0.2 to 1.0.
+    pub web_timeout: f64,
+    /// Turbo (`turbo_speed`) from the website too; else at most `max_speed`.
+    pub web_turbo: bool,
 }
 
 impl Default for TeleopConfig {
@@ -206,12 +214,30 @@ impl Default for TeleopConfig {
             deadzone: 0.08,
             gyro_steering: true,
             heading_hold: true,
+            web_driving: true,
+            web_timeout: 0.4,
+            web_turbo: false,
         }
     }
 }
 
+/// The bounds of `[teleop] web_timeout`, s: shorter and a Wi-Fi hiccup stops the car;
+/// longer and a lost phone keeps it going too long.
+pub const WEB_TIMEOUT_RANGE: std::ops::RangeInclusive<f64> = 0.2..=1.0;
+
+impl TeleopConfig {
+    /// The table as read, or why it cannot be used (then it runs on its defaults, as any
+    /// table with an error).
+    pub fn validated(self) -> Result<TeleopConfig, String> {
+        if !WEB_TIMEOUT_RANGE.contains(&self.web_timeout) {
+            return Err(format!("robocar.toml [teleop] web_timeout: must be from {} to {} s, not {}", WEB_TIMEOUT_RANGE.start(), WEB_TIMEOUT_RANGE.end(), self.web_timeout));
+        }
+        Ok(self)
+    }
+}
+
 /// `[safety]`: the governor between every driver and the VESC.
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 #[serde(default, deny_unknown_fields)]
 pub struct SafetyConfig {
     /// Car outline relative to the rear axle, m.
@@ -334,7 +360,7 @@ impl Default for SafetyConfig {
 }
 
 /// `[navigator]`: driving GPS routes.
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 #[serde(default, deny_unknown_fields)]
 pub struct NavConfig {
     /// Route to load at start (not started until 'start'); "" = none.

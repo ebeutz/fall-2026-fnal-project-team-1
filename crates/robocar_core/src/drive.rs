@@ -1,6 +1,9 @@
 //! What the website needs from the rest of the car: the latest navigator / safety / camera
 //! state, and a way to send commands. `car::Car` implements it in the app; tests use a fake.
 
+
+pub use crate::remote::{RemoteInput, RemoteView};
+
 /// One object the camera sees.
 #[derive(Clone, Debug, Default)]
 pub struct SeenObject {
@@ -36,7 +39,8 @@ pub struct DriveSnapshot {
     pub safety_online: bool,
     pub safety_state: u8,
     pub safety_reason: String,
-    /// Who is driving: "teleop", "nav" or "".
+    /// Who is driving: "teleop" (the controller), "web" (the website's drive page), "nav"
+    /// or "".
     pub source: String,
     pub estop: bool,
     /// detections arrived recently.
@@ -138,6 +142,16 @@ pub trait Drive: Send + Sync {
     fn set_estop(&self, on: bool) -> Result<(), String>;
     /// Make the camera forget its calibration and learn it again.
     fn recalibrate_camera(&self) -> Result<(), String>;
+    /// Website driving ([`crate::remote`]): a command from the browser whose session is
+    /// `id`, at the address `client`; `None`: let go. Ok: the driving as that browser sees
+    /// it; Err: why not (off here, another browser drives).
+    fn remote_drive(&self, _id: &str, _client: &str, _input: Option<RemoteInput>) -> Result<RemoteView, String> {
+        Err("website driving is not available here".into())
+    }
+    /// The website's driving as the browser `id` sees it (`enabled: false` where there is none).
+    fn remote_view(&self, _id: &str) -> RemoteView {
+        RemoteView::default()
+    }
     /// The simulator's state; None where there is none (the default).
     fn simulator(&self) -> Option<SimSnapshot> {
         None

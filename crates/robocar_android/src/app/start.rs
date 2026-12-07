@@ -12,6 +12,7 @@ use crate::media::light::LightSensor;
 use crate::media::sensors::Sensors;
 use android_activity::AndroidApp;
 use image::RgbImage;
+use robocar_audio::camera::{CameraFeed, LatestFrame};
 use robocar_audio::web::EstopTaps;
 use robocar_audio::{Audio, AudioConfig, AudioHandle, Speaker, Synthesizer, Voice};
 use robocar_autonomy::audio_policy::Mood;
@@ -62,6 +63,9 @@ pub struct Shared {
     pub light: LightSensor,
     pub status: Mutex<Status>,
     pub view: Mutex<View>,
+    /// The camera's newest frame and what the detector saw in it, for the website's camera
+    /// view (which scales and encodes it on its own threads, only while watched).
+    pub frames: Arc<LatestFrame>,
     pub camera_cfg: CameraConfig,
     pub listen: String,
     /// The simulated car, VESC and sensors (`[simulator]`), for trying the app without the
@@ -272,6 +276,9 @@ fn start(app: &AndroidApp, process: &'static Process) -> Arc<Shared> {
         errors.push(e);
         AudioConfig::default()
     });
+    // Camera view values it cannot use: their defaults, and on the screen.
+    let (audio_cfg, audio_errors) = audio_cfg.checked();
+    errors.extend(audio_errors);
     let detector_cfg: DetectorConfig = toml::Value::Table(split.detector.clone()).try_into().unwrap_or_else(|e| {
         errors.push(format!("robocar.toml [detector]: {e}"));
         DetectorConfig::default()
@@ -343,6 +350,7 @@ fn start(app: &AndroidApp, process: &'static Process) -> Arc<Shared> {
         light: LightSensor::start(),
         status: Mutex::new(Status { config_errors: errors, ..Status::default() }),
         view: Mutex::new(View::default()),
+        frames: Arc::default(),
         camera_cfg,
         listen: audio_cfg.listen.clone(),
         sim,
@@ -352,7 +360,9 @@ fn start(app: &AndroidApp, process: &'static Process) -> Arc<Shared> {
     workers::spawn_all(&shared, app.clone(), detector_cfg, model, move || process.location_wanted());
     let paused = Arc::new(PausedDrive { car: shared.car.clone(), paused: move || process.paused() });
     let drive = Arc::new(WithSimulator { drive: paused, sim: shared.sim.clone() });
-    workers::spawn_web(&shared, drive, audio, routes, process.taps.clone());
+    // The website's camera view ends its streams while the app is in the background.
+    let camera = Arc::new(CameraFeed::new(audio_cfg.feed(), shared.frames.clone()).with_paused(move || process.paused()));
+    workers::spawn_web(&shared, drive, audio, routes, process.taps.clone(), camera);
     shared
 }
 

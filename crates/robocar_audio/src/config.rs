@@ -4,11 +4,12 @@
 //! are gone (the app's own folders are used), and so is `alsa_card`: Android picks the
 //! output itself (the phone's speaker, or whatever is connected to it).
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::audio::{Voice, NORMAL_RATE};
+use crate::camera::FeedConfig;
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct AudioConfig {
     /// Start volume, 0..1.
@@ -25,10 +26,19 @@ pub struct AudioConfig {
     pub speech_rate: u32,
     /// Address of the phone website.
     pub listen: String,
+    /// The website's live camera view (`/camera.mjpg`, `/camera.jpg`): on or off, the
+    /// width of its pictures (px), their JPEG quality (1..100), the most pictures a second
+    /// and the most viewers at once (see `camera::FeedConfig`).
+    pub camera_feed: bool,
+    pub camera_feed_width: u32,
+    pub camera_feed_quality: u32,
+    pub camera_feed_fps: f64,
+    pub camera_feed_viewers: u32,
 }
 
 impl Default for AudioConfig {
     fn default() -> Self {
+        let feed = FeedConfig::default();
         AudioConfig {
             volume: 0.6,
             auto_music: true,
@@ -37,6 +47,11 @@ impl Default for AudioConfig {
             voice: "en-us".into(),
             speech_rate: NORMAL_RATE,
             listen: "0.0.0.0:8000".into(),
+            camera_feed: feed.enabled,
+            camera_feed_width: feed.width,
+            camera_feed_quality: feed.quality as u32,
+            camera_feed_fps: feed.fps,
+            camera_feed_viewers: feed.viewers as u32,
         }
     }
 }
@@ -56,6 +71,44 @@ impl AudioConfig {
             return Err(format!("robocar.toml [audio]: volume must be from 0 to 1 (0.6 is 60 %), not {}", cfg.volume));
         }
         Ok(cfg)
+    }
+
+    /// The settings with every camera view value that makes no sense replaced by its
+    /// default, and the complaints (each naming its key), as `[detector]` and
+    /// `[simulator]` do.
+    pub fn checked(mut self) -> (AudioConfig, Vec<String>) {
+        let d = AudioConfig::default();
+        let mut errors = Vec::new();
+        let mut fix = |name: &str, bad: bool, value: String, default: String, range: &str| {
+            if bad {
+                errors.push(format!("robocar.toml [audio] {name} = {value} makes no sense ({range}): using {default}"));
+            }
+            bad
+        };
+        if fix("camera_feed_width", !(80..=1920).contains(&self.camera_feed_width), self.camera_feed_width.to_string(), d.camera_feed_width.to_string(), "80 to 1920 px") {
+            self.camera_feed_width = d.camera_feed_width;
+        }
+        if fix("camera_feed_quality", !(1..=100).contains(&self.camera_feed_quality), self.camera_feed_quality.to_string(), d.camera_feed_quality.to_string(), "1 to 100") {
+            self.camera_feed_quality = d.camera_feed_quality;
+        }
+        if fix("camera_feed_fps", !(0.1..=30.0).contains(&self.camera_feed_fps), self.camera_feed_fps.to_string(), d.camera_feed_fps.to_string(), "0.1 to 30 pictures a second") {
+            self.camera_feed_fps = d.camera_feed_fps;
+        }
+        if fix("camera_feed_viewers", !(1..=16).contains(&self.camera_feed_viewers), self.camera_feed_viewers.to_string(), d.camera_feed_viewers.to_string(), "1 to 16") {
+            self.camera_feed_viewers = d.camera_feed_viewers;
+        }
+        (self, errors)
+    }
+
+    /// The camera view's settings (as they are: see [`AudioConfig::checked`]).
+    pub fn feed(&self) -> FeedConfig {
+        FeedConfig {
+            enabled: self.camera_feed,
+            width: self.camera_feed_width.clamp(16, 4096),
+            quality: self.camera_feed_quality.clamp(1, 100) as u8,
+            fps: if self.camera_feed_fps.is_finite() { self.camera_feed_fps.clamp(0.1, 30.0) } else { FeedConfig::default().fps },
+            viewers: self.camera_feed_viewers as usize,
+        }
     }
 
     pub fn voice(&self) -> Voice {

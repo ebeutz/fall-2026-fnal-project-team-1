@@ -275,7 +275,8 @@ impl SafetyConfig {
 pub struct SafetyStatus {
     /// `robocar_autonomy::codes::safety`.
     pub state: u8,
-    /// Who is driving: "teleop", "nav" or "".
+    /// Who is driving: "teleop" (the controller), "web" (the website's drive page), "nav"
+    /// or "".
     pub source: &'static str,
     pub requested_speed: f64,
     pub speed: f64,

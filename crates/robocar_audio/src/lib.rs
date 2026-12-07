@@ -4,7 +4,9 @@
 //! [`audio::AudioHandle`], so there is no node and no ROS here any more.
 
 pub mod audio;
+pub mod camera;
 pub mod config;
+pub mod remote;
 pub mod speaker;
 pub mod web;
 

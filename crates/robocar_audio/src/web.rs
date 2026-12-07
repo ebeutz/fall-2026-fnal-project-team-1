@@ -32,6 +32,7 @@ use tiny_http::{Header, Method, Request, Response, Server};
 pub use tiny_http::Limits as ServerLimits;
 
 use crate::audio::{Audio, Outcome, Status};
+use crate::camera::{self, CameraFeed, Overlay};
 use robocar_core::drive::{Drive, DriveSnapshot, SimSnapshot};
 
 const MAX_BODY_BYTES: u64 = 16 * 1024;
@@ -283,6 +284,8 @@ pub struct App {
     pub estop_taps: Arc<EstopTaps>,
     /// What came of each client's last form (`Default::default()` to start with none).
     pub results: Results,
+    /// The live camera view (`camera.rs`); `Default::default()`: on, with no camera.
+    pub camera: Arc<CameraFeed>,
 }
 
 /// Serve requests on `addr`, taking them off the listener with `workers` threads. Blocks
@@ -403,7 +406,7 @@ fn same_origin(request: &Request) -> bool {
 /// resolves. A site whose public DNS name an attacker points at the phone's address (DNS
 /// rebinding) is the same origin as the phone to the browser: it could read the status
 /// (where the car is) and post with a matching Origin. Its requests name its own domain.
-fn local_host(host: &str) -> bool {
+pub(crate) fn local_host(host: &str) -> bool {
     if host.starts_with('[') {
         return true; // An IPv6 literal.
     }
@@ -516,7 +519,7 @@ pub fn parse_multipart(body: &[u8], boundary: &str) -> Vec<Part> {
     parts
 }
 
-fn escape_html(text: &str) -> String {
+pub(crate) fn escape_html(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {
@@ -532,7 +535,7 @@ fn escape_html(text: &str) -> String {
 }
 
 /// Replace `{{key}}` placeholders in one pass, so substituted text is never re-expanded.
-fn fill_template(template: &str, values: &[(&str, &str)]) -> String {
+pub(crate) fn fill_template(template: &str, values: &[(&str, &str)]) -> String {
     let mut out = String::with_capacity(template.len() * 2);
     let mut rest = template;
     while let Some(start) = rest.find("{{") {
@@ -879,6 +882,7 @@ fn drive_status_html(d: &DriveSnapshot, simulating: bool) -> String {
     };
     let who = match d.source.as_str() {
         "teleop" => " · driven by the controller",
+        "web" => " · driven from the website",
         "nav" => " · driven by the navigator",
         _ => "",
     };
@@ -947,7 +951,25 @@ fn json_volume(value: Option<&Value>) -> Option<f64> {
 }
 
 impl App {
-    fn handle(&self, mut request: Request) {
+    /// `GET /camera.mjpg` by the phone's address while the view is on: streamed here, on
+    /// this request's thread, for as long as it is watched. Any other request comes back.
+    fn camera_stream(&self, request: Request) -> Option<Request> {
+        let stream = request.url().split('?').next() == Some(camera::STREAM_PATH)
+            && *request.method() == Method::Get
+            && request_header(&request, "Host").is_none_or(local_host)
+            && self.camera.enabled();
+        if !stream {
+            return Some(request);
+        }
+        self.camera.stream(request, &|| self.camera_overlay());
+        None
+    }
+
+    fn camera_overlay(&self) -> Overlay {
+        Overlay::of(self.drive.simulator().as_ref())
+    }
+
+    fn handle(&self, request: Request) {
         if request.body_length().is_some_and(|n| n > MAX_ANNOUNCED_BODY) {
             // Refused unread. (tiny_http, as patched in third_party, reads what is left of a
             // body in small pieces and gives up on one this large; it used to read it into
@@ -958,6 +980,7 @@ impl App {
             let _ = request.respond(text(413, "Request body too large"));
             return;
         }
+        let Some(mut request) = self.camera_stream(request) else { return };
         let client = request.remote_addr().map(|a| a.ip());
         let mut note = Note::default();
         let response = self.route(&mut request, client, &mut note);
@@ -1006,6 +1029,13 @@ impl App {
         match (path, method) {
             ("/", Method::Get | Method::Head) => self.page(query, client),
             ("/api/status", Method::Get | Method::Head) => self.status_json(),
+            // The drive page and its endpoints (`remote.rs`).
+            (p, m) if crate::remote::handles(p, &m) => crate::remote::reply(&*self.drive, request, client),
+            (camera::STILL_PATH | camera::STREAM_PATH, _) if !self.camera.enabled() => text(404, "The camera view is turned off (camera_feed = false under [audio] in robocar.toml)"),
+            (camera::STILL_PATH, m @ (Method::Get | Method::Head)) => self.camera.still_reply(m == Method::Head, &|| self.camera_overlay()),
+            // GET is streamed before this (`camera_stream`).
+            (camera::STREAM_PATH, Method::Head) => self.camera.stream_head_reply(),
+            (camera::STILL_PATH | camera::STREAM_PATH, _) => text(405, "Method not allowed"),
             ("/speak", Method::Post) => {
                 let body = body!();
                 let text = form_field(&body, "preset").or_else(|| form_field(&body, "text")).unwrap_or_default();
@@ -1296,7 +1326,9 @@ impl App {
             Some((Code::Drive(d), note)) => (None, Some(d), note),
             None => (None, None, Note::default()),
         };
-        let html = render_page_full(&self.audio.status(), &self.drive.snapshot(), self.drive.simulator().as_ref(), &self.routes_dir, outcome, drive_outcome, &note);
+        let sim = self.drive.simulator();
+        let camera = self.camera.page_html(Overlay::of(sim.as_ref()));
+        let html = render_page_full(&self.audio.status(), &self.drive.snapshot(), sim.as_ref(), &self.routes_dir, outcome, drive_outcome, &note, &camera);
         Response::from_string(html)
             .with_header(header("Content-Type", "text/html; charset=utf-8"))
             .with_header(header("Cache-Control", "no-store"))
@@ -1366,12 +1398,13 @@ fn render_page(status: &Status, d: &DriveSnapshot, routes_dir: &Path, outcome: O
 
 #[cfg(test)]
 fn render_page_with(status: &Status, d: &DriveSnapshot, sim: Option<&SimSnapshot>, routes_dir: &Path, outcome: Option<Outcome>, drive_outcome: Option<DriveOutcome>) -> String {
-    render_page_full(status, d, sim, routes_dir, outcome, drive_outcome, &Note::default())
+    render_page_full(status, d, sim, routes_dir, outcome, drive_outcome, &Note::default(), &CameraFeed::default().page_html(Overlay::of(sim)))
 }
 
-/// The page; `note`: more about the result shown (why, and the route form's draft).
+/// The page; `note`: more about the result shown (why, and the route form's draft);
+/// `camera`: the live camera view's part (`CameraFeed::page_html`).
 #[allow(clippy::too_many_arguments)]
-fn render_page_full(status: &Status, d: &DriveSnapshot, sim: Option<&SimSnapshot>, routes_dir: &Path, outcome: Option<Outcome>, drive_outcome: Option<DriveOutcome>, note: &Note) -> String {
+fn render_page_full(status: &Status, d: &DriveSnapshot, sim: Option<&SimSnapshot>, routes_dir: &Path, outcome: Option<Outcome>, drive_outcome: Option<DriveOutcome>, note: &Note, camera: &str) -> String {
     let track_options = if status.tracks.is_empty() {
         "<option value=\"\">No music on the phone yet (see above)</option>".to_owned()
     } else {
@@ -1489,6 +1522,7 @@ fn render_page_full(status: &Status, d: &DriveSnapshot, sim: Option<&SimSnapshot
             ("record_spacing", &record_spacing_text(d.record_spacing)),
             ("delete_block", &delete_block),
             ("seen", &seen_html(d)),
+            ("camera_feed", camera),
             ("camera_calibration", &calibration_html(d)),
             ("sensors", &sensors_html(d)),
             ("track_options", &track_options),
@@ -1636,7 +1670,7 @@ mod tests {
         save_route(&dir, Some("loop"), None, "32.88,-117.23\n32.881,-117.231").unwrap();
         let drive = Arc::new(FakeDrive(Mutex::new(Vec::new())));
         let audio = Arc::new(Audio::new(None, dir.clone(), Default::default(), 0.5, true, true, Box::new(Espeak), dir.join("tmp")));
-        let app = App { audio, drive: drive.clone(), routes_dir: dir.clone(), estop_taps: Default::default(), results: Default::default() };
+        let app = App { audio, drive: drive.clone(), routes_dir: dir.clone(), estop_taps: Default::default(), results: Default::default(), camera: Default::default() };
         assert_eq!(app.drive_action("start", Some("loop"), None, None), DriveOutcome::Sent);
         assert_eq!(app.drive_action("start", Some("nope"), None, None), DriveOutcome::UnknownRoute);
         assert_eq!(app.drive_action("estop", None, None, None), DriveOutcome::EStopOn);
@@ -1675,7 +1709,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let drive = Arc::new(FakeDrive(Mutex::new(Vec::new())));
         let audio = Arc::new(Audio::new(None, dir.clone(), Default::default(), 0.5, true, true, Box::new(Espeak), dir.join("tmp")));
-        let app = App { audio, drive: drive.clone(), routes_dir: dir.clone(), estop_taps: Default::default(), results: Default::default() };
+        let app = App { audio, drive: drive.clone(), routes_dir: dir.clone(), estop_taps: Default::default(), results: Default::default(), camera: Default::default() };
         (app, drive, dir)
     }
 
@@ -1745,7 +1779,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let car = Arc::new(SlowRelease { estop: true.into(), releasing: Mutex::new(Some(tx)) });
         let (plain, _, dir) = test_app("estop-race");
-        let app = Arc::new(App { audio: plain.audio.clone(), drive: car.clone(), routes_dir: dir.clone(), estop_taps: Default::default(), results: Default::default() });
+        let app = Arc::new(App { audio: plain.audio.clone(), drive: car.clone(), routes_dir: dir.clone(), estop_taps: Default::default(), results: Default::default(), camera: Default::default() });
         let releasing = {
             let app = app.clone();
             thread::spawn(move || app.drive_action("release", None, None, None))
@@ -1982,7 +2016,7 @@ mod tests {
         let (plain, _, dir) = test_app("fuzz");
         save_route(&dir, Some("loop"), None, "32.88,-117.23\n32.881,-117.231").unwrap();
         let car = Arc::new(SetDrive(Mutex::new(DriveSnapshot::default()), Mutex::new(None)));
-        let app = App { audio: plain.audio.clone(), drive: car.clone(), routes_dir: dir.clone(), estop_taps: Default::default(), results: Default::default() };
+        let app = App { audio: plain.audio.clone(), drive: car.clone(), routes_dir: dir.clone(), estop_taps: Default::default(), results: Default::default(), camera: Default::default() };
         let numbers = [0.0, -0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e300, -1e300, 1e-300, 32.88, -117.23, 4.5, f64::MAX, f64::MIN_POSITIVE];
         let texts = ["", "ünïcødé 🚗 \u{2028}\u{2029}", "<script>alert(1)</script>", "\"'&<>{{status}}{{", "\u{0}\u{1}\u{1f}\u{7f}", "loop", "loop (reversed)", "x\ny\r\nz\t"];
         let long = "é".repeat(5000);
@@ -2203,7 +2237,7 @@ mod tests {
     fn a_refused_route_is_explained_and_its_form_filled_in_again() {
         let (app, _, dir) = test_app("draft");
         let note = Note { why: "line 1: 'NaN,NaN': latitude and longitude must be numbers".into(), name: "\"><b>loop".into(), text: "NaN,NaN\n1,2</textarea><b>".into() };
-        let html = render_page_full(&app.audio.status(), &DriveSnapshot::default(), None, &dir, None, Some(DriveOutcome::RouteInvalid), &note);
+        let html = render_page_full(&app.audio.status(), &DriveSnapshot::default(), None, &dir, None, Some(DriveOutcome::RouteInvalid), &note, "");
         assert!(html.contains("class=\"notice\">Could not read a route from that file or text: line 1: &#39;NaN,NaN&#39;: latitude and longitude must be numbers</p>"), "{html}");
         assert!(html.contains("aria-label=\"Route name\" value=\"&quot;&gt;&lt;b&gt;loop\">"), "{html}");
         assert!(html.contains("aria-label=\"Route as text\">NaN,NaN\n1,2&lt;/textarea&gt;&lt;b&gt;</textarea>"), "{html}");

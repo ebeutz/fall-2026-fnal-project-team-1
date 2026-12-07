@@ -49,14 +49,14 @@ use model::{Answer, Model, Status};
 use robocar_autonomy::camera_calib::CameraCalibration;
 use robocar_autonomy::vision::{self, BBox, ConeParams};
 use robocar_core::msgs::{Detection, Detections};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// The `[detector]` table of robocar.toml.
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct DetectorConfig {
     /// Minimum score (0..1) of the model's objects.
@@ -144,7 +144,7 @@ impl Default for DetectorConfig {
 /// What runs the model on the phone: `"auto"` tries the NPU/TPU (TensorFlow Lite's NNAPI
 /// delegate), then the GPU delegate, then the CPU. Elsewhere tract always runs it on the
 /// CPU.
-#[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Accelerator {
     #[default]
@@ -369,6 +369,18 @@ impl Detector {
         self.pitch = None;
         self.geometry = configured_geometry(&self.cfg, None, None);
         log::info!("camera tilt forgotten: measuring it again");
+    }
+
+    /// New settings while running (the website's Settings page), the model kept as it is
+    /// loaded: what loads it (`accelerator`, `threads`, `class_names`) takes effect only
+    /// with a new `Detector` (the app's next start).
+    pub fn reconfigure(&mut self, cfg: DetectorConfig) {
+        let mut cfg = usable(cfg);
+        (cfg.accelerator, cfg.threads, cfg.class_names) = (self.cfg.accelerator, self.cfg.threads, std::mem::take(&mut self.cfg.class_names));
+        self.classes = Some(cfg.classes.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect::<HashSet<_>>()).filter(|s| !s.is_empty());
+        self.geometry = configured_geometry(&cfg, None, self.pitch.map(|p| p.0));
+        self.cfg = cfg;
+        log::info!("detector: new settings");
     }
 
     /// The geometry for a frame taken at `stamp`, the gravity tilt smoothed.

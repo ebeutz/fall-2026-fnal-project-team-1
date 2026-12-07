@@ -34,7 +34,8 @@ use rodio::{Decoder, Player, Source};
 
 /// Longest text-to-speech message accepted, in characters.
 pub const MAX_SPEECH_CHARS: usize = 300;
-const AUDIO_EXTENSIONS: [&str; 4] = ["mp3", "wav", "ogg", "flac"];
+/// The music files played (and accepted by the website's upload), by extension.
+pub const AUDIO_EXTENSIONS: [&str; 4] = ["mp3", "wav", "ogg", "flac"];
 const ESPEAK_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_QUEUE: usize = 4;
 /// How long past its own length a spoken message may take before the sound output
@@ -224,7 +225,7 @@ fn next_message(queue: &mut VecDeque<Queued>, now: Instant) -> Option<String> {
 pub struct Audio {
     mixer: Option<Mixer>,
     music_dir: PathBuf,
-    voice: Voice,
+    voice: Mutex<Voice>,
     synth: Box<dyn Synthesizer>,
     temp_dir: PathBuf,
     state: Mutex<State>,
@@ -249,7 +250,7 @@ impl Audio {
         Audio {
             mixer,
             music_dir,
-            voice,
+            voice: Mutex::new(voice),
             synth,
             temp_dir,
             state: Mutex::new(State {
@@ -424,6 +425,12 @@ impl Audio {
         Outcome::Accepted
     }
 
+    /// The voice for the next messages (`[audio] voice` and `speech_rate`, changed on the
+    /// website's Settings page).
+    pub fn set_voice(&self, voice: Voice) {
+        *self.voice.lock().unwrap_or_else(|p| p.into_inner()) = voice;
+    }
+
     /// The driving situation changed: switch to its music if the auto DJ is on.
     pub fn set_mood(&self, m: Mood) {
         let mut s = self.lock();
@@ -571,7 +578,7 @@ impl Audio {
         let mixer = self.mixer.as_ref().ok_or("no audio device")?;
         let dir = PrivateTempDir::create(&self.temp_dir)?;
         let wav = dir.path().join("speech.wav");
-        self.synth.synthesize(text, &wav, &self.voice)?;
+        self.synth.synthesize(text, &wav, &self.voice.lock().unwrap_or_else(|p| p.into_inner()).clone())?;
         let volume = self.lock().volume as f32;
         let start = Instant::now();
         play_to_end(mixer, &wav, volume, STALL_MARGIN)?;

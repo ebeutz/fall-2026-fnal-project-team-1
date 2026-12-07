@@ -319,7 +319,7 @@ The page has:
   its start* (called *Start*, *Pause*, ... below), cruise speed, *Go to* a point (*Drive
   straight there*), a route map and a Google Maps link, route upload, recording and
   deleting;
-- what the camera sees, with distances, and the camera calibration with a *Recalibrate camera*
+- a live view of the camera (below), what the camera sees, with distances, and the camera calibration with a *Recalibrate camera*
   button (it forgets the smoothed tilt and measures it again, for after the phone has been
   moved in its mount);
 - the phone's sensors: how well the position is known, the compass, the light and the
@@ -331,13 +331,31 @@ The page has:
 - the **Simulator** (below): on/off, a map of the simulated car, virtual obstacles.
 
 It asks for no password: anyone on the same network can use it, the E-STOP and the routes
-included. Use a network only the team is on. Only the page itself (or a client that sends
+included, **and watch the phone's camera**. Use a network only the team is on. Only the page itself (or a client that sends
 the header `X-Car-Request: 1`) can post commands, so a web page from another site open in
 the same browser cannot. Requests that name the phone by a public DNS name are refused (403): a
 web page whose own name was pointed at the phone's address could otherwise read the car's
 position and send commands as if it were the car's page. Open the page by the phone's IP
 address (or a local name such as `phone.local` or `phone.lan`). It also has a JSON API (`/api/status`, `/api/drive`, `/api/route`,
 `/api/speak`, `/api/music`), as the Pi version did, and `/api/simulator`.
+
+**The live camera view** (under *Camera*) is an MJPEG stream, `/camera.mjpg`, shown in an
+`<img>` (no JavaScript); *Open a still* is `/camera.jpg`, one picture, for browsers that show
+no live view. The picture is scaled to `camera_feed_width` (320) px, JPEG quality
+`camera_feed_quality` (70), at most `camera_feed_fps` (5) pictures a second, for at most
+`camera_feed_viewers` (3) viewers at once (one more gets 503, "try again later"). The
+detector's boxes are drawn on it with their class and distance: people red, vehicles blue,
+traffic cones orange, other things grey (thicker when in the path); while simulating it has a
+purple SIMULATION band (with `real_camera = false`, "car ignores camera": the car then sees
+only the virtual obstacles, which are not drawn). Without a camera picture it shows a
+placeholder that says so, and ends after a minute without one (reload the page then); it
+also ends when the app goes to the background. The phone's detector loop only hands its
+frame over; each new frame is scaled and encoded once, on the website's threads, only
+while someone watches, however many do. To keep the camera private, set
+`camera_feed = false` under `[audio]` in robocar.toml: both addresses then answer 404. Its
+replies are `Cache-Control: no-store` and `Cross-Origin-Resource-Policy: same-origin` (a page
+from another site cannot even show it), and a request naming the phone by a public DNS name
+gets 403, as for the rest of the website.
 
 One address may hold 64 connections at once; a connection idle for 20 s, or whose request
 header takes over 15 s to arrive, is closed. A client flooding the server from one address
@@ -799,7 +817,7 @@ One file, `robocar.toml`, with a table per part: `[vesc]` (gains, servo limits, 
 `[teleop]` (the controller's speeds), `[safety]` (car outline, stopping, speed limits,
 obstacle radii), `[navigator]` (cruising, pursuit, GPS, detours, recording), `[detector]`
 (classes, accelerator, where the camera sits, cone colours), `[audio]` (sound, voice, the
-website's address), `[camera]` (stream size and rate) and `[simulator]` (trying the app
+website's address and its camera view), `[camera]` (stream size and rate) and `[simulator]` (trying the app
 without the car). `config/robocar.toml` is the
 shipped one, with every key documented; the defaults in the code are the same values.
 
@@ -921,7 +939,8 @@ What the software does not solve. Each is a decision for whoever drives the car.
   keeps its input device until Android drops the Bluetooth link; until then its last state,
   LB and throttle included, stays in force. Try it (first drive) and know how long it takes.
 * **The website is not a dead-man's switch.** A phone that loses the Wi-Fi does not stop a
-  route. And it has no password: anyone on the same network can drive the car from it.
+  route. And it has no password: anyone on the same network can drive the car from it, and
+  watch its camera (`camera_feed = false` under `[audio]` turns the camera view off).
 * **A VESC that hears nothing lets go.** If the app dies or the USB cable comes off, the
   firmware keeps the last command for its timeout (1 s by default) and then releases the
   motor without braking. A shorter timeout with a brake current is set in VESC Tool.

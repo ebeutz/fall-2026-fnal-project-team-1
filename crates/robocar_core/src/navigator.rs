@@ -337,6 +337,11 @@ impl Navigator {
         &self.est
     }
 
+    /// The folder route files are read from and recordings saved to.
+    pub fn routes_dir(&self) -> &FsPath {
+        &self.dir
+    }
+
     /// The navigator's local plane (set by the first fix or route).
     pub fn frame(&self) -> Option<LocalFrame> {
         self.frame

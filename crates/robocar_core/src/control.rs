@@ -32,6 +32,7 @@ use crate::msgs::{Cmd, Detections, Fix, Gamepad, Imu, Lighting, Magnetic, Magnet
 use crate::navigator::{NavStatus, Navigator};
 use crate::obstacles::{self, Radii};
 use crate::safety::{CameraView, Governor, SafetyStatus};
+use crate::remote::{Remote, RemoteInput, RemoteView};
 use crate::teleop::Teleop;
 use robocar_autonomy::compass::{Compass, CompassParams, Reference};
 use robocar_autonomy::grade::Grade;
@@ -40,6 +41,9 @@ use robocar_autonomy::lighting::{blur_speed, Light, LightWatch};
 use robocar_autonomy::steering::{HeadingHold, SideSlope, SteerInput, SteeringLoop, SteeringParams};
 use std::path::PathBuf;
 use std::time::Instant;
+
+/// Settings changed while running (`Control::reconfigure`).
+mod reconfigure;
 
 /// A command slower than this is not "driving" for the stall watch, m/s: the wheels' speed
 /// cannot tell it from standing still.
@@ -53,6 +57,10 @@ pub struct Control {
     epoch: Instant,
     pub cfg: Config,
     pub teleop: Teleop,
+    /// The website's drive page: after the controller, before the navigator.
+    pub remote: Remote,
+    /// Who fed the governor's manual channel last: "teleop" (the controller) or "web".
+    manual: &'static str,
     pub governor: Governor,
     pub navigator: Navigator,
     radii: Radii,
@@ -107,7 +115,7 @@ fn light_alert(class: Light, torch: bool) -> &'static str {
 #[cfg(test)]
 pub(crate) fn every_alert() -> Vec<String> {
     let lights = [Light::Day, Light::Dusk, Light::Night, Light::TooDark].into_iter().flat_map(|l| [light_alert(l, false), light_alert(l, true)]);
-    let mut all: Vec<String> = lights.chain([IMPACT_ALERT, STALL_ALERT, BLIND_ALERT, STEERING_ALERT]).map(str::to_string).collect();
+    let mut all: Vec<String> = lights.chain([IMPACT_ALERT, STALL_ALERT, BLIND_ALERT, STEERING_ALERT, crate::remote::WEB_DRIVING_ALERT, crate::remote::WEB_GONE_ALERT]).map(str::to_string).collect();
     all.sort();
     all.dedup();
     all
@@ -146,6 +154,8 @@ impl Control {
         Control {
             epoch,
             teleop: Teleop::default(),
+            remote: Remote::default(),
+            manual: "teleop",
             governor: Governor::new(cfg.safety.clone()),
             navigator: {
                 let mut n = Navigator::new(cfg.navigator.clone(), routes);
@@ -346,6 +356,19 @@ impl Control {
         }
     }
 
+    /// A command from the website's drive page, from the browser `id` (`label`: its
+    /// address); `None`: let go. See [`crate::remote`].
+    pub fn on_remote(&mut self, id: &str, label: &str, input: Option<RemoteInput>, now: Instant) -> Result<RemoteView, String> {
+        let now = self.secs(now);
+        self.remote.on_input(&self.cfg.teleop, id, label, input, now)?;
+        Ok(self.remote.view(&self.cfg.teleop, id, self.teleop.driving(), now))
+    }
+
+    /// The website's driving as the browser `id` sees it.
+    pub fn remote_view(&self, id: &str, now: Instant) -> RemoteView {
+        self.remote.view(&self.cfg.teleop, id, self.teleop.driving(), self.secs(now))
+    }
+
     /// A camera frame's objects: the obstacles of the governor and the navigator, and the
     /// people in the path.
     pub fn on_detections(&mut self, d: &Detections, now: Instant) {
@@ -421,8 +444,23 @@ impl Control {
         let driven = yaw_rate.filter(|_| speed.abs() >= 0.3).map(|r| r / speed);
         self.governor.set_steering(Some(reach), driven);
         self.navigator.set_steering_reach(Some(reach));
-        if let Some(c) = self.teleop.tick(&self.cfg.teleop, now) {
-            self.governor.on_teleop(c, now);
+        // The controller (LB held) wins over the website, the website over the navigator.
+        // Both go to the governor as a driver by hand; the status says which.
+        let pad = self.teleop.tick(&self.cfg.teleop, now);
+        let web = self.remote.tick(&self.cfg.teleop, self.teleop.driving(), now);
+        for a in self.remote.take_alerts() {
+            self.alert(a);
+        }
+        match (pad, web) {
+            (Some(c), _) => {
+                self.manual = "teleop";
+                self.governor.on_teleop(c, now);
+            }
+            (None, Some(c)) => {
+                self.manual = "web";
+                self.governor.on_teleop(c, now);
+            }
+            (None, None) => {}
         }
         // The governor's state is the last cycle's: released since, it is no emergency stop
         // any more (a route started or resumed within a cycle of the release was paused
@@ -436,6 +474,10 @@ impl Control {
             self.governor.on_nav(c, now);
         }
         let mut out = self.governor.tick(now);
+        if out.status.source == "teleop" {
+            out.status.source = self.manual;
+        }
+        let by_hand = matches!(out.status.source, "teleop" | "web");
         // Stopped on the navigator's circle for not seeing it: it asks for less that way.
         self.navigator.on_turn_blind(out.blind && out.status.source == "nav" && out.status.state == robocar_autonomy::codes::safety::STOP_OBSTACLE);
         // Stalled: no throttle until the driver asks for nothing (lets go of the stick,
@@ -453,7 +495,7 @@ impl Control {
         // so (the screen and the website show the reason too). The car goes again as soon
         // as the wheels are straighter.
         if out.blind
-            && out.status.source == "teleop"
+            && by_hand
             && out.status.requested_speed > 0.0
             && out.status.speed == 0.0
             && self.blind_said.is_none_or(|t| now - t >= BLIND_REPEAT || now < t)
@@ -462,7 +504,7 @@ impl Control {
             self.alert(BLIND_ALERT.into());
         }
         if let Some(c) = &mut out.cmd {
-            c.steer = self.steer(c.steer, out.status.source == "teleop", speed, yaw_rate, now);
+            c.steer = self.steer(c.steer, by_hand, speed, yaw_rate, now);
         }
         self.asked = out.cmd.map_or(0.0, |c| c.speed);
         self.safety = out.status;

@@ -15,6 +15,7 @@ use std::thread;
 use std::time::Duration;
 
 use robocar_audio::audio::{Audio, Synthesizer, Voice};
+use robocar_audio::camera::CameraFeed;
 use robocar_audio::web::{self, App, EstopTaps};
 use robocar_core::drive::{Drive, DriveSnapshot, SimSnapshot};
 use rodio::mixer::Mixer;
@@ -209,6 +210,8 @@ pub struct Site {
     pub music: PathBuf,
     pub synth: Arc<FakeSynth>,
     pub dir: TempDir,
+    /// The live camera view the site serves.
+    pub camera: Arc<CameraFeed>,
 }
 
 pub struct SiteOptions {
@@ -216,11 +219,13 @@ pub struct SiteOptions {
     pub synth: SynthMode,
     /// The server's limits (None: the defaults `web::serve` uses).
     pub limits: Option<web::ServerLimits>,
+    /// The camera view (None: the default one, on a camera that gives no picture).
+    pub camera: Option<Arc<CameraFeed>>,
 }
 
 impl Default for SiteOptions {
     fn default() -> Self {
-        SiteOptions { sound: false, synth: SynthMode::Ok, limits: None }
+        SiteOptions { sound: false, synth: SynthMode::Ok, limits: None, camera: None }
     }
 }
 
@@ -240,13 +245,14 @@ pub fn site_with(tag: &str, o: SiteOptions) -> Site {
     let car = Arc::new(FakeCar::default());
     car.snapshot.lock().unwrap().nav_online = true;
     let taps = Arc::new(EstopTaps::default());
-    let app = App { audio: audio.clone(), drive: car.clone(), routes_dir: routes.clone(), estop_taps: taps.clone(), results: Default::default() };
+    let camera = o.camera.unwrap_or_default();
+    let app = App { audio: audio.clone(), drive: car.clone(), routes_dir: routes.clone(), estop_taps: taps.clone(), results: Default::default(), camera: camera.clone() };
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let limits = o.limits.unwrap_or_default();
     thread::spawn(move || web::serve_with_limits(app, &format!("127.0.0.1:{port}"), 2, limits));
     for _ in 0..250 {
         if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return Site { port, car, audio, taps, routes, music, synth, dir };
+            return Site { port, car, audio, taps, routes, music, synth, dir, camera };
         }
         thread::sleep(Duration::from_millis(20));
     }

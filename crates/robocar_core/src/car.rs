@@ -14,7 +14,7 @@
 
 use crate::config::{Config, VescConfig};
 use crate::control::Control;
-use crate::drive::{Drive, DriveSnapshot, SeenObject};
+use crate::drive::{Drive, DriveSnapshot, RemoteInput, RemoteView, SeenObject};
 use crate::msgs::{Cmd, Detections, Fix, Gamepad, Imu, Lighting, Magnetic, MagneticReference};
 use crate::navigator::NavStatus;
 use crate::platform::{AudioSink, Clock, VescTransport, WallClock};
@@ -77,6 +77,9 @@ fn is_reset_steering(cmd: &str) -> bool {
     c == "reset steering" || c == "reset steering trim"
 }
 
+/// Settings changed while running (`Car::reconfigure`).
+mod reconfigure;
+
 const CYCLE: Duration = Duration::from_millis(50);
 
 /// What the website and the screen show, as last reported.
@@ -100,6 +103,8 @@ struct Reported {
     compass: String,
     lighting: String,
     steering: String,
+    /// Who drives from the website now (their address).
+    web_driver: Option<String>,
 }
 
 /// The car's voice and music: what robocar-audio's timer did.
@@ -117,7 +122,11 @@ pub struct Car {
     reported: Mutex<Reported>,
     policy: Mutex<Policy>,
     audio: Arc<dyn AudioSink>,
-    vesc_cfg: VescConfig,
+    /// The `[vesc]` settings `run_vesc` drives with (new ones from `Car::reconfigure`).
+    vesc_cfg: Mutex<VescConfig>,
+    /// Ends the running `vesc::run`: at shutdown, and for new `[vesc]` settings (it then
+    /// starts again on the same link).
+    vesc_end: AtomicBool,
     /// The newest command for the VESC not yet sent.
     vesc_cmd: Mutex<Option<Cmd>>,
     vesc_running: AtomicBool,
@@ -162,7 +171,8 @@ impl Car {
         let car = Arc::new(Car {
             clock: clock.clone(),
             epoch,
-            vesc_cfg: cfg.vesc.checked(),
+            vesc_cfg: Mutex::new(cfg.vesc.checked()),
+            vesc_end: AtomicBool::new(false),
             control: Mutex::new(control),
             reported: Mutex::new(Reported::default()),
             policy: Mutex::new(Policy::default()),
@@ -192,9 +202,10 @@ impl Car {
         };
         while !self.shutdown.load(Ordering::SeqCst) {
             let now = self.clock.now();
-            let (cmd, safety, nav, alerts, learned, sensors, estop) = {
+            let (cmd, safety, nav, alerts, learned, sensors, estop, web_driver) = {
                 let mut c = lock(&self.control);
                 let cmd = c.tick(now);
+                let web_driver = c.remote.driver().map(str::to_string);
                 let safety = due(&mut last_status, now, 100).then(|| c.safety_status().clone());
                 let nav = due(&mut last_nav, now, 200).then(|| c.nav_status(now));
                 let sensors = nav.is_some().then(|| (c.sensor_lines(now), c.compass_line(), c.light_line(now), c.steering_line()));
@@ -204,7 +215,7 @@ impl Car {
                 if self.simulating.load(Ordering::SeqCst) {
                     learned = (None, None);
                 }
-                (cmd, safety, nav, c.take_alerts(), learned, sensors, c.governor.estop())
+                (cmd, safety, nav, c.take_alerts(), learned, sensors, c.governor.estop(), web_driver)
             };
             if let Some(o) = learned.0 {
                 log::info!("compass: calibrated ({:.1}, {:.1}, {:.1} µT)", o[0], o[1], o[2]);
@@ -222,6 +233,7 @@ impl Car {
             }
             {
                 let mut r = lock(&self.reported);
+                r.web_driver = web_driver;
                 if let Some(s) = safety {
                     r.safety = Some((s, now));
                 }
@@ -268,7 +280,7 @@ impl Car {
             let nav = r.nav.as_ref().map(|(n, _)| n);
             let safety = r.safety.as_ref().map(|(s, _)| s);
             (
-                DriveState { nav_mode: nav.map_or(0, |n| n.mode), safety_state: safety.map_or(0, |s| s.state), manual: safety.is_some_and(|s| s.source == "teleop") },
+                DriveState { nav_mode: nav.map_or(0, |n| n.mode), safety_state: safety.map_or(0, |s| s.state), manual: safety.is_some_and(|s| matches!(s.source, "teleop" | "web")) },
                 nav.map(|n| n.mode),
                 safety.map(|s| s.state),
                 safety.is_some_and(|s| s.requested_speed != 0.0),
@@ -494,25 +506,36 @@ impl Car {
         }
         *lock(&self.vesc_cmd) = None;
         log::info!("VESC connected");
-        let result = vesc::run(
-            link,
-            &self.vesc_cfg,
-            || self.clock.now().saturating_duration_since(self.epoch).as_secs_f64(),
-            &self.shutdown,
-            || lock(&self.vesc_cmd).take(),
-            |reply| match reply {
-                Reply::Telemetry(t) => {
-                    let now = self.clock.now();
-                    {
-                        let mut c = lock(&self.control);
-                        c.on_motor_current(t.values.current_motor);
-                        c.on_odometry(t.speed, t.steer, now);
+        let result = loop {
+            // New `[vesc]` settings (`Car::reconfigure`) end `vesc::run`, the stop sent: it
+            // starts again on the same link, with them.
+            self.vesc_end.store(self.shutdown.load(Ordering::SeqCst), Ordering::SeqCst);
+            let cfg = lock(&self.vesc_cfg).clone();
+            let result = vesc::run(
+                link,
+                &cfg,
+                || self.clock.now().saturating_duration_since(self.epoch).as_secs_f64(),
+                &self.vesc_end,
+                || lock(&self.vesc_cmd).take(),
+                |reply| match reply {
+                    Reply::Telemetry(t) => {
+                        let now = self.clock.now();
+                        {
+                            let mut c = lock(&self.control);
+                            c.on_motor_current(t.values.current_motor);
+                            c.on_odometry(t.speed, t.steer, now);
+                        }
+                        lock(&self.reported).vesc_volts = Some((t.values.voltage_input, now));
                     }
-                    lock(&self.reported).vesc_volts = Some((t.values.voltage_input, now));
-                }
-                Reply::Firmware(fw) => lock(&self.reported).firmware = Some(format!("{}.{:02} {}", fw.major, fw.minor, fw.hw_name)),
-            },
-        );
+                    Reply::Firmware(fw) => lock(&self.reported).firmware = Some(format!("{}.{:02} {}", fw.major, fw.minor, fw.hw_name)),
+                },
+            );
+            if result.is_ok() && !self.shutdown.load(Ordering::SeqCst) {
+                log::info!("VESC: new settings");
+                continue;
+            }
+            break result;
+        };
         match &result {
             Ok(()) => log::info!("VESC: motor stopped"),
             Err(e) => log::warn!("VESC connection lost ({e})"),
@@ -530,6 +553,7 @@ impl Car {
     /// 300 ms for the stop to go out.
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
+        self.vesc_end.store(true, Ordering::SeqCst);
         let until = self.clock.now() + Duration::from_millis(300);
         while self.vesc_running.load(Ordering::SeqCst) && self.clock.now() < until {
             self.clock.sleep(Duration::from_millis(5));
@@ -582,6 +606,9 @@ impl Car {
             Some((p, t)) if p.connected && fresh(*t, now, 1.0) => "controller connected: hold LB to drive, B = emergency stop".into(),
             _ => "controller: not connected".into(),
         });
+        if let Some(who) = &r.web_driver {
+            lines.push(format!("website driving: {who}"));
+        }
         lines.extend(r.sensors.iter().cloned());
         if let Some((a, t)) = &r.alert {
             if fresh(*t, now, 30.0) {
@@ -685,6 +712,16 @@ impl Drive for Car {
     fn recalibrate_camera(&self) -> Result<(), String> {
         self.recalibrate.store(true, Ordering::SeqCst);
         Ok(())
+    }
+
+    fn remote_drive(&self, id: &str, client: &str, input: Option<RemoteInput>) -> Result<RemoteView, String> {
+        let now = self.clock.now();
+        lock(&self.control).on_remote(id, client, input, now)
+    }
+
+    fn remote_view(&self, id: &str) -> RemoteView {
+        let now = self.clock.now();
+        lock(&self.control).remote_view(id, now)
     }
 }
 
@@ -864,7 +901,7 @@ mod tests {
     fn the_cars_own_sentences_read_as_sentences() {
         use robocar_autonomy::audio_policy::sentence_problem;
         let all = crate::control::every_alert();
-        assert_eq!(all.len(), 9);
+        assert_eq!(all.len(), 11);
         for text in all {
             assert_eq!(sentence_problem(&text), None);
         }

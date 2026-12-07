@@ -8,7 +8,9 @@
 //! ```
 //!
 //! What differs from the phone: no camera (an empty frame ten times a second, to which the
-//! simulator adds its virtual obstacles, as it does to the real camera's), no controller,
+//! simulator adds its virtual obstacles, as it does to the real camera's; the website's
+//! camera view shows a test pattern instead, with a person walking across, a cone and a
+//! car boxed as the detector would box them, though the car is told of none), no controller,
 //! no phone sensors (the simulator's replace them anyway), speech written by a stand-in
 //! that prints what it is asked to say, and a sound output that plays to nowhere.
 //!
@@ -22,13 +24,15 @@
 //! Environment: `LISTEN` (default `127.0.0.1:8000`), `DATA_DIR` (default: a folder under
 //! the system temp directory; routes in `routes/`, music in `music/`).
 
+use image::{Rgb, RgbImage};
 use robocar_audio::audio::{Audio, AudioHandle, Synthesizer, Voice};
+use robocar_audio::camera::{self, CameraFeed, FeedConfig, LatestFrame};
 use robocar_audio::web::{self, EstopTaps};
 use robocar_autonomy::audio_policy::Mood;
 use robocar_core::car::{Car, Dirs};
 use robocar_core::config::Config;
-use robocar_core::drive::{Drive, DriveSnapshot};
-use robocar_core::msgs::Detections;
+use robocar_core::drive::{Drive, DriveSnapshot, RemoteInput, RemoteView};
+use robocar_core::msgs::{Detection, Detections};
 use robocar_sim::{Hooks, SimConfig, Simulator, WithSimulator};
 use std::error::Error;
 use std::io::BufRead;
@@ -142,6 +146,55 @@ impl Drive for Paused {
         say("recalibrate camera");
         Drive::recalibrate_camera(&*self.car)
     }
+    fn remote_drive(&self, id: &str, client: &str, input: Option<RemoteInput>) -> Result<RemoteView, String> {
+        if input.is_some() && self.background.load(Ordering::SeqCst) {
+            return Err("the car's app is not on the phone's screen: open it first".into());
+        }
+        Drive::remote_drive(&*self.car, id, client, input)
+    }
+    fn remote_view(&self, id: &str) -> RemoteView {
+        Drive::remote_view(&*self.car, id)
+    }
+}
+
+/// A 640x480 test picture at `t` seconds: sky and ground, a clock, a person walking to and
+/// fro, a traffic cone and a parked car, and the boxes the detector would give them.
+fn test_pattern(t: f64) -> (RgbImage, Vec<Detection>) {
+    let (w, h) = (640u32, 480u32);
+    let mut img = RgbImage::from_fn(w, h, |_, y| if y < 220 { Rgb([96, 140, 200 - (y / 4) as u8]) } else { Rgb([70 + (y / 8) as u8, 74, 70]) });
+    let mut put = |x1: f32, y1: f32, x2: f32, y2: f32, c: [u8; 3]| {
+        for y in (y1.max(0.0) as u32)..(y2.min(h as f32) as u32) {
+            for x in (x1.max(0.0) as u32)..(x2.min(w as f32) as u32) {
+                img.put_pixel(x, y, Rgb(c));
+            }
+        }
+    };
+    let walk = 120.0 + 200.0 * (1.0 - (t * 0.25 % 2.0 - 1.0).abs()) as f32;
+    put(walk + 20.0, 180.0, walk + 60.0, 220.0, [240, 200, 170]);
+    put(walk + 5.0, 220.0, walk + 75.0, 320.0, [200, 40, 40]);
+    put(walk + 10.0, 320.0, walk + 70.0, 400.0, [40, 40, 90]);
+    put(520.0, 330.0, 560.0, 420.0, [255, 120, 0]);
+    put(30.0, 250.0, 210.0, 340.0, [60, 70, 80]);
+    camera::draw_text(&mut img, 8, 8, &format!("TEST PATTERN  t = {t:.1} s"), Rgb([255, 255, 255]), 2);
+    let d = |class: &str, x1: f32, y1: f32, x2: f32, y2: f32, distance: f32, in_path: bool| Detection {
+        class_name: class.into(),
+        score: 0.8,
+        x1,
+        y1,
+        x2,
+        y2,
+        distance,
+        bearing: 0.0,
+        x: f32::NAN,
+        y: f32::NAN,
+        in_path,
+    };
+    let objects = vec![
+        d("person", walk, 175.0, walk + 80.0, 402.0, 4.0, (200.0..360.0).contains(&walk)),
+        d("traffic cone", 515.0, 325.0, 565.0, 422.0, 2.6, false),
+        d("car", 25.0, 245.0, 215.0, 345.0, 7.5, false),
+    ];
+    (img, objects)
 }
 
 fn main() {
@@ -178,14 +231,19 @@ fn main() {
     // The app has looked for a VESC and found none.
     sim.set_real_vesc(false);
 
-    // The camera: an empty frame ten times a second, with the virtual obstacles added.
+    // The camera: an empty frame ten times a second, with the virtual obstacles added; the
+    // website's camera view gets a test pattern with boxes of its own.
+    let frames = Arc::new(LatestFrame::default());
     {
-        let (car, sim) = (car.clone(), sim.clone());
+        let (car, sim, frames) = (car.clone(), sim.clone(), frames.clone());
         std::thread::spawn(move || loop {
-            let frame = Detections { stamp: Instant::now(), width: 640, height: 480, inference_ms: 40.0, objects: Vec::new() };
+            let stamp = Instant::now();
+            let frame = Detections { stamp, width: 640, height: 480, inference_ms: 40.0, objects: Vec::new() };
             if let Some(d) = sim.for_car(&frame) {
                 car.on_detections(&d);
             }
+            let (picture, objects) = test_pattern(since_start());
+            frames.set(Arc::new(picture), stamp, Some(Detections { objects, ..frame }));
             std::thread::sleep(Duration::from_millis(100));
         });
     }
@@ -217,9 +275,12 @@ fn main() {
         });
     }
 
+    let in_background = background.clone();
     let drive = Arc::new(WithSimulator { drive: Arc::new(Paused { car, background }), sim });
     say(&format!("website on http://{listen}, data in {}", data.display()));
-    let app = web::App { audio, drive, routes_dir: routes, estop_taps: taps, results: Default::default() };
+    say(&format!("drive page (hold to drive, no code needed) on http://{listen}/drive"));
+    let camera = Arc::new(CameraFeed::new(FeedConfig::default(), frames).with_paused(move || in_background.load(Ordering::SeqCst)));
+    let app = web::App { audio, drive, routes_dir: routes, estop_taps: taps, results: Default::default(), camera };
     if let Err(e) = web::serve(app, &listen, 4) {
         eprintln!("website: {e}");
         std::process::exit(1);

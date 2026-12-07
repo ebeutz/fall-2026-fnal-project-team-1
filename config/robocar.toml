@@ -69,6 +69,16 @@ deadzone = 0.08
 # centred the car drives straight and keeps its heading until the stick moves.
 gyro_steering = true
 heading_hold = true
+# Driving from the website's drive page (http://<phone>:8000/drive): hold the joystick or a
+# key to drive, let go to stop, within max_speed, max_steering and deadzone above, the
+# governor limiting as always. No code or password: anyone who can reach the website can
+# drive (false turns the page off; the website's emergency stop stays). The controller with
+# LB held wins over the page, the page over a route. The car stops when the page has sent
+# nothing for web_timeout (s, 0.2 to 1.0; it sends 10 times a second): a tab hidden or
+# closed, the Wi-Fi lost, a phone locked. web_turbo: turbo_speed from the page too.
+web_driving = true
+web_timeout = 0.4
+web_turbo = false
 
 [safety]
 # Car outline relative to the rear axle (m). Measure these on the car.
@@ -292,6 +302,18 @@ voice = "en-us"
 speech_rate = 165
 # The phone website: http://<phone's Wi-Fi address>:8000
 listen = "0.0.0.0:8000"
+# The website's live camera view (/camera.mjpg, and /camera.jpg for one picture), with the
+# detector's boxes. The website has no password: ANYONE ON THE PHONE'S NETWORK CAN WATCH
+# THE CAMERA. false turns the view off (both addresses answer 404).
+camera_feed = true
+# Its pictures: width in pixels (80..1920; never more than the camera's), JPEG quality
+# (1..100), most pictures a second for all viewers together (0.1..30), and most viewers
+# at once (1..16; one more is told to try later). Each new frame is scaled and encoded
+# once, on the website's threads and only while someone watches, never on the camera's.
+camera_feed_width = 320
+camera_feed_quality = 70
+camera_feed_fps = 5.0
+camera_feed_viewers = 3
 
 [camera]
 # The phone's back camera. Stream size in the sensor's own orientation (the nearest one the

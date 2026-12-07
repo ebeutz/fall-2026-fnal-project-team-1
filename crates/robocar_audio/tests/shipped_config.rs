@@ -137,7 +137,7 @@ fn a_bad_listen_address_is_an_error_from_the_website() {
     for listen in ["", "not an address", "0.0.0.0", "0.0.0.0:99999", "999.1.1.1:8000", busy_addr.as_str()] {
         let dir = std::env::temp_dir().join(format!("robocar-listen-{}", std::process::id()));
         let audio = Arc::new(robocar_audio::Audio::new(None, dir.clone(), Default::default(), 0.5, true, true, Box::new(robocar_audio::Espeak), dir.join("tmp")));
-        let app = App { audio, drive: Arc::new(NoCar), routes_dir: dir, estop_taps: Default::default(), results: Default::default() };
+        let app = App { audio, drive: Arc::new(NoCar), routes_dir: dir, estop_taps: Default::default(), results: Default::default(), camera: Default::default() };
         let (tx, rx) = std::sync::mpsc::channel();
         let l = listen.to_string();
         std::thread::spawn(move || {
@@ -146,4 +146,45 @@ fn a_bad_listen_address_is_an_error_from_the_website() {
         let r = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap_or_else(|_| panic!("{listen:?}: serve did not return"));
         assert!(r.is_err(), "{listen:?}");
     }
+}
+
+/// The camera view's numbers: one that makes no sense is its default, with an error naming
+/// the key (shown on the screen); the rest of `[audio]` keeps its values.
+#[test]
+fn camera_view_values_that_make_no_sense_are_their_defaults() {
+    let d = AudioConfig::default();
+    let feed = d.feed();
+    assert_eq!((feed.enabled, feed.width, feed.quality, feed.fps, feed.viewers), (true, 320, 70, 5.0, 3));
+    assert_eq!(AudioConfig::from_toml(SHIPPED).unwrap().checked(), (d.clone(), Vec::new()));
+    for (key, bad) in [
+        ("camera_feed_width", "0"),
+        ("camera_feed_width", "79"),
+        ("camera_feed_width", "100000"),
+        ("camera_feed_quality", "0"),
+        ("camera_feed_quality", "101"),
+        ("camera_feed_fps", "0"),
+        ("camera_feed_fps", "-5"),
+        ("camera_feed_fps", "nan"),
+        ("camera_feed_fps", "inf"),
+        ("camera_feed_fps", "31"),
+        ("camera_feed_viewers", "0"),
+        ("camera_feed_viewers", "17"),
+    ] {
+        let text = format!("[audio]\nvolume = 0.3\n{key} = {bad}\n");
+        let (c, errors) = AudioConfig::from_toml(&text).unwrap_or_else(|e| panic!("{key} = {bad}: {e}")).checked();
+        assert_eq!(errors.len(), 1, "{key} = {bad}: {errors:?}");
+        assert!(errors[0].contains("[audio]") && errors[0].contains(key) && errors[0].contains("using"), "{errors:?}");
+        assert_eq!(c, AudioConfig { volume: 0.3, ..AudioConfig::default() }, "{key} = {bad}");
+    }
+    // Wrong types are errors of the table, as for its other keys.
+    for (key, bad) in [("camera_feed", "\"yes\""), ("camera_feed_width", "-1"), ("camera_feed_width", "320.5"), ("camera_feed_quality", "\"high\""), ("camera_feed_fps", "\"5\""), ("camera_feed_viewers", "-1")] {
+        let e = AudioConfig::from_toml(&with(key, bad)).expect_err(&format!("{key} = {bad}"));
+        assert!(e.contains("[audio]"), "{key} = {bad}: {e}");
+    }
+    // Sensible values are taken.
+    let text = "[audio]\ncamera_feed = false\ncamera_feed_width = 640\ncamera_feed_quality = 90\ncamera_feed_fps = 2\ncamera_feed_viewers = 1\n";
+    let (c, errors) = AudioConfig::from_toml(text).unwrap().checked();
+    assert!(errors.is_empty(), "{errors:?}");
+    let f = c.feed();
+    assert_eq!((f.enabled, f.width, f.quality, f.fps, f.viewers), (false, 640, 90, 2.0, 1));
 }

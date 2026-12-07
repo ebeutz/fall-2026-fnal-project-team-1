@@ -1,0 +1,27 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Drive · Robocar</title><style>
+*{box-sizing:border-box}body{font:16px system-ui;background:#101722;color:#eef3fa;margin:auto;max-width:560px;padding:12px;-webkit-user-select:none;user-select:none}h1{margin:0;font-size:22px}p{color:#aabbd0;margin:6px 0}a{color:#8fb8f5}
+header{display:flex;justify-content:space-between;align-items:baseline;gap:8px}
+button{font:inherit;border-radius:9px;padding:11px;border:1px solid #52647c;color:inherit;background:#26364a;cursor:pointer}
+button.estop{width:100%;background:#d62828;color:#fff;border:3px solid #ff8787;font-size:22px;font-weight:bold;padding:18px;letter-spacing:1px;margin:8px 0}
+.estop-on{color:#ff8787;font-weight:bold;text-align:center}
+.cam{display:block;width:100%;aspect-ratio:4/3;object-fit:contain;background:#0b1220;border-radius:10px;color:#9aabbf;font-size:14px}
+#line{font-weight:bold;color:#eef3fa;min-height:24px}#who{color:#ffd43b}#slot{color:#ffa94d}#net{color:#ff8787}
+#pad{position:relative;width:min(78vw,300px);aspect-ratio:1;margin:10px auto;border-radius:50%;background:radial-gradient(circle,#26364a 0,#1c2736 70%);border:2px solid #52647c;touch-action:none;cursor:grab}
+#pad.held{border-color:#2f9e44;cursor:grabbing}#pad.refused{border-color:#d62828}
+#pad::before{content:"";position:absolute;left:50%;top:6%;bottom:6%;border-left:1px dashed #52647c}#pad::after{content:"";position:absolute;top:50%;left:6%;right:6%;border-top:1px dashed #52647c}
+#knob{position:absolute;left:50%;top:50%;width:30%;height:30%;margin:-15% 0 0 -15%;border-radius:50%;background:#2f6bc8;border:2px solid #8fb8f5;pointer-events:none;z-index:1}
+.small{font-size:14px}label{display:block;text-align:center;margin:6px}
+</style><script src="/drive.js" defer></script></head><body>
+<header><h1>Drive</h1><a href="/">Car page</a></header>
+<form id="estop" method="post" action="/drive"><button class="estop" name="action" value="estop">EMERGENCY STOP</button></form>
+<p id="estop-state"{{estop_class}}>{{estop_text}}</p>
+<img class="cam" src="/camera.mjpg" alt="camera feed unavailable">
+<p id="line">{{line}}</p>
+<p id="who">{{who}}</p>
+<p id="slot">{{slot}}</p>
+<p id="net"></p>
+<div id="pad" role="application" aria-label="Joystick: hold, then drag up to go forward, down to reverse, sideways to steer"><div id="knob"></div></div>
+<label id="turbo-box"{{turbo_hidden}}><input type="checkbox" id="turbo"> Turbo</label>
+<noscript><p class="estop-on">Driving needs JavaScript. The EMERGENCY STOP above works without it.</p></noscript>
+<p class="small"><b>Hold to drive.</b> The car moves only while you hold the joystick, a key (arrows or WASD; Space = stop, Esc = emergency stop) or LB on a controller plugged into this computer; let go and it stops. If this page stops sending (tab hidden, page closed, Wi-Fi lost, phone locked) the car stops within {{timeout}} s. The car's own controller (LB held) wins over this page, this page over a route, and the safety governor limits the speed as always. One browser drives at a time.</p>
+</body></html>

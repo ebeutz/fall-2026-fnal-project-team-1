@@ -10,6 +10,7 @@ use crate::jni::permissions;
 use crate::jni::usb::{Found, UsbHost};
 use crate::media::camera::{lighting_without_camera, Camera};
 use android_activity::AndroidApp;
+use robocar_audio::camera::CameraFeed;
 use robocar_audio::{web, Audio};
 use robocar_core::drive::Drive;
 use robocar_core::msgs::Fix;
@@ -44,11 +45,11 @@ pub fn spawn_all(shared: &Arc<Shared>, app: AndroidApp, detector_cfg: DetectorCo
 
 /// The website, as robocar-audio served it on the Pi. Anyone on the phone's network (its
 /// Wi-Fi or hotspot) can reach it.
-pub fn spawn_web(shared: &Arc<Shared>, drive: Arc<dyn Drive>, audio: Arc<Audio>, routes_dir: PathBuf, estop_taps: Arc<web::EstopTaps>) {
+pub fn spawn_web(shared: &Arc<Shared>, drive: Arc<dyn Drive>, audio: Arc<Audio>, routes_dir: PathBuf, estop_taps: Arc<web::EstopTaps>, camera: Arc<CameraFeed>) {
     let s = shared.clone();
     spawn("web", move || {
         let listen = s.listen.clone();
-        let app = web::App { audio, drive, routes_dir, estop_taps, results: Default::default() };
+        let app = web::App { audio, drive, routes_dir, estop_taps, results: Default::default(), camera };
         s.status().web = format!("website on port {}", net::listen_port(&listen));
         if let Err(e) = web::serve(app, &listen, 4) {
             log::error!("website on {listen}: {e}");
@@ -123,6 +124,8 @@ fn detector_loop(s: Arc<Shared>, app: AndroidApp, cfg: DetectorConfig, model: Pa
                 s.sim.set_camera_view(hfov, camera_x, camera_yaw);
             }
             let d = detector.process(&frame.rgb, frame.stamp, pose);
+            // For the website's camera view: an Arc and the detections, no more here.
+            s.frames.set(frame.rgb.clone(), frame.stamp, Some(d.clone()));
             // While simulating: with the virtual obstacles the camera would see (or
             // nothing, when the simulator makes the frames itself).
             if let Some(for_car) = s.sim.for_car(&d) {
@@ -132,7 +135,8 @@ fn detector_loop(s: Arc<Shared>, app: AndroidApp, cfg: DetectorConfig, model: Pa
             view.frame = Some(frame.rgb.clone());
             view.detections = Some(d);
         } else {
-            // No picture: the screen shows none rather than an old one.
+            // No picture: the screen shows none rather than an old one (nor the website).
+            s.frames.clear();
             let mut view = s.view();
             view.frame = None;
             view.detections = None;

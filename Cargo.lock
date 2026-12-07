@@ -1389,7 +1389,9 @@ dependencies = [
 name = "robocar_audio"
 version = "0.1.0"
 dependencies = [
+ "font8x8",
  "form_urlencoded",
+ "image",
  "libc",
  "log",
  "robocar_autonomy",
