@@ -1240,7 +1240,7 @@ cargo test
 
 runs the workspace's default members (everything except `crates/robocar_android`'s
 Android-only parts: `robocar_hw`, `robocar_autonomy`, `robocar_core`, `robocar_vision`,
-`robocar_audio`, `robocar_tflite`, `robocar_sim` and `tools/apkpack`) on any Linux machine. On Linux
+`robocar_audio`, `robocar_tflite`, `robocar_sim`, `robocar_config` and `tools/apkpack`) on any Linux machine. On Linux
 `robocar_audio` plays through ALSA, so the ALSA headers are needed (`libasound2-dev` and
 `pkg-config` on Ubuntu). The app crate's host-testable logic:
 

@@ -4,7 +4,8 @@
 //! music folders; the compass's and the steering's learning. Script-free like the rest of
 //! the site: every action is a form post answered by a redirect back to the page. Posts
 //! pass the site's own checks first (`App::route`: the phone's address, the page's own
-//! origin), as every other command does.
+//! origin), and here only the page's own origin will do (not `X-Car-Request`). No code
+//! or password: whoever reaches the website can change the settings.
 //!
 //! The logic is in [`crate::settings`]; this is its HTML.
 
