@@ -7,8 +7,8 @@
 //! object where that plane cuts it (a curb below the plane or an overhang above it is
 //! invisible), while the camera sees the whole volume ([`World::cast_ray`]).
 
-use crate::geo::GeoAnchor;
 use crate::geom::{line_circle, ray_segment, v2, v3, Polygon, Vec2, Vec3};
+use crate::track::Track;
 
 pub type Color = [u8; 3];
 
@@ -211,9 +211,46 @@ pub struct Hit {
     pub textured: bool,
 }
 
+/// Something painted flat on the floor that is not the line: a yellowish floor tile, a
+/// parking stripe, a puddle of other paint. A rectangle.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Patch {
+    pub name: String,
+    pub region: Polygon,
+    pub color: Color,
+}
+
+/// The light at one moment, as it reaches the image after the camera's auto exposure and
+/// white balance (`robocar-oakd` leaves both automatic): `level` scales the brightness
+/// (1 = daylight; the exposure brings a dark scene up only so far), `tint` is the colour
+/// the white balance leaves (sodium street light stays orange), `noise` is the sensor
+/// noise in grey levels (more at night, when the gain is up).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Light {
+    pub t: f64,
+    pub level: f64,
+    pub tint: [f64; 3],
+    pub noise: f64,
+}
+
+impl Light {
+    pub const DAY: Light = Light { t: 0.0, level: 1.0, tint: [1.0, 1.0, 1.0], noise: 1.5 };
+}
+
+/// A part of the floor in shadow (`gain` < 1) or in glare (sunlight mirrored by the
+/// floor: `add` washes the colours out towards white).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LightPatch {
+    pub region: Polygon,
+    pub gain: f64,
+    pub add: f64,
+    /// Scenario times between which it is there.
+    pub from: f64,
+    pub until: f64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct World {
-    pub anchor: GeoAnchor,
     pub walls: Vec<Wall>,
     pub obstacles: Vec<Obstacle>,
     pub persons: Vec<Person>,
@@ -221,18 +258,27 @@ pub struct World {
     pub ground_color: Color,
     /// False for a featureless floor (polished concrete indoors): stereo finds no depth on it.
     pub ground_textured: bool,
+    /// The painted centre line.
+    pub track: Option<Track>,
+    pub patches: Vec<Patch>,
+    /// The light over time (keyframes, linear in between; empty: daylight).
+    pub light: Vec<Light>,
+    pub light_patches: Vec<LightPatch>,
 }
 
 impl Default for World {
     fn default() -> Self {
         World {
-            anchor: GeoAnchor::default(),
             walls: Vec::new(),
             obstacles: Vec::new(),
             persons: Vec::new(),
             drops: Vec::new(),
             ground_color: ASPHALT,
             ground_textured: true,
+            track: None,
+            patches: Vec::new(),
+            light: Vec::new(),
+            light_patches: Vec::new(),
         }
     }
 }
@@ -252,6 +298,36 @@ fn quadratic(a: f64, b: f64, c: f64) -> Option<(f64, f64)> {
 }
 
 impl World {
+    /// The colour of the floor at a point: the line's paint, a patch, or the ground.
+    pub fn floor_color(&self, p: Vec2) -> Color {
+        if let Some(track) = &self.track {
+            if track.paint_at(p) {
+                return track.color;
+            }
+        }
+        self.patches.iter().rev().find(|s| s.region.contains(p)).map_or(self.ground_color, |s| s.color)
+    }
+
+    /// The light at scenario time `t`.
+    pub fn light_at(&self, t: f64) -> Light {
+        let keys = &self.light;
+        let Some(first) = keys.first() else { return Light { t, ..Light::DAY } };
+        if t <= first.t {
+            return Light { t, ..*first };
+        }
+        let i = keys.iter().rposition(|k| k.t <= t).unwrap_or(0);
+        let Some(b) = keys.get(i + 1) else { return Light { t, ..keys[i] } };
+        let a = keys[i];
+        let f = if b.t > a.t { (t - a.t) / (b.t - a.t) } else { 1.0 };
+        let mix = |x: f64, y: f64| x + (y - x) * f;
+        Light { t, level: mix(a.level, b.level), tint: [0, 1, 2].map(|c| mix(a.tint[c], b.tint[c])), noise: mix(a.noise, b.noise) }
+    }
+
+    /// Shadow or glare on the floor at `p` at time `t`: (gain, add).
+    pub fn floor_light(&self, p: Vec2, t: f64) -> (f64, f64) {
+        self.light_patches.iter().filter(|l| t >= l.from && t < l.until && l.region.contains(p)).fold((1.0, 0.0), |(g, a), l| (g * l.gain, a + l.add))
+    }
+
     /// Ground height at a point: 0, or minus the depth of the drop-off it is in.
     pub fn ground_height(&self, p: Vec2) -> f64 {
         self.drops.iter().filter(|d| d.region.contains(p)).map(|d| -d.depth).fold(0.0, f64::min)
@@ -364,7 +440,7 @@ impl World {
             return None;
         }
         let p0 = origin + dir * t0;
-        let ground = Hit { t: t0, point: p0, normal: v3(0.0, 0.0, 1.0), target: Target::Ground, color: self.ground_color, textured: self.ground_textured };
+        let ground = Hit { t: t0, point: p0, normal: v3(0.0, 0.0, 1.0), target: Target::Ground, color: self.floor_color(p0.xy()), textured: self.ground_textured };
         let Some(di) = self.drop_at(p0.xy()) else { return Some(ground) };
         let d = &self.drops[di];
         // The ray goes on below ground level until it meets the lower floor or leaves the

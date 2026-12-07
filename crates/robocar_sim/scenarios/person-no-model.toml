@@ -2,11 +2,11 @@
 # the image was built without it). People are then not recognised as people: a person in
 # the way is an obstacle like any other, seen by the lidar and the stereo depth, which the
 # navigator would steer around as it does around a cone (person-no-model-check-off shows
-# that). So a route does not drive while nobody looks for people (the navigator's
-# require_people_check): Start is accepted, the car stays where it is and says why.
-# Driving with the controller is not affected: at 30 s somebody moves the car 2 m.
+# that). So the car does not follow the line while nobody looks for people (the
+# navigator's require_people_check): Start is accepted, the car stays where it is and says
+# why. Driving with the controller is not affected: at 30 s somebody moves the car 2 m.
 name = "person-no-model"
-description = "without the GPU model: a route with a person standing on it is started and waits; the controller still drives"
+description = "without the GPU model: Start with a person standing on the line waits; the controller still drives"
 duration = 45.0
 
 [[world.persons]]
@@ -14,16 +14,9 @@ name = "pedestrian"
 path = [[0.0, 15.0, 0.0]]
 stays = true
 
-# Accurate fixes (as with RTK), so that the person on the route is in the car's path.
-[gnss]
-bias_m = 0.05
-noise_m = 0.03
-
-[route]
-points = [
-    [32.8812000, -117.2354000],
-    [32.8812000, -117.2350794],    # 30 m east
-]
+[track]
+shape = "straight"
+length = 30.0
 
 [[events]]
 t = 30.0

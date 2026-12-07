@@ -1,0 +1,40 @@
+# Day and night: a sunny day with hard shadows across the line (trees, a building) and
+# glare on the paint in one bend. The line's colour is measured relative to the floor
+# beside it, so a shadow darkens both alike; the glare washes out part of the bend, which
+# is bridged with the line the navigator remembers.
+name = "line-shadows-glare"
+description = "two laps of the oval in sunshine with shadows across the line and glare in a bend"
+duration = 110.0
+
+[[world.light_patches]]
+at = [3.0, 0.0]
+size = [1.5, 3.0]
+yaw_deg = 30.0
+gain = 0.35
+
+[[world.light_patches]]
+at = [7.5, 0.0]
+size = [0.6, 3.0]
+gain = 0.3
+
+[[world.light_patches]]
+at = [4.0, 6.0]
+size = [3.0, 3.0]
+gain = 0.4
+
+[[world.light_patches]]
+at = [13.0, 3.0]
+size = [1.2, 2.0]
+gain = 1.8
+add = 70.0
+
+[track]
+shape = "oval"
+length = 10.0
+radius = 3.0
+
+[criteria]
+no_collision = true
+min_laps = 2
+max_cross_track = 0.3
+max_rms_cross_track = 0.1

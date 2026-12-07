@@ -200,7 +200,7 @@ pub const USB_PACKET: usize = 64;
 
 impl SerialLink {
     /// Create the device `dir/role`. `baud`: the UART speed of a device behind a USB
-    /// serial adapter (lidar, GNSS), or None for a USB device (the VESC), whose replies
+    /// serial adapter (the lidar), or None for a USB device (the VESC), whose replies
     /// arrive a USB packet at a time.
     pub fn create(dir: &Path, role: &str, baud: Option<u32>) -> io::Result<SerialLink> {
         std::fs::create_dir_all(dir)?;
@@ -455,19 +455,19 @@ mod tests {
     #[test]
     fn nothing_piles_up_while_no_node_has_the_port_open() {
         let dir = tempfile::tempdir().unwrap();
-        let mut link = SerialLink::create(dir.path(), "gps", Some(460_800)).unwrap();
+        let mut link = SerialLink::create(dir.path(), "lidar", Some(230_400)).unwrap();
         for _ in 0..500 {
-            link.send(b"$GNRMC,stale*00\r\n");
+            link.send(b"stale lidar data\n");
             link.pump(0.001);
         }
         assert_eq!((link.stats.sent, link.stats.dropped), (0, 500 * 17));
-        let mut port = serial::open(link.path(), 460_800, Duration::from_millis(20)).unwrap();
+        let mut port = serial::open(link.path(), 230_400, Duration::from_millis(20)).unwrap();
         let mut buf = [0u8; 4096];
         assert_eq!(read_some(port.as_mut(), &mut buf), 0, "old data was kept");
-        link.send(b"$GNRMC,fresh*00\r\n");
+        link.send(b"fresh lidar data\n");
         link.pump(0.001);
         let n = read_some(port.as_mut(), &mut buf);
-        assert_eq!(&buf[..n], b"$GNRMC,fresh*00\r\n");
+        assert_eq!(&buf[..n], b"fresh lidar data\n");
     }
 
     #[test]

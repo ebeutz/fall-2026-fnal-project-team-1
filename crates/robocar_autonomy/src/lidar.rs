@@ -280,7 +280,7 @@ pub struct Steering {
 
 /// The steering angle to go around an obstacle with. Every angle within `max_steer` is
 /// scored by how far its circle is free (`free_along_arc`, judged up to `horizon` or a
-/// quarter turn) minus how far it is from `desired`, the angle that follows the route, and
+/// quarter turn) minus how far it is from `desired`, the angle that follows the line, and
 /// from `previous`, the angle chosen last time, so that the choice does not flip from one
 /// side of an obstacle to the other between two cycles. Angles whose circle is free for
 /// less than `min_free` are never chosen.
@@ -548,7 +548,7 @@ mod tests {
         let left = best_steering(&cone, &nav, 0.33, 0.0, Some(0.2), 0.26, 4.0, 1.0).unwrap();
         let right = best_steering(&cone, &nav, 0.33, 0.0, Some(-0.2), 0.26, 4.0, 1.0).unwrap();
         assert!(left.angle > 0.1 && right.angle < -0.1, "{left:?} {right:?}");
-        // Nothing in the way: the route's own steering.
+        // Nothing in the way: the line's own steering.
         let s = best_steering(&[], &nav, 0.33, 0.13, None, 0.26, 4.0, 1.0).unwrap();
         assert!((s.angle - 0.13).abs() < 1e-9, "{s:?}");
         // A wall across, close: no circle is free for 1 m.

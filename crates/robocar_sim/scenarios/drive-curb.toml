@@ -1,9 +1,8 @@
-# A curb 10 cm high across the route. The lidar scans one plane 0.19 m above the ground
+# A curb 10 cm high across the line. The lidar scans one plane 0.19 m above the ground
 # and passes over it; only the stereo depth (the detector's scan/depth) can see it. The
 # car cannot climb it: touching it counts as a collision.
-
 name = "drive-curb"
-description = "a 10 cm curb across the route 12 m from the start, below the lidar's plane"
+description = "a 10 cm curb across the line 12 m from the start, below the lidar's plane"
 duration = 60.0
 
 [[world.obstacles]]
@@ -13,15 +12,14 @@ at = [12.1, 0.0]       # centre, metres
 size = [0.2, 12.0]     # a box: length along its own x, width; turned by yaw_deg (0 here)
 top = 0.10             # m above the ground (bottom = 0 unless given)
 
-[route]
-points = [
-    [32.8812000, -117.2354000],
-    [32.8812000, -117.2350794],    # 30 m east
-]
+[track]
+shape = "straight"
+length = 30.0
 
 [criteria]
 no_collision = true
-# Beside the kerb the car keeps the navigator's avoid_margin (0.30 m), less the scatter of
+# Beside the kerb the car keeps the navigator's avoid_margin (0.25 m), less the scatter of
 # the scan.
-min_clearance = 0.25
+min_clearance = 0.2
+max_distance = 13.0
 stopped_at_end = true

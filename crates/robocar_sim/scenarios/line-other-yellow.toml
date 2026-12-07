@@ -1,0 +1,25 @@
+# Matrix row 2 (the track): another track's paint. A pale lemon yellow, twice as wide,
+# in long dashes with long gaps, under an overcast sky. Nothing is set by hand: the line
+# finder starts from its broad prior for yellow and learns this paint.
+name = "line-other-yellow"
+description = "two laps of the oval painted in a pale yellow, 10 cm wide, 1 m dashes and gaps, overcast"
+duration = 110.0
+
+[[world.light]]
+t = 0.0
+preset = "overcast"
+
+[track]
+shape = "oval"
+length = 10.0
+radius = 3.0
+color = [238, 224, 112]
+width = 0.10
+dash = 1.0
+gap = 1.0
+
+[criteria]
+no_collision = true
+min_laps = 2
+max_cross_track = 0.3
+max_rms_cross_track = 0.1

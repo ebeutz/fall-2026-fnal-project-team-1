@@ -1,0 +1,29 @@
+# Day and night: the recalibrate button pressed with no yellow line in view (the car
+# was put down facing away from the track). The website must say so plainly ("no yellow
+# line in view") rather than learn something else, and the car does not move.
+name = "line-recalibrate-no-line"
+description = "recalibrate line colour pressed with the car facing away from the line"
+duration = 20.0
+
+[start]
+x = 5.0
+y = 2.0
+yaw_deg = 90.0
+
+[track]
+shape = "straight"
+length = 30.0
+
+[stack]
+autostart = false
+
+[[events]]
+t = 5.0
+action = "web"
+do = "recalibrate_line"
+
+[criteria]
+no_collision = true
+max_distance = 0.0
+recalibration_said = ["no line"]
+final_mode = "idle"

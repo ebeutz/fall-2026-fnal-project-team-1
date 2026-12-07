@@ -23,14 +23,14 @@ restart_delay_s = 2.0
 # Built-in rules (see `robocar-ports list`):
 #   vesc      usb 0483:5740                (VESC, STM32 ChibiOS virtual COM port)
 #   lidar     usb 10c4:ea60                (LD06 behind a CP2102)
-#   gps       usb 10c4:ea70, interface 1   (CP2105 port 1: NMEA only)
-#   gps_rtcm  usb 10c4:ea70, interface 0   (CP2105 port 0: NMEA + RTCM3)
 #   joystick  js device named *Xbox*
 #   oakd      usb 03e7:2485|f63b|f63c
 
 # ---------------------------------------------------------------------------------------
 # Nodes. Each runs as its own process: `executable --ros-args -r __node:=<name> -p ...`.
-# Keys: executable, enabled (default true), restart (default true), args, remap, params.
+# Keys: executable, enabled (default true), restart (default true), args, remap, params;
+# ros = false for a program that is not a ROS node (only its args are passed), and
+# wait_for = "<path>" to start it only once that file exists.
 
 [nodes.vesc]
 executable = "robocar-vesc"
@@ -68,16 +68,6 @@ angle_offset_deg = 0.0
 range_min = 0.02
 range_max = 12.0
 min_intensity = 0
-
-[nodes.gps]
-executable = "robocar-gps"
-[nodes.gps.params]
-port = "auto"
-role = "gps"          # CP2105 port 1 (NMEA only); "gps_rtcm" for port 0
-baud = 460800
-frame_id = "gps"
-# Receiver position error (m) at HDOP 1, used for the NavSatFix covariance.
-position_uere = 2.5
 
 [nodes.joy]
 executable = "robocar-joy"
@@ -119,6 +109,10 @@ executable = "robocar-oakd"
 [nodes.oakd.params]
 # The camera is on a USB 2 port (HARDWARE.md): keep the resolution and rate modest.
 # Changes take effect at the next reconnect (or restart the node).
+# Exposure and white balance are the camera's own automatic ones (the depthai crate has no
+# camera controls yet): right for a car that drives from day into night, since the line
+# finder measures colour relative to the floor. What they do in the dark (frame rate,
+# smear, flicker under street lights) is for the first night drive (README: First drive).
 width = 640
 height = 400
 fps = 15.0
@@ -192,71 +186,65 @@ cmd_timeout = 0.5
 max_range = 10.0
 
 [nodes.navigator]
+# Follows the track's yellow centre line (track/line from the detector): 'start' on the
+# website, then round and round until 'stop'. See robocar_autonomy::follow.
 executable = "robocar-navigator"
 [nodes.navigator.params]
-# Route files (GPX/KML/GeoJSON/links/lat,lon lists); the phone website stores uploads here.
-routes_dir = "/var/lib/robocar/routes"
-route = ""
-cruise_speed = 1.2
+# Speed on straight line (the website can change it while driving), the lowest while
+# following, and while the line is out of sight (m/s).
+cruise_speed = 1.0
 min_speed = 0.4
+search_speed = 0.4
 wheelbase = 0.33
-# Not more than the servo reaches (see max_steering of the governor): planning with 0.4
-# asked for turns of 0.78 m radius from a car that turns in 1.0 to 1.2 m.
+# Not more than the servo reaches (see max_steering of the governor).
 max_steering = 0.26
-lookahead_min = 2.0
-lookahead_gain = 1.0
-lookahead_max = 6.0
-goal_tolerance = 2.0
-# Slowing down: before the end of the route (m/s^2), and in turns (sideways, m/s^2).
+# Pure pursuit: aim at the line this far ahead (m), longer with speed (s), at most
+# lookahead_max. The camera sees the line from about 0.7 m to 4 m ahead.
+lookahead_min = 0.9
+lookahead_gain = 0.4
+lookahead_max = 2.5
+# Braking before the end of the line in view, speeding up (m/s^2), and the speed limit in
+# curves (sideways, m/s^2): a bend of 2 m radius is taken at 1.5 m/s at most.
 decel = 0.8
-max_lateral_accel = 1.5
-# A fix older than this counts as lost (s): the car stands until GPS is back. With a
-# receiver that reports once a second, 3.0 rides out one lost sentence.
-fix_timeout = 2.0
-# Heading: after 'start' the car drives straight at acquire_speed until the GPS course
-# shows which way it points. The course is used above heading_min_speed (keep it below
-# min_speed, or the heading is never corrected), each one with weight heading_gain.
-acquire_speed = 0.7
-heading_min_speed = 0.3
-heading_gain = 0.3
-# Time constant with which a GPS fix corrects the position carried by the odometry (s);
-# 0 jumps to each fix.
-position_filter = 1.5
-# 'start' and 'goto' are refused when the route or the point is further from the car than
-# this (m): the wrong file, or latitude and longitude the wrong way round.
-max_route_distance = 500.0
-# A car that goes away from its route instead of along it cannot steer (the VESC's servo
-# output is off, a linkage is loose): when it is this much further from the route (m)
-# than the nearest it has been since 'start' or 'resume', for 2 s, the route is paused.
-# 0: never.
-off_route_distance = 10.0
-# A route waits while nobody looks for people: while robocar-detector's model has not
-# seen a frame for 1 s (it has not loaded yet, it failed, or the camera stopped). To the
-# lidar a person is an obstacle like a cone, and the car would be steered around them as
-# closely as around one. The status says why, and the route goes on by itself when the
-# model looks again. Driving with the controller is not affected.
-# false: drive routes without the camera, by lidar and depth alone.
+accel = 0.8
+max_lateral_accel = 1.2
+# Line out of sight (glare, worn paint): the car goes on along the remembered line; after
+# gap_time (s) slowly, at search_speed; search_distance (m) past where it was last seen it
+# stops and says so, and goes on by itself once the line is seen in found_frames frames in
+# a row.
+gap_time = 0.3
+search_distance = 1.5
+found_frames = 3
+# No track/line at all for this long (s): the detector is not running; wait.
+line_timeout = 0.6
+# Line sightings the finder is less sure of (0..1) are not used.
+min_confidence = 0.25
+# Hold while nobody looks for people: while robocar-detector's model has not seen a frame
+# for 1 s (it has not loaded yet, it failed, or the camera stopped). To the lidar a person
+# is an obstacle like a cone, and the car would be steered around them as closely as
+# around one. The status says why, and the car goes on by itself when the model looks
+# again. Driving with the controller is not affected.
+# false: follow the line without the camera's people check, by lidar and depth alone.
 require_people_check = true
-# Going around obstacles (traffic cones) found on the path within avoid_distance (m).
-avoid_distance = 2.0
-avoid_speed = 0.6
-# A detour goes no further from the route than this (m, as the GPS sees it); beyond it the
-# car waits for the way back to clear, and stays where it is until the scan shows it clear
-# (or until Stop, Pause, Resume or Start), however the GPS position wanders meanwhile.
-avoid_max_offset = 2.0
-avoid_horizon = 4.0
-avoid_min_free = 1.0
+# Steering trim (servo not centred) and lookahead, learnt on straight stretches of line
+# and kept here; the website shows them and can reset them. false: keep the saved trim.
+steering_file = "/var/lib/robocar/calibration/steering.json"
+learn_steering = true
+# Going around obstacles (traffic cones) on the line within avoid_distance (m) of the car.
+avoid_distance = 1.2
+avoid_speed = 0.5
+# A detour goes no further from the line than this (m); beyond it the car waits for the
+# way to clear ("blocked"), and stays where it is until it does (or Stop, Pause, Resume).
+avoid_max_offset = 1.0
+avoid_horizon = 3.0
+avoid_min_free = 0.8
 # Radius given to a cone the camera reports (m).
 cone_radius = 0.2
-record_spacing = 2.0
 half_width = 0.15
-# Something counts as in the way of the route when it is within this of the car's side
-# (m). The way around it keeps avoid_margin beside the car, and the detour is over when
-# the route is clear by as much. The scan is a revolution old and the car does not drive
-# the chosen circle exactly: with 0.15 m for both it passed walls, kerbs and cones at
-# 0.12-0.17 m. avoid_margin is not less than margin.
+# Something counts as in the way when it is within this of the car's side (m). The way
+# around it keeps avoid_margin beside the car. avoid_margin is not less than margin.
 margin = 0.15
-avoid_margin = 0.30
+avoid_margin = 0.25
 lidar_x = 0.25
 front_x = 0.45
 rear_x = 0.10
@@ -312,6 +300,21 @@ depth_min_height = 0.05
 depth_max_height = 0.6
 depth_max_range = 4.0
 detect_drops = true
+# The track's yellow centre line, found in every colour frame and published on track/line
+# for the navigator. No colour thresholds to set: the finder starts from a broad idea of
+# yellow, learns the line's own colour against the floor from marks that lie flat on the
+# floor and are shaped like line (not cones, shirts or a yellowish floor), and follows the
+# light as it changes. What it learnt is kept in line_colour_file; the website shows it
+# and "Recalibrate" relearns it from what the camera sees now (for a big change of light,
+# such as the same track at night after calibrating by day). Needs the camera's floor
+# calibration (above) to place the line on the ground.
+line = true
+line_colour_file = "/var/lib/robocar/calibration/line.json"
+# Farthest the line is looked for (m along the ground), the longest gap bridged between
+# two marks (dashes, worn paint; m), and the widest mark that counts as line (m).
+line_max_range = 4.0
+line_max_gap = 1.0
+line_max_width = 0.22
 # Publish detections/image (boxes drawn) for debugging; costs some CPU.
 annotate = false
 
@@ -321,16 +324,42 @@ annotate = false
 executable = "robocar-audio"
 [nodes.audio.params]
 # Music: <music_dir>/<situation>/*.mp3|ogg|wav|flac for idle, manual, cruise, caution,
-# stopped and arrived; files directly in music_dir are used when a folder is empty.
+# and stopped; files directly in music_dir are used when a folder is empty.
 music_dir = "/var/lib/robocar/music"
-routes_dir = "/var/lib/robocar/routes"
-listen = "0.0.0.0:8000"
+# Every address, IPv6 and IPv4 (http://[<pi's IPv6 address>]:8000 works too). Where the
+# Pi has no IPv6 the website listens on IPv4 alone. "0.0.0.0:8000": IPv4 only.
+listen = "[::]:8000"
 volume = 0.6
 auto_music = true
 announcements = true
 announce_detections = true
 voice = "en-us"
 speech_rate = 165
-# Speaker: ALSA card name or number (`scripts/run.sh shell` then `aplay -l`). The Pi 5 has
-# no headphone jack: use a USB speaker/DAC ("Device", "UACDemoV10", ...) or HDMI ("vc4hdmi0").
+# Sound goes through PipeWire ([nodes.pipewire] below): to the Bluetooth speaker while it
+# is connected, else to the wired one, switching both ways while music or speech plays.
+# Bluetooth speaker: its address (bluetoothctl devices), e.g. "AA:BB:CC:DD:EE:FF"; empty:
+# none. Pair and trust it once on the Pi (README, "Bluetooth speaker"). While it is away
+# the node asks BlueZ to connect it, every 5 s at first and every minute after a while.
+bluetooth_speaker = ""
+# Wired speaker: ALSA card name or number (`scripts/run.sh shell` then `aplay -l`). The
+# Pi 5 has no headphone jack: use a USB speaker/DAC ("Device", "UACDemoV10", ...) or HDMI
+# ("vc4hdmi0"). Empty: the card PipeWire prefers.
 alsa_card = ""
+# false: play straight to alsa_card, without PipeWire and without Bluetooth (also set
+# enabled = false in [nodes.pipewire] and [nodes.wireplumber], which would hold the card).
+pipewire = true
+
+[nodes.pipewire]
+# The PipeWire sound server, not a ROS node. robocar-audio plays to it through ALSA. Its
+# Bluetooth part uses the Pi's own bluetoothd over the host's D-Bus (/run/dbus, mounted by
+# the unit and scripts/run.sh). Without D-Bus, adapter or sound card it runs all the same.
+executable = "pipewire"
+ros = false
+
+[nodes.wireplumber]
+# PipeWire's session manager: finds the sound cards and Bluetooth speakers and routes the
+# sound. Profile "robocar": /etc/wireplumber/wireplumber.conf.d/90-robocar.conf in the image.
+executable = "wireplumber"
+args = ["--profile", "robocar"]
+ros = false
+wait_for = "/run/pipewire/pipewire-0"

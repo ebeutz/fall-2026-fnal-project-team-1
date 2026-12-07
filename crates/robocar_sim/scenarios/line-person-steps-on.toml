@@ -1,0 +1,27 @@
+# Matrix rows 2 and 5: on the oval, somebody steps onto the line of the far straight as
+# the car comes out of the bend towards them, stands there for twelve seconds and walks
+# off. The car holds at person_stop_distance (3 m) and goes on by itself when they have
+# left; it does not try to go around a person.
+name = "line-person-steps-on"
+description = "on the oval, a person steps onto the far straight's line at 21 s and leaves at 33 s"
+duration = 130.0
+
+[[world.persons]]
+name = "pedestrian"
+path = [[18.0, 5.0, 9.0], [21.0, 5.0, 6.0], [33.0, 5.0, 6.0], [36.0, 5.0, 9.5]]
+
+[track]
+shape = "oval"
+length = 10.0
+radius = 3.0
+
+[stack]
+detectors = ["oracle", "model"]
+
+[criteria]
+no_collision = true
+person_min_distance = 1.0
+stop_for_person_within = 4.0
+min_laps = 2
+saw_safety = ["stop_person"]
+nav_said = ["waiting: person in the path", "following the line"]

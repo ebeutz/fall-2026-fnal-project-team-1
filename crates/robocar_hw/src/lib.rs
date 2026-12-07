@@ -6,13 +6,12 @@
 //!   device is found by what it is (USB VID:PID, serial number, interface) rather than by a
 //!   `ttyUSBn` number that changes when devices are replugged.
 //! * [`serial`]: opens serial ports in raw mode.
-//! * Device protocols: [`vesc`], [`ld06`], [`nmea`], [`joystick`].
+//! * Device protocols: [`vesc`], [`ld06`], [`joystick`].
 
 pub mod config;
 pub mod discovery;
 pub mod joystick;
 pub mod ld06;
-pub mod nmea;
 pub mod serial;
 pub mod vesc;
 

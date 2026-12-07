@@ -1,16 +1,17 @@
 # Matrix row 8 (calibration reality): a VESC as it comes out of the box has its servo
 # output switched off (`servo_out_enable = false` in the firmware's app configuration):
 # COMM_SET_SERVO_POS is accepted and ignored. The car then cannot steer, and nothing on
-# the wire says so. The car starts 20 degrees off the route's direction: what does the
-# stack do when its steering has no effect?
+# the wire says so. The car is put down 20 degrees off the line's direction: what does
+# the stack do when its steering has no effect?
 #
-# It cannot follow the route, and it must not drive on regardless. The navigator pauses
-# the route when the car is off_route_distance (10 m) further from it than the nearest
-# it has been, for 2 s. (Before the navigator had that parameter the car drove on at full
-# lock for the rest of the minute: 72 m, 45 m from the route and still going.)
+# It cannot follow the line, and it must not drive on regardless. The line leaves the
+# camera's view as the car drives on straight; the navigator goes on along the line it
+# remembers for search_distance (1.5 m) and stops, saying that the line is gone. (The
+# steering trim it would learn on the way is not learnt: the car is never on a straight
+# stretch of line with the line ahead.)
 name = "cal-servo-output-disabled"
-description = "the VESC ignores steering commands; the car starts 20 degrees off a 30 m route"
-duration = 60.0
+description = "the VESC ignores steering commands; the car starts 20 degrees off a 30 m line"
+duration = 40.0
 
 [start]
 x = 0.0
@@ -20,18 +21,14 @@ yaw_deg = 20.0
 [vesc]
 servo_out_enable = false
 
-[route]
-points = [
-    [32.8812000, -117.2354000],
-    [32.8812000, -117.2350794],    # 30 m east
-]
+[track]
+shape = "straight"
+length = 30.0
 
 [criteria]
 no_collision = true
-# off_route_distance and what the car covers sideways in the 2 s (1.2 m/s at up to 45
-# degrees to the route by then), the stop, and the receiver's error (1 m) twice: once in
-# the nearest the navigator believes it was, once in where it believes it is.
-max_cross_track = 14.5
+max_distance = 6.0
+max_cross_track = 2.0
 stopped_at_end = true
-final_mode = "paused"
-nav_said = ["following 'cal_servo_output_disabled'", "from the route and getting no nearer (does the steering work?"]
+final_mode = "lost"
+nav_said = ["the line is gone"]

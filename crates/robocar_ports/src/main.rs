@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 #[derive(Parser)]
-#[command(version, about = "Find the robocar's devices (VESC, lidar, GPS, joystick, OAK-D) by USB identity")]
+#[command(version, about = "Find the robocar's devices (VESC, lidar, joystick, OAK-D) by USB identity")]
 struct Cli {
     /// Config file with [devices.*] rules (default: $ROBOCAR_CONFIG or /etc/robocar/robocar.toml).
     #[arg(long, global = true)]
@@ -45,7 +45,7 @@ enum Cmd {
         /// Roles to probe (default: all serial roles and the joystick).
         roles: Vec<String>,
     },
-    /// Wait until the given roles are present (default: vesc lidar gps).
+    /// Wait until the given roles are present (default: vesc lidar).
     Wait {
         roles: Vec<String>,
         /// Give up after this many seconds.
@@ -133,7 +133,7 @@ fn main() -> Result<()> {
         }
         Cmd::Wait { roles, timeout } => {
             let roles = if roles.is_empty() {
-                vec!["vesc".into(), "lidar".into(), "gps".into()]
+                vec!["vesc".into(), "lidar".into()]
             } else {
                 roles
             };

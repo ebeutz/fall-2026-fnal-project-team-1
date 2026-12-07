@@ -1,0 +1,51 @@
+# Day and night: as line-night-recalibrate-sodium, under cold white LED street lights,
+# and the operator presses both recalibrate buttons: the line colour's and the
+# camera's (which learns the camera's height and tilt from the floor again). Both must
+# be done within a few seconds with the car standing on the track; then Start, and laps.
+name = "line-night-recalibrate-led"
+description = "calibrated by day; night under LED lights; both recalibrate buttons pressed on the website; two laps"
+duration = 130.0
+
+[[world.light]]
+t = 0.0
+preset = "day"
+
+[[world.light]]
+t = 12.0
+preset = "day"
+
+[[world.light]]
+t = 14.0
+preset = "night_led"
+
+[track]
+shape = "oval"
+length = 10.0
+radius = 3.0
+
+[stack]
+autostart = false
+
+[[events]]
+t = 18.0
+action = "web"
+do = "recalibrate_camera"
+
+[[events]]
+t = 18.5
+action = "web"
+do = "recalibrate_line"
+
+[[events]]
+t = 30.0
+action = "web"
+do = "start"
+
+[criteria]
+no_collision = true
+still_between = [0.0, 30.0]
+recalibrated_within = 10.0
+min_laps = 2
+max_cross_track = 0.3
+max_rms_cross_track = 0.1
+final_mode = "following"

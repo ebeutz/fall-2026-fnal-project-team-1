@@ -1,8 +1,8 @@
-# Matrix row 4 (obstacles): the route is blocked from side to side. The car turns to look
-# for a way around, finds none within avoid_max_offset of the route, and has to stop and
+# Matrix row 4 (obstacles): the track is blocked from side to side. The car turns to look
+# for a way around, finds none within avoid_max_offset of the line, and has to stop and
 # stay there without touching the wall.
 name = "obstacle-wall-across"
-description = "a wall right across the route 15 m ahead"
+description = "a wall right across the line 15 m ahead"
 duration = 50.0
 
 [[world.walls]]
@@ -10,22 +10,20 @@ name = "wall across"
 from = [15.0, -8.0]
 to = [15.0, 8.0]
 
-[route]
-points = [
-    [32.8812000, -117.2354000],
-    [32.8812000, -117.2350794],    # 30 m east
-]
+[track]
+shape = "straight"
+length = 30.0
 
 [stack]
 seeds = [1, 2, 3]
 
 [criteria]
 no_collision = true
-# The navigator turns away 2 m before the wall (avoid_distance) to look for a way around
-# and gives up beside it: what the car keeps then is the navigator's avoid_margin (0.30 m)
+# The navigator turns away 1.2 m before the wall (avoid_distance) to look for a way around
+# and gives up beside it: what the car keeps then is the navigator's avoid_margin (0.25 m)
 # beside itself, not the governor's stop_distance ahead.
-min_clearance = 0.25
+min_clearance = 0.2
 min_distance = 10.0        # it did drive up to the wall
 stopped_at_end = true
 saw_mode = ["avoiding"]
-final_mode = "avoiding"    # "blocked: no way around near the route, waiting"
+nav_said = ["blocked"]

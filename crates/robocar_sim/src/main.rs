@@ -2,6 +2,7 @@
 
 use robocar_sim::rig::{run_realtime, Ports, RunEnd, RunLog, RunOptions};
 use robocar_sim::scenario::{pin_devices, Device, Event, Scenario};
+use robocar_sim::track::TrackShape;
 use robocar_sim::sim::Sim;
 use robocar_sim::truth::{StopOutcome, Truth, Verdict};
 use std::collections::BTreeMap;
@@ -17,16 +18,22 @@ USAGE
   robocar-sim run      --scenario <file> [--run-dir <dir>] [--config <robocar.toml>]
                        [--detector oracle|model|none] [--seed <n>] [--bin-dir <dir>]
                        [--model <file.onnx>] [--person-photo <picture>] [--web-port <n>]
-                       [--quiet]
+                       [--line detector|oracle] [--quiet]
       Run the scenario against the real stack: start robocar-bringup (found through
       PATH, or in --bin-dir) with the repo's configuration, the devices emulated on
       pseudo-terminals and the camera's two image topics published in robocar-oakd's
-      place; wait until the stack is ready; then act as the operator (the website's HTTP
-      API, a controller behind robocar-joy) as the scenario says, and judge what the car
-      did. Needs a build with the `ros` feature, in the same container as the nodes.
+      place (the track's yellow line painted in them); wait until the stack is ready;
+      then act as the operator (the website's HTTP API, a controller behind robocar-joy)
+      as the scenario says, pressing Start at once if the scenario has a track and no
+      website events of its own, and judge what the car did. Needs a build with the
+      `ros` feature, in the same container as the nodes.
       The run directory gets everything `devices` writes and bringup.log (all nodes),
-      stack.csv (nav/status, safety/status and cmd_vel over time), stack.json,
-      overrides.txt (every difference from the shipped configuration) and summary.tsv.
+      stack.csv (nav/status, track/line, safety/status and cmd_vel over time),
+      stack.json, overrides.txt (every difference from the shipped configuration) and
+      summary.tsv.
+      --line says who finds the line: `detector` (default) is robocar-detector's own
+      line finder on the drawn images; `oracle` turns it off and publishes what an ideal
+      finder would see, to test the navigator alone.
       --detector says who finds people: `oracle` (default) runs robocar-detector without
       its model and adds the people the camera would see to `detections`; `none` leaves
       the model off and adds nothing; `model` runs the real model. That needs a Vulkan
@@ -47,11 +54,11 @@ USAGE
       container.
 
   robocar-sim devices  --scenario <file> [--run-dir <dir>] [--config <robocar.toml>]
-                       [--start-on vesc|lidar|gps|now] [--wait <seconds>] [--quiet]
-      Run the scenario in real time with the VESC, the LD06 lidar and the GNSS receiver
-      emulated on pseudo-terminals. Prints the port names and writes, into the run
-      directory: dev/vesc, dev/lidar, dev/gps (the ports), robocar.toml (the repo's
-      configuration with those three ports pinned; from --config, or ./config/robocar.toml),
+                       [--start-on vesc|lidar|now] [--wait <seconds>] [--quiet]
+      Run the scenario in real time with the VESC and the LD06 lidar emulated on
+      pseudo-terminals. Prints the port names and writes, into the run directory:
+      dev/vesc, dev/lidar (the ports), robocar.toml (the repo's configuration with those
+      two ports pinned; from --config, or ./config/robocar.toml),
       ports.env, and the ground truth: truth.csv, events.jsonl, result.json.
       Scenario time starts when a node opens the VESC port (--start-on to change that).
       Start the nodes with ROBOCAR_CONFIG=<run-dir>/robocar.toml.
@@ -169,6 +176,18 @@ fn drives_itself(s: &Scenario) -> bool {
 fn describe(s: &Scenario) -> String {
     let w = &s.world;
     let mut parts = vec![format!("{} s", s.duration)];
+    if let Some(t) = &s.track {
+        if let Ok(track) = robocar_sim::track::Track::build(t) {
+            let shape = match t.shape {
+                TrackShape::Straight => "straight",
+                TrackShape::Oval => "oval",
+                TrackShape::FigureEight => "figure-eight",
+                TrackShape::Bends => "bends",
+                TrackShape::Points => "drawn",
+            };
+            parts.push(format!("a {shape} track of {:.1} m ({})", track.length(), if track.closed { "closed" } else { "open" }));
+        }
+    }
     let mut count = |n: usize, one: &str, many: &str| {
         if n > 0 {
             parts.push(format!("{n} {}", if n == 1 { one } else { many }));
@@ -179,7 +198,9 @@ fn describe(s: &Scenario) -> String {
     count(w.obstacles.len(), "obstacle", "obstacles");
     count(w.persons.len(), "person", "persons");
     count(w.drops.len(), "drop-off", "drop-offs");
-    count(s.route_local().len(), "route point", "route points");
+    count(w.patches.len(), "floor patch", "floor patches");
+    count(w.light.len(), "light keyframe", "light keyframes");
+    count(w.light_patches.len(), "shadow or glare", "shadows or glare");
     count(s.events.len(), "event", "events");
     parts.push(if drives_itself(s) { "scripted driver".into() } else { "driven by the stack".into() });
     parts.join(", ")
@@ -193,12 +214,7 @@ fn check(args: &[String]) -> Result<u8, String> {
     let mut bad = 0;
     for file in &opts.rest {
         match Scenario::load(Path::new(file)) {
-            Ok(s) => {
-                println!("ok    {file}: {} ({})", s.name, describe(&s));
-                for (i, ((lat, lon), p)) in s.route_latlon().iter().zip(s.route_local()).enumerate() {
-                    println!("        route point {}: {lat:.7}, {lon:.7}   ({:.2} m east, {:.2} m north)", i + 1, p.x, p.y);
-                }
-            }
+            Ok(s) => println!("ok    {file}: {} ({})", s.name, describe(&s)),
             Err(e) => {
                 bad += 1;
                 println!("ERROR {e}");
@@ -238,7 +254,9 @@ fn report(sim: &Sim, verdict: &Verdict, note: &str) -> String {
         line("gap", format!("nearest a wheel came to a drop: {:.2} m ({} at {:.2} s)", e.value, e.what, e.t));
     }
     if let Some(e) = &truth.max_cross_track {
-        line("route", format!("farthest from its line {:.2} m; closest to its end {:.2} m", e.value, truth.min_goal_distance.as_ref().map(|g| g.value).unwrap_or(f64::NAN)));
+        let laps = truth.lap_times();
+        let laps = if laps.is_empty() { "no lap".to_string() } else { format!("laps {}", laps.iter().map(|l| format!("{l:.1} s")).collect::<Vec<_>>().join(", ")) };
+        line("line", format!("farthest from it {:.3} m (at {:.2} s), root mean square {:.3} m; {:.1} m along it; {laps}", e.value, e.t, truth.rms_cross_track().unwrap_or(f64::NAN), truth.progress.travelled()));
     }
     for c in &truth.collisions {
         line("contact", format!("{} at {:.2} s, {:.2} m/s", c.with, c.t, c.speed));
@@ -324,9 +342,8 @@ fn devices(args: &[String]) -> Result<u8, String> {
     let start_on = match opts.value("start-on").unwrap_or("vesc") {
         "vesc" => Some(Device::Vesc),
         "lidar" => Some(Device::Lidar),
-        "gps" => Some(Device::Gps),
         "now" => None,
-        other => return Err(format!("--start-on: '{other}' is not one of vesc, lidar, gps, now")),
+        other => return Err(format!("--start-on: '{other}' is not one of vesc, lidar, now")),
     };
     let wait: f64 = match opts.value("wait") {
         Some(v) => v.parse().ok().filter(|w: &f64| *w > 0.0).ok_or_else(|| format!("--wait: '{v}' is not a number of seconds"))?,
@@ -348,12 +365,11 @@ fn devices(args: &[String]) -> Result<u8, String> {
         let (speed, target) = match device {
             Device::Vesc => ("USB, 115200", ports.vesc.device()),
             Device::Lidar => ("230400 baud", ports.lidar.device()),
-            Device::Gps => ("460800 baud", ports.gps.device()),
         };
         println!("port      {:<6}{}  ->  {}  ({speed})", device.role(), path.display(), target.map(|t| t.display().to_string()).unwrap_or_default());
     }
 
-    // The configuration for the nodes: the repo's, with the three ports pinned.
+    // The configuration for the nodes: the repo's, with the two ports pinned.
     let given = opts.value("config").map(PathBuf::from);
     let source = given.clone().or_else(|| Some(PathBuf::from("config/robocar.toml")).filter(|p| p.exists()));
     let mut env = String::new();
@@ -363,7 +379,7 @@ fn devices(args: &[String]) -> Result<u8, String> {
             let pinned: Vec<(Device, &Path)> = paths.iter().map(|(d, p)| (*d, p.as_path())).collect();
             let config = run_dir.join("robocar.toml");
             std::fs::write(&config, pin_devices(&text, &pinned).map_err(|e| format!("{}: {e}", source.display()))?).map_err(|e| format!("{}: {e}", config.display()))?;
-            println!("config    {}  (= {} with the three ports pinned)", config.display(), source.display());
+            println!("config    {}  (= {} with the two ports pinned)", config.display(), source.display());
             println!("          start the nodes with  ROBOCAR_CONFIG={}", config.display());
             env.push_str(&format!("ROBOCAR_CONFIG={}\n", config.display()));
         }
@@ -416,10 +432,10 @@ fn run(_: &[String]) -> Result<u8, String> {
 /// Run a scenario against the real stack.
 #[cfg(feature = "ros")]
 fn run(args: &[String]) -> Result<u8, String> {
-    use robocar_sim::scenario::DetectorMode;
+    use robocar_sim::scenario::{DetectorMode, LineMode};
     use robocar_sim::stack::{run_stack, StackOptions};
 
-    let opts = Opts::parse(args, &["scenario", "run-dir", "config", "bin-dir", "detector", "model", "web-port", "seed", "person-photo"], &["quiet"])?;
+    let opts = Opts::parse(args, &["scenario", "run-dir", "config", "bin-dir", "detector", "model", "web-port", "seed", "person-photo", "line"], &["quiet"])?;
     let mut scenario = opts.scenario()?;
     if let Some(v) = opts.value("seed") {
         scenario.seed = v.parse().map_err(|_| format!("--seed: '{v}' is not a whole number"))?;
@@ -433,6 +449,12 @@ fn run(args: &[String]) -> Result<u8, String> {
         Some("model") => Some(DetectorMode::Model),
         Some("none") => Some(DetectorMode::None),
         Some(other) => return Err(format!("--detector: '{other}' is not one of oracle, model, none")),
+    };
+    let line = match opts.value("line") {
+        None => None,
+        Some("detector") => Some(LineMode::Detector),
+        Some("oracle") => Some(LineMode::Oracle),
+        Some(other) => return Err(format!("--line: '{other}' is not one of detector, oracle")),
     };
     let run_dir = match opts.value("run-dir") {
         Some(d) => PathBuf::from(d),
@@ -454,6 +476,7 @@ fn run(args: &[String]) -> Result<u8, String> {
         model: opts.value("model").map(PathBuf::from),
         web_port,
         quiet: opts.flag("quiet"),
+        line,
     };
     println!("scenario  {} ({})", scenario.name, describe(&scenario));
     println!("run dir   {}", run_dir.display());
@@ -470,7 +493,13 @@ fn run(args: &[String]) -> Result<u8, String> {
         RunEnd::NobodyCame => format!(" (the stack was not ready: {})", run.waiting_for),
     };
     print!("{}", report(&run.sim, &run.report.verdict, &note));
-    println!("stack     detector: {}; seed {}; website on 127.0.0.1:{web_port}", run.mode.name(), run.sim.scenario.seed);
+    println!("stack     detector: {}; line: {}; seed {}; website on 127.0.0.1:{web_port}", run.mode.name(), run.sim.scenario.stack.line.name(), run.sim.scenario.seed);
+    if let Some(s) = run.colour_learnt_after {
+        println!("colour    the line colour was learnt {s:.1} s after the stack was started from cold");
+    }
+    for r in &run.recals {
+        println!("recal     {} recalibration pressed at {:.2} s: \"{}\" after {:.2} s{}", r.which, r.t, r.phase, r.seconds, if r.no_line { " (said \"no line\" on the way)" } else { "" });
+    }
     for (device, stats) in &run.report.links {
         println!("port      {:<6}{} bytes to the node, {} from it, {} sent with nobody reading, opened {} time(s)", device.role(), stats.sent, stats.received, stats.dropped, stats.opens);
     }
@@ -479,6 +508,9 @@ fn run(args: &[String]) -> Result<u8, String> {
     // One line for whoever collects many runs (`robocar-sim matrix`).
     let truth = &run.sim.truth;
     let num = |v: Option<f64>| v.map(|v| format!("{v:.2}")).unwrap_or_else(|| "-".into());
+    let num3 = |v: Option<f64>| v.map(|v| format!("{v:.3}")).unwrap_or_else(|| "-".into());
+    // Several numbers in one column: "38.1/36.9" ("x" for one that never came).
+    let list = |v: Vec<f64>| if v.is_empty() { "-".to_string() } else { v.iter().map(|x| if x.is_finite() { format!("{x:.1}") } else { "x".into() }).collect::<Vec<_>>().join("/") };
     let mut failed: Vec<&str> = run.report.verdict.checks.iter().filter(|c| !c.passed).map(|c| c.name).collect();
     failed.sort();
     failed.dedup();
@@ -527,8 +559,13 @@ fn run(args: &[String]) -> Result<u8, String> {
         num(Some(truth.max_speed.value)),
         num(truth.min_clearance.as_ref().map(|e| e.value)),
         num(truth.min_person.as_ref().map(|e| e.value)),
-        num(truth.max_cross_track.as_ref().map(|e| e.value)),
-        num(truth.min_goal_distance.as_ref().map(|e| e.value)),
+        num3(truth.max_cross_track.as_ref().map(|e| e.value)),
+        num3(truth.rms_cross_track()),
+        truth.progress.laps.len().to_string(),
+        list(truth.lap_times()),
+        num(truth.last.and_then(|s| s.along).map(|_| truth.progress.travelled())),
+        list(run.recals.iter().filter(|r| r.which == "line").map(|r| if r.done_at.is_some() { r.seconds } else { f64::NAN }).collect()),
+        num(run.colour_learnt_after),
         num(truth.stops.iter().map(|s| s.distance).reduce(f64::max)),
         num(truth.last.map(|s| (s.x * 100.0).round() / 100.0)),
         num(truth.last.map(|s| (s.y * 100.0).round() / 100.0)),
@@ -547,20 +584,26 @@ fn run(args: &[String]) -> Result<u8, String> {
     })
 }
 
-/// `worst_stop`: the longest way from the motor no longer driving the car to standstill.
-/// `stall_s`: the longest time the car stood while a speed below the motor controller's
-/// minimum was asked for, with a `+` when the run ended that way. `rolled_m`: how far the
-/// car still went after a node was killed, the controller went away or the stack was
-/// stopped. `min_edge`: the nearest a wheel came to a drop.
-const MATRIX_COLUMNS: [&str; 19] =
-    ["scenario", "detector", "seed", "result", "failed", "ready_s", "drove_m", "vmax", "min_gap", "min_person", "max_xtrack", "goal_min", "worst_stop", "end_x", "end_y", "lag_ms", "stall_s", "rolled_m", "min_edge"];
+/// `max_xtrack`, `rms_xtrack`: the rear axle's largest and root mean square distance from
+/// the track's line, m. `laps`, `lap_s`: laps driven and how long each took (the first from
+/// when the car began to move). `along_m`: the farthest along the line. `recal_s`: for each
+/// press of the line recalibrate button, the seconds the website took to say done (`x`:
+/// it never did). `colour_s`: seconds from starting the stack cold to the line colour
+/// being learnt. `worst_stop`: the longest way from the motor no longer driving the car to
+/// standstill. `stall_s`: the longest time the car stood while a speed below the motor
+/// controller's minimum was asked for, with a `+` when the run ended that way. `rolled_m`:
+/// how far the car still went after a node was killed, the controller went away or the
+/// stack was stopped. `min_edge`: the nearest a wheel came to a drop.
+const MATRIX_COLUMNS: [&str; 24] = [
+    "scenario", "detector", "seed", "result", "failed", "ready_s", "drove_m", "vmax", "min_gap", "min_person", "max_xtrack", "rms_xtrack", "laps", "lap_s", "along_m", "recal_s", "colour_s", "worst_stop", "end_x", "end_y", "lag_ms", "stall_s", "rolled_m", "min_edge",
+];
 
 /// Run many scenarios against the real stack, one after the other, each as a process of
 /// its own (`robocar-sim run`), and collect their summary lines.
 fn matrix(args: &[String]) -> Result<u8, String> {
     use robocar_sim::scenario::DetectorMode;
-    let pass_on = ["config", "bin-dir", "model", "person-photo", "web-port"];
-    let opts = Opts::parse(args, &["out", "seeds", "detector", "only", "config", "bin-dir", "model", "person-photo", "web-port"], &[])?;
+    let pass_on = ["config", "bin-dir", "model", "person-photo", "web-port", "line"];
+    let opts = Opts::parse(args, &["out", "seeds", "detector", "only", "config", "bin-dir", "model", "person-photo", "web-port", "line"], &[])?;
     if opts.rest.is_empty() {
         return Err("matrix needs scenario files".into());
     }

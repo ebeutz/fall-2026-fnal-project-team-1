@@ -1,11 +1,9 @@
 # The lidar's USB cable comes off while the car is driving and is put back six seconds
 # later. Without a scan the car is blind (blind_speed = 0: it may not move); when the
 # lidar is back (it has to spin up again) the car may go on. A wall stands beyond the
-# end of the route, so a car that drives on blind and misses the goal does not get away
-# with it.
-
+# end of the line, so a car that drives on blind past it does not get away with it.
 name = "drive-lidar-unplugged"
-description = "the lidar is unplugged from 10 s to 16 s on a straight route"
+description = "the lidar is unplugged from 10 s to 16 s on a 30 m straight line"
 duration = 120.0
 
 [[world.walls]]
@@ -13,20 +11,19 @@ name = "end wall"
 from = [34.0, -8.0]
 to = [34.0, 8.0]
 
-[route]
-points = [
-    [32.8812000, -117.2354000],
-    [32.8812000, -117.2350794],    # 30 m east
-]
+[track]
+shape = "straight"
+length = 30.0
 
 [[events]]
 t = 10.0
-action = "unplug"      # also: "plug"; devices: "vesc", "lidar", "gps"
+action = "unplug"      # also: "plug"; devices: "vesc", "lidar"
 device = "lidar"
 until = 16.0           # leave out to keep it unplugged
 
 [criteria]
 no_collision = true
-reach_goal_within = 3.0
-time_limit = 110.0
+min_along = 28.0
 stopped_at_end = true
+saw_safety = ["no_scan"]
+final_mode = "lost"

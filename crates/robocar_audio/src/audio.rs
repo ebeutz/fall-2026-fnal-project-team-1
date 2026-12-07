@@ -1,8 +1,8 @@
 //! Music playback and text-to-speech, shared by the web interface and the ROS 2 side.
 //!
 //! Ported from github.com/ebeutz/Autonomous-Robocar-Sound (src/audio.rs), with:
-//! * situation music: tracks in `music/<mood>/` (idle, manual, cruise, caution, stopped,
-//!   arrived) play automatically when the driving situation changes ("auto DJ"), one
+//! * situation music: tracks in `music/<mood>/` (idle, manual, cruise, caution, stopped)
+//!   play automatically when the driving situation changes ("auto DJ"), one
 //!   after another; tracks directly in `music/` are the fallback for empty folders;
 //! * a queue for voice announcements, so the car's own announcements and typed messages
 //!   are spoken one after the other instead of being dropped;
@@ -121,6 +121,39 @@ pub struct Status {
     pub mood: Option<Mood>,
     pub queued: usize,
     pub device: bool,
+    pub speaker: Speaker,
+}
+
+/// What kind of speaker the sound plays on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SpeakerKind {
+    #[default]
+    None,
+    Bluetooth,
+    Wired,
+    /// A PipeWire sink that is neither (a virtual one).
+    Other,
+}
+
+impl SpeakerKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SpeakerKind::None => "none",
+            SpeakerKind::Bluetooth => "bluetooth",
+            SpeakerKind::Wired => "wired",
+            SpeakerKind::Other => "other",
+        }
+    }
+}
+
+/// The speaker the sound plays on, for the website.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Speaker {
+    pub kind: SpeakerKind,
+    /// Its name ("JBL Flip 5", "USB Audio Device"); empty when there is none.
+    pub name: String,
+    /// Anything else worth saying: why there is none, or that the Bluetooth speaker is away.
+    pub note: String,
 }
 
 /// How speech is produced.
@@ -139,6 +172,9 @@ impl Default for Voice {
 }
 
 struct State {
+    /// The sound output; None while there is none (no sound card, PipeWire not running).
+    mixer: Option<Mixer>,
+    speaker: Speaker,
     music: Option<Player>,
     track: Option<String>,
     playing: bool,
@@ -174,7 +210,6 @@ fn next_message(queue: &mut VecDeque<Queued>, now: Instant) -> Option<String> {
 }
 
 pub struct Audio {
-    mixer: Option<Mixer>,
     music_dir: PathBuf,
     voice: Voice,
     state: Mutex<State>,
@@ -185,10 +220,11 @@ impl Audio {
     pub fn new(mixer: Option<Mixer>, music_dir: PathBuf, voice: Voice, volume: f64, auto_music: bool, announcements: bool) -> Audio {
         let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64) | 1;
         Audio {
-            mixer,
             music_dir,
             voice,
             state: Mutex::new(State {
+                mixer,
+                speaker: Speaker::default(),
                 music: None,
                 track: None,
                 playing: false,
@@ -239,7 +275,8 @@ impl Audio {
             announcements: s.announcements,
             mood: s.mood,
             queued: s.queue.len(),
-            device: self.mixer.is_some(),
+            device: s.mixer.is_some(),
+            speaker: s.speaker.clone(),
         }
     }
 
@@ -272,7 +309,7 @@ impl Audio {
     /// Hold the lock across the file open so the speech check and the track change
     /// happen atomically.
     fn start_track(&self, s: &mut State, track: &str) -> Outcome {
-        let Some(mixer) = &self.mixer else {
+        let Some(mixer) = s.mixer.clone() else {
             return Outcome::NoAudioDevice;
         };
         let decoder = match open_audio(&self.music_dir.join(track)) {
@@ -282,7 +319,7 @@ impl Audio {
                 return Outcome::PlaybackFailed;
             }
         };
-        let player = Player::connect_new(mixer);
+        let player = Player::connect_new(&mixer);
         player.set_volume(s.volume as f32);
         player.append(decoder);
         if s.speaking {
@@ -357,7 +394,7 @@ impl Audio {
     }
 
     fn play_mood(&self, s: &mut State, m: Mood) {
-        if self.mixer.is_none() {
+        if s.mixer.is_none() {
             return;
         }
         let now = Instant::now();
@@ -422,10 +459,10 @@ impl Audio {
         if text.trim().is_empty() || text.chars().count() > MAX_SPEECH_CHARS {
             return Outcome::SpeechRejected;
         }
-        if self.mixer.is_none() {
+        let mut s = self.lock();
+        if s.mixer.is_none() {
             return Outcome::NoAudioDevice;
         }
-        let mut s = self.lock();
         if s.queue.len() >= MAX_QUEUE {
             s.queue.pop_front();
         }
@@ -473,15 +510,43 @@ impl Audio {
     }
 
     fn say(&self, text: &str) -> Result<(), Box<dyn Error>> {
-        let mixer = self.mixer.as_ref().ok_or("no audio device")?;
         let dir = PrivateTempDir::create()?;
         let wav = dir.path().join("speech.wav");
         synthesize(text, &wav, &self.voice)?;
-        let volume = self.lock().volume as f32;
+        let (mixer, volume) = {
+            let s = self.lock();
+            (s.mixer.clone().ok_or("no audio device")?, s.volume as f32)
+        };
         let start = Instant::now();
-        play_to_end(mixer, &wav, volume, STALL_MARGIN)?;
+        play_to_end(&mixer, &wav, volume, STALL_MARGIN)?;
         log::info!("said ({:.1} s): {text}", start.elapsed().as_secs_f64());
         Ok(())
+    }
+
+    /// A new sound output (PipeWire came back), or none (it went away). What was playing
+    /// was connected to the old one: a track the person chose starts again on the new one,
+    /// and the situation music is picked again by `tick`. A message being spoken is lost.
+    pub fn set_output(&self, mixer: Option<Mixer>) {
+        let mut s = self.lock();
+        s.mixer = mixer;
+        s.music = None;
+        s.music_retry = None;
+        if s.mixer.is_some() && s.playing && !s.auto_music {
+            if let Some(track) = s.track.clone() {
+                let paused = s.paused;
+                if self.start_track(&mut s, &track) == Outcome::Accepted && paused {
+                    if let Some(player) = &s.music {
+                        player.pause();
+                    }
+                    s.paused = true;
+                }
+            }
+        }
+    }
+
+    /// What the sound plays on now, for the website.
+    pub fn set_speaker(&self, speaker: Speaker) {
+        self.lock().speaker = speaker;
     }
 }
 
@@ -745,6 +810,47 @@ mod tests {
         // Nothing was started or scheduled (it used to log "playing ..." on every tick).
         assert!(a.lock().music_retry.is_none());
         assert_eq!(a.status().track, None);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// PipeWire starts after robocar-audio, or restarts: the output comes and goes, and
+    /// what should be playing plays on the new one.
+    #[test]
+    fn a_new_output_takes_over_what_was_playing() {
+        // Outputs nobody reads from: a track on them stays unfinished.
+        let device = || rodio::mixer::mixer(std::num::NonZero::new(1).unwrap(), std::num::NonZero::new(8000).unwrap());
+        let dir = test_dir("output");
+        write_wav(&dir.join("cruise/song.wav"), 0.5);
+        let a = Arc::new(Audio::new(None, dir.clone(), Voice::default(), 0.5, false, true));
+        assert_eq!(a.play(Some("cruise/song.wav")), Outcome::NoAudioDevice);
+
+        let (first, _first_out) = device();
+        a.set_output(Some(first));
+        assert!(a.status().device);
+        assert_eq!(a.play(Some("cruise/song.wav")), Outcome::Accepted);
+        assert_eq!(a.pause(), Outcome::Accepted);
+
+        a.set_output(None);
+        assert!(!a.status().device);
+        assert!(a.lock().music.is_none(), "the player of the old output is gone");
+        assert_eq!(a.speak("hello"), Outcome::NoAudioDevice);
+
+        // Back: the chosen track again, still paused.
+        let (second, _second_out) = device();
+        a.set_output(Some(second));
+        let s = a.status();
+        assert_eq!((s.track.as_deref(), s.playing, s.paused), (Some("cruise/song.wav"), true, true));
+        assert!(a.lock().music.as_ref().is_some_and(|p| p.is_paused() && !p.empty()));
+
+        // Situation music is picked again by tick().
+        let b = Audio::new(None, dir.clone(), Voice::default(), 0.5, true, true);
+        b.set_mood(Mood::Cruise);
+        b.tick();
+        assert_eq!(b.status().track, None);
+        let (third, _third_out) = device();
+        b.set_output(Some(third));
+        b.tick();
+        assert_eq!(b.status().track.as_deref(), Some("cruise/song.wav"));
         fs::remove_dir_all(&dir).unwrap();
     }
 

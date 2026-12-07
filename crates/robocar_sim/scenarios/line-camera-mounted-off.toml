@@ -1,0 +1,23 @@
+# Matrix rows 2 and 8: the camera is not where config/robocar.toml says: 8 cm higher and
+# tilted 7 degrees down (a different bracket, a knock). The detector finds the camera's
+# height and tilt from the floor in the stereo depth before it places the line (the
+# navigator waits for that, saying so) and keeps them; the website shows them.
+name = "line-camera-mounted-off"
+description = "laps of the oval with the camera 8 cm higher and 7 degrees more tilted down than configured"
+duration = 110.0
+
+[camera]
+z = 0.28                  # m; the detector starts from camera_height = 0.20
+pitch_deg = 7.0           # looking down; the detector starts from 0
+
+[track]
+shape = "oval"
+length = 10.0
+radius = 3.0
+
+[criteria]
+no_collision = true
+min_laps = 2
+max_cross_track = 0.3
+max_rms_cross_track = 0.1
+final_mode = "following"

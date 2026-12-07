@@ -1,4 +1,4 @@
-//! The simulation on the bench: its three serial devices on ptys, its clock tied to real
+//! The simulation on the bench: its two serial devices on ptys, its clock tied to real
 //! time, its ground truth written to files. This is what the repo's node binaries are
 //! pointed at.
 
@@ -12,26 +12,22 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-/// UART speed of the lidar (fixed by the sensor) and of the GNSS receiver's NMEA port
-/// (the repo configures 460800 for the LG69T).
+/// UART speed of the lidar (fixed by the sensor).
 pub const LIDAR_BAUD: u32 = crate::ld06::BAUD;
-pub const GPS_BAUD: u32 = 460_800;
 
-/// The car's three serial devices as ptys under stable names in one directory.
+/// The car's two serial devices as ptys under stable names in one directory.
 pub struct Ports {
     pub vesc: SerialLink,
     pub lidar: SerialLink,
-    pub gps: SerialLink,
 }
 
 impl Ports {
-    /// Create `dir/vesc`, `dir/lidar` and `dir/gps`.
+    /// Create `dir/vesc` and `dir/lidar`.
     pub fn create(dir: &Path) -> io::Result<Ports> {
         Ok(Ports {
-            // The VESC is a USB device itself; the other two sit behind USB-UART adapters.
+            // The VESC is a USB device itself; the lidar sits behind a USB-UART adapter.
             vesc: SerialLink::create(dir, Device::Vesc.role(), None)?,
             lidar: SerialLink::create(dir, Device::Lidar.role(), Some(LIDAR_BAUD))?,
-            gps: SerialLink::create(dir, Device::Gps.role(), Some(GPS_BAUD))?,
         })
     }
 
@@ -39,13 +35,12 @@ impl Ports {
         match device {
             Device::Vesc => &mut self.vesc,
             Device::Lidar => &mut self.lidar,
-            Device::Gps => &mut self.gps,
         }
     }
 
     /// The names to give the nodes.
     pub fn paths(&self) -> Vec<(Device, PathBuf)> {
-        vec![(Device::Vesc, self.vesc.path().to_path_buf()), (Device::Lidar, self.lidar.path().to_path_buf()), (Device::Gps, self.gps.path().to_path_buf())]
+        vec![(Device::Vesc, self.vesc.path().to_path_buf()), (Device::Lidar, self.lidar.path().to_path_buf())]
     }
 }
 
@@ -185,7 +180,7 @@ pub fn run_realtime_with(sim: &mut Sim, ports: &mut Ports, mut log: Option<&mut 
     let begin = Instant::now();
     let mut skipped = Duration::ZERO;
     let mut max_lag = Duration::ZERO;
-    let mut reader = [false; 3];
+    let mut reader = [false; 2];
     let mut next_status = 1.0;
     let mut end = RunEnd::Finished;
 
@@ -212,7 +207,6 @@ pub fn run_realtime_with(sim: &mut Sim, ports: &mut Ports, mut log: Option<&mut 
             break;
         }
         ports.lidar.send(&out.lidar);
-        ports.gps.send(&out.gps);
         for (i, d) in Device::ALL.into_iter().enumerate() {
             let link = ports.link(d);
             link.pump(DT);
@@ -276,7 +270,7 @@ pub fn run_realtime_with(sim: &mut Sim, ports: &mut Ports, mut log: Option<&mut 
 }
 
 /// One line saying where the car is and what it is doing.
-pub fn status_line(sim: &Sim, reader: &[bool; 3]) -> String {
+pub fn status_line(sim: &Sim, reader: &[bool; 2]) -> String {
     let car = &sim.car;
     let nodes: Vec<&str> = Device::ALL.into_iter().enumerate().filter(|(i, _)| reader[*i]).map(|(_, d)| d.role()).collect();
     let gap = sim.truth.last.and_then(|s| s.clearance).map(|c| format!(" gap {c:.2} m")).unwrap_or_default();
@@ -297,7 +291,7 @@ pub fn status_line(sim: &Sim, reader: &[bool; 3]) -> String {
 mod tests {
     use super::*;
     use crate::scenario::Scenario;
-    use robocar_hw::{ld06, nmea, serial, vesc};
+    use robocar_hw::{ld06, serial, vesc};
     use std::io::Read;
     use std::sync::Arc;
 
@@ -337,9 +331,9 @@ mod tests {
     }
 
     /// The bench in real time with the repo's driver code on the other end of every
-    /// port, used as the three nodes use it: `serial::open`, then the protocol types of
+    /// port, used as the two nodes use it: `serial::open`, then the protocol types of
     /// `robocar_hw`. The stand-in for `robocar-vesc` commands 1 m/s and polls at 20 Hz;
-    /// the others listen. What they decode has to be what the simulation did.
+    /// the lidar's listens. What they decode has to be what the simulation did.
     #[test]
     fn the_repos_drivers_talk_to_the_bench_in_real_time() {
         let text = "name = \"bench\"\nduration = 1.6\n[[world.walls]]\nfrom = [3.0, -4.0]\nto = [3.0, 4.0]\n[lidar]\nspin_up_s = 0.0\n";
@@ -405,27 +399,6 @@ mod tests {
                 (scans, reads, framer.crc_errors)
             })
         };
-        let gps_node = {
-            let (path, done) = (paths[2].1.clone(), done.clone());
-            std::thread::spawn(move || {
-                let mut port = serial::open(&path, GPS_BAUD, Duration::from_millis(500)).unwrap();
-                let (mut framer, mut buf, mut fixes) = (nmea::Framer::default(), [0u8; 1024], Vec::new());
-                while !done.load(Ordering::Relaxed) {
-                    match port.read(&mut buf) {
-                        Ok(n) => {
-                            for line in framer.push(&buf[..n]) {
-                                if let Some(nmea::Sentence::Gga(g)) = nmea::parse(&line) {
-                                    fixes.push(g);
-                                }
-                            }
-                        }
-                        Err(e) if serial::is_timeout(&e) => {}
-                        Err(e) => panic!("gps port: {e}"),
-                    }
-                }
-                fixes
-            })
-        };
 
         // The scenario starts when the stand-in for robocar-vesc has opened its port.
         let stop = AtomicBool::new(false);
@@ -436,7 +409,6 @@ mod tests {
         done.store(true, Ordering::Relaxed);
         let (polls, values, fw) = vesc_node.join().unwrap();
         let (scans, reads, crc_errors) = lidar_node.join().unwrap();
-        let fixes = gps_node.join().unwrap();
 
         assert_eq!(report.end, RunEnd::Finished);
         assert!(report.verdict.passed());
@@ -462,13 +434,9 @@ mod tests {
         assert!((first - 2.75).abs() < 0.3 && lastscan < first - 0.4, "wall ahead at {first} m, then {lastscan} m");
         assert!(scans[1].points.len().abs_diff(450) < 20);
         assert!(reads.iter().any(|&n| n % ld06::PACKET_LEN != 0), "packets always arrived whole");
-        // GNSS: ten fixes a second near the anchor.
-        assert!(fixes.len() >= 12 && fixes.iter().all(|g| g.quality == 1), "{} GGA", fixes.len());
-        let g = fixes.last().unwrap();
-        assert!((g.latitude.unwrap() - 32.8812).abs() < 1e-4 && (g.longitude.unwrap() + 117.2354).abs() < 1e-4);
         // The ports' opening is on record, and nothing the devices sent was lost.
         let opened: Vec<&str> = sim.truth.notes.iter().filter(|n| n.kind == "port").map(|n| n.text.as_str()).collect();
-        assert!(opened.contains(&"a node opened the vesc port") && opened.contains(&"a node opened the lidar port") && opened.contains(&"a node opened the gps port"), "{opened:?}");
+        assert!(opened.contains(&"a node opened the vesc port") && opened.contains(&"a node opened the lidar port"), "{opened:?}");
         for (d, stats) in &report.links {
             assert!(stats.sent > 0 && stats.opens == 1, "{d:?}: {stats:?}");
         }
