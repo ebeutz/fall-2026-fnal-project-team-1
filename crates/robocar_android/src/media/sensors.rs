@@ -52,7 +52,6 @@ const PRESSURE_RANGE: std::ops::RangeInclusive<f64> = 300.0..=1100.0;
 
 /// Low-pass filtered gravity and gyro, fed event by event. Kept apart from the NDK so it can
 /// be tested on any machine.
-#[derive(Default)]
 pub(crate) struct Fusion {
     gravity: Option<[f64; 3]>,
     gravity_ns: i64,
@@ -67,6 +66,25 @@ pub(crate) struct Fusion {
     imu: VecDeque<Imu>,
     magnetic: VecDeque<Magnetic>,
     pressure: VecDeque<(f64, Instant)>,
+}
+
+impl Default for Fusion {
+    fn default() -> Fusion {
+        Fusion {
+            gravity: None,
+            gravity_ns: 0,
+            gravity_at: None,
+            yaw: None,
+            yaw_ns: 0,
+            yaw_at: None,
+            // The app is landscape: until gravity says which way, its usual landscape.
+            device_orientation: orientation::DEFAULT_DEVICE_ORIENTATION,
+            mount_yaw: 0.0,
+            imu: VecDeque::new(),
+            magnetic: VecDeque::new(),
+            pressure: VecDeque::new(),
+        }
+    }
 }
 
 fn push<T>(q: &mut VecDeque<T>, v: T) {
@@ -178,6 +196,12 @@ impl Fusion {
     pub(crate) fn image_rotation(&self, sensor_orientation: i32) -> u32 {
         orientation::image_rotation(sensor_orientation, self.device_orientation)
     }
+
+    /// How the phone is turned (clockwise degrees, see orientation.rs), when gravity is
+    /// fresh enough to say.
+    pub(crate) fn device_orientation(&self, now: Instant) -> Option<u32> {
+        self.fresh_gravity(now).map(|_| self.device_orientation)
+    }
 }
 
 /// Which sensors the phone has, for the screen.
@@ -214,6 +238,95 @@ pub(crate) fn status_text(f: Found) -> String {
     format!("sensors: {}", parts.join("; "))
 }
 
+/// Which way the phone sat in its mount when the compass's calibration was learnt.
+///
+/// The calibration (robocar_autonomy::compass) is a hard-iron field in the car's level
+/// frame: the car's own (the motor's magnets), and the phone's own, which turns with the
+/// phone. Turned over from one landscape to the other (or moved in its mount in any way)
+/// the phone's part points elsewhere and the calibration, kept across restarts, gives a
+/// wrong heading, often by tens of degrees. So the way the phone sat is kept with it
+/// (`COMPASS_MOUNT_FILE`), and a calibration for another way is forgotten: the compass
+/// asks for a full circle again, and until then the GPS course gives the heading.
+///
+/// Only the two landscapes count, held for [`CompassMount::SETTLE`]: a phone in someone's
+/// hand (portrait, flat, turning) for a moment keeps the calibration.
+#[derive(Clone, Debug, Default)]
+pub struct CompassMount {
+    /// The device orientation the calibration in use was learnt in, and that calibration.
+    saved: Option<(u32, [f64; 3])>,
+    /// The orientation now, and since when.
+    turned: Option<(u32, Instant)>,
+}
+
+/// What [`CompassMount::check`] asks for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MountAction {
+    /// A calibration learnt (or found) with the phone turned this way: keep the two together.
+    Save(u32, [f64; 3]),
+    /// The calibration is for the phone turned `was`, it is now turned `now`: learn it again.
+    Recalibrate { was: u32, now: u32 },
+}
+
+/// The file in the app's private files that says which way the phone sat when the
+/// compass was calibrated (next to the car's compass.txt): "270 12.5 -3.25 40.125".
+pub const COMPASS_MOUNT_FILE: &str = "compass_mount.txt";
+
+impl CompassMount {
+    /// How long the phone must sit in one landscape before it counts (it is being handled).
+    pub const SETTLE: Duration = Duration::from_secs(20);
+
+    /// From the file's text, if any.
+    pub fn new(saved_text: Option<&str>) -> CompassMount {
+        let saved = saved_text.and_then(|t| {
+            let v: Vec<f64> = t.split_whitespace().filter_map(|w| w.parse().ok()).collect();
+            let ok = v.len() == 4 && v.iter().all(|x| x.is_finite()) && [0.0, 90.0, 180.0, 270.0].contains(&v[0]);
+            ok.then(|| (v[0] as u32, [v[1], v[2], v[3]]))
+        });
+        CompassMount { saved, turned: None }
+    }
+
+    /// The file's text for a calibration `offset` learnt with the phone `turned`.
+    pub fn text(turned: u32, offset: [f64; 3]) -> String {
+        format!("{turned} {} {} {}\n", offset[0], offset[1], offset[2])
+    }
+
+    /// At `now`, the phone `turned` (None: not known) and the car's compass calibrated
+    /// with `offset` (None: not calibrated).
+    pub fn check(&mut self, now: Instant, turned: Option<u32>, offset: Option<[f64; 3]>) -> Option<MountAction> {
+        let o = turned?;
+        if o % 180 != 90 {
+            // Not on the car (in a hand, lying flat): when it is back, it settles again.
+            self.turned = None;
+            return None;
+        }
+        let since = match self.turned {
+            Some((t, since)) if t == o => since,
+            _ => {
+                self.turned = Some((o, now));
+                now
+            }
+        };
+        let offset = offset.filter(|_| now.saturating_duration_since(since) >= Self::SETTLE)?;
+        match self.saved {
+            // The calibration in use is the one saved: valid only the way it was learnt.
+            Some((was, off)) if (0..3).all(|i| (off[i] - offset[i]).abs() < 1e-6) => (was != o).then_some(MountAction::Recalibrate { was, now: o }),
+            // A new one (or one from before this file existed): learnt the way it sits now.
+            _ => {
+                self.saved = Some((o, offset));
+                Some(MountAction::Save(o, offset))
+            }
+        }
+    }
+}
+
+/// The sensors' line with how the phone sits, when gravity says.
+fn with_orientation(found: String, device_orientation: Option<u32>) -> String {
+    match device_orientation {
+        Some(o) => format!("{found}; {}", orientation::describe(o)),
+        None => found,
+    }
+}
+
 struct Shared {
     stop: AtomicBool,
     fusion: Mutex<Fusion>,
@@ -229,7 +342,8 @@ pub struct Sensors {
 
 impl Sensors {
     /// Starts reading the sensors at about 100 Hz on a thread of their own. Off Android (or
-    /// without sensors) every reading is None and the rotation assumes a portrait phone.
+    /// without sensors) every reading is None and the rotation assumes the usual landscape
+    /// (`orientation::DEFAULT_DEVICE_ORIENTATION`).
     pub fn start() -> Sensors {
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
@@ -280,6 +394,14 @@ impl Sensors {
         self.fusion().image_rotation(sensor_orientation)
     }
 
+    /// How the phone is turned from its natural (portrait) orientation, clockwise degrees
+    /// (90: landscape with the USB port on the left, 270: on the right); None without a
+    /// fresh gravity reading. It changes as soon as the phone is turned over, before Android
+    /// rotates the screen.
+    pub fn device_orientation(&self) -> Option<u32> {
+        self.fusion().device_orientation(Instant::now())
+    }
+
     /// Where the camera looks relative to the car's axis (`camera_yaw_deg`), rad, + = left:
     /// the car's forward for the accelerometer and the compass.
     pub fn set_mount_yaw(&self, rad: f64) {
@@ -303,9 +425,11 @@ impl Sensors {
         self.fusion().pressure.drain(..).collect()
     }
 
-    /// One short line for the screen, e.g. "sensors: gravity, gyroscope; no barometer".
+    /// One short line for the screen, e.g. "sensors: gravity, gyroscope; no barometer;
+    /// landscape, USB port left" (how the phone sits, once gravity says).
     pub fn status(&self) -> String {
-        self.shared.status.lock().map(|s| s.clone()).unwrap_or_default()
+        let found = self.shared.status.lock().map(|s| s.clone()).unwrap_or_default();
+        with_orientation(found, self.device_orientation())
     }
 }
 
@@ -468,8 +592,10 @@ mod tests {
         assert!(f.gravity(now).is_none());
         assert!(f.yaw_rate(now).is_none());
         assert!(f.camera_pitch_deg(now).is_none());
-        // Without gravity a portrait phone is assumed.
-        assert_eq!(f.image_rotation(90), 90);
+        // Without gravity the usual landscape is assumed (right edge on top): a sensor at 90
+        // needs no turn.
+        assert_eq!(f.image_rotation(90), 0);
+        assert_eq!(f.device_orientation(now), None);
     }
 
     #[test]
@@ -571,6 +697,165 @@ mod tests {
         assert_eq!(f.imu.len(), MAX_QUEUED);
     }
 
+    /// The device axes (Android's x, y, z) in the car's level frame (forward, left, up) of a
+    /// phone mounted with its back camera looking ahead and `pitch_deg` below the horizon,
+    /// turned `turned` degrees clockwise (seen from the screen) from portrait: 90 is
+    /// landscape with the USB port on the left, 270 on the right. Built from the mount, not
+    /// from `LevelFrame`.
+    fn mount(turned: u32, pitch_deg: f64) -> [[f64; 3]; 3] {
+        let (d, p) = ((turned as f64).to_radians(), pitch_deg.to_radians());
+        // Portrait: z out of the screen (backwards, against the camera), y up the screen
+        // (tilted back with it), x to the right (seen from the screen, i.e. from behind).
+        let z0 = [-p.cos(), 0.0, p.sin()];
+        let y0 = [p.sin(), 0.0, p.cos()];
+        let x0 = [0.0, -1.0, 0.0];
+        // Turned clockwise as seen from the screen: y towards x, x towards -y.
+        let x = [0, 1, 2].map(|i| d.cos() * x0[i] - d.sin() * y0[i]);
+        let y = [0, 1, 2].map(|i| d.sin() * x0[i] + d.cos() * y0[i]);
+        [x, y, z0]
+    }
+
+    /// A vector of the car's level frame as the phone's sensors report it.
+    fn device(axes: &[[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
+        axes.map(|a| a[0] * v[0] + a[1] * v[1] + a[2] * v[2])
+    }
+
+    #[test]
+    fn either_landscape_gives_the_same_tilt_heading_turn_and_push() {
+        // The phone in each of its four positions (the app is landscape: 90 and 270), the
+        // camera ahead and 10° down, the car heading 30° east of north (north 30° to its
+        // left), turning left at 0.25 rad/s and speeding up at 1.5 m/s² while leaning 4°
+        // with its left side up. Every reading in the car's frame must be the same.
+        let t = Instant::now();
+        let (pitch, heading, rate, push, lean) = (10.0, 30f64.to_radians(), 0.25, 1.5, 4f64.to_radians());
+        // The earth's field: 22 µT north, 42 µT down.
+        let field = [22.0 * heading.cos(), 22.0 * heading.sin(), -42.0];
+        let mut first: Option<(f64, [f64; 3], [f64; 3])> = None;
+        for turned in [90, 270, 0, 180] {
+            let level = mount(turned, pitch);
+            let tilted = |v: [f64; 3]| {
+                // A rotation about forward by `lean` (left side up).
+                let (c, s) = (lean.cos(), lean.sin());
+                [v[0], c * v[1] - s * v[2], s * v[1] + c * v[2]]
+            };
+            // The phone's axes in the world: the car's lean applied to the mount.
+            let axes = level.map(tilted);
+            let g = device(&axes, [0.0, 0.0, 9.81]);
+            let mut f = Fusion::default();
+            for i in 0..50 {
+                f.on_accel(g, i * 10 * MS, t, true);
+            }
+            let case = format!("turned {turned}");
+            assert_eq!(f.device_orientation(t), Some(turned), "{case}");
+            assert_eq!(with_orientation("sensors: gravity".into(), Some(turned)), format!("sensors: gravity; {}", orientation::describe(turned)));
+            // The camera's tilt, about 10° down (the lean takes a little from it).
+            let p = f.camera_pitch_deg(t).unwrap();
+            assert!((p - pitch).abs() < 0.1, "{case}: pitch {p}");
+            // Turning left: positive, in any position.
+            f.on_gyro(device(&axes, [0.0, 0.0, rate]), 600 * MS, t);
+            assert!((f.yaw_rate(t).unwrap().0 - rate).abs() < 1e-9, "{case}");
+            // Speeding up: forward (the lean is about the forward axis, which stays level);
+            // the lean: its left side up.
+            let a = device(&axes, [push, 0.0, 9.81]);
+            f.on_raw_accel(a, t);
+            let imu = f.imu.pop_back().unwrap();
+            // (Leaning, the camera's view made level points 0.7° off the car's axis: a 2 %
+            // sideways share of the push, the same in every position.)
+            assert!((imu.accel[0] - push).abs() < 1e-3 && imu.accel[1].abs() < 0.03, "{case}: {:?}", imu.accel);
+            assert!((imu.yaw_rate - rate).abs() < 1e-9 && (imu.roll - lean).abs() < 1e-3, "{case}: roll {}", imu.roll);
+            // The compass: north is atan2(left, forward) in the level frame (as
+            // robocar_autonomy::compass takes it), 30° left of the car's axis.
+            f.on_magnetic(device(&axes, field), t);
+            let m = f.magnetic.pop_back().unwrap().field;
+            let north = m[1].atan2(m[0]);
+            assert!((north - heading).abs() < 1f64.to_radians(), "{case}: north {}° left", north.to_degrees());
+            assert!((m[2] + 42.0).abs() < 0.1, "{case}: {m:?}");
+            // And exactly what the first position read.
+            let (p0, a0, m0) = *first.get_or_insert((p, imu.accel, m));
+            assert!((p - p0).abs() < 1e-9 && (0..3).all(|i| (imu.accel[i] - a0[i]).abs() < 1e-9 && (m[i] - m0[i]).abs() < 1e-9), "{case}");
+        }
+    }
+
+    #[test]
+    fn flipping_between_the_landscapes_while_running() {
+        // Mounted USB port right, then turned over (USB port left) without stopping: the
+        // orientation follows within the gravity filter's time, and the level frame never
+        // reads the turn as a heading change or a push.
+        let t = Instant::now();
+        let mut f = Fusion::default();
+        let mut ns = 0;
+        let mut hold = |f: &mut Fusion, turned: u32, n: i64| {
+            let g = device(&mount(turned, 8.0), [0.0, 0.0, 9.81]);
+            for _ in 0..n {
+                ns += 10 * MS;
+                f.on_accel(g, ns, t, true);
+            }
+        };
+        hold(&mut f, 270, 100);
+        assert_eq!((f.device_orientation(t), f.image_rotation(90)), (Some(270), 0));
+        hold(&mut f, 90, 100);
+        assert_eq!((f.device_orientation(t), f.image_rotation(90)), (Some(90), 180));
+        let axes = mount(90, 8.0);
+        f.on_magnetic(device(&axes, [20.0, 0.0, -40.0]), t);
+        let m = f.magnetic.pop_back().unwrap().field;
+        assert!(m[1].atan2(m[0]).abs() < 1e-3, "{m:?}");
+        f.on_raw_accel(device(&axes, [0.0, 0.0, 9.81]), t);
+        let a = f.imu.pop_back().unwrap().accel;
+        assert!(a[0].abs() < 0.01 && a[1].abs() < 0.01, "{a:?}");
+    }
+
+    #[test]
+    fn a_compass_calibration_belongs_to_the_way_the_phone_sits() {
+        let t0 = Instant::now();
+        let settle = CompassMount::SETTLE.as_secs();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let cal = [12.5, -3.25, 40.125];
+        // Nothing saved yet, a calibration in use (from before): kept for the way the phone
+        // sits once it has sat so for a while.
+        let mut m = CompassMount::new(None);
+        assert_eq!(m.check(at(0), Some(270), Some(cal)), None);
+        assert_eq!(m.check(at(settle - 1), Some(270), Some(cal)), None, "still settling");
+        assert_eq!(m.check(at(settle), Some(270), Some(cal)), Some(MountAction::Save(270, cal)));
+        assert_eq!(m.check(at(settle + 1), Some(270), Some(cal)), None);
+        // Handled: turned over for a moment and back, held in portrait, gravity lost: nothing.
+        let t = 100;
+        for (k, o) in [Some(90), None, Some(0), Some(180), Some(270)].into_iter().enumerate() {
+            assert_eq!(m.check(at(t + k as u64), o, Some(cal)), None, "{o:?}");
+        }
+        for k in 0..2 * settle {
+            assert_eq!(m.check(at(t + 10 + k), Some(0), Some(cal)), None, "portrait for a long time");
+        }
+        // Back in the other landscape after that: it settles afresh.
+        assert_eq!(m.check(at(t + 100), Some(90), Some(cal)), None);
+        assert_eq!(m.check(at(t + 101), Some(0), Some(cal)), None);
+        assert_eq!(m.check(at(t + 102), Some(90), Some(cal)), None, "the portrait spell does not count");
+        // Turned over to the other landscape and left so: learnt again.
+        let t = t + 102;
+        assert_eq!(m.check(at(t + settle - 1), Some(90), Some(cal)), None);
+        assert_eq!(m.check(at(t + settle), Some(90), Some(cal)), Some(MountAction::Recalibrate { was: 270, now: 90 }));
+        // Uncalibrated until the full circle; the new calibration belongs to this way.
+        assert_eq!(m.check(at(t + settle + 1), Some(90), None), None);
+        let new = [-20.0, 4.0, 38.0];
+        assert_eq!(m.check(at(t + 200), Some(90), Some(new)), Some(MountAction::Save(90, new)));
+        assert_eq!(m.check(at(t + 201), Some(90), Some(new)), None);
+        // The file: written and read back the same; the next start finds the phone turned
+        // back: the saved calibration is not for it.
+        let text = CompassMount::text(90, new);
+        let mut next = CompassMount::new(Some(&text));
+        assert_eq!(next.check(at(0), Some(270), Some(new)), None);
+        assert_eq!(next.check(at(settle), Some(270), Some(new)), Some(MountAction::Recalibrate { was: 90, now: 270 }));
+        // Read the same way round: nothing to do.
+        let mut same = CompassMount::new(Some(&text));
+        assert_eq!(same.check(at(0), Some(90), Some(new)), None);
+        assert_eq!(same.check(at(3 * settle), Some(90), Some(new)), None);
+        // A file that is not one: as if none.
+        for bad in ["", "90 1 2", "45 1 2 3", "90 1 2 nan", "x 1 2 3"] {
+            let mut m = CompassMount::new(Some(bad));
+            m.check(at(0), Some(270), Some(cal));
+            assert_eq!(m.check(at(settle), Some(270), Some(cal)), Some(MountAction::Save(270, cal)), "{bad:?}");
+        }
+    }
+
     #[test]
     fn what_the_phone_has() {
         let all = Found { accelerometer: true, gravity: true, gyroscope: true, magnetometer: Some(true), barometer: true };
@@ -628,7 +913,7 @@ mod tests {
         // orientation stays, and nothing is queued in a level frame that does not exist.
         let mut f = Fusion::default();
         f.on_accel([0.0, 0.0, 0.0], 0, t, true);
-        assert_eq!(f.image_rotation(90), 90);
+        assert_eq!(f.image_rotation(90), 0);
         f.on_raw_accel([0.0, 0.0, 0.0], t);
         f.on_magnetic([1.0, 2.0, 3.0], t);
         f.on_gyro([0.0, 0.0, 1.0], 0, t);
@@ -708,7 +993,8 @@ mod tests {
         let s = Sensors::start();
         assert_eq!(s.status(), "sensors: not on Android");
         assert!(s.gravity().is_none() && s.yaw_rate().is_none() && s.camera_pitch_deg().is_none());
-        assert_eq!(s.image_rotation(90), 90);
+        assert_eq!(s.image_rotation(90), 0);
+        assert_eq!(s.device_orientation(), None);
         s.set_mount_yaw(f64::NAN);
         s.set_mount_yaw(0.2);
         assert!(s.take_imu().is_empty() && s.take_magnetic().is_empty() && s.take_pressure().is_empty());

@@ -1,5 +1,5 @@
 //! The Android framework services that have no NDK API, reached through JNI from Rust
-//! (there is no Java code in the app): permissions, the app's folders, the VESC on USB,
+//! (there is no Java code in the app): permissions, the app's folders, the VESC and the lidar on USB,
 //! the GNSS receiver, text-to-speech and the list of input devices.
 //!
 //! Every call goes through [`with_env`]: the calling thread is attached to the VM (and
@@ -14,6 +14,7 @@ pub mod gnss;
 pub mod tts;
 pub mod usb_access;
 pub mod usb_desc;
+pub mod usb_serial;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod usbfs;
 

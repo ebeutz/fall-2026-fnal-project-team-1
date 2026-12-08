@@ -462,6 +462,7 @@ fn a_route_on_the_engine_clock() {
                 Out::YawRate(rate, s) => control.on_yaw_rate(rate, s),
                 Out::Detections(d) => control.on_detections(&d, at(t)),
                 Out::Lighting(l) => control.on_lighting(&l),
+                Out::Lidar(rev, stamp) => control.on_lidar(&rev, stamp, at(t)),
             }
         }
         if control.navigator.mode == nav_mode::ARRIVED && arrived.is_none() {

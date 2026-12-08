@@ -608,3 +608,81 @@ fn the_simulator_comment_says_what_the_simulated_car_does() {
     let sim = robocar_sim::SimConfig::default();
     assert_eq!((sim.max_accel, sim.speed_lag, sim.wheelbase), (car.accel_max, car.speed_tau, car.wheelbase));
 }
+
+/// `[safety] people` and `cones`: the shipped file's comment above each lists exactly its
+/// choices in quotes (the Settings page makes a list of them from it), each of which the
+/// car reads, and says the risk in capitals; the README says what each choice means for
+/// safety, and quotes what the app shows and says when a protection is off.
+#[test]
+fn the_people_and_cones_choices_are_documented() {
+    use robocar_core::config::{ConeMode, PeopleMode};
+    // The comment lines right above `key = `.
+    let comment_above = |key: &str| -> String {
+        let lines: Vec<&str> = SHIPPED.lines().collect();
+        let at = lines.iter().position(|l| l.starts_with(&format!("{key} = "))).unwrap_or_else(|| panic!("no {key} in the shipped file"));
+        let mut i = at;
+        while i > 0 && lines[i - 1].starts_with('#') {
+            i -= 1;
+        }
+        lines[i..at].iter().map(|l| l.trim_start_matches('#').trim()).collect::<Vec<_>>().join(" ")
+    };
+    let quoted = |text: &str| -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for (i, part) in text.split('"').enumerate() {
+            if i % 2 == 1 && !out.iter().any(|o| o == part) {
+                out.push(part.to_string());
+            }
+        }
+        out
+    };
+    let readme = words(&prose(README));
+    let section = &readme[readme.find("#### People and traffic cones").expect("README: People and traffic cones")..];
+    let section = &section[..section[4..].find("### ").map_or(section.len(), |e| e + 4)];
+    let people = [PeopleMode::Stop, PeopleMode::Around, PeopleMode::Obstacle, PeopleMode::Ignore];
+    let cones = [ConeMode::Around, ConeMode::Obstacle, ConeMode::Ignore];
+    let words_of = |key: &str| -> Vec<&'static str> {
+        if key == "people" {
+            people.iter().map(|m| m.name()).collect()
+        } else {
+            cones.iter().map(|m| m.name()).collect()
+        }
+    };
+    for (key, shipped) in [("people", "stop"), ("cones", "around")] {
+        let comment = comment_above(key);
+        let choices = words_of(key);
+        assert_eq!(quoted(&comment), choices, "config/robocar.toml: the comment above {key} quotes these and nothing else: {comment}");
+        assert!(comment.contains("THE CAR WILL DRIVE INTO"), "config/robocar.toml {key}: the risk in capitals: {comment}");
+        assert!(SHIPPED.contains(&format!("\n{key} = \"{shipped}\"\n")));
+        for c in &choices {
+            let cfg = Config::from_toml(&format!("[safety]\n{key} = \"{c}\"\n")).unwrap_or_else(|e| panic!("{key} = {c}: {e}"));
+            let read = if key == "people" { cfg.safety.people.name() } else { cfg.safety.cones.name() };
+            assert_eq!(read, *c);
+            // Each choice is explained, with what it means for safety.
+            let item = format!("- `\"{c}\"`");
+            let at = section.find(&item).unwrap_or_else(|| panic!("README: no item {item} for {key}"));
+            let rest = &section[at + item.len()..];
+            let end = rest.find("- `\"").unwrap_or(rest.len()).min(rest.find("`cones`:").filter(|_| key == "people").unwrap_or(rest.len()));
+            assert!(rest[..end].contains("**Safety"), "README: {key} = \"{c}\" says nothing of safety: {}", &rest[..end]);
+        }
+    }
+    // What the app shows and says, as the README quotes it.
+    let mut shown: Vec<String> = Vec::new();
+    for &p in &people {
+        for &c in &cones {
+            let s = SafetyConfig { people: p, cones: c, ..SafetyConfig::default() };
+            shown.extend(s.protections_off().into_iter().map(str::to_string));
+            for &old_p in &people {
+                for &old_c in &cones {
+                    shown.extend(robocar_core::control::protection_alerts(Some((old_p, old_c)), p, c).into_iter().map(str::to_string));
+                }
+            }
+        }
+    }
+    shown.extend([robocar_core::navigator::PERSON_WAIT_ALERT, robocar_core::navigator::PERSON_WAIT_MESSAGE, robocar_core::navigator::WAIT_BEHIND_MESSAGE].map(str::to_string));
+    shown.sort();
+    shown.dedup();
+    for s in &shown {
+        assert!(readme.contains(s.as_str()), "README does not quote \"{s}\"");
+    }
+    assert!(shown.len() >= 12, "{shown:?}");
+}

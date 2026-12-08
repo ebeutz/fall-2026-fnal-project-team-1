@@ -29,6 +29,9 @@ pub struct SimConfig {
     /// of the phone stops the simulated car), with the virtual obstacles added. false: the
     /// virtual obstacles alone, as a camera that sees perfectly well (no camera needed).
     pub real_camera: bool,
+    /// A simulated LD06 lidar on the simulated car, mounted where `[lidar]` says (the
+    /// website's Simulator section turns it on and off).
+    pub lidar: bool,
 }
 
 impl Default for SimConfig {
@@ -44,6 +47,7 @@ impl Default for SimConfig {
             max_accel: car.accel_max,
             wheelbase: car.wheelbase,
             real_camera: true,
+            lidar: false,
         }
     }
 }

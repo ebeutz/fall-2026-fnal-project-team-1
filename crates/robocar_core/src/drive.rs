@@ -18,6 +18,8 @@ pub struct SeenObject {
     pub method: RangeMethod,
     /// Where the box meets the ground, m, when that was not taken (rejected); else NaN.
     pub ground: f32,
+    /// The car does nothing about it (`[safety] people` or `cones` = "ignore").
+    pub ignored: bool,
 }
 
 impl SeenObject {
@@ -93,6 +95,12 @@ pub struct DriveSnapshot {
     /// The headlight (the phone's flashlight): its switch and whether it is lit; None where
     /// there is none (a car without the app's camera, the tests' fakes).
     pub headlight: Option<HeadlightView>,
+    /// The protections `[safety] people` and `cones` switch off, one line each ("NOT
+    /// stopping for people: ..."); empty as shipped.
+    pub protections_off: Vec<String>,
+    /// The optional lidar: its line ("lidar: 10 Hz, 450 pts, nearest 1.2 m ahead", "lidar
+    /// unplugged: ...") and its last scan; None without one (as before the lidar).
+    pub lidar: Option<crate::lidar::LidarView>,
 }
 
 impl Default for DriveSnapshot {
@@ -129,6 +137,8 @@ impl Default for DriveSnapshot {
             steering: String::new(),
             alert: String::new(),
             headlight: None,
+            protections_off: Vec::new(),
+            lidar: None,
         }
     }
 }
@@ -166,6 +176,8 @@ pub struct SimSnapshot {
     pub fixes: Vec<(f64, f64)>,
     /// The virtual obstacles.
     pub obstacles: Vec<SimObject>,
+    /// The simulated lidar is on the simulated car (None: not simulating).
+    pub lidar: Option<bool>,
 }
 
 pub trait Drive: Send + Sync {
@@ -190,8 +202,9 @@ pub trait Drive: Send + Sync {
     fn simulator(&self) -> Option<SimSnapshot> {
         None
     }
-    /// A simulator action: "on" (`value`: a route to start at), "off", "cone", "person" or
-    /// "car" (`value`: metres ahead of the simulated car) and "clear". Ok: what happened.
+    /// A simulator action: "on" (`value`: a route to start at), "off", "cone", "person",
+    /// "car" or "wall" (`value`: metres ahead of the simulated car), "clear", and "lidar"
+    /// (`value`: "on" or "off"; none: the other way). Ok: what happened.
     fn simulator_action(&self, _action: &str, _value: Option<&str>) -> Result<String, String> {
         Err("there is no simulator here".into())
     }

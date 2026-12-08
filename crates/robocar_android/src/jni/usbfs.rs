@@ -1,4 +1,4 @@
-//! Bytes to and from the VESC over the USB device file that Android hands the app
+//! Bytes to and from the VESC (and the lidar) over the USB device file that Android hands the app
 //! (UsbDeviceConnection.getFileDescriptor): Linux usbfs ioctls, as libusb does it.
 //!
 //! The kernel's cdc_acm driver did this on the Pi. An app may not open /dev/ttyACM*, so
@@ -6,6 +6,7 @@
 //! the bulk endpoints with USBDEVFS_BULK.
 
 use super::usb_desc::{self, CdcPorts};
+use super::usb_serial::{self, Chip};
 use robocar_core::platform::VescTransport;
 use std::io;
 use std::os::raw::{c_uint, c_void};
@@ -176,28 +177,65 @@ impl<B: Bulk> Port<B> {
     }
 }
 
-/// The VESC's serial port on an open usbfs file. The file belongs to the Java
-/// UsbDeviceConnection (closed with it), this only borrows it.
+/// A serial port on an open usbfs file: the VESC's, the lidar's. The file belongs to the
+/// Java UsbDeviceConnection (closed with it), this only borrows it.
 pub struct UsbSerial {
     port: Port<Fd>,
 }
 
+/// Send one request of a chip's set-up ([`usb_serial::ControlRequest`]); what an IN request
+/// read.
+fn send(fd: RawFd, r: &usb_serial::ControlRequest) -> io::Result<Vec<u8>> {
+    let mut data = if r.is_in() { vec![0u8; r.length as usize] } else { r.data.clone() };
+    let n = control(fd, r.request_type, r.request, r.value, r.index, &mut data)?;
+    data.truncate(n);
+    Ok(data)
+}
+
 impl UsbSerial {
-    /// Set 115200 8N1 and raise DTR and RTS. The VESC ignores the line settings (it is a
-    /// virtual port), but some firmwares only send once DTR is up, as a terminal would set
-    /// it; a refused request is logged, not fatal.
+    /// The VESC: set 115200 8N1 and raise DTR and RTS. The VESC ignores the line settings
+    /// (it is a virtual port), but some firmwares only send once DTR is up, as a terminal
+    /// would set it; a refused request is logged, not fatal.
     pub fn new(fd: RawFd, ports: CdcPorts) -> UsbSerial {
-        if let Some(comm) = ports.comm {
-            let mut coding = usb_desc::line_coding_8n1(115_200);
-            let index = comm as u16;
-            if let Err(e) = control(fd, usb_desc::REQUEST_TYPE_CLASS_INTERFACE, usb_desc::SET_LINE_CODING, 0, index, &mut coding) {
-                log::warn!("VESC: SET_LINE_CODING refused: {e}");
-            }
-            if let Err(e) = control(fd, usb_desc::REQUEST_TYPE_CLASS_INTERFACE, usb_desc::SET_CONTROL_LINE_STATE, usb_desc::DTR_RTS, index, &mut []) {
-                log::warn!("VESC: SET_CONTROL_LINE_STATE refused: {e}");
-            }
-        }
+        cdc_line(fd, ports, 115_200, "VESC");
         UsbSerial { port: Port::new(Fd(fd), ports) }
+    }
+
+    /// A port behind `chip` at `baud` 8N1 (the lidar's). A CDC-ACM one is set up as the
+    /// VESC's; a CP210x or a CH34x that refuses its set-up is an error (it would send
+    /// nothing, or garbage at the wrong rate).
+    pub fn for_chip(fd: RawFd, ports: CdcPorts, chip: Chip, baud: u32) -> io::Result<UsbSerial> {
+        let requests = match chip {
+            Chip::CdcAcm => {
+                cdc_line(fd, ports, baud, chip.label());
+                Vec::new()
+            }
+            Chip::Cp210x => usb_serial::cp210x_init(ports.data, baud),
+            Chip::Ch34x => {
+                let version = send(fd, &usb_serial::ch34x_version_request())?;
+                let version = version.first().copied().unwrap_or(0);
+                log::info!("CH34x: version {version:#04x}");
+                usb_serial::ch34x_init(version, baud)
+            }
+        };
+        for r in &requests {
+            send(fd, r).map_err(|e| io::Error::new(e.kind(), format!("{} set-up request {:#04x} refused: {e}", chip.label(), r.request)))?;
+        }
+        Ok(UsbSerial { port: Port::new(Fd(fd), ports) })
+    }
+}
+
+/// CDC-ACM: the line coding and DTR / RTS up, a refusal logged.
+fn cdc_line(fd: RawFd, ports: CdcPorts, baud: u32, who: &str) {
+    if let Some(comm) = ports.comm {
+        let mut coding = usb_desc::line_coding_8n1(baud);
+        let index = comm as u16;
+        if let Err(e) = control(fd, usb_desc::REQUEST_TYPE_CLASS_INTERFACE, usb_desc::SET_LINE_CODING, 0, index, &mut coding) {
+            log::warn!("{who}: SET_LINE_CODING refused: {e}");
+        }
+        if let Err(e) = control(fd, usb_desc::REQUEST_TYPE_CLASS_INTERFACE, usb_desc::SET_CONTROL_LINE_STATE, usb_desc::DTR_RTS, index, &mut []) {
+            log::warn!("{who}: SET_CONTROL_LINE_STATE refused: {e}");
+        }
     }
 }
 
@@ -238,6 +276,13 @@ mod tests {
         assert!(s.read(&mut buf, Duration::from_millis(1)).is_err());
         assert!(s.write_all(b"x").is_err());
         assert_eq!(s.read(&mut [], Duration::ZERO).unwrap(), 0);
+        // The lidar's adapters: their set-up is refused, an error (no port).
+        for chip in [Chip::Cp210x, Chip::Ch34x] {
+            let ports = CdcPorts { comm: None, ..ports };
+            assert!(UsbSerial::for_chip(f.as_raw_fd(), ports, chip, 230_400).is_err(), "{chip:?}");
+        }
+        // CDC-ACM: refusals logged, as for the VESC.
+        assert!(UsbSerial::for_chip(f.as_raw_fd(), ports, Chip::CdcAcm, 230_400).is_ok());
     }
 
     #[test]

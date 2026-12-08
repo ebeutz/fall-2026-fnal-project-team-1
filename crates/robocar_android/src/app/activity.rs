@@ -13,6 +13,7 @@ use super::estop::Tap;
 use super::gamepad::{self, AxisLayout, Axes, PadState};
 use super::lifecycle::{ActivityEvent, ActivityState};
 use super::render::{self, Screen};
+use super::screen::InsetsPoll;
 use super::start::{self, Process};
 use crate::jni::{self as aj, input_devices, permissions, ui};
 use android_activity::input::{Axis, InputEvent, KeyAction, MotionAction, MotionEvent};
@@ -72,6 +73,7 @@ pub fn run(app: AndroidApp) {
     let mut pad = PadState::default();
     let mut activity = ActivityState::default();
     let mut last_device_check = Instant::now();
+    let mut insets_poll = InsetsPoll::default();
     while !activity.destroyed() {
         let mut pad_changed = false;
         app.poll_events(Some(Duration::from_millis(20)), |event| {
@@ -81,10 +83,15 @@ pub fn run(app: AndroidApp) {
                     screen.set_window(app.native_window());
                     return refresh_screen(&app, &screen);
                 }
-                // Rotated, resized (split screen), the bars shown or hidden, a cutout.
-                MainEvent::WindowResized { .. } | MainEvent::ContentRectChanged { .. } | MainEvent::ConfigChanged { .. } | MainEvent::InsetsChanged { .. } => {
-                    return refresh_screen(&app, &screen)
-                }
+                // Rotated, resized (split screen), the bars shown or hidden, a cutout. Turned
+                // over between the two landscapes the size and the configuration stay the
+                // same: the redraw Android asks for after any rotation is the sign (and the
+                // poll below, sooner after the phone turned).
+                MainEvent::WindowResized { .. }
+                | MainEvent::RedrawNeeded { .. }
+                | MainEvent::ContentRectChanged { .. }
+                | MainEvent::ConfigChanged { .. }
+                | MainEvent::InsetsChanged { .. } => return refresh_screen(&app, &screen),
                 MainEvent::TerminateWindow { .. } => return screen.set_window(None),
                 MainEvent::Pause => ActivityEvent::Pause,
                 MainEvent::Stop => ActivityEvent::Stop,
@@ -121,11 +128,15 @@ pub fn run(app: AndroidApp) {
         // A controller switched off or out of range sends nothing: check that its device
         // still exists.
         let now = Instant::now();
+        // Insets change without an event of their own on some versions (a navigation mode
+        // switched in the settings, the screen turned over from one landscape to the
+        // other): read them again once a second, and more often just after the phone turned.
+        let turned = process.shared().and_then(|s| s.sensors.device_orientation());
+        if insets_poll.due(now, turned) {
+            refresh_screen(&app, &screen);
+        }
         if now.duration_since(last_device_check) >= Duration::from_secs(1) {
             last_device_check = now;
-            // Insets change without an event of their own on some versions (a navigation
-            // mode switched in the settings): read them again once a second.
-            refresh_screen(&app, &screen);
             if pad.device().is_some() {
                 match input_devices::device_ids() {
                     Ok(ids) => pad.check_devices(&ids),

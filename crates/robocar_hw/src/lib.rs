@@ -1,10 +1,12 @@
-//! The VESC's serial protocol, without ROS and without I/O: [`vesc`].
+//! The devices' serial protocols, without ROS and without I/O: the VESC's ([`vesc`]) and
+//! the LD06 lidar's ([`ld06`]).
 //!
 //! On the Raspberry Pi this crate also found serial ports and joysticks through sysfs and
-//! spoke the LD06 lidar's and the GNSS receiver's protocols. On the phone the VESC is a USB
-//! device the app opens through Android's UsbManager, the lidar is gone, and the GNSS
-//! receiver and the game controller are Android's: only the VESC protocol is left.
+//! spoke the GNSS receiver's protocol. On the phone the VESC and the (optional) lidar are
+//! USB devices the app opens through Android's UsbManager, and the GNSS receiver and the
+//! game controller are Android's.
 
+pub mod ld06;
 pub mod vesc;
 
 /// Deterministic pseudo-random bytes for the parsers' fuzz tests (xorshift64*).

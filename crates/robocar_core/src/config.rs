@@ -1,10 +1,10 @@
-//! The car's settings: the `[vesc]`, `[teleop]`, `[safety]` and `[navigator]` tables of
-//! `robocar.toml`.
+//! The car's settings: the `[vesc]`, `[teleop]`, `[safety]`, `[navigator]` and `[lidar]` tables
+//! of `robocar.toml` (`[lidar]` is `crate::lidar::LidarConfig`).
 //!
 //! On the Raspberry Pi these were the ROS parameters of each node
 //! (`[nodes.<node>.params]`); the defaults are the values that file shipped with. Keys that
 //! only made sense there are gone: device ports, ROS frame names, the joystick's axis and
-//! button numbers (Android reports a standard gamepad), the lidar's position, `use_depth`
+//! button numbers (Android reports a standard gamepad), the lidar's ROS node (`[lidar]` is new), `use_depth`
 //! (there is no stereo depth), `routes_dir` (the app gives it), `publish_odom`/`publish_tf`.
 //!
 //! The same file holds other parts' tables (`[detector]`, `[audio]`, `[camera]`):
@@ -23,10 +23,12 @@ pub struct Config {
     pub teleop: TeleopConfig,
     pub safety: SafetyConfig,
     pub navigator: NavConfig,
+    /// The optional LD06 lidar (`crate::lidar`).
+    pub lidar: crate::lidar::LidarConfig,
 }
 
 /// The tables `Config` reads; every other top-level table belongs to somebody else.
-const TABLES: [&str; 4] = ["vesc", "teleop", "safety", "navigator"];
+const TABLES: [&str; 5] = ["vesc", "teleop", "safety", "navigator", "lidar"];
 
 /// Keys (table, key) that older shipped files have and the car no longer uses. A user's
 /// `robocar.toml` is copied from the APK once and kept, so they stay in it: whatever their
@@ -41,7 +43,7 @@ pub fn retired(table: &str, key: &str) -> bool {
 
 impl Config {
     /// Read the car's tables from the text of `robocar.toml`. Missing tables and keys take
-    /// their defaults. Any error (in any of the four tables) is an error: see
+    /// their defaults. Any error (in any of the car's tables) is an error: see
     /// [`Config::from_toml_tables`] for the tables that are right despite it.
     pub fn from_toml(text: &str) -> Result<Config, String> {
         let (cfg, errors) = Config::from_toml_tables(text);
@@ -75,6 +77,7 @@ impl Config {
                 "vesc" => parse(name, table).map(|t| cfg.vesc = t),
                 "teleop" => parse::<TeleopConfig>(name, table).and_then(TeleopConfig::validated).map(|t| cfg.teleop = t),
                 "safety" => parse(name, table).map(|t| cfg.safety = t),
+                "lidar" => parse::<crate::lidar::LidarConfig>(name, table).and_then(crate::lidar::LidarConfig::validated).map(|t| cfg.lidar = t),
                 _ => parse(name, table).map(|t| cfg.navigator = t),
             };
             if let Err(e) = read {
@@ -328,6 +331,98 @@ pub struct SafetyConfig {
     /// 10°, none from 13-15°). The navigator then steers no tighter than leaves
     /// `avoid_min_free` of its circle in view.
     pub blind_turns: bool,
+    /// What a person the camera sees is to the car ([`PeopleMode`]): `stop` (shipped).
+    pub people: PeopleMode,
+    /// What a traffic cone the camera sees is to the car ([`ConeMode`]): `around` (shipped).
+    pub cones: ConeMode,
+}
+
+/// `[safety] people`: what the car does about a person the camera sees.
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PeopleMode {
+    /// As always: stop for a person in the path within `person_stop_distance`, and stay
+    /// stopped for `person_hold` after they leave (and while the camera cannot confirm
+    /// it). A person is also an obstacle like any other.
+    #[default]
+    Stop,
+    /// No stop at `person_stop_distance`: on a route the navigator goes around a person
+    /// (with `[navigator] avoid_person_margin` more room than for anything else), and
+    /// waits instead once a person has stepped into its way too often. By hand, as
+    /// `Obstacle`. The governor still brakes before contact, at `stop_distance`.
+    Around,
+    /// No stop at `person_stop_distance`: a person is only an obstacle, a disc of
+    /// `person_radius` the governor stops `stop_distance` short of. Routes wait behind a
+    /// person (no detour).
+    Obstacle,
+    /// People are dropped: no stop, no braking, no detour. The car drives into them.
+    Ignore,
+}
+
+/// `[safety] cones`: what the car does about a traffic cone the camera sees (the model's
+/// class and the colour detector's alike).
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ConeMode {
+    /// As always: an obstacle the governor brakes for, and on a route the navigator goes
+    /// around it.
+    #[default]
+    Around,
+    /// An obstacle the governor brakes for; a route waits behind it (no detour).
+    Obstacle,
+    /// Cones are dropped: no braking, no detour. The car drives into them.
+    Ignore,
+}
+
+impl PeopleMode {
+    /// The word in `robocar.toml`.
+    pub fn name(self) -> &'static str {
+        match self {
+            PeopleMode::Stop => "stop",
+            PeopleMode::Around => "around",
+            PeopleMode::Obstacle => "obstacle",
+            PeopleMode::Ignore => "ignore",
+        }
+    }
+}
+
+impl ConeMode {
+    /// The word in `robocar.toml`.
+    pub fn name(self) -> &'static str {
+        match self {
+            ConeMode::Around => "around",
+            ConeMode::Obstacle => "obstacle",
+            ConeMode::Ignore => "ignore",
+        }
+    }
+}
+
+impl SafetyConfig {
+    /// The protections these settings switch off, one line each, for the screen, the
+    /// website and `/api/status` (empty with the shipped settings). A traffic cone that is
+    /// braked for but not driven around (`cones = "obstacle"`) takes nothing away.
+    pub fn protections_off(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        match self.people {
+            PeopleMode::Stop => {}
+            PeopleMode::Around => out.push("NOT stopping for people: going around them on routes, only braking before contact"),
+            PeopleMode::Obstacle => out.push("NOT stopping for people: only braking before contact"),
+            PeopleMode::Ignore => out.push("IGNORING people: the car drives into them"),
+        }
+        if self.cones == ConeMode::Ignore {
+            out.push("IGNORING traffic cones: the car drives into them");
+        }
+        out
+    }
+
+    /// Whether objects of `class` are dropped from the safety governor and the navigator.
+    pub fn ignores(&self, class: &str) -> bool {
+        match crate::obstacles::Class::of(class) {
+            crate::obstacles::Class::Person => self.people == PeopleMode::Ignore,
+            crate::obstacles::Class::Cone => self.cones == ConeMode::Ignore,
+            _ => false,
+        }
+    }
 }
 
 impl Default for SafetyConfig {
@@ -364,6 +459,8 @@ impl Default for SafetyConfig {
             night_reaction_time: 0.3,
             brake_capacity: 3.0,
             blind_turns: false,
+            people: PeopleMode::Stop,
+            cones: ConeMode::Around,
         }
     }
 }
@@ -431,6 +528,9 @@ pub struct NavConfig {
     pub margin: f64,
     /// Clearance kept either side on the way around an obstacle, m.
     pub avoid_margin: f64,
+    /// Kept from a person on the way around them (`[safety] people = "around"`) on top of
+    /// `avoid_margin`, m.
+    pub avoid_person_margin: f64,
     pub front_x: f64,
     pub rear_x: f64,
 }
@@ -471,6 +571,7 @@ impl Default for NavConfig {
             half_width: 0.15,
             margin: 0.15,
             avoid_margin: 0.30,
+            avoid_person_margin: 0.30,
             front_x: 0.45,
             rear_x: 0.10,
         }
@@ -543,6 +644,39 @@ mod tests {
         // from_toml still refuses the file, with every table's error.
         let e = Config::from_toml("[teleop]\nmax_sped = 2.0\n[navigator]\ncruise_speed = nan\n").unwrap_err();
         assert!(e.contains("max_sped") && e.contains("cruise_speed"), "{e}");
+    }
+
+    /// `[safety] people` and `cones`: their words, the shipped ones when absent, and any
+    /// other word (or type) refused with an error that names the key.
+    #[test]
+    fn people_and_cones_take_their_words_only() {
+        let d = SafetyConfig::default();
+        assert_eq!((d.people, d.cones), (PeopleMode::Stop, ConeMode::Around));
+        assert!(d.protections_off().is_empty());
+        for (word, mode) in [("stop", PeopleMode::Stop), ("around", PeopleMode::Around), ("obstacle", PeopleMode::Obstacle), ("ignore", PeopleMode::Ignore)] {
+            let c = Config::from_toml(&format!("[safety]\npeople = \"{word}\"\n")).unwrap();
+            assert_eq!((c.safety.people, c.safety.people.name()), (mode, word));
+        }
+        for (word, mode) in [("around", ConeMode::Around), ("obstacle", ConeMode::Obstacle), ("ignore", ConeMode::Ignore)] {
+            let c = Config::from_toml(&format!("[safety]\ncones = \"{word}\"\n")).unwrap();
+            assert_eq!((c.safety.cones, c.safety.cones.name()), (mode, word));
+        }
+        for (key, value) in [("people", "\"walk\""), ("people", "\"Stop\""), ("people", "\"\""), ("people", "true"), ("cones", "\"stop\""), ("cones", "\"avoid\""), ("cones", "0")] {
+            let e = Config::from_toml(&format!("[safety]\ndecel = 1.5\n{key} = {value}\n")).unwrap_err();
+            assert!(e.contains(&format!("[safety] {key}")), "{key} = {value}: {e}");
+            // The rest of the table runs on its defaults, as for any error (see above).
+            let (c, _) = Config::from_toml_tables(&format!("[safety]\ndecel = 1.5\n{key} = {value}\n"));
+            assert_eq!((c.safety.people, c.safety.cones, c.safety.decel), (PeopleMode::Stop, ConeMode::Around, d.decel));
+        }
+        // What is off, said on the screen and the website.
+        let off = |people, cones| SafetyConfig { people, cones, ..SafetyConfig::default() }.protections_off();
+        assert_eq!(off(PeopleMode::Stop, ConeMode::Obstacle), Vec::<&str>::new(), "a cone waited behind is still braked for");
+        assert_eq!(off(PeopleMode::Obstacle, ConeMode::Around), ["NOT stopping for people: only braking before contact"]);
+        assert_eq!(off(PeopleMode::Around, ConeMode::Ignore).len(), 2);
+        assert!(off(PeopleMode::Ignore, ConeMode::Ignore).iter().all(|l| l.starts_with("IGNORING")));
+        let ignoring = SafetyConfig { people: PeopleMode::Ignore, cones: ConeMode::Ignore, ..SafetyConfig::default() };
+        assert!(ignoring.ignores("person") && ignoring.ignores("traffic cone") && ignoring.ignores("cone") && !ignoring.ignores("car") && !ignoring.ignores("dog"));
+        assert!(!SafetyConfig { people: PeopleMode::Obstacle, ..SafetyConfig::default() }.ignores("person"));
     }
 
     /// A phone's own robocar.toml, copied from an older APK, still has `[safety]

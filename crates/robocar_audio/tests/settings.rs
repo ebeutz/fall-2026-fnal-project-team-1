@@ -774,3 +774,59 @@ fn the_headlight_keys_apply_while_running() {
     assert!(!msg.contains("the headlight") && msg.contains("After the app restarts: [camera] fps"), "{msg}");
     assert_eq!(r.car.headlight().mode(), TorchMode::Off);
 }
+
+/// `[safety] people` and `cones`: each a select of its choices (read from the shipped
+/// file's comment above it), in force at "Apply" without a restart (the screen, the main
+/// page and `/api/status` then say what is off, and the car says it), and a word that is
+/// not one of them is refused, naming the key.
+#[test]
+fn the_people_and_cones_choices_apply_live() {
+    let r = rig("set-people");
+    let page = r.get("/settings").text();
+    let fields = form_fields(&page);
+    for (key, choices, shipped) in [("people", &["stop", "around", "obstacle", "ignore"][..], "stop"), ("cones", &["around", "obstacle", "ignore"][..], "around")] {
+        let f = field(&page, "safety", key);
+        assert_eq!(fields[&format!("safety.{key}")], (shipped.to_string(), "select".to_string()), "[safety] {key}: {f}");
+        let options = f.matches("<option").count();
+        assert_eq!(options, choices.len(), "[safety] {key}: {f}");
+        for c in choices {
+            assert!(f.contains(&format!("value=\"{c}\"")), "[safety] {key}: no {c}: {f}");
+        }
+        assert!(!f.contains("applies after the app restarts"), "[safety] {key} applies live: {f}");
+        assert!(robocar_config::live("safety", key));
+    }
+    assert!(r.car.snapshot().protections_off.is_empty());
+
+    // A word that is not one of the choices: from the form and from the text editor.
+    let after = r.submit("/settings", &page_form(&page, &[("safety.people", "walk")]));
+    assert!(shown_message(&after).starts_with("Not saved"), "{}", shown_message(&after));
+    assert!(field(&after, "safety", "people").contains("class=\"err\""));
+    let text = robocar_config::SHIPPED.replacen("cones = \"around\"", "cones = \"maybe\"", 1);
+    let after = r.submit("/settings/text", &format!("text={}", enc(&text)));
+    assert!(shown_message(&after).starts_with("Not saved") && after.contains("[safety] cones"), "{}", shown_message(&after));
+    assert_eq!(r.file_text(), robocar_config::SHIPPED, "nothing written");
+    assert!(robocar_config::check(&text).iter().any(|e| e.contains("[safety] cones") && e.contains("maybe")), "{:?}", robocar_config::check(&text));
+
+    // Saved and applied in one go: in force now, and shown everywhere.
+    let msg = shown_message(&r.submit("/settings", &page_form(&page, &[("safety.people", "obstacle"), ("safety.cones", "ignore"), ("action", "apply")])));
+    assert!(msg.contains("[safety] people") && msg.contains("[safety] cones") && msg.contains("Applied (in force now: the car"), "{msg}");
+    assert!(r.file_text().contains("people = \"obstacle\"") && r.file_text().contains("cones = \"ignore\""));
+    let off = ["NOT stopping for people: only braking before contact", "IGNORING traffic cones: the car drives into them"];
+    assert_eq!(r.car.snapshot().protections_off, off);
+    let screen = r.car.screen_lines();
+    for l in off {
+        assert!(screen.contains(&format!("!{l}")), "the screen: {screen:?}");
+    }
+    let status: serde_json::Value = serde_json::from_str(&r.get("/api/status").text()).unwrap();
+    assert_eq!(status["drive"]["protections_off"], serde_json::json!(off));
+    let main = r.get("/").text();
+    assert!(off.iter().all(|l| main.contains(l)), "the main page says it");
+    assert!(wait(2.0, || r.car.snapshot().alert == "Warning: ignoring traffic cones. The car will drive into them."), "said: {}", r.car.snapshot().alert);
+
+    // And back: nothing is off.
+    let page = r.get("/settings").text();
+    let msg = shown_message(&r.submit("/settings", &page_form(&page, &[("safety.people", "stop"), ("safety.cones", "around"), ("action", "apply")])));
+    assert!(msg.contains("Applied"), "{msg}");
+    assert!(r.car.snapshot().protections_off.is_empty() && !r.car.screen_lines().iter().any(|l| l.contains("stopping for people")));
+    assert!(!r.get("/").text().contains("NOT stopping"));
+}

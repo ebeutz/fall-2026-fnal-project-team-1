@@ -12,4 +12,9 @@ fn shipped_config_parses() {
     assert_eq!(cfg.navigator.fix_timeout, robocar_core::config::NavConfig::default().fix_timeout);
     // No camera, no driving.
     assert_eq!(cfg.safety.blind_speed, 0.0);
+    // Stopping for people and going around cones, as always: nothing is switched off.
+    use robocar_core::config::{ConeMode, PeopleMode};
+    assert_eq!((cfg.safety.people, cfg.safety.cones), (PeopleMode::Stop, ConeMode::Around));
+    assert!(cfg.safety.protections_off().is_empty());
+    assert_eq!(cfg.navigator.avoid_person_margin, robocar_core::config::NavConfig::default().avoid_person_margin);
 }

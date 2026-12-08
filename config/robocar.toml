@@ -152,6 +152,20 @@ night_reaction_time = 0.3
 # steer no tighter than leaves avoid_min_free of the circle in view. true: unseen is free,
 # as before (only to measure the turning circle at full lock).
 blind_turns = false
+# What the car does about a PERSON the camera sees. "stop" (shipped): stand
+# person_stop_distance back from a person in the path, as always. "around": NO STOP FOR
+# PEOPLE; on a route the car goes around them (avoid_person_margin more room, under
+# [navigator]), and stops and waits once one keeps stepping into its way; by hand, as
+# "obstacle". "obstacle": NO STOP FOR PEOPLE; the car only brakes to stand stop_distance
+# short of one (it will pass a person close by), and a route waits behind them. "ignore":
+# PEOPLE ARE LEFT OUT OF BRAKING AND STEERING: THE CAR WILL DRIVE INTO PEOPLE THE CAMERA
+# SEES. Anything but "stop" is shown on the screen and the website, and said at the start.
+people = "stop"
+# What the car does about a TRAFFIC CONE the camera sees (the model's and the colour
+# detector's). "around" (shipped): brake for it and, on a route, go around it. "obstacle":
+# brake for it only; a route waits behind it. "ignore": CONES ARE LEFT OUT OF BRAKING AND
+# STEERING: THE CAR WILL DRIVE INTO CONES THE CAMERA SEES (shown and said, as above).
+cones = "around"
 
 [navigator]
 # Route files (GPX/KML/GeoJSON/links/lat,lon lists) live in
@@ -231,9 +245,11 @@ record_spacing = 2.0
 # The car's outline relative to the rear axle (m), as under [safety].
 half_width = 0.15
 # Something counts as in the way of the route when it is within margin of the car's side
-# (m). The way around it keeps avoid_margin beside the car (not less than margin).
+# (m). The way around it keeps avoid_margin beside the car (not less than margin), and
+# avoid_person_margin more around a person (with [safety] people set to around).
 margin = 0.15
 avoid_margin = 0.30
+avoid_person_margin = 0.30
 front_x = 0.45
 rear_x = 0.10
 

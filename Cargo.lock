@@ -1380,6 +1380,7 @@ dependencies = [
  "robocar_autonomy",
  "robocar_config",
  "robocar_core",
+ "robocar_hw",
  "robocar_sim",
  "robocar_vision",
  "serde",

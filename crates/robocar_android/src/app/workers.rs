@@ -1,5 +1,5 @@
 //! The threads that feed the car: camera → detector, the motion sensors (accelerometer,
-//! gyroscope, magnetometer, barometer), VESC, GNSS, the website, and the status lines.
+//! gyroscope, magnetometer, barometer), VESC, lidar, GNSS, the website, and the status lines.
 //! While the simulator runs (`Shared::sim`), it feeds the car's VESC link, GNSS and motion
 //! sensors instead; the camera stays real (see `robocar_sim::Simulator`).
 
@@ -9,6 +9,8 @@ use crate::jni::gnss::{self, Gnss};
 use crate::jni::permissions;
 use crate::jni::usb::{Found, UsbHost};
 use crate::media::camera::{lighting_without_camera, Camera};
+use crate::media::orientation;
+use crate::media::sensors::{CompassMount, MountAction, COMPASS_MOUNT_FILE};
 use android_activity::AndroidApp;
 use robocar_audio::camera::CameraFeed;
 use robocar_audio::settings::Settings;
@@ -38,6 +40,8 @@ pub fn spawn_all(shared: &Arc<Shared>, app: AndroidApp, detector_cfg: DetectorCo
     spawn("yaw", move || yaw_loop(s));
     let s = shared.clone();
     spawn("vesc", move || vesc_loop(s));
+    let car = shared.car.clone();
+    spawn("lidar", move || super::lidar::lidar_loop(car));
     let s = shared.clone();
     spawn("gnss", move || gnss_loop(s, location_wanted));
     let s = shared.clone();
@@ -167,8 +171,13 @@ fn detector_loop(s: Arc<Shared>, app: AndroidApp, cfg: DetectorConfig, model: Pa
 /// tilt), the magnetometer (`on_magnetic`, 50 a second) and the barometer (`on_pressure`,
 /// 10 a second). A phone whose accelerometer gives nothing (no gravity yet) still passes the
 /// gyroscope's yaw rate alone, in place of the steering-angle estimate.
+///
+/// The compass's calibration is kept with the way the phone sat when it was learnt
+/// (`CompassMount`): turned over to the other landscape, the compass learns it again.
 fn yaw_loop(s: Arc<Shared>) {
     let mut last: Option<Instant> = None;
+    let mount_file = crate::jni::dirs::app_dirs(None).files.join(COMPASS_MOUNT_FILE);
+    let mut mount = CompassMount::new(std::fs::read_to_string(&mount_file).ok().as_deref());
     loop {
         let imu = s.sensors.take_imu();
         if !s.sim.real_sensors() {
@@ -194,6 +203,18 @@ fn yaw_loop(s: Arc<Shared>) {
         }
         for (hpa, stamp) in s.sensors.take_pressure() {
             s.car.on_pressure(hpa, stamp);
+        }
+        match mount.check(Instant::now(), s.sensors.device_orientation(), s.car.compass_offset()) {
+            Some(MountAction::Save(turned, offset)) => {
+                if let Err(e) = std::fs::write(&mount_file, CompassMount::text(turned, offset)) {
+                    log::warn!("{}: {e}", mount_file.display());
+                }
+            }
+            Some(MountAction::Recalibrate { was, now }) => {
+                log::warn!("compass: calibrated with the phone {}, now {}: calibrating again", orientation::describe(was), orientation::describe(now));
+                s.car.calibrate_compass();
+            }
+            None => {}
         }
         s.status().sensors = s.sensors.status();
         thread::sleep(Duration::from_millis(20));

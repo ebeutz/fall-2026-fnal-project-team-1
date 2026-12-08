@@ -80,6 +80,8 @@ fn is_reset_steering(cmd: &str) -> bool {
 
 /// Settings changed while running (`Car::reconfigure`).
 mod reconfigure;
+/// The optional lidar (`Car::on_lidar`).
+mod lidar;
 
 const CYCLE: Duration = Duration::from_millis(50);
 
@@ -106,6 +108,9 @@ struct Reported {
     steering: String,
     /// Who drives from the website now (their address).
     web_driver: Option<String>,
+    /// What the app says of the lidar's USB link while it sends no scans ("lidar: allow USB
+    /// access in the dialog"); None: nothing plugged in.
+    lidar_link: Option<String>,
 }
 
 /// The car's voice and music: what robocar-audio's timer did.
@@ -445,7 +450,11 @@ impl Car {
     /// A camera frame's detections.
     pub fn on_detections(&self, d: &Detections) {
         let now = self.clock.now();
-        lock(&self.control).on_detections(d, now);
+        let safety = {
+            let mut c = lock(&self.control);
+            c.on_detections(d, now);
+            c.cfg.safety.clone()
+        };
         let seen: Vec<SeenObject> = d.objects.iter().map(|o| SeenObject {
                 class: o.class_name.clone(),
                 distance: o.distance,
@@ -453,6 +462,7 @@ impl Car {
                 sigma: o.distance_sigma,
                 method: o.range_method,
                 ground: if o.range_method == crate::msgs::RangeMethod::GroundRejected { o.ground_distance } else { f32::NAN },
+                ignored: safety.ignores(&o.class_name),
             }).collect();
         {
             let mut r = lock(&self.reported);
@@ -530,6 +540,7 @@ impl Car {
         }
         // Another car in another place: the navigator's position and heading are not its.
         c.navigator.relocated();
+        c.governor.lidar.forget();
         if on {
             return;
         }
@@ -639,12 +650,17 @@ impl Car {
     /// A few short lines for the phone's own screen.
     pub fn screen_lines(&self) -> Vec<String> {
         let now = self.clock.now();
+        let off = lock(&self.control).cfg.safety.protections_off();
+        let lidar_now = lock(&self.control).lidar_view(now);
         let r = lock(&self.reported);
         let mut lines = Vec::new();
         let simulating = self.simulating();
         if simulating {
             lines.push("!SIMULATION: no car; the VESC, the GPS and the motion sensors are simulated".to_string());
         }
+        // A protection switched off (`[safety] people`, `cones`): among the alerts, which
+        // the screen shows first and never drops for lack of room.
+        lines.extend(off.iter().map(|l| format!("!{l}")));
         match &r.nav {
             Some((n, _)) if n.message.is_empty() => lines.push(nav_mode::name(n.mode).to_string()),
             Some((n, _)) => lines.push(format!("{}: {}", nav_mode::name(n.mode), n.message)),
@@ -667,6 +683,7 @@ impl Car {
             (Some((_, t)), false) if fresh(*t, now, 1.0) => format!("camera {:.0} fps, model not running: people are not seen", r.camera_fps),
             _ => "camera: not running (no driving)".into(),
         });
+        lines.extend(lidar::lidar_view(lidar_now, r.lidar_link.clone()).map(|v| v.line));
         let vesc = if !self.vesc_connected() {
             "VESC: not connected".to_string()
         } else if simulating {
@@ -745,6 +762,7 @@ impl Drive for Car {
                 d.seen = seen.clone();
             }
         }
+        let lidar_link = r.lidar_link.clone();
         drop(r);
         // The governor's own state, not the last reported status (up to a cycle old):
         // engaged or released a moment ago shows at once. (A page reloaded right after
@@ -752,6 +770,8 @@ impl Drive for Car {
         let c = lock(&self.control);
         d.estop = c.governor.estop();
         d.record_spacing = c.cfg.navigator.record_spacing;
+        d.protections_off = c.cfg.safety.protections_off().into_iter().map(str::to_string).collect();
+        d.lidar = lidar::lidar_view(c.lidar_view(now), lidar_link);
         d
     }
 
@@ -1077,13 +1097,47 @@ mod tests {
         car.shutdown();
     }
 
+    /// `[safety] people` and `cones` switched off: the screen says so first (as an alert,
+    /// which it never drops), the website's snapshot lists it, the car says it at the start,
+    /// and what is ignored is still listed as seen, marked.
+    #[test]
+    fn what_is_off_for_people_and_cones_is_shown_and_said() {
+        use crate::config::{ConeMode, PeopleMode};
+        use crate::msgs::Detection;
+        let dir = tempfile::tempdir().unwrap();
+        let said = Arc::new(Said::default());
+        let mut cfg = Config::default();
+        cfg.safety.people = PeopleMode::Around;
+        cfg.safety.cones = ConeMode::Ignore;
+        let car = Car::start(cfg, Dirs { routes: dir.path().join("routes"), data: dir.path().join("data") }, said.clone());
+        let off = ["NOT stopping for people: going around them on routes, only braking before contact", "IGNORING traffic cones: the car drives into them"];
+        let lines = car.screen_lines();
+        assert_eq!(lines[..2], off.map(|l| format!("!{l}")), "{lines:?}");
+        assert_eq!(car.snapshot().protections_off, off);
+        let det = |class: &str| Detection { class_name: class.into(), score: 0.9, x1: 0.0, y1: 0.0, x2: 1.0, y2: 1.0, distance: 4.0, bearing: 0.0, x: 4.0, y: 0.0, in_path: true, distance_sigma: f32::NAN, range_method: Default::default(), ground_distance: f32::NAN };
+        car.on_detections(&Detections { stamp: Instant::now(), width: 640, height: 480, inference_ms: 50.0, objects: vec![det("person"), det("traffic cone"), det("car")] });
+        let seen: Vec<(String, bool)> = car.snapshot().seen.iter().map(|o| (o.class.clone(), o.ignored)).collect();
+        assert_eq!(seen, [("person".to_string(), false), ("traffic cone".to_string(), true), ("car".to_string(), false)]);
+        std::thread::sleep(Duration::from_millis(300));
+        let told = said.take();
+        car.shutdown();
+        assert!(told.contains(&"Warning: not stopping for people. Going around them on routes.".to_string()), "{told:?}");
+        assert!(told.contains(&"Warning: ignoring traffic cones. The car will drive into them.".to_string()), "{told:?}");
+        // As shipped: nothing.
+        let car = Car::start(Config::default(), Dirs { routes: dir.path().join("routes"), data: dir.path().join("data") }, Arc::new(Silent));
+        assert!(car.snapshot().protections_off.is_empty() && !car.screen_lines().iter().any(|l| l.contains("people") || l.contains("cones")));
+        car.shutdown();
+    }
+
     /// Every sentence the car says of itself (besides the announcer's, tested in
     /// robocar_autonomy) reads as one.
     #[test]
     fn the_cars_own_sentences_read_as_sentences() {
         use robocar_autonomy::audio_policy::sentence_problem;
         let all = crate::control::every_alert();
-        assert_eq!(all.len(), 17, "{all:#?}");
+        // 17, the person who keeps stepping into the way, and what is said of `[safety]
+        // people` (4) and `cones` (2).
+        assert_eq!(all.len(), 24, "{all:#?}");
         for text in all {
             assert_eq!(sentence_problem(&text), None);
         }

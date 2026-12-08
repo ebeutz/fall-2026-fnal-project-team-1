@@ -24,6 +24,7 @@ pub mod config;
 pub mod control;
 pub mod drive;
 pub mod headlight;
+pub mod lidar;
 pub mod msgs;
 pub mod navigator;
 pub mod obstacles;

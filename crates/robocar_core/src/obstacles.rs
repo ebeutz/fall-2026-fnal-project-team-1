@@ -18,10 +18,36 @@
 //!   the car moves, and an object kept from an older frame would be in the wrong place (the
 //!   Pi's navigator once kept the cones of a camera that had stopped in front of the car
 //!   wherever it went).
+//!
+//! What a person or a traffic cone is to the car depends on `[safety] people` and `cones`
+//! ([`Sorted`]): something to stop for (people, as shipped), to go around on a route
+//! (cones, as shipped), only an obstacle to brake for, or nothing at all.
 
-use crate::config::SafetyConfig;
+use crate::config::{ConeMode, PeopleMode, SafetyConfig};
 use crate::msgs::Detections;
 use robocar_autonomy::lidar;
+
+/// The kinds of object the car tells apart, by the camera's class name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Class {
+    Person,
+    /// Cars, trucks, buses, motorcycles, bicycles, trains.
+    Vehicle,
+    /// Traffic cones: the model's class (if it has one) and the colour detector's.
+    Cone,
+    Other,
+}
+
+impl Class {
+    pub fn of(class: &str) -> Class {
+        match class {
+            "person" => Class::Person,
+            "car" | "truck" | "bus" | "motorcycle" | "bicycle" | "train" => Class::Vehicle,
+            "traffic cone" | "cone" => Class::Cone,
+            _ => Class::Other,
+        }
+    }
+}
 
 /// The radius given to an object of each kind, m.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -40,11 +66,11 @@ impl From<&SafetyConfig> for Radii {
 
 impl Radii {
     pub fn of(&self, class: &str) -> f64 {
-        match class {
-            "person" => self.person,
-            "car" | "truck" | "bus" | "motorcycle" | "bicycle" | "train" => self.vehicle,
-            "traffic cone" | "cone" => self.cone,
-            _ => self.other,
+        match Class::of(class) {
+            Class::Person => self.person,
+            Class::Vehicle => self.vehicle,
+            Class::Cone => self.cone,
+            Class::Other => self.other,
         }
     }
 }
@@ -57,6 +83,64 @@ pub fn points(d: &Detections, radii: &Radii) -> Vec<(f64, f64)> {
         .filter(|o| o.x.is_finite() && o.y.is_finite())
         .flat_map(|o| lidar::obstacle_points(o.x as f64, o.y as f64, radii.of(&o.class_name).max(0.0)))
         .collect()
+}
+
+/// One frame's objects sorted for the governor and the navigator by `[safety] people` and
+/// `cones`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Sorted {
+    /// The governor's obstacles: every object but the ignored ones.
+    pub points: Vec<(f64, f64)>,
+    /// The nearest person in the path to stop for (`people = "stop"` only).
+    pub person: Option<f64>,
+    /// The navigator's: what it goes around (vehicles, everything else, cones with
+    /// `cones = "around"`, people with `people = "stop"` as before) ...
+    pub around: Vec<(f64, f64)>,
+    /// ... people it goes around (`people = "around"`), each a disc `person_margin`
+    /// wider ...
+    pub people: Vec<(f64, f64)>,
+    /// ... and what it waits behind, not going around (`"obstacle"`).
+    pub wait: Vec<(f64, f64)>,
+}
+
+/// Sort a frame's objects (see [`Sorted`]). `person_margin`: how much wider a person is to
+/// the navigator's detour with `people = "around"`, m.
+pub fn sort(d: &Detections, radii: &Radii, people: PeopleMode, cones: ConeMode, person_margin: f64) -> Sorted {
+    let mut s = Sorted::default();
+    for o in d.objects.iter().filter(|o| o.x.is_finite() && o.y.is_finite()) {
+        let (x, y) = (o.x as f64, o.y as f64);
+        // A radius that is not a number is a point, as in `points`.
+        let disc = |extra: f64| {
+            let r = radii.of(&o.class_name) + extra;
+            lidar::obstacle_points(x, y, if r.is_nan() { 0.0 } else { r.clamp(0.0, crate::safety::MAX_RADIUS) })
+        };
+        let to = match Class::of(&o.class_name) {
+            Class::Person => match people {
+                PeopleMode::Stop => Some(&mut s.around),
+                PeopleMode::Around => {
+                    s.people.extend(disc(person_margin.max(0.0)));
+                    None
+                }
+                PeopleMode::Obstacle => Some(&mut s.wait),
+                PeopleMode::Ignore => continue,
+            },
+            Class::Cone => match cones {
+                ConeMode::Around => Some(&mut s.around),
+                ConeMode::Obstacle => Some(&mut s.wait),
+                ConeMode::Ignore => continue,
+            },
+            Class::Vehicle | Class::Other => Some(&mut s.around),
+        };
+        let p = disc(0.0);
+        if let Some(to) = to {
+            to.extend(p.iter().copied());
+        }
+        s.points.extend(p);
+    }
+    if people == PeopleMode::Stop {
+        s.person = nearest_person_in_path(d);
+    }
+    s
 }
 
 /// The nearest person in the path, m. One the camera calls in the path but whose distance

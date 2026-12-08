@@ -9,7 +9,7 @@
 //!   call), and asking a destroyed activity for a dialog or its window is wrong.
 
 use super::{sdk_int, with_env, JResult};
-use crate::app::screen::Insets;
+use crate::app::screen::{Insets, RoundCorner};
 use ::jni::objects::JObject;
 use ::jni::{jni_sig, jni_str, Env, JValue};
 use android_activity::AndroidApp;
@@ -35,12 +35,15 @@ pub fn on_activity(app: &AndroidApp, what: &'static str, f: impl FnOnce(&mut Env
     }));
 }
 
-/// What the system bars (status, navigation) and the display cutout cover of the
-/// activity's window, in window pixels; None before the window is attached.
+/// What the system bars (status, navigation), the display cutout and the rounded corners
+/// cover of the activity's window, in window pixels; None before the window is attached.
 ///
 /// From Android 15 on (targetSdk 35) the window reaches under them whatever the app asks
 /// for. Android 11+: `WindowInsets.getInsets(systemBars() | displayCutout())`; before
-/// that the system window insets and the cutout's safe insets, whichever is larger.
+/// that the system window insets and the cutout's safe insets, whichever is larger. Android
+/// 12+ also says where the display's corners are rounded, which no inset covers
+/// (`Insets::clear_of_corners`). All of these are in the window's current rotation: in
+/// either landscape the cutout's inset is on the side where it now is.
 pub fn window_insets(env: &mut Env, activity: &JObject) -> JResult<Option<Insets>> {
     let window = env.call_method(activity, jni_str!("getWindow"), jni_sig!("()Landroid/view/Window;"), &[])?.l()?;
     if window.is_null() {
@@ -65,7 +68,7 @@ pub fn window_insets(env: &mut Env, activity: &JObject) -> JResult<Option<Insets
         let top = env.get_field(&i, jni_str!("top"), jni_sig!("I"))?.i()?;
         let right = env.get_field(&i, jni_str!("right"), jni_sig!("I"))?.i()?;
         let bottom = env.get_field(&i, jni_str!("bottom"), jni_sig!("I"))?.i()?;
-        return Ok(Some(Insets { left, top, right, bottom }));
+        return rounded_corners(env, &decor, &wi, Insets { left, top, right, bottom }).map(Some);
     }
     let bars = |env: &mut Env, name: &'static ::jni::strings::JNIStr| -> JResult<i32> { env.call_method(&wi, name, jni_sig!("()I"), &[])?.i() };
     let mut insets = Insets {
@@ -83,4 +86,36 @@ pub fn window_insets(env: &mut Env, activity: &JObject) -> JResult<Option<Insets
         insets.bottom = insets.bottom.max(safe(env, jni_str!("getSafeInsetBottom"))?);
     }
     Ok(Some(insets))
+}
+
+/// RoundedCorner.POSITION_TOP_LEFT and POSITION_TOP_RIGHT.
+const POSITION_TOP_LEFT: i32 = 0;
+const POSITION_TOP_RIGHT: i32 = 1;
+
+/// `insets` grown clear of the display's rounded top corners (Android 12+; unchanged before).
+fn rounded_corners(env: &mut Env, decor: &JObject, wi: &JObject, insets: Insets) -> JResult<Insets> {
+    if sdk_int(env)? >= 31 {
+        let width = env.call_method(decor, jni_str!("getWidth"), jni_sig!("()I"), &[])?.i()?;
+        let top_left = rounded_corner(env, wi, POSITION_TOP_LEFT)?;
+        let top_right = rounded_corner(env, wi, POSITION_TOP_RIGHT)?;
+        return Ok(insets.clear_of_corners(width, top_left, top_right));
+    }
+    Ok(insets)
+}
+
+/// The display's rounded corner at `position` in window pixels, None where it does not
+/// touch the window (Android 12+).
+fn rounded_corner(env: &mut Env, wi: &JObject, position: i32) -> JResult<Option<RoundCorner>> {
+    let c = env.call_method(wi, jni_str!("getRoundedCorner"), jni_sig!("(I)Landroid/view/RoundedCorner;"), &[JValue::Int(position)])?.l()?;
+    if c.is_null() {
+        return Ok(None);
+    }
+    let radius = env.call_method(&c, jni_str!("getRadius"), jni_sig!("()I"), &[])?.i()?;
+    let center = env.call_method(&c, jni_str!("getCenter"), jni_sig!("()Landroid/graphics/Point;"), &[])?.l()?;
+    if center.is_null() {
+        return Ok(None);
+    }
+    let x = env.get_field(&center, jni_str!("x"), jni_sig!("I"))?.i()?;
+    let y = env.get_field(&center, jni_str!("y"), jni_sig!("I"))?.i()?;
+    Ok(Some(RoundCorner { radius, x, y }))
 }

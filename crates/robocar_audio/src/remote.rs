@@ -234,7 +234,10 @@ fn speed_text(d: &DriveSnapshot) -> String {
     let speed = if d.speed.is_finite() { format!("{:.1} m/s", d.speed) } else { "unknown".into() };
     let safety = if d.safety_online { safety_state::name(d.safety_state).to_string() } else { "governor not running".into() };
     let reason = if d.safety_reason.is_empty() { String::new() } else { format!(" ({})", d.safety_reason) };
-    format!("Speed {speed} · safety: {safety}{reason}")
+    // A protection switched off in the settings (`[safety] people`, `cones`) is on the
+    // drive page too: the driver is the one it matters to.
+    let off: String = d.protections_off.iter().map(|l| format!(" · {l}")).collect();
+    format!("Speed {speed} · safety: {safety}{reason}{off}")
 }
 
 /// The JSON of `GET /drive/status` (and of a command's answer).
@@ -257,6 +260,7 @@ pub fn status_json(d: &DriveSnapshot, v: &RemoteView) -> Value {
         "slot": slot_text(v),
         "line": speed_text(d),
         "headlight": headlight_json(d.headlight.as_ref()),
+        "protections_off": d.protections_off,
     })
 }
 

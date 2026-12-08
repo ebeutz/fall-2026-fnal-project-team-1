@@ -12,6 +12,8 @@
 //! - `yaw`: the motion sensors every 20 ms → `Car::on_imu` (accelerometer and gyroscope,
 //!   100 Hz), `Car::on_magnetic` (50 Hz), `Car::on_pressure` (10 Hz);
 //! - `vesc`: finds the VESC on USB, runs `Car::run_vesc`, reconnects;
+//! - `lidar` ([`lidar`]): finds the optional LD06 lidar on USB, hands its scans to
+//!   `Car::on_lidar`, reconnects;
 //! - `gnss`: LocationManager → `Car::on_fix`, polled at 20 Hz (the receiver gives 1-10
 //!   fixes a second); the first fix also sets the earth's field (`set_magnetic_reference`);
 //! - `web`: the website (robocar_audio::web) on port 8000;
@@ -25,6 +27,7 @@ pub mod canvas;
 pub mod config;
 pub mod estop;
 pub mod gamepad;
+pub mod lidar;
 pub mod lifecycle;
 pub mod map;
 pub mod net;

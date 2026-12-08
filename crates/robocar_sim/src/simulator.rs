@@ -21,6 +21,7 @@
 
 use crate::config::SimConfig;
 use crate::engine::{thin, Engine, Out, Start};
+use crate::ld06::LidarModel;
 use crate::link::{lock, SimLink};
 use crate::world::Kind;
 use robocar_autonomy::geo::{course_to_yaw, LatLon, LocalFrame};
@@ -76,6 +77,8 @@ struct State {
     route: Option<(String, Vec<(f64, f64)>)>,
     /// What the phone's camera sees (hfov, x, yaw; see [`Simulator::set_camera_view`]).
     view: Option<(f64, f64, f64)>,
+    /// The simulated lidar turned on or off by hand (else `[simulator] lidar`).
+    lidar: Option<bool>,
 }
 
 pub struct Simulator {
@@ -181,6 +184,9 @@ impl Simulator {
         let mut engine = Engine::new(start, &self.cfg, self.vesc.clone(), reference, self.car.compass_offset(), st.runs, epoch);
         if let Some(v) = st.view {
             apply_view(&mut engine, v);
+        }
+        if st.lidar.unwrap_or(self.cfg.lidar) {
+            engine.set_lidar(Some(self.lidar_model()));
         }
         self.car.set_magnetic_reference(engine.reference());
         self.car.set_simulation(true);
@@ -334,6 +340,7 @@ impl Simulator {
                 // The simulated scene with the headlight as it really is (on the phone, the
                 // real camera's torch; on the PC, its stand-in).
                 Out::Lighting(l) => self.car.on_lighting(&Lighting { torch: self.car.headlight().lit(), ..l }),
+                Out::Lidar(rev, stamp) => self.car.on_lidar_at(&rev, stamp),
             }
         }
         if !imu.is_empty() {
@@ -410,6 +417,24 @@ impl Simulator {
         Ok(format!("{} {ahead:.0} m ahead of the simulated car", kind.class()))
     }
 
+    /// The simulated lidar, where the car's `[lidar]` says it sits.
+    fn lidar_model(&self) -> LidarModel {
+        let l = self.car.lidar_config();
+        LidarModel { x: l.x, y: l.y, yaw_deg: l.yaw_deg, height: l.height, ..LidarModel::default() }
+    }
+
+    /// Put the simulated lidar on the simulated car or take it off (`on`; None: the other
+    /// way). It stays so for the next runs.
+    pub fn set_lidar(&self, on: Option<bool>) -> Result<String, String> {
+        let mut st = lock(&self.st);
+        let on = on.unwrap_or(!st.lidar.unwrap_or(self.cfg.lidar));
+        st.lidar = Some(on);
+        if let Some(run) = &st.run {
+            lock(&run.engine).set_lidar(on.then(|| self.lidar_model()));
+        }
+        Ok(if on { "simulated lidar on".into() } else { "simulated lidar off (as if unplugged)".into() })
+    }
+
     /// While simulating: the true distance the simulated car drove and what the VESC's
     /// tachometer says (m).
     pub fn odometer(&self) -> Option<(f64, f64)> {
@@ -451,6 +476,7 @@ impl Simulator {
             s.trail = e.trail(MAP_POINTS);
             s.fixes = e.fixes();
             s.obstacles = e.obstacles();
+            s.lidar = Some(e.has_lidar());
             if let Some(what) = e.touching() {
                 s.note = format!("the simulated car ran into the {what}");
             }
@@ -496,6 +522,19 @@ impl Simulator {
             "cone" => self.add_obstacle(Kind::Cone, ahead()?),
             "person" => self.add_obstacle(Kind::Person, ahead()?),
             "car" => self.add_obstacle(Kind::Vehicle, ahead()?),
+            "wall" => {
+                let ahead = ahead()?;
+                let st = lock(&self.st);
+                let run = st.run.as_ref().ok_or("the simulator is off")?;
+                lock(&run.engine).add_wall(ahead)?;
+                Ok(format!("a wall {ahead:.0} m ahead of the simulated car (the camera does not see it; the lidar does)"))
+            }
+            "lidar" => match value.map(str::trim) {
+                None | Some("") => self.set_lidar(None),
+                Some("on") => self.set_lidar(Some(true)),
+                Some("off") => self.set_lidar(Some(false)),
+                Some(v) => Err(format!("lidar: 'on' or 'off', not '{v}'")),
+            },
             "clear" => {
                 let st = lock(&self.st);
                 let run = st.run.as_ref().ok_or("the simulator is off")?;

@@ -20,6 +20,8 @@ robocar_core.workspace = true
 robocar_sim.workspace = true
 # robocar.toml: its tables split and loaded as the website checks them, the [camera] table.
 robocar_config.workspace = true
+# The LD06 lidar's packets (app/lidar.rs).
+robocar_hw.workspace = true
 font8x8 = { version = "0.3", default-features = false }
 libc.workspace = true
 log.workspace = true

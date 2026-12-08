@@ -15,6 +15,7 @@ use common::*;
 use robocar_audio::web::ESTOP_RELEASE_HOLD;
 use robocar_core::drive::{DriveSnapshot, SeenObject};
 use robocar_core::headlight::{HeadlightView, Lamp, TorchMode};
+use robocar_core::lidar::LidarView;
 use serde_json::{json, Value};
 
 const ROUTE_CSV: &str = "32.8801,-117.2340\n32.8805,-117.2345\n32.8810,-117.2350";
@@ -758,6 +759,9 @@ fn hostile_snapshot(p: &str) -> DriveSnapshot {
         steering: p.into(),
         alert: p.into(),
         headlight: Some(HeadlightView { mode: TorchMode::On, lamp: Lamp::PutOut }),
+        protections_off: vec![p.into()],
+        // (Lost: no scan drawn, so the page's own <svg> count stays.)
+        lidar: Some(LidarView { state: "lost", line: p.into(), ..LidarView::default() }),
     }
 }
 
@@ -788,6 +792,8 @@ fn every_echoed_string_is_escaped_on_the_page_and_exact_in_the_status() {
             assert_eq!(d[key], json!(p), "{key}");
         }
         assert_eq!(d["seen"][0]["class"], json!(p));
+        assert_eq!(d["protections_off"], json!([p]));
+        assert_eq!(d["lidar"]["line"], json!(p));
     }
     let tracks: Vec<String> = serde_json::from_value(s.status()["tracks"].clone()).unwrap();
     assert_eq!(tracks, vec!["<b onmouseover=alert(6)>x'\".mp3".to_string()]);
@@ -825,7 +831,7 @@ fn status_json_schema() {
         keys.sort();
         let mut want = vec![
             "navigator_online", "mode", "route", "recording", "recorded_points", "waypoint_index", "waypoint_count", "route_length_m", "remaining_m", "latitude", "longitude", "heading_deg", "speed", "fix", "message",
-            "safety_online", "safety", "safety_reason", "driver", "estop", "camera_online", "seen", "camera_calibration", "position_error_m", "compass", "lighting", "steering", "alert", "headlight",
+            "safety_online", "safety", "safety_reason", "driver", "estop", "camera_online", "seen", "camera_calibration", "position_error_m", "compass", "lighting", "steering", "alert", "headlight", "protections_off",
         ];
         want.sort();
         assert_eq!(keys, want);
@@ -847,7 +853,10 @@ fn status_json_schema() {
             // The distance's σ and where it came from ("ground+size", "size, ground
             // rejected", ...; "" unknown), and the ground's own when it was rejected.
             assert!(o["method"].is_string() && (o["sigma_m"].is_number() || o["sigma_m"].is_null()) && (o["ground_m"].is_number() || o["ground_m"].is_null()));
+            assert!(o["ignored"].is_boolean());
         }
+        // The protections switched off in `[safety]`: a list of lines, empty as shipped.
+        assert!(d["protections_off"].as_array().unwrap().iter().all(Value::is_string));
         // The headlight: null where there is none, else its switch, whether it is lit and why.
         if let Some(h) = d["headlight"].as_object() {
             let mut keys: Vec<&str> = h.keys().map(String::as_str).collect();

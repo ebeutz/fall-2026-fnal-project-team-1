@@ -7,10 +7,12 @@
 //!   `robocar_hw::vesc` and answers telemetry (ERPM, current, tachometer);
 //! * [`sensors`]: GNSS, gyroscope, accelerometer, magnetometer, barometer and the camera's
 //!   detections, generated from the car's true state;
+//! * [`ld06`]: the optional LD06 lidar's byte stream, measured in the world;
 //! * [`world`]: cones, people, parked cars, posts, and the car's outline.
 //!
 //! `robocar_core/tests/drive` runs these on simulated time with the car's own control code.
 
+pub mod ld06;
 pub mod models;
 pub mod physics;
 pub mod rng;

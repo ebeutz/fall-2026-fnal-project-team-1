@@ -52,6 +52,32 @@ pub fn device_orientation(prev: u32, up: [f64; 3]) -> u32 {
     ((angle / 90.0).round() as u32 % 4) * 90
 }
 
+/// The device orientation assumed until gravity says otherwise (and kept by a phone that
+/// never says: no accelerometer). The app holds its screen in landscape, so this is
+/// Android's usual landscape: the right edge on top (display rotation 90), the USB port on
+/// the right seen from the screen.
+pub const DEFAULT_DEVICE_ORIENTATION: u32 = 270;
+
+/// The display rotation (Surface.ROTATION_*, in degrees) that shows the screen upright on a
+/// phone turned `device_orientation` (clockwise, as [`device_orientation`] gives it): the
+/// display turns the other way. With `sensorLandscape`, 90 for device orientation 270 and
+/// 270 for 90. Only the drawing depends on it: the camera, the tilt, the compass and the
+/// yaw rate come from the device's own axes and gravity, the same in either landscape.
+pub fn display_rotation(device_orientation: u32) -> u32 {
+    (360 - device_orientation % 360 / 90 * 90) % 360
+}
+
+/// How the phone sits, in words, for the screen: seen from the screen (from behind the car,
+/// the way the back camera looks), where its USB port is.
+pub fn describe(device_orientation: u32) -> &'static str {
+    match device_orientation % 360 / 90 {
+        0 => "portrait",
+        1 => "landscape, USB port left",
+        2 => "portrait, upside down",
+        _ => "landscape, USB port right",
+    }
+}
+
 /// The clockwise rotation (0, 90, 180, 270) that makes the back camera's buffer upright: the
 /// Camera2 JPEG-orientation formula for a back camera, (SENSOR_ORIENTATION + device
 /// orientation) mod 360.
@@ -295,6 +321,106 @@ mod tests {
                 let up = [0.3 * h.sin(), 0.3 * h.cos(), 1.0];
                 assert_eq!(device_orientation(prev, up), prev, "{prev} {heading}");
                 assert_eq!(device_orientation(prev, [up[0], up[1], -1.0]), prev, "face down");
+            }
+        }
+    }
+
+    /// Up in the device frame of a phone turned `turned` degrees clockwise from its natural
+    /// orientation (as seen from the screen), its back camera looking ahead and `pitch_deg`
+    /// below the horizon: the phone tilted about its x axis, then turned about z.
+    fn mounted(turned: u32, pitch_deg: f64) -> [f64; 3] {
+        let (d, p) = ((turned as f64).to_radians(), pitch_deg.to_radians());
+        [-d.sin() * p.cos(), d.cos() * p.cos(), p.sin()]
+    }
+
+    #[test]
+    fn both_landscapes_on_the_car() {
+        // (device orientation, display rotation, how it sits, the buffer's turn for a
+        // sensor at 90 and at 270). USB port left: the left edge on top (90), the display
+        // turned 270; USB port right: Android's usual landscape.
+        let cases = [
+            (0, 0, "portrait", 90, 270),
+            (90, 270, "landscape, USB port left", 180, 0),
+            (180, 180, "portrait, upside down", 270, 90),
+            (270, 90, "landscape, USB port right", 0, 180),
+        ];
+        let lens = LensGeometry { focal_mm: 4.4, physical_mm: (6.4, 4.8), pixel_array: (4000.0, 3000.0), active: (4000.0, 3000.0) };
+        for (turned, display, words, rot90, rot270) in cases {
+            for pitch in [-5.0, 0.0, 10.0, 25.0] {
+                let up = up_vector(mounted(turned, pitch).map(|v| v * G)).unwrap();
+                // Found from gravity alone, whatever the app assumed before.
+                for prev in [0, 90, 180, 270, DEFAULT_DEVICE_ORIENTATION] {
+                    assert_eq!(device_orientation(prev, up), turned, "{turned} from {prev} at {pitch}°");
+                }
+                assert!((camera_pitch_deg(up) - pitch).abs() < 1e-9, "{turned}: {pitch}");
+                // Turning left (counter-clockwise from above) is positive in any position.
+                let w = up.map(|v| 0.4 * v);
+                assert!((yaw_rate(w, up) - 0.4).abs() < 1e-12, "{turned}");
+                assert!((yaw_rate(w.map(|v| -v), up) + 0.4).abs() < 1e-12, "{turned}");
+            }
+            assert_eq!(display_rotation(turned), display);
+            assert_eq!(describe(turned), words);
+            assert_eq!(image_rotation(90, turned), rot90);
+            assert_eq!(image_rotation(270, turned), rot270);
+            // The field of view across the upright picture: the long side in either
+            // landscape, the short one in portrait.
+            let want = if turned % 180 == 90 { 2.0 * (3.2f64 / 4.4).atan() } else { 2.0 * (2.4f64 / 4.4).atan() };
+            assert!((lens.hfov_deg((640, 480), rot90).unwrap() - want.to_degrees()).abs() < 1e-9, "{turned}");
+        }
+        // Flipping between the two landscapes changes the buffer's turn by a half turn and
+        // nothing else: the same field of view and tilt.
+        let (left, right) = (mounted(90, 8.0), mounted(270, 8.0));
+        assert_eq!(lens.hfov_deg((640, 480), image_rotation(90, 90)), lens.hfov_deg((640, 480), image_rotation(90, 270)));
+        assert!((camera_pitch_deg(up_vector(left).unwrap()) - camera_pitch_deg(up_vector(right).unwrap())).abs() < 1e-12);
+        assert_eq!(device_orientation(270, up_vector(left).unwrap()), 90);
+        assert_eq!(device_orientation(90, up_vector(right).unwrap()), 270);
+        assert_eq!(display_rotation(450), 270);
+        assert_eq!(describe(DEFAULT_DEVICE_ORIENTATION), "landscape, USB port right");
+    }
+
+    /// The camera buffer turned by `image_rotation` is the world upright and not mirrored, for
+    /// every sensor and phone orientation: the buffer pixel that sees the world's upper left
+    /// ends up at the top left, the upper right at the top right. The buffer's axes come
+    /// from the definition of SENSOR_ORIENTATION alone (the buffer turned clockwise by it
+    /// is upright on the phone in its natural orientation), the world's from the phone's
+    /// turn: seen from the screen, which looks the way the back camera does, up is the
+    /// screen's top turned clockwise by `turned`, and right is up turned clockwise.
+    #[test]
+    fn the_turned_buffer_is_the_world_upright() {
+        use super::super::yuv::{yuv420_to_rgb, Yuv420, YuvRange};
+        // A sensor buffer, landscape as they all are: 4 x 2.
+        let (w, h) = (4usize, 2usize);
+        for so in [0, 90, 180, 270] {
+            for turned in [0u32, 90, 180, 270] {
+                let (s, d) = ((so as f64).to_radians(), (turned as f64).to_radians());
+                // The buffer's x and y axes on the screen (x right, y to the top, seen from it).
+                let (bx, by) = ([s.cos(), -s.sin()], [-s.sin(), -s.cos()]);
+                let up = [-d.sin(), d.cos()];
+                let right = [up[1], -up[0]];
+                // The buffer's corner that sees the world in direction (right, up) = (u, v).
+                let corner = |u: f64, v: f64| {
+                    let p = [u * right[0] + v * up[0], u * right[1] + v * up[1]];
+                    let (cx, cy) = (p[0] * bx[0] + p[1] * bx[1], p[0] * by[0] + p[1] * by[1]);
+                    (if cx < 0.0 { 0 } else { w - 1 }, if cy < 0.0 { 0 } else { h - 1 })
+                };
+                let mut y = vec![0u8; w * h];
+                let (ul, ur) = (corner(-1.0, 1.0), corner(1.0, 1.0));
+                y[ul.1 * w + ul.0] = 250;
+                y[ur.1 * w + ur.0] = 120;
+                let c = vec![128u8; 2];
+                let src = Yuv420 { width: w, height: h, y: &y, y_row_stride: w, y_pixel_stride: 1, u: &c, v: &c, uv_row_stride: 2, uv_pixel_stride: 1 };
+                let r = image_rotation(so, turned);
+                let (ow, oh, rgb) = yuv420_to_rgb(&src, r, YuvRange::Full).unwrap();
+                let at = |x: usize, y: usize| rgb[(y * ow + x) * 3];
+                let case = format!("sensor {so}, phone turned {turned}, rotation {r}");
+                assert_eq!(at(0, 0), 250, "{case}: the world's upper left");
+                assert_eq!(at(ow - 1, 0), 120, "{case}: the world's upper right (not mirrored)");
+                assert_eq!(at(0, oh - 1), 0, "{case}");
+                // The picture is landscape when the buffer's long side (its x) lies level.
+                let level = (bx[0] * up[0] + bx[1] * up[1]).abs() < 0.5;
+                assert_eq!(ow > oh, level, "{case}: {ow}x{oh}");
+                // So the left of the picture is the car's left, and a bearing measured from
+                // the picture's centre (+ = left, robocar_autonomy::vision) keeps its sign.
             }
         }
     }

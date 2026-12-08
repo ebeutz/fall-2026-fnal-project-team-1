@@ -11,7 +11,7 @@ the build.
 The car drives a GPS route on its own (routes drawn in Google Maps or recorded by driving),
 recognises people, vehicles, signs and traffic cones with LibreYOLO (YOLOv9-T) on the phone's NPU, GPU or
 CPU (TensorFlow Lite), stops for people in its path and goes on when they leave, goes around
-cones and parked cars, plays music that fits the situation, announces what it is doing, and
+cones and parked cars (both as shipped: see [People and traffic cones](#people-and-traffic-cones)), plays music that fits the situation, announces what it is doing, and
 is controlled from a website the phone serves. The phone's own screen shows what the camera
 sees and has an emergency stop bar.
 
@@ -45,8 +45,10 @@ adb install -r target/robocar.apk
 into the phone's USB-C port through a USB OTG adapter and allow USB access in the dialog.
 Pair the Xbox controller with the phone in Android's Bluetooth settings. The dialogs put the
 app in the background, which engages the emergency stop: tap the bar at the bottom of the
-screen (RELEASE) once they are done. Mount the phone with its back camera looking forward,
-and measure where it sits (`camera_x`, `camera_height` in `robocar.toml`).
+screen (RELEASE) once they are done. Mount the phone in landscape, either way round (its
+USB port on the left or on the right), level across, with its back camera looking forward
+and its screen towards the back of the car, and measure where it sits (`camera_x`,
+`camera_height` in `robocar.toml`; see [Mounting the phone](#mounting-the-phone)).
 
 **Drive.** Hold **LB** to drive (dead-man button), left stick up/down is the throttle,
 right stick left/right the steering, **RB** is turbo, **B** is the emergency stop. Routes,
@@ -219,6 +221,33 @@ engaged". Tap the bar at the bottom (RELEASE) once everything is allowed.
 
 The app keeps the screen on, and holds the landscape orientation (either way round).
 
+### Mounting the phone
+
+In landscape, with the back camera looking ahead along the car and the screen towards the
+back; either landscape works (USB port left or right, seen from behind the car), and the
+phone may be turned over from one to the other while the app runs: the screen turns with
+it, and the sensors line says how it sits (`sensors: ...; landscape, USB port left`).
+Tilted down a little (up to about 25°) is fine and measured from gravity; leaning sideways
+is not corrected, so mount it level across. If the camera does not look straight along the
+car, `camera_yaw_deg` says how far left it looks.
+
+Nothing but the screen depends on which landscape it is. The camera's picture is turned
+upright from gravity (not from the screen's rotation): in either landscape the detector,
+the boxes and the website's camera view get the same upright, unmirrored picture, so
+someone on the car's left is on the left of the picture and gets a bearing to the left.
+The tilt, the compass's heading (of the camera's axis, made level: the car's forward), the
+gyroscope's turn rate and the accelerometer's forward and sideways (for the slope, wheel
+slip and stalls) are taken in the car's level frame, built from gravity and the camera's
+axis, so they read the same either way round. A portrait mount works for all of that too,
+but the screen is then sideways and the detector sees less (below).
+
+The one thing that does not carry over is the compass's calibration: it includes the
+phone's own magnetism, which turns with the phone. It is kept with the way the phone sat
+when it was learnt (`compass_mount.txt`, next to `compass.txt` in the app's private files),
+and once the phone has sat in the other landscape for 20 s it is forgotten: the compass
+line asks for a full circle again, and until then the GPS course gives the heading. A
+phone taken out of the mount for a moment, held in portrait or laid flat, keeps it.
+
 ### The screen
 
 The left part (in portrait, the top) shows the camera picture with the objects found: red
@@ -238,6 +267,19 @@ it runs>, 85 ms` or `failed: ...; trying again in 20 s`, where *where it runs* n
 NNAPI accelerator, the GPU delegate or `XNNPACK CPU, 4 threads`, and how many of the model's
 operations it took.
 
+Nothing is drawn under the status bar, the navigation bar, the camera's cutout or the
+display's rounded corners but the bar's colour. A cutout at the top edge in portrait is on
+the left in landscape with the USB port on the right, and on the right with the USB port
+on the left. When the phone is turned over the layout follows within a fraction of a
+second: Android may send no event for that turn (the window keeps its size), so the app
+reads the insets again as soon as gravity says the phone turned. The emergency stop bar
+spans the whole width and stays in the same rows, so a tap just as the screen turns still
+lands on it. The screen is drawn at half its resolution and scaled up, except on 280 and
+320 dpi phones and small 480 dpi ones, which are drawn at full size so that the text stays
+12-14 dp (at half size a 720p phone's was 16 dp: a fifth fewer lines). On a phone only
+360 dp high in landscape (e.g. 1600x720 at 320 dpi) 6-9 status lines fit beside the
+picture: the alerts, the route, the controller, the safety governor and the GPS.
+
 The **bar at the bottom** is the emergency stop. Red, `EMERGENCY STOP`: a tap stops the car.
 Yellow, `STOPPED - tap to RELEASE`: a tap releases it, but only 3 s after the last tap on
 the bar or on the website's buttons (a refused release counts as a tap). So a double tap, or
@@ -249,6 +291,14 @@ button, another app, a dialog, the screen off), the camera stops and the control
 goes elsewhere: the car could neither see people nor be stopped by LB. The stop stays
 engaged when the app comes back, until someone releases it on the screen or the website.
 The website refuses to release it while the app is in the background.
+
+**A protection switched off is always on the screen.** With `people` or `cones` under
+`[safety]` set to anything that takes a protection away (see [People and traffic
+cones](#people-and-traffic-cones)), a yellow alert line says so at the top, among the alerts
+that are never dropped for lack of room: "NOT stopping for people: only braking before
+contact", "NOT stopping for people: going around them on routes, only braking before
+contact", "IGNORING people: the car drives into them", "IGNORING traffic cones: the car
+drives into them".
 
 ### Files on the phone
 
@@ -338,7 +388,12 @@ The page has:
   its start* (called *Start*, *Pause*, ... below), cruise speed, *Go to* a point (*Drive
   straight there*), a route map and a Google Maps link, route upload, recording and
   deleting;
-- a live view of the camera (below), what the camera sees, with distances, and the camera calibration with a *Recalibrate camera*
+- in the Driving section, first, what `people` and `cones` under `[safety]` switch off
+  (the same lines as on the screen, with a link to the Settings); the drive page's status
+  line and the status JSON (`drive.protections_off`, a list, empty as shipped) say it too;
+- a live view of the camera (below), what the camera sees, with distances (an object the
+  car does nothing about, with `people` or `cones` set to `"ignore"`, is marked
+  "(ignored)"; the status JSON's `drive.seen[].ignored`), and the camera calibration with a *Recalibrate camera*
   button (it forgets the smoothed tilt and measures it again, for after the phone has been
   moved in its mount);
 - the phone's sensors: how well the position is known, the compass, the light and the
@@ -461,7 +516,9 @@ stop*. Like the main page it has no script: every button is a form.
   (the compass's calibration, the steering's trim and gain, the slope, the light); a loaded
   route is loaded again; a route being driven must be started again. The USB link to the
   VESC, the camera and the website keep running.
-  - **In force at once**: all of `[vesc]`, `[teleop]`, `[safety]` and `[navigator]`;
+  - **In force at once**: all of `[vesc]`, `[teleop]`, `[safety]` and `[navigator]`
+    (`people` and `cones` under `[safety]` included: a list of their choices, read from
+    the shipped file's comment above each);
     `[detector]` except the keys below; `[audio]` `volume`, `auto_music`,
     `announcements`, `announce_detections`, `voice` and `speech_rate`; `[camera]` `torch`,
     `torch_on_lux` and `torch_off_lux` (the camera takes them through its open session; a
@@ -593,6 +650,7 @@ Every command to the VESC passes through it. Each cycle it takes the controller'
   `person_stop_distance` (3 m) from them, and stays stopped until the camera has shown the
   path clear for `person_hold` s. If the camera stops while a person is in the path, the car
   stays stopped: release the emergency stop to go on (whoever releases it has looked).
+  That is `people = "stop"`, as shipped; the other choices are below.
 - **Emergency stop.** From the screen's bar, the website or the controller's B: the car is
   held at zero until released. It also pauses a route: after the release the car stays
   where it is (the controller works again) until *Resume*.
@@ -620,6 +678,57 @@ Every command to the VESC passes through it. Each cycle it takes the controller'
 The status says what it is doing: clear, slowing for an obstacle, stopped: obstacle,
 stopped: person in path, EMERGENCY STOP, no camera frames. This is a software safety layer
 only: keep a hand on the controller (or the E-STOP) while testing.
+
+#### People and traffic cones
+
+Two keys under `[safety]` say what the car does about the people and the traffic cones the
+camera sees (a cone of the model's class or of the colour detector alike). Vehicles and
+everything else are always obstacles that the governor brakes for and routes go around. The
+manual E-STOP, the controller, the website's dead-man and `blind_speed` do not depend on
+them.
+
+`people`:
+
+- `"stop"` (shipped): as above. The car stands 3 m back from a person in its path, holds
+  for `person_hold` and while the camera cannot confirm they left, and a route waits.
+  **Safety:** the most margin; the car halts well short of every pedestrian in its way.
+- `"around"`: no stop at `person_stop_distance`. On a route the navigator goes around a
+  person as around a cone, keeping `avoid_person_margin` (0.30 m) more than `avoid_margin`
+  from them (under `[navigator]`), at `avoid_speed`, within its usual turn limits. A person
+  who keeps stepping into the car's way does not make it weave for ever: the third time
+  within 60 s, or a detour with a person in its way for 30 s, and the car stops and waits
+  ("waiting: a person keeps stepping into the way; going on once they are clear"; it says
+  "A person keeps stepping into the way. Waiting for them."), and goes on once no person has
+  been in its way for 3 s. By hand it is `"obstacle"`: the driver steers. **Safety:** the car
+  still never drives into a person it sees (the governor brakes `stop_distance` short of
+  one who steps into the new path), but it passes people close by, at walking pace.
+- `"obstacle"`: no stop at `person_stop_distance` and no hold: a person is only a disc of
+  `person_radius`, like any other object, and the governor stops the car `stop_distance`
+  (0.35 m) short of them. A route waits behind them ("waiting: obstacle in the way, not
+  driven around"), and goes on when they leave. **Safety:** the car does not drive into a
+  person it sees, but drives right up to one, and a person the detector misses in a frame
+  or two is not held for.
+- `"ignore"`: people are left out of the governor and the navigator. **Safety: the car
+  drives into people the camera sees.** Only for a closed area with nobody in it.
+
+`cones`:
+
+- `"around"` (shipped): braked for, and on a route driven around (see the navigator's
+  detours). **Safety:** as always.
+- `"obstacle"`: braked for, but not driven around: a route waits behind a cone. **Safety:**
+  nothing is taken away; the route stands until the cone is moved.
+- `"ignore"`: cones are left out of the governor and the navigator: no braking, no detour.
+  **Safety: the car drives into the cones the camera sees** (and over them).
+
+Both apply at the Settings page's *Apply*, without a restart. Anything that takes a
+protection away (`people` other than `"stop"`, `cones = "ignore"`) is on the phone's screen,
+the website's main page, the drive page and `/api/status`, and is said at the start and when
+it changes ("Warning: not stopping for people.", or with `"around"` "Warning: not stopping
+for people. Going around them on routes.", "Warning: ignoring people. The car will
+drive into them.", "Warning: ignoring traffic cones. The car will drive into them.", and
+"Stopping for people again." or "Braking for traffic cones again." when it is back). What is
+ignored is still detected: it is in the lists, the camera view and the announcements, and
+marked "(ignored)" on the website.
 
 ### What the camera cannot see
 
@@ -836,7 +945,10 @@ before a long row it does that. The navigator never reverses.
 
 **People** are not driven around: the governor holds the car while a person is in the path
 (within `half_width` + `person_margin`, 0.60 m, of its centre line and 4 m ahead), the
-navigator reports WAITING, and the route goes on by itself once they have left.
+navigator reports WAITING, and the route goes on by itself once they have left. With
+`people = "around"` under `[safety]` they are driven around, and with `"obstacle"` (or
+`cones = "obstacle"`) the car waits behind them instead (see [People and traffic
+cones](#people-and-traffic-cones)).
 
 **A route waits while nobody looks for people.** When no frame the model has seen has
 arrived for 1 s (the model is loading or has failed, or the camera has stopped), a running
@@ -947,10 +1059,11 @@ from ("ground", "size", "ground+size", "size, ground rejected", "ground, size re
 "cut by the edge"); `/api/status` has the same as `distance_m`, `sigma_m`, `method` and
 `ground_m`. The camera view's boxes say "person 12m+-3".
 
-The phone may sit portrait or landscape, either way up: the picture is turned upright in
-90° steps. A phone that leans sideways is not corrected: mount it level. Landscape is best: the model's
-input is a landscape 640x480 picture, so a portrait picture is shrunk and padded at the sides
-and the detector sees less detail.
+The picture is turned upright from gravity in 90° steps, so the phone may sit either way up
+(see [Mounting the phone](#mounting-the-phone)). A phone that leans sideways is not corrected:
+mount it level. Landscape, which the screen needs anyway, is also best for the detector: the
+model's input is a landscape 640x480 picture, so a portrait picture is shrunk and padded at
+the sides and the detector sees less detail.
 
 #### At night
 
@@ -1112,6 +1225,12 @@ What the software does not solve. Each is a decision for whoever drives the car.
   the size, and near the car with the tilt wrong upwards both say too far (up to 1.75
   times 3 m ahead with 1° of error). Things that do not stand on the ground (a balcony, a
   dog on a wall) get the size alone; a box cut by the picture's edge, a bound.
+* **`people` and `cones` under `[safety]` can take protections away.** With
+  `people = "around"` or `"obstacle"` the car no longer stands 3 m from a person: it passes
+  or approaches them as close as `stop_distance` (0.35 m) plus the distance the detector
+  misjudges, and a person missed for a frame or two is not held for. With `"ignore"` (people
+  or cones) the car drives into what the camera sees. The screen and the website say so for
+  as long as it is set ([People and traffic cones](#people-and-traffic-cones)).
 * **A parked car square across the route** is often not got round: the car stops about
   1.5 m short of it and waits for good ("blocked: no way around near the route, waiting";
   it does not reverse). In the simulation a parked car dead centre on the route, or up to
@@ -1197,8 +1316,13 @@ computer.
 1. **Install and start.** The app opens and shows "starting: ..." and then status lines
    within a few seconds, without "Application not responding". Allow the camera and the
    location; the yellow "Permission missing" line goes away.
-2. **Camera.** A picture, upright, with the floor at the bottom, also after turning the
-   phone over in landscape. `camera ...: 640x480 at 15.0 fps` (or near) in the status.
+2. **Camera and the two landscapes.** A picture, upright, with the floor at the bottom.
+   Turn the phone over to the other landscape while the app runs: the screen turns, the
+   picture stays upright, nothing is drawn under the camera's cutout on its new side, and
+   the sensors line changes between `landscape, USB port left` and `... right`; the bar
+   still stops the car at its left and right ends. Someone standing on the camera's left is
+   on the left of the picture (and of the website's camera view) in both landscapes.
+   `camera ...: 640x480 at 15.0 fps` (or near) in the status.
    Tilting the phone down by about 10° changes the calibration line's tilt by about 10°
    *down* (gravity). The field of view says `(camera)` and a plausible value (60-80°).
 3. **Model.** The model line reaches `ready: <device>, N ms`. Note which device (an NNAPI
@@ -1214,9 +1338,10 @@ computer.
    still in the open for 5 minutes and watch how far the position wanders and what
    accuracy it claims: if the wander is often more than `gps_bias` (2 m) or the claimed
    accuracy much smaller than the scatter, raise `gps_bias`.
-5. **Sensors.** The status says which the phone has: `sensors: gravity, gyroscope, compass
-   (raw), barometer`, and what is missing ("no barometer": no slope; "no compass": the car
-   drives a few metres to find its heading). Outdoors, after the first fix, the compass line
+5. **Sensors.** The status says which the phone has and how it sits: `sensors: gravity,
+   gyroscope, compass (raw), barometer; landscape, USB port right`, and what is missing
+   ("no barometer": no slope; "no compass": the car drives a few metres to find its
+   heading). Outdoors, after the first fix, the compass line
    says "not calibrated, turn a full circle": that is right until it is calibrated on the
    car (step 18).
 6. **Sound and Settings.** A quick phrase on the website is spoken in the chosen voice;
@@ -1290,9 +1415,11 @@ computer.
     (the calibration is kept). The GPS heading, the gyroscope and the compass must agree
     while the car circles (a gyroscope or a compass whose sign is wrong makes routes swing:
     the closed-loop tests cannot see that). Then stand the car facing a known direction (a
-    straight kerb on a map): the website's heading should be within about 10°. Note what the
-    compass line says with the motor running hard: "disturbed (...)" there means the
-    phone sits too close to the motor or the battery cables.
+    straight kerb on a map): the website's heading should be within about 10°. Turn the
+    phone over to the other landscape in the mount: after 20 s the compass line asks for a
+    full circle again; drive it, and the heading should again be within about 10°. Note
+    what the compass line says with the motor running hard: "disturbed (...)" there means
+    the phone sits too close to the motor or the battery cables.
 19. **Stall.** By controller at walking pace, drive gently into a cardboard box held in
     place: "Stalled" within 2-4 s. Drive into a kerb: "Stalled" and the throttle cut until
     the stick is let go.

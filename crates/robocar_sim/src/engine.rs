@@ -7,6 +7,8 @@
 //! latencies, stamped with the Instant of their simulated time.
 
 use crate::config::SimConfig;
+use crate::ld06::{LidarModel, Ld06, Receiver};
+use crate::rng::Rng;
 use crate::models::{BaroModel, CameraModel, CarModel, GnssModel, GyroModel, ImuModel, MagModel};
 use crate::physics::{Held, Physics};
 use crate::sensors::{exposure_for, SensorGen};
@@ -17,6 +19,7 @@ use robocar_autonomy::geo::{LatLon, LocalFrame};
 use robocar_core::config::VescConfig;
 use robocar_core::drive::SimObject;
 use robocar_core::msgs::{Detection, Detections, Fix, Imu, Lighting, Magnetic, MagneticReference};
+use robocar_hw::ld06::Revolution;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -29,6 +32,8 @@ pub const MAX_CATCH_UP: f64 = 1.0;
 pub const MAX_OBSTACLES: usize = 20;
 /// The farthest ahead a virtual obstacle is put, m.
 pub const MAX_AHEAD: f64 = 50.0;
+/// A virtual wall's radius ([`Engine::add_wall`]), m.
+pub const WALL_RADIUS: f64 = 1.5;
 const TRAIL_STEP: f64 = 0.3;
 const TRAIL_MAX: usize = 3000;
 const FIXES_MAX: usize = 60;
@@ -45,6 +50,9 @@ pub enum Out {
     Pressure(f64, Instant),
     Detections(Detections),
     Lighting(Lighting),
+    /// One revolution of the simulated lidar, read back from its bytes by the car's
+    /// parser, and when it ended.
+    Lidar(Revolution, Instant),
 }
 
 /// Where the simulated car starts: degrees, and its heading (rad, counter-clockwise from
@@ -87,6 +95,12 @@ pub struct Engine {
     touched: u32,
     /// The true distance driven, m.
     distance: f64,
+    /// The simulated LD06 (None: the car has none) and the car's end of its serial line.
+    lidar: Option<Ld06>,
+    lidar_rx: Receiver,
+    lidar_rng: Rng,
+    /// Its USB cable is out: no bytes (for tests: the lidar lost while driving).
+    pub lidar_unplugged: bool,
 }
 
 fn reference_of(r: MagneticReference) -> Reference {
@@ -132,7 +146,23 @@ impl Engine {
             touching: None,
             touched: 0,
             distance: 0.0,
+            lidar: None,
+            lidar_rx: Receiver::default(),
+            lidar_rng: Rng::new(seed ^ 0x1d06),
+            lidar_unplugged: false,
         }
+    }
+
+    /// Put a simulated LD06 on the car (None: take it off).
+    pub fn set_lidar(&mut self, model: Option<LidarModel>) {
+        let start = self.lidar_rng.uniform() * 360.0;
+        self.lidar = model.map(|m| Ld06::new(m, start));
+        self.lidar_rx.reset();
+    }
+
+    /// Whether the car has the simulated lidar.
+    pub fn has_lidar(&self) -> bool {
+        self.lidar.is_some()
     }
 
     /// The simulated time, s.
@@ -358,6 +388,22 @@ impl Engine {
             let p = self.sens.pressure(&self.baro, 0.0, self.phys.v, now);
             self.send(2, Out::Pressure(p, stamp));
         }
+        self.sense_lidar(now, stamp);
+    }
+
+    /// The lidar's bytes in this tick, through the car's parser. Unplugged, it is powered
+    /// off with its cable: what was on the line is gone, and it starts at another angle.
+    fn sense_lidar(&mut self, now: f64, stamp: Instant) {
+        let Some(l) = self.lidar.as_mut() else { return };
+        if self.lidar_unplugged {
+            self.lidar_rx.reset();
+            return;
+        }
+        let present: Vec<Obstacle> = self.obstacles.iter().filter(|o| o.active(now)).copied().collect();
+        let bytes = l.step(&present, now, self.phys.pose, DT, &mut self.lidar_rng);
+        for rev in self.lidar_rx.push(&bytes) {
+            self.send(0, Out::Lidar(rev, stamp));
+        }
     }
 
     /// What the camera would see of the virtual obstacles now, to add to a real frame.
@@ -388,6 +434,20 @@ impl Engine {
             self.obstacles.remove(0);
         }
         self.obstacles.push(Obstacle { c, r, kind, from: f64::NEG_INFINITY, until: f64::INFINITY });
+        Ok(())
+    }
+
+    /// Put a piece of wall `ahead` metres in front of the car's bumper, across its path: a
+    /// post 3 m wide (a circle as big; its face is within 10 cm of straight across the
+    /// car's width). The camera does not see it; the lidar does.
+    pub fn add_wall(&mut self, ahead: f64) -> Result<(), String> {
+        if !(ahead.is_finite() && (0.0..=MAX_AHEAD).contains(&ahead)) {
+            return Err(format!("say how far ahead, 0 to {MAX_AHEAD:.0} m"));
+        }
+        let r = WALL_RADIUS;
+        let p = self.phys.pose;
+        let d = self.car.outline.front_x + ahead + r;
+        self.place(Obstacle::post((p.x + d * p.yaw.cos(), p.y + d * p.yaw.sin()), r));
         Ok(())
     }
 

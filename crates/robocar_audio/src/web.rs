@@ -35,6 +35,7 @@ use crate::audio::{Audio, Outcome, Status};
 use crate::camera::{self, CameraFeed, Overlay};
 use robocar_core::drive::{Drive, DriveSnapshot, SimSnapshot};
 use robocar_core::headlight::{HeadlightView, Lamp, TorchMode};
+use robocar_core::lidar::LidarView;
 
 /// The Settings page (`/settings`): robocar.toml, the music files, the learnt values.
 mod settings_pages;
@@ -789,6 +790,69 @@ pub fn sim_svg(s: &SimSnapshot) -> String {
     out
 }
 
+/// The optional lidar's line, for the Driving section: a warning when it starts with "!"
+/// (lost, unplugged); nothing without a lidar.
+fn lidar_line_html(d: &DriveSnapshot) -> String {
+    let Some(l) = &d.lidar else { return String::new() };
+    match l.line.strip_prefix('!') {
+        Some(warn) => format!("<p class=\"warn\">{}</p>", escape_html(warn)),
+        None => format!("<p>{}</p>", escape_html(&l.line)),
+    }
+}
+
+/// The lidar's last scan seen from above as inline SVG, the car's front up: each point
+/// where something was (m, in the car's frame), the car an arrow at its rear axle, a ring
+/// a metre apart.
+pub fn lidar_svg(v: &LidarView) -> String {
+    let pts: Vec<(f32, f32)> = v.scan.iter().copied().filter(|(x, y)| x.is_finite() && y.is_finite()).collect();
+    let far = pts.iter().map(|(x, y)| x.abs().max(y.abs())).fold(0.0f32, f32::max);
+    let span = (far.ceil() as f64).clamp(2.0, 12.0);
+    let (w, h) = (240.0, 240.0);
+    let scale = (w / 2.0 - 8.0) / span;
+    // x forward is up, y left is left.
+    let map = |(x, y): (f32, f32)| (w / 2.0 - y as f64 * scale, h / 2.0 - x as f64 * scale);
+    let mut out = format!("<svg viewBox=\"0 0 {w} {h}\" width=\"100%\" style=\"max-width:320px;background:#0b1220;border-radius:10px\" role=\"img\" aria-label=\"Lidar scan seen from above, the car's front up\">");
+    for r in 1..=(span as usize) {
+        let _ = write!(out, "<circle cx=\"{:.0}\" cy=\"{:.0}\" r=\"{:.1}\" fill=\"none\" stroke=\"#1f2a3a\"/>", w / 2.0, h / 2.0, r as f64 * scale);
+    }
+    for p in &pts {
+        let (x, y) = map(*p);
+        if (0.0..=w).contains(&x) && (0.0..=h).contains(&y) {
+            let _ = write!(out, "<circle cx=\"{x:.1}\" cy=\"{y:.1}\" r=\"1.6\" fill=\"#3ecf6e\"/>");
+        }
+    }
+    let _ = write!(out, "<polygon points=\"{0:.0},{1:.0} {2:.0},{3:.0} {4:.0},{3:.0}\" fill=\"#ffd43b\" stroke=\"#000\"/>", w / 2.0, h / 2.0 - 10.0, w / 2.0 + 6.0, h / 2.0 + 6.0, w / 2.0 - 6.0);
+    let _ = write!(out, "<text x=\"8\" y=\"{:.0}\" fill=\"#8899aa\" font-size=\"11\">rings 1 m apart</text></svg>", h - 8.0);
+    out
+}
+
+/// The Camera section's lidar part: its line and its last scan; nothing without a lidar.
+fn lidar_html(d: &DriveSnapshot) -> String {
+    let Some(l) = &d.lidar else { return String::new() };
+    let mut out = String::from("<h2>Lidar sees</h2>");
+    out += &lidar_line_html(d);
+    if l.state == "live" {
+        out += &lidar_svg(l);
+        out += "<p>What is in the lidar's plane, around the car: walls, posts, kerbs as high as it, people's legs. The camera's obstacles and these both slow and stop the car.</p>";
+    }
+    out
+}
+
+/// The lidar for /api/status (null without one).
+fn lidar_json(l: Option<&LidarView>) -> Value {
+    let Some(l) = l else { return Value::Null };
+    let num = |v: f64| if v.is_finite() { json!((v * 100.0).round() / 100.0) } else { Value::Null };
+    json!({
+        "state": l.state,
+        "line": l.line.trim_start_matches('!'),
+        "hz": num(l.hz),
+        "points": l.points,
+        "nearest_m": num(l.nearest),
+        "nearest_direction": l.nearest_dir,
+        "scan": l.scan.iter().map(|(x, y)| json!([num(*x as f64), num(*y as f64)])).collect::<Vec<_>>(),
+    })
+}
+
 /// The simulator's section of the page.
 fn simulator_html(s: &SimSnapshot, routes: &[String]) -> String {
     let mut out = String::from("<section id=\"simulator\"><h2>Simulator</h2><p>Try the app with the phone alone: the car's own code drives a simulated car, with a simulated VESC, GPS and motion sensors. The camera stays real: someone in front of the phone stops the simulated car. Turning it on or off engages the emergency stop.</p>");
@@ -799,7 +863,15 @@ fn simulator_html(s: &SimSnapshot, routes: &[String]) -> String {
         let speed = if s.speed.is_finite() { s.speed } else { 0.0 };
         let _ = write!(out, "<p><b>SIMULATING</b> · simulated speed {speed:.1} m/s · {} the real camera</p>", if s.real_camera { "with" } else { "without" });
         out += &sim_svg(s);
-        out += "<form method=\"post\" action=\"/simulator\"><input name=\"value\" type=\"number\" min=\"0\" max=\"50\" step=\"0.5\" value=\"5\" aria-label=\"Metres ahead of the simulated car\"><div class=\"row\"><button name=\"action\" value=\"person\">Person ahead</button><button name=\"action\" value=\"cone\">Cone ahead</button><button name=\"action\" value=\"car\">Parked car ahead</button></div><button name=\"action\" value=\"clear\">Remove the obstacles</button></form>";
+        out += "<form method=\"post\" action=\"/simulator\"><input name=\"value\" type=\"number\" min=\"0\" max=\"50\" step=\"0.5\" value=\"5\" aria-label=\"Metres ahead of the simulated car\"><div class=\"row\"><button name=\"action\" value=\"person\">Person ahead</button><button name=\"action\" value=\"cone\">Cone ahead</button><button name=\"action\" value=\"car\">Parked car ahead</button><button name=\"action\" value=\"wall\">Wall ahead (lidar only)</button></div><button name=\"action\" value=\"clear\">Remove the obstacles</button></form>";
+        let lidar = s.lidar.unwrap_or(false);
+        let _ = write!(
+            out,
+            "<form method=\"post\" action=\"/simulator\"><p>Simulated lidar: <b>{}</b></p><button name=\"action\" value=\"lidar\">{}</button><input type=\"hidden\" name=\"value\" value=\"{}\"></form>",
+            if lidar { "on" } else { "off" },
+            if lidar { "Unplug the simulated lidar" } else { "Put a simulated lidar on the car" },
+            if lidar { "off" } else { "on" }
+        );
         out += "<form method=\"post\" action=\"/simulator\"><button class=\"primary\" name=\"action\" value=\"off\">Turn the simulator off</button></form>";
     } else if s.available {
         let options: String = std::iter::once("<option value=\"\">where the phone is (or [simulator] start)</option>".to_string())
@@ -832,6 +904,7 @@ fn sim_json(s: &SimSnapshot) -> Value {
         "trail": pts(&s.trail),
         "fixes": pts(&s.fixes),
         "obstacles": s.obstacles.iter().map(|o| json!({"class": o.class, "x": num(o.x), "y": num(o.y), "r": num(o.r)})).collect::<Vec<_>>(),
+        "lidar": s.lidar,
     })
 }
 
@@ -860,6 +933,10 @@ fn fmt_m(m: f64) -> String {
 /// The Driving section; `simulating`: the simulator is on (its GPS, not the phone's).
 fn drive_status_html(d: &DriveSnapshot, simulating: bool) -> String {
     let mut s = String::new();
+    // A protection switched off in the settings (`[safety] people`, `cones`): first.
+    for line in &d.protections_off {
+        let _ = write!(s, "<p class=\"warn\"><b>{}</b> (<a href=\"/settings#t-safety\">Settings</a>)</p>", escape_html(line));
+    }
     if !d.nav_online {
         s += "<p class=\"warn\">Navigator not running.</p>";
     }
@@ -903,6 +980,7 @@ fn drive_status_html(d: &DriveSnapshot, simulating: bool) -> String {
     };
     let speed = if d.speed.is_finite() { format!("{:.1} m/s", d.speed) } else { "unknown".to_string() };
     let _ = write!(s, "<p>{} · speed {speed}{who}</p><p>{}</p>", escape_html(&gps), escape_html(&safety));
+    s += &lidar_line_html(d);
     if !d.alert.is_empty() {
         let _ = write!(s, "<p class=\"warn\">{}</p>", escape_html(&d.alert));
     }
@@ -934,7 +1012,9 @@ fn seen_html(d: &DriveSnapshot) -> String {
         .map(|o| {
             let dist = escape_html(&o.distance_text());
             let path = if o.in_path { " <b class=\"warn\">in path</b>" } else { "" };
-            format!("<li>{}{dist}{path}</li>", escape_html(&o.class))
+            // Seen, and nothing done about it (`[safety] people` or `cones` = "ignore").
+            let ignored = if o.ignored { " <span class=\"warn\">(ignored)</span>" } else { "" };
+            format!("<li>{}{dist}{path}{ignored}</li>", escape_html(&o.class))
         })
         .collect();
     format!("<ul>{items}</ul>")
@@ -1448,9 +1528,7 @@ impl App {
         let s = self.audio.status();
         let d = self.drive.snapshot();
         let num = |v: f64| if v.is_finite() { json!(v) } else { Value::Null };
-        json_reply(
-            200,
-            &json!({
+        let mut status = json!({
                 "tracks": s.tracks,
                 "track": s.track,
                 "speaking": s.speaking,
@@ -1483,7 +1561,7 @@ impl App {
                     "driver": d.source,
                     "estop": d.estop,
                     "camera_online": d.camera_online,
-                    "seen": d.seen.iter().map(|o| json!({"class": o.class, "distance_m": num(o.distance as f64), "in_path": o.in_path, "sigma_m": num(if o.sigma > 0.0 { o.sigma as f64 } else { f64::NAN }), "method": o.method.label(), "ground_m": num(o.ground as f64)})).collect::<Vec<_>>(),
+                    "seen": d.seen.iter().map(|o| json!({"class": o.class, "distance_m": num(o.distance as f64), "in_path": o.in_path, "sigma_m": num(if o.sigma > 0.0 { o.sigma as f64 } else { f64::NAN }), "method": o.method.label(), "ground_m": num(o.ground as f64), "ignored": o.ignored})).collect::<Vec<_>>(),
                     "camera_calibration": d.camera_calibration,
                     "position_error_m": num(d.position_error),
                     "compass": d.compass,
@@ -1491,11 +1569,14 @@ impl App {
                     "steering": d.steering,
                     "alert": d.alert,
                     "headlight": headlight_json(d.headlight.as_ref()),
+                    "protections_off": d.protections_off,
                 },
                 "routes": list_routes(&self.routes_dir),
                 "simulator": self.drive.simulator().map_or(Value::Null, |s| sim_json(&s)),
-            }),
-        )
+        });
+        // Apart: one more key is past json!'s recursion limit.
+        status["drive"]["lidar"] = lidar_json(d.lidar.as_ref());
+        json_reply(200, &status)
     }
 }
 
@@ -1630,6 +1711,7 @@ fn render_page_full(status: &Status, d: &DriveSnapshot, sim: Option<&SimSnapshot
             ("record_spacing", &record_spacing_text(d.record_spacing)),
             ("delete_block", &delete_block),
             ("seen", &seen_html(d)),
+            ("lidar", &lidar_html(d)),
             ("camera_feed", camera),
             ("camera_calibration", &calibration_html(d)),
             ("headlight", &headlight_html(d)),
@@ -1671,14 +1753,31 @@ mod tests {
         use robocar_core::drive::SeenObject;
         use robocar_core::msgs::RangeMethod;
         let seen = vec![
-            SeenObject { class: "person".into(), distance: 12.2, in_path: false, sigma: 3.1, method: RangeMethod::GroundRejected, ground: 4.1 },
-            SeenObject { class: "person".into(), distance: 2.1, in_path: true, sigma: 0.3, method: RangeMethod::Both, ground: f32::NAN },
+            SeenObject { class: "person".into(), distance: 12.2, in_path: false, sigma: 3.1, method: RangeMethod::GroundRejected, ground: 4.1, ignored: false },
+            SeenObject { class: "person".into(), distance: 2.1, in_path: true, sigma: 0.3, method: RangeMethod::Both, ground: f32::NAN, ignored: false },
         ];
         let d = DriveSnapshot { camera_online: true, seen, ..DriveSnapshot::default() };
         assert_eq!(
             seen_html(&d),
             "<ul><li>person 12 m ±3 (size, ground rejected: 4.1 m)</li><li>person 2.1 m ±0.3 (ground+size) <b class=\"warn\">in path</b></li></ul>"
         );
+    }
+
+    /// `[safety] people` and `cones` switched off: the Driving section says so first, and
+    /// the camera's list marks what the car does nothing about.
+    #[test]
+    fn what_is_off_for_people_and_cones_is_on_the_main_page() {
+        use robocar_core::drive::SeenObject;
+        let off = vec!["NOT stopping for people: only braking before contact".to_string(), "IGNORING traffic cones: the car drives into them".to_string()];
+        let seen = vec![SeenObject { class: "traffic cone".into(), distance: 3.0, ignored: true, ..Default::default() }, SeenObject { class: "person".into(), distance: 4.0, in_path: true, ..Default::default() }];
+        let d = DriveSnapshot { camera_online: true, seen, protections_off: off.clone(), ..DriveSnapshot::default() };
+        let html = drive_status_html(&d, false);
+        assert!(html.starts_with(&format!("<p class=\"warn\"><b>{}</b>", off[0])), "{html}");
+        assert!(html.contains(&off[1]) && html.contains("href=\"/settings#t-safety\""), "{html}");
+        assert_eq!(seen_html(&d), "<ul><li>traffic cone 3.0 m <span class=\"warn\">(ignored)</span></li><li>person 4.0 m <b class=\"warn\">in path</b></li></ul>");
+        // As shipped: neither.
+        let d = DriveSnapshot { camera_online: true, seen: vec![SeenObject { class: "traffic cone".into(), distance: 3.0, ..Default::default() }], ..DriveSnapshot::default() };
+        assert!(!drive_status_html(&d, false).contains("people") && !seen_html(&d).contains("ignored"));
     }
 
     #[test]
@@ -2193,6 +2292,16 @@ mod tests {
                     mode: TorchMode::ALL[(r >> 44) as usize % 3],
                     lamp: [Lamp::CameraClosed, Lamp::NoFlash, Lamp::Switching, Lamp::Lit, Lamp::Out, Lamp::PutOut][(r >> 46) as usize % 6],
                 }),
+                protections_off: if r & 16384 != 0 { vec![t[10].into()] } else { Vec::new() },
+                lidar: (r & 32768 != 0).then(|| LidarView {
+                    state: ["live", "lost", "absent"][(r >> 50) as usize % 3],
+                    line: t[11].into(),
+                    hz: n[7],
+                    points: (r >> 52) as usize % 600,
+                    nearest: n[8],
+                    nearest_dir: "ahead",
+                    scan: vec![(n[0] as f32, n[1] as f32), (n[2] as f32, 0.0)],
+                }),
             };
             let sim = (r & 512 != 0).then(|| SimSnapshot {
                 active: r & 1024 != 0,
@@ -2205,6 +2314,7 @@ mod tests {
                 trail: vec![(n[0], n[1])],
                 fixes: vec![(n[2], n[3])],
                 obstacles: vec![robocar_core::drive::SimObject { class: t[11].into(), x: n[4], y: n[5], r: n[6] }],
+                lidar: (r & 65536 != 0).then_some(r & 131072 != 0),
             });
             *car.0.lock().unwrap() = d.clone();
             *car.1.lock().unwrap() = sim.clone();
@@ -2216,6 +2326,7 @@ mod tests {
             assert_eq!(json["drive"]["message"], json!(d.message));
             assert_eq!(json["drive"]["route"], json!(d.route));
             assert_eq!(json["drive"]["seen"][0]["class"], json!(d.seen[0].class));
+            assert_eq!(json["drive"]["protections_off"], json!(d.protections_off));
             match &d.headlight {
                 Some(h) => {
                     assert_eq!(json["drive"]["headlight"]["mode"], json!(h.mode.name()));

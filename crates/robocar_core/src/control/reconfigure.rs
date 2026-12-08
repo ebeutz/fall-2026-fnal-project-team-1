@@ -42,7 +42,11 @@ impl Control {
         let old_route_setting = self.cfg.navigator.route.clone();
         let fresh = Control::new(cfg, self.navigator.routes_dir().to_path_buf(), self.epoch);
 
+        // The lidar's latest scan and whether it was lost stay, with the new `[lidar]`.
+        let mut lidar = std::mem::take(&mut self.governor.lidar);
+        lidar.configure(&fresh.cfg.lidar);
         self.governor = fresh.governor;
+        self.governor.lidar = lidar;
         self.governor.set_camera(view);
         self.governor.set_estop(true, t);
         self.navigator = fresh.navigator;
@@ -58,7 +62,12 @@ impl Control {
         if fresh.cfg.vesc.learn_trim {
             self.steering.set_learned(trim, gain);
         }
+        // What the car does about people and traffic cones, said when it changes.
+        let (was, now_set) = ((self.cfg.safety.people, self.cfg.safety.cones), (fresh.cfg.safety.people, fresh.cfg.safety.cones));
         self.cfg = fresh.cfg;
+        for a in super::protection_alerts(Some(was), now_set.0, now_set.1) {
+            self.alert(a.to_string());
+        }
         log::warn!("settings applied: emergency stop engaged");
         Ok(())
     }
@@ -67,8 +76,36 @@ impl Control {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{ConeMode, PeopleMode};
     use crate::msgs::{Detections, Gamepad};
     use std::time::Duration;
+
+    /// `[safety] people` and `cones`: a protection that is off is said at the start, and
+    /// each change when the settings are applied (once); nothing as shipped.
+    #[test]
+    fn what_is_off_for_people_and_cones_is_said_at_the_start_and_on_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = Instant::now();
+        let mut c = Control::new(Config::default(), dir.path().to_path_buf(), t0);
+        assert!(c.take_alerts().is_empty(), "nothing as shipped");
+        let mut cfg = Config::default();
+        cfg.safety.people = PeopleMode::Obstacle;
+        let mut c = Control::new(cfg.clone(), dir.path().to_path_buf(), t0);
+        assert_eq!(c.take_alerts(), ["Warning: not stopping for people."]);
+        c.set_estop(true, t0);
+        cfg.safety.cones = ConeMode::Ignore;
+        c.reconfigure(cfg.clone(), t0).unwrap();
+        assert_eq!(c.take_alerts(), ["Warning: ignoring traffic cones. The car will drive into them."], "only what changed");
+        c.reconfigure(cfg.clone(), t0).unwrap();
+        assert!(c.take_alerts().is_empty(), "nothing changed, nothing said");
+        cfg.safety.people = PeopleMode::Around;
+        cfg.safety.cones = ConeMode::Obstacle;
+        c.reconfigure(cfg.clone(), t0).unwrap();
+        assert_eq!(c.take_alerts(), ["Warning: not stopping for people. Going around them on routes.", "Braking for traffic cones again."]);
+        c.reconfigure(Config::default(), t0).unwrap();
+        assert_eq!(c.take_alerts(), ["Stopping for people again."]);
+        assert_eq!((c.cfg.safety.people, c.cfg.safety.cones), (PeopleMode::Stop, ConeMode::Around));
+    }
 
     /// Refused while the stop is released or the wheels turn; once in force the new limit
     /// holds, the stop stays engaged and what was learnt stays.

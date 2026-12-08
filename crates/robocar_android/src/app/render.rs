@@ -1,7 +1,11 @@
 //! Drawing the screen on a thread of its own, so the event loop never waits for it.
 //!
-//! The window is drawn in software (ANativeWindow_lock, RGBA_8888) at half its size; the
-//! compositor scales it up. About 12 frames a second.
+//! The window is drawn in software (ANativeWindow_lock, RGBA_8888) at half its size (at
+//! full size on small 280-480 dpi phones, see `screen::draw_divisor`); the compositor
+//! scales it up. About 12 frames a second. The window may change size at any time (split
+//! screen), and the screen may turn over between the two landscapes (the same size, the
+//! cutout on the other side): every frame takes the size and the insets as they are now,
+//! and touches are mapped with the layout last drawn.
 
 use super::canvas::Canvas;
 use super::estop::ScreenEstop;
@@ -89,7 +93,7 @@ pub fn spawn(process: &'static Process) -> Arc<Screen> {
 }
 
 fn run(process: &'static Process, screen: Arc<Screen>) {
-    let mut configured: Option<(i32, i32)> = None;
+    let mut configured: Option<(i32, i32, i32)> = None;
     while !screen.stop.load(Ordering::Relaxed) {
         let started = Instant::now();
         {
@@ -152,17 +156,20 @@ fn lines(process: &Process, shared: Option<&Shared>, estop: bool) -> Vec<Line> {
     v
 }
 
-fn draw(process: &Process, screen: &Screen, window: &NativeWindow, configured: &mut Option<(i32, i32)>) -> Result<(), String> {
+fn draw(process: &Process, screen: &Screen, window: &NativeWindow, configured: &mut Option<(i32, i32, i32)>) -> Result<(), String> {
     let (win_w, win_h) = (window.width(), window.height());
     if win_w <= 0 || win_h <= 0 {
         return Ok(());
     }
-    if *configured != Some((win_w, win_h)) {
-        // Half resolution: a quarter of the pixels to fill, scaled up by the compositor.
+    let density = Some(screen.density.load(Ordering::Relaxed)).filter(|&d| d > 0);
+    let div = screen::draw_divisor(win_w, win_h, density);
+    if *configured != Some((win_w, win_h, div)) {
+        // Mostly half resolution: a quarter of the pixels to fill, scaled up by the compositor.
         window
-            .set_buffers_geometry((win_w / 2).max(1), (win_h / 2).max(1), Some(HardwareBufferFormat::R8G8B8A8_UNORM))
+            .set_buffers_geometry((win_w / div).max(1), (win_h / div).max(1), Some(HardwareBufferFormat::R8G8B8A8_UNORM))
             .map_err(|e| format!("setBuffersGeometry: {e}"))?;
-        *configured = Some((win_w, win_h));
+        log::info!("screen: {win_w}x{win_h} window, drawn at 1/{div}");
+        *configured = Some((win_w, win_h, div));
     }
     let shared = process.shared();
     let estop = process.estop();
@@ -190,7 +197,6 @@ fn draw(process: &Process, screen: &Screen, window: &NativeWindow, configured: &
     let px = unsafe { std::slice::from_raw_parts_mut(bits, stride * h) };
     let mut c = Canvas { px, width: w, height: h, stride };
     let win_insets = *lock(&screen.insets);
-    let density = Some(screen.density.load(Ordering::Relaxed)).filter(|&d| d > 0);
     let geometry = Geometry::new(win_w, win_h, w as i32, h as i32, win_insets, density);
     let model = ScreenModel {
         image: frame.as_ref().map(|f| (f.as_raw().as_slice(), f.width(), f.height())),

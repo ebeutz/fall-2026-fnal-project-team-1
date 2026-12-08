@@ -27,9 +27,9 @@
 //! trim and the steering's gain are learnt from it. By controller, a centred stick also
 //! holds the heading. The governor and the navigator get the steering's real reach.
 
-use crate::config::Config;
+use crate::config::{Config, ConeMode, PeopleMode};
 use crate::msgs::{CameraGround, Cmd, Detections, Fix, Gamepad, Imu, Lighting, Magnetic, MagneticReference};
-use crate::navigator::{NavStatus, Navigator};
+use crate::navigator::{NavObstacles, NavStatus, Navigator};
 use crate::obstacles::{self, Radii};
 use crate::safety::{CameraView, Governor, SafetyStatus};
 use crate::remote::{Remote, RemoteInput, RemoteView};
@@ -110,13 +110,47 @@ fn light_alert(class: Light, torch: bool) -> &'static str {
     }
 }
 
+/// What the car says at the start, and when the settings change, about what it does for
+/// people and traffic cones (`[safety] people`, `cones`): `old` is what was in force
+/// (None at the start, when only a protection that is off is told).
+pub fn protection_alerts(old: Option<(PeopleMode, ConeMode)>, people: PeopleMode, cones: ConeMode) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    let (was_people, was_cones) = old.unwrap_or_default();
+    if people != was_people {
+        out.push(match people {
+            PeopleMode::Stop => "Stopping for people again.",
+            PeopleMode::Around => "Warning: not stopping for people. Going around them on routes.",
+            PeopleMode::Obstacle => "Warning: not stopping for people.",
+            PeopleMode::Ignore => "Warning: ignoring people. The car will drive into them.",
+        });
+    }
+    if cones != was_cones {
+        match (was_cones, cones) {
+            (_, ConeMode::Ignore) => out.push("Warning: ignoring traffic cones. The car will drive into them."),
+            (ConeMode::Ignore, _) => out.push("Braking for traffic cones again."),
+            // Going around them or waiting behind them: braked for either way.
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Every sentence `Control` can say, and the car's headlight switch (for the test that
 /// they read as sentences).
 #[cfg(test)]
 pub(crate) fn every_alert() -> Vec<String> {
     let lights = [Light::Day, Light::Dusk, Light::Night, Light::TooDark].into_iter().flat_map(|l| [light_alert(l, false), light_alert(l, true)]);
     let headlight = crate::headlight::every_sentence();
-    let mut all: Vec<String> = lights.chain([STALL_ALERT, BLIND_ALERT, STEERING_ALERT, crate::remote::WEB_DRIVING_ALERT, crate::remote::WEB_GONE_ALERT]).chain(headlight).map(str::to_string).collect();
+    let people = [PeopleMode::Stop, PeopleMode::Around, PeopleMode::Obstacle, PeopleMode::Ignore];
+    let cones = [ConeMode::Around, ConeMode::Obstacle, ConeMode::Ignore];
+    let modes: Vec<(PeopleMode, ConeMode)> = people.iter().flat_map(|&p| cones.iter().map(move |&c| (p, c))).collect();
+    let protections = modes.iter().flat_map(|&old| modes.iter().flat_map(move |&(p, c)| protection_alerts(Some(old), p, c)));
+    let mut all: Vec<String> = lights
+        .chain([STALL_ALERT, BLIND_ALERT, STEERING_ALERT, crate::remote::WEB_DRIVING_ALERT, crate::remote::WEB_GONE_ALERT, crate::navigator::PERSON_WAIT_ALERT])
+        .chain(headlight)
+        .chain(protections)
+        .map(str::to_string)
+        .collect();
     all.sort();
     all.dedup();
     all
@@ -157,7 +191,7 @@ impl Control {
             teleop: Teleop::default(),
             remote: Remote::default(),
             manual: "teleop",
-            governor: Governor::new(cfg.safety.clone()),
+            governor: crate::lidar::governor(&cfg),
             navigator: {
                 let mut n = Navigator::new(cfg.navigator.clone(), routes);
                 n.set_view((!cfg.safety.blind_turns).then(CameraView::default));
@@ -183,7 +217,8 @@ impl Control {
             motor_current: 0.0,
             asked: 0.0,
             stall_hold: false,
-            alerts: Vec::new(),
+            // A protection the settings switch off is said at the start.
+            alerts: protection_alerts(None, cfg.safety.people, cfg.safety.cones).into_iter().map(str::to_string).collect(),
             steering: SteeringLoop::new(steering_params(&cfg)),
             hold: HeadingHold::default(),
             side: SideSlope::default(),
@@ -212,7 +247,10 @@ impl Control {
 
     /// What happened since the last call that the car should say.
     pub fn take_alerts(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.alerts)
+        let mut alerts = std::mem::take(&mut self.alerts);
+        // The lidar coming and going ("Lidar connected.", "Lidar lost.").
+        alerts.extend(self.governor.lidar.take_alerts());
+        alerts
     }
 
     /// An accelerometer and gyroscope sample in the car's level frame.
@@ -369,12 +407,13 @@ impl Control {
     }
 
     /// A camera frame's objects: the obstacles of the governor and the navigator, and the
-    /// people in the path.
+    /// people in the path, as `[safety] people` and `cones` say ([`obstacles::sort`]).
     pub fn on_detections(&mut self, d: &Detections, now: Instant) {
         let (now, captured) = (self.secs(now), self.secs(d.stamp));
-        let points = obstacles::points(d, &self.radii);
-        self.governor.on_frame(points.clone(), obstacles::nearest_person_in_path(d), d.people_checked(), captured, now);
-        self.navigator.on_frame(points, d.inference_ms, now);
+        let s = &self.cfg.safety;
+        let sorted = obstacles::sort(d, &self.radii, s.people, s.cones, self.cfg.navigator.avoid_person_margin);
+        self.governor.on_frame(sorted.points, sorted.person, d.people_checked(), captured, now);
+        self.navigator.on_obstacles(NavObstacles { around: sorted.around, people: sorted.people, wait: sorted.wait }, d.inference_ms, now);
     }
 
     /// Telemetry from the VESC: the speed (m/s) and the steering angle last sent (rad).
@@ -471,6 +510,9 @@ impl Control {
         self.navigator.on_safety(state, self.governor.estop(), now);
         if let Some(c) = self.navigator.tick(now) {
             self.governor.on_nav(c, now);
+        }
+        for a in self.navigator.take_alerts() {
+            self.alert(a);
         }
         let mut out = self.governor.tick(now);
         if out.status.source == "teleop" {

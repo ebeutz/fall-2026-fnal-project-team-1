@@ -21,6 +21,16 @@
 //! and the route resumes when they leave. While nobody looks for people (no frame the
 //! camera's model saw for a second) a route waits, unless `require_people_check` is off.
 //!
+//! `[safety] people` and `cones` change that ([`NavObstacles`]): with `people = "around"`
+//! the governor no longer holds the car for a person and the navigator goes around them
+//! as around a cone, with `avoid_person_margin` more room. A person who keeps stepping
+//! into the car's way does not make it weave for ever: the third time within
+//! [`PERSON_TRY_WINDOW`], or a detour with a person in its way for [`PERSON_DETOUR_TIME`],
+//! and the car stops and waits until no person has been in its way for [`PERSON_CLEAR`]
+//! ("A person keeps stepping into the way. Waiting for them."). What is only an obstacle
+//! (`"obstacle"`) is not driven around: the car waits behind it, the governor stopping it
+//! `stop_distance` short.
+//!
 //! Turning: the governor counts the part of a turn the camera does not see as no room
 //! (`[safety] blind_turns` off, as shipped), and stops the car from about 13° of steering.
 //! So the navigator asks for no more steering than leaves `avoid_min_free` of its circle
@@ -65,6 +75,36 @@ const OBJECT_DEPTH: f64 = 2.0;
 /// Going around starts at most this much earlier than `avoid_distance` for a turning circle
 /// widened by what the camera sees, m.
 const MAX_EARLIER: f64 = 2.0;
+
+/// A person (`[safety] people = "around"`) who steps into the car's way this many times
+/// within `PERSON_TRY_WINDOW` (s), or is in the way of a detour for `PERSON_DETOUR_TIME`
+/// (s), stops the car going around: it waits until no person has been in its way for
+/// `PERSON_CLEAR` (s). A person out of the way for less than `PERSON_GONE` (s) has not
+/// left it (the detector misses one now and then).
+pub const PERSON_TRIES: usize = 3;
+pub const PERSON_TRY_WINDOW: f64 = 60.0;
+pub const PERSON_DETOUR_TIME: f64 = 30.0;
+pub const PERSON_CLEAR: f64 = 3.0;
+pub const PERSON_GONE: f64 = 1.5;
+
+/// What the navigator says (and the car with it) when it gives up going around a person.
+pub const PERSON_WAIT_ALERT: &str = "A person keeps stepping into the way. Waiting for them.";
+pub const PERSON_WAIT_MESSAGE: &str = "waiting: a person keeps stepping into the way; going on once they are clear";
+/// Waiting behind what is not driven around (`[safety] people` or `cones` = "obstacle").
+pub const WAIT_BEHIND_MESSAGE: &str = "waiting: obstacle in the way, not driven around";
+/// How long the wait behind it lasts after it was last in the way, s.
+const BEHIND_HOLD: f64 = 1.0;
+
+/// The objects of the camera's latest frame, as the navigator takes them
+/// ([`crate::obstacles::sort`]): what it goes around, the people it goes around (with
+/// `[safety] people = "around"`, their discs already `avoid_person_margin` wider) and what
+/// it waits behind. A detour keeps clear of all three.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NavObstacles {
+    pub around: Vec<(f64, f64)>,
+    pub people: Vec<(f64, f64)>,
+    pub wait: Vec<(f64, f64)>,
+}
 
 /// Steering given up after a cycle stopped for turning blind, and at most, rad.
 const BLIND_MARGIN_STEP: f64 = 0.0087;
@@ -194,6 +234,19 @@ pub struct Navigator {
     /// has not learnt yet, which it only corrects from `gyro_steering_min_speed`, faster
     /// than the governor lets it go on that circle). It comes back slowly.
     blind_margin: (f64, f64),
+    /// When a person stepped into the car's way (`[safety] people = "around"`), within
+    /// `PERSON_TRY_WINDOW`; when one was last in it; since when the current detour has had
+    /// one in its way.
+    person_tries: Vec<f64>,
+    person_in_way: Option<f64>,
+    person_detour: Option<f64>,
+    /// Waiting for a person who kept stepping into the way: since when none has been in it
+    /// (None inside: one still is).
+    person_wait: Option<Option<f64>>,
+    /// When something to wait behind was last in the way.
+    behind_at: Option<f64>,
+    /// What the car should say ([`Navigator::take_alerts`]).
+    alerts: Vec<String>,
 }
 
 /// What the seen steering limits were worked out for: the camera, front_x, wheelbase and
@@ -202,7 +255,7 @@ type SeenKey = (CameraView, f64, f64, f64);
 
 /// What the navigator keeps of the camera's latest frame.
 struct Frame {
-    points: Vec<(f64, f64)>,
+    obstacles: NavObstacles,
     /// When it arrived, s.
     at: f64,
     /// `Navigator::travelled` then.
@@ -304,6 +357,12 @@ impl Navigator {
             view: Some(CameraView::default()),
             seen_limits: None,
             blind_margin: (0.0, 0.0),
+            person_tries: Vec::new(),
+            person_in_way: None,
+            person_detour: None,
+            person_wait: None,
+            behind_at: None,
+            alerts: Vec::new(),
         };
         if !initial.is_empty() {
             match load_route(&n.dir, &initial) {
@@ -404,6 +463,7 @@ impl Navigator {
         self.avoid_clear_since = None;
         self.avoid_far = false;
         self.avoid_pass = None;
+        self.forget_people();
         Ok(())
     }
 
@@ -475,11 +535,29 @@ impl Navigator {
         self.travelled += self.odom_speed.abs() * dt;
     }
 
-    /// A camera frame: its obstacle points and how long the model took on it (0: the
-    /// model did not see it, nobody looked for people in it).
+    /// A camera frame: its obstacle points, all to be gone around, and how long the model
+    /// took on it (0: the model did not see it, nobody looked for people in it).
     pub fn on_frame(&mut self, points: Vec<(f64, f64)>, inference_ms: f32, now: f64) {
+        self.on_obstacles(NavObstacles { around: points, ..NavObstacles::default() }, inference_ms, now);
+    }
+
+    /// A camera frame: its objects sorted by what to do about them ([`NavObstacles`]).
+    pub fn on_obstacles(&mut self, obstacles: NavObstacles, inference_ms: f32, now: f64) {
         self.people.frame(inference_ms, now);
-        self.points = Some(Frame { points, at: now, travelled: self.travelled });
+        self.points = Some(Frame { obstacles, at: now, travelled: self.travelled });
+    }
+
+    /// What the car should say since the last call (giving up going around a person).
+    pub fn take_alerts(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.alerts)
+    }
+
+    /// Forget the people who stepped into the way (a new start, the wait over).
+    fn forget_people(&mut self) {
+        self.person_tries.clear();
+        self.person_in_way = None;
+        self.person_detour = None;
+        self.person_wait = None;
     }
 
     /// A compass heading measured at `t` (rad, counter-clockwise from east) with its
@@ -773,6 +851,60 @@ impl Navigator {
         CarGeometry { half_width: c.half_width, margin: c.margin, lidar_x: 0.0, front_x: c.front_x, rear_x: c.rear_x }
     }
 
+    /// The people the car goes around (`[safety] people = "around"`), each cycle of a
+    /// route: count each time one steps into the circle the car drives (the route's, of
+    /// curvature `k`, or the detour's), and stop going around once they keep doing it; the
+    /// wait ends once none has been in the way (the route's circle or straight ahead) for
+    /// `PERSON_CLEAR`.
+    fn watch_people(&mut self, people: &[(f64, f64)], k: f64, avoid_distance: f64, held: bool, now: f64) {
+        let geo = self.geometry();
+        let wheelbase = self.cfg.wheelbase.max(0.05);
+        let driving = match self.avoid_steer {
+            Some(a) if self.mode == mode::AVOIDING => a.tan() / wheelbase,
+            _ => k,
+        };
+        let in_way = !people.is_empty() && lidar::free_along_arc(people, driving, &geo, 10.0) < avoid_distance;
+        if in_way {
+            if self.person_in_way.is_none_or(|t| now - t > PERSON_GONE || now < t) {
+                self.person_tries.push(now);
+            }
+            self.person_in_way = Some(now);
+            if self.mode == mode::AVOIDING {
+                self.person_detour.get_or_insert(now);
+            }
+        }
+        if self.mode != mode::AVOIDING {
+            self.person_detour = None;
+        }
+        self.person_tries.retain(|t| (0.0..=PERSON_TRY_WINDOW).contains(&(now - t)));
+        match self.person_wait {
+            Some(clear_since) => {
+                let room = avoid_distance + 1.0;
+                let clear = people.is_empty() || (lidar::free_along_arc(people, k, &geo, 10.0) >= room && lidar::free_along_arc(people, 0.0, &geo, 10.0) >= room);
+                let since = clear.then(|| clear_since.unwrap_or(now));
+                if since.is_some_and(|t| now - t >= PERSON_CLEAR) {
+                    log::info!("the way is clear of people again: going on");
+                    self.forget_people();
+                    self.mode = mode::FOLLOWING;
+                } else {
+                    self.person_wait = Some(since);
+                }
+            }
+            None if !held && (self.person_tries.len() >= PERSON_TRIES || self.person_detour.is_some_and(|t| now - t >= PERSON_DETOUR_TIME)) => {
+                log::warn!("{} ({} times in the way, a detour with a person in its way for {:.0} s)", PERSON_WAIT_MESSAGE, self.person_tries.len(), self.person_detour.map_or(0.0, |t| now - t));
+                self.person_wait = Some(None);
+                self.alerts.push(PERSON_WAIT_ALERT.to_string());
+                // The detour is over: from here the route again, once the way is clear.
+                self.mode = mode::WAITING;
+                self.avoid_steer = None;
+                self.avoid_pass = None;
+                self.avoid_clear_since = None;
+                self.avoid_far = false;
+            }
+            None => {}
+        }
+    }
+
     /// One control cycle: the command to give the governor, if any (after the last one
     /// the navigator gave, a zero).
     pub fn tick(&mut self, now: f64) -> Option<Cmd> {
@@ -893,7 +1025,8 @@ impl Navigator {
             // The latest frame's obstacles, while frames come: a camera that stops would
             // otherwise leave its last ones in front of the car for good.
             let latest = self.points.as_ref().filter(|f| now - f.at < INPUT_TIMEOUT);
-            let points: Vec<(f64, f64)> = latest.map(|f| f.points.clone()).unwrap_or_default();
+            let obstacles = latest.map(|f| f.obstacles.clone()).unwrap_or_default();
+            let points: Vec<(f64, f64)> = obstacles.around.iter().chain(&obstacles.people).chain(&obstacles.wait).copied().collect();
             let travelled_at_frame = latest.map_or(self.travelled, |f| f.travelled);
             let held = governor.is_some_and(|(s, _, _)| matches!(s, sst::STOP_PERSON | sst::ESTOP));
             // Held by the governor: not driving, so not looking for the heading either.
@@ -946,6 +1079,23 @@ impl Navigator {
                         let k = pc.steer.tan() / pp.wheelbase.max(0.05);
                         let free_path = lidar::free_along_arc(&points, k, &geo, 10.0);
                         let blocked = free_path < avoid_distance;
+                        // The nearest thing in the way is one to wait behind, not to go
+                        // around (`[safety] people` or `cones` = "obstacle").
+                        // Kept while the governor holds the car short of it, and for a
+                        // moment after it was last seen (the detector misses it now and
+                        // then): the status does not flicker to "following".
+                        let wait_first = lidar::free_along_arc(&obstacles.wait, k, &geo, 10.0) <= free_path;
+                        let behind_now = blocked && self.mode != mode::AVOIDING && wait_first;
+                        // (Not when something to go around is nearer now.)
+                        let still_behind = (!blocked || wait_first)
+                            && self.mode == mode::WAITING
+                            && self.message == WAIT_BEHIND_MESSAGE
+                            && (governor.is_some_and(|(s, _, _)| s == sst::STOP_OBSTACLE) || self.behind_at.is_some_and(|t| (0.0..BEHIND_HOLD).contains(&(now - t))));
+                        if behind_now {
+                            self.behind_at = Some(now);
+                        }
+                        let behind = behind_now || still_behind;
+                        self.watch_people(&obstacles.people, k, avoid_distance, held, now);
                         // A detour keeps `avoid_margin` beside the car, and is over when
                         // the way along the route is clear by as much.
                         let around = CarGeometry { margin: geo.margin.max(c.avoid_margin), ..geo };
@@ -994,7 +1144,7 @@ impl Navigator {
                             } else {
                                 self.avoid_clear_since = None;
                             }
-                        } else if blocked && !held && !points.is_empty() {
+                        } else if blocked && !held && !behind && self.person_wait.is_none() && !points.is_empty() {
                             self.mode = mode::AVOIDING;
                             self.avoid_steer = None;
                             self.avoid_clear_since = None;
@@ -1007,6 +1157,16 @@ impl Navigator {
                             self.mode = mode::WAITING;
                             self.hold_up("waiting: person in the path");
                             Some((pp.min_speed, pc.steer))
+                        } else if self.person_wait.is_some() {
+                            self.mode = mode::WAITING;
+                            self.hold_up(PERSON_WAIT_MESSAGE);
+                            Some((0.0, self.last_cmd.1))
+                        } else if behind {
+                            // On towards it, slowly: the governor stops the car
+                            // `stop_distance` short of it.
+                            self.mode = mode::WAITING;
+                            self.hold_up(WAIT_BEHIND_MESSAGE);
+                            Some((c.avoid_speed.min(pc.speed), pc.steer))
                         } else if self.mode == mode::AVOIDING {
                             // A detour stays near the route. This far from it the car waits
                             // until the way back to the route is clear (which ends the

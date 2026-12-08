@@ -71,6 +71,9 @@ const MEMBERS: &[(Kind, &str, &str, &str)] = &[
     (Method, "android.view.DisplayCutout", "getSafeInsetTop", "()I"),
     (Method, "android.view.DisplayCutout", "getSafeInsetRight", "()I"),
     (Method, "android.view.DisplayCutout", "getSafeInsetBottom", "()I"),
+    (Method, "android.view.View", "getWidth", "()I"),
+    (Field, "android.graphics.Point", "x", "I"),
+    (Field, "android.graphics.Point", "y", "I"),
     // jni/dirs.rs
     (Method, "android.content.Context", "getExternalFilesDir", "(Ljava/lang/String;)Ljava/io/File;"),
     (Method, "android.content.Context", "getFilesDir", "()Ljava/io/File;"),
@@ -166,6 +169,10 @@ const NEWER: &[(Kind, &str, &str, &str, u32)] = &[
     (Field, "android.graphics.Insets", "top", "I", 30),
     (Field, "android.graphics.Insets", "right", "I", 30),
     (Field, "android.graphics.Insets", "bottom", "I", 30),
+    // jni/ui.rs, Android 12+: the rounded corners.
+    (Method, "android.view.WindowInsets", "getRoundedCorner", "(I)Landroid/view/RoundedCorner;", 31),
+    (Method, "android.view.RoundedCorner", "getRadius", "()I", 31),
+    (Method, "android.view.RoundedCorner", "getCenter", "()Landroid/graphics/Point;", 31),
 ];
 
 /// Every member: those of [`MEMBERS`] at minSdk (None), those of [`NEWER`] at their API.
@@ -194,6 +201,10 @@ const CONSTANTS: &[(Source, &str, &str)] = &[
     (Source::Text("src/jni/mod.rs", "sdk_int(env)? >= {}"), "android.os.Build$VERSION_CODES", "S"),
     // WindowInsets.getInsets and its types from Android 11 (R) on.
     (Source::Text("src/jni/ui.rs", "sdk_int(env)? >= {}"), "android.os.Build$VERSION_CODES", "R"),
+    // WindowInsets.getRoundedCorner from Android 12 (S) on.
+    (Source::Text("src/jni/ui.rs", "sdk_int(env)? >= {}"), "android.os.Build$VERSION_CODES", "S"),
+    (Source::Const("src/jni/ui.rs", "POSITION_TOP_LEFT"), "android.view.RoundedCorner", "POSITION_TOP_LEFT"),
+    (Source::Const("src/jni/ui.rs", "POSITION_TOP_RIGHT"), "android.view.RoundedCorner", "POSITION_TOP_RIGHT"),
     (Source::Const("src/app/screen.rs", "DENSITY_DEFAULT"), "android.util.DisplayMetrics", "DENSITY_DEFAULT"),
     (Source::Text("src/jni/usb.rs", "system_service(env, ctx.as_obj(), \"{}\")"), "android.content.Context", "USB_SERVICE"),
     (Source::Text("src/jni/gnss.rs", "system_service(env, ctx.as_obj(), \"{}\")"), "android.content.Context", "LOCATION_SERVICE"),

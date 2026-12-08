@@ -344,6 +344,9 @@ pub struct Governor {
     driven: Option<f64>,
     /// What the camera sees of the way ahead.
     view: CameraView,
+    /// The optional lidar: its latest scan, added to the camera's obstacles while fresh,
+    /// and whether one that was there is gone (`crate::lidar`).
+    pub lidar: crate::lidar::LidarFeed,
 }
 
 /// Stopped for something in the way.
@@ -381,6 +384,7 @@ impl Governor {
             driven: None,
             light: (f64::INFINITY, 0.0, String::new()),
             view: CameraView::default(),
+            lidar: crate::lidar::LidarFeed::default(),
         }
     }
 
@@ -493,6 +497,8 @@ impl Governor {
                     self.person.clear();
                     self.nearest.clear();
                 }
+                // And when the lidar went: the car drives on without it.
+                self.lidar.release(now);
             }
         }
         self.estop = on;
@@ -526,10 +532,18 @@ impl Governor {
         // The camera's obstacles while its frames keep coming. Without them there is
         // nothing to judge the way by.
         let frame = self.frame.as_ref().filter(|f| fresh(f.arrived, c.scan_timeout));
-        let points = frame.map(|f| f.points.as_slice());
-        // How long ago the frame was captured: the car has driven on since, so the
-        // obstacles are nearer than the points say.
-        let age = frame.map_or(0.0, |f| now - f.captured);
+        // The lidar's points with them while its scan is fresh (`crate::lidar`): it adds
+        // obstacles, it never stands in for the camera.
+        self.lidar.update(now);
+        let lidar = frame.and(self.lidar.fresh(now));
+        let merged: Option<std::borrow::Cow<[(f64, f64)]>> = frame.map(|f| match lidar {
+            Some((l, _)) => f.points.iter().chain(l).copied().collect::<Vec<_>>().into(),
+            None => f.points.as_slice().into(),
+        });
+        let points = merged.as_deref();
+        // How long ago the frame (and the scan) was captured: the car has driven on since,
+        // so the obstacles are nearer than the points say.
+        let age = frame.map_or(0.0, |f| now - f.captured).max(lidar.map_or(0.0, |(_, captured)| now - captured));
         let steer = cmd.map(|c| c.steer).unwrap_or(0.0);
         // The circle asked for, and the one the car will drive if the servo cannot turn
         // that far: free on both, or not free.
@@ -648,6 +662,25 @@ impl Governor {
         if matches!(d.state, st::STOP_OBSTACLE | st::STOP_PERSON) && !blind && self.stopped.is_none_or(|s| s.direction != direction || s.free_since.is_none()) {
             self.stopped = Some(Stopped { direction, state: d.state, free_since: None });
         }
+        // A lidar that was there and is gone: no faster than `[lidar] lost_speed`, as a
+        // camera that stops is no faster than `blind_speed`.
+        let lidar_lost = self.lidar.limit(now);
+        let lidar_holds = match lidar_lost {
+            Some(l) if d.limit > l && matches!(d.state, st::CLEAR | st::SLOW | st::IDLE | st::STOP_OBSTACLE) => {
+                let floor = if c.min_speed.is_nan() { f64::INFINITY } else { c.min_speed.max(0.0) };
+                let l = if l <= floor { 0.0 } else { l };
+                let speed = d.speed.abs().min(l).copysign(d.speed);
+                let state = match d.state {
+                    st::IDLE => st::IDLE,
+                    _ if l == 0.0 => st::STOP_OBSTACLE,
+                    _ if speed.abs() < d.speed.abs() => st::SLOW,
+                    s => s,
+                };
+                d = Decision { speed, state, limit: l };
+                true
+            }
+            _ => false,
+        };
 
         let out = match (&cmd, self.estop) {
             (Some(cm), _) => {
@@ -666,6 +699,7 @@ impl Governor {
         let camera_ok = self.detections_at.is_some_and(|t| fresh(t, CAMERA_QUIET));
         let people_ok = self.people_checked_at.is_some_and(|t| fresh(t, CAMERA_QUIET));
         let reason = match d.state {
+            _ if lidar_holds => self.lidar.reason(d.limit),
             st::STOP_PERSON if person_unconfirmed => format!(
                 "person last seen {:.1} m ahead, then the camera stopped: holding (engage and release the emergency stop to go on)",
                 person.unwrap_or(f64::NAN)
@@ -1713,5 +1747,140 @@ mod turning_blind {
         assert_eq!(visible_along_arc(0.0, &d, 0.45, 10.0), 10.0);
         assert!(visible_along_arc(0.5, &d, 0.45, f64::INFINITY) < 2.0);
         assert!(visible_along_arc(0.5, &CameraView { hfov: f64::NAN, ..d }, 0.45, 10.0) == 0.0);
+    }
+}
+
+/// `[safety] people` and `cones` (`crate::obstacles::sort`), as the governor sees them: the
+/// car driven by hand at one object, on simulated time, frames at 20 Hz.
+#[cfg(test)]
+mod modes {
+    use super::*;
+    use crate::config::{ConeMode, PeopleMode};
+    use crate::msgs::{Detection, Detections};
+    use crate::obstacles::{sort, Radii, Sorted};
+
+    /// A frame with one object of `class` at (x, y) in the car frame, in the path.
+    fn frame(class: &str, x: f64, y: f64) -> Detections {
+        let (x, y) = (x as f32, y as f32);
+        let o = Detection { class_name: class.into(), score: 0.9, x1: 0.0, y1: 0.0, x2: 1.0, y2: 1.0, distance: x.hypot(y), bearing: y.atan2(x), x, y, in_path: true, distance_sigma: f32::NAN, range_method: Default::default(), ground_distance: f32::NAN };
+        Detections { stamp: std::time::Instant::now(), width: 640, height: 480, inference_ms: 50.0, objects: vec![o] }
+    }
+
+    fn sorted(class: &str, x: f64, y: f64, people: PeopleMode, cones: ConeMode) -> Sorted {
+        sort(&frame(class, x, y), &Radii::from(&SafetyConfig::default()), people, cones, 0.3)
+    }
+
+    /// What happened driving at the object.
+    struct Run {
+        /// The gap between the front bumper and the object's disc (along the circle) where
+        /// the car came to stand, or below 0: it drove into it.
+        gap: f64,
+        /// The speed with the object `person_stop_distance` (3 m) away.
+        speed_at_3m: f64,
+        stop_person: bool,
+    }
+
+    /// Asked for `ask` m/s at steering `steer` by hand, with the object's centre `along` m
+    /// along the circle the rear axle drives; the car does what the governor sends.
+    fn drive_at(class: &str, along: f64, ask: f64, steer: f64, people: PeopleMode, cones: ConeMode) -> Run {
+        let c = SafetyConfig { people, cones, ..SafetyConfig::default() };
+        let r = Radii::from(&c).of(class);
+        let k = steer.tan() / c.wheelbase;
+        // The circle is the same everywhere along itself: the object `d` m further on is at
+        // this point in the car frame.
+        let at = |d: f64| if k.abs() < 1e-9 { (d, 0.0) } else { ((k * d).sin() / k, (1.0 - (k * d).cos()) / k) };
+        let mut g = Governor::new(c.clone());
+        let mut s = 0.0;
+        let (mut speed_at_3m, mut stop_person) = (f64::NAN, false);
+        for i in 0..1200 {
+            let t = i as f64 * 0.05;
+            let (x, y) = at(along - s);
+            let d = sorted(class, x, y, people, cones);
+            g.on_frame(d.points, d.person, true, t, t);
+            g.on_teleop(Cmd { speed: ask, steer }, t);
+            let o = g.tick(t);
+            stop_person |= o.status.state == st::STOP_PERSON;
+            let v = o.cmd.map_or(0.0, |c| c.speed);
+            let gap = along - s - c.front_x - r;
+            if gap <= c.person_stop_distance && speed_at_3m.is_nan() {
+                speed_at_3m = v;
+            }
+            s += v * 0.05;
+            if along - s - c.front_x - r < 0.0 || (v == 0.0 && t > 2.0) {
+                break;
+            }
+        }
+        Run { gap: along - s - c.front_x - r, speed_at_3m, stop_person }
+    }
+
+    /// "stop" (shipped): the person in the path stops the car 3 m short, as always.
+    #[test]
+    fn people_stop_is_as_before() {
+        let r = drive_at("person", 10.0, 1.2, 0.0, PeopleMode::Stop, ConeMode::Around);
+        assert!(r.stop_person, "a stop for the person");
+        // `person_stop_distance` is to where the camera puts the person: 3 m less the
+        // bumper's 0.45 m ahead of the rear axle and the person's radius.
+        assert!(r.gap > 2.0, "stood {:.2} m from them", r.gap);
+        let s = sorted("person", 4.0, 0.0, PeopleMode::Stop, ConeMode::Around);
+        assert_eq!(s.person, Some(4.0));
+        assert!(!s.around.is_empty() && s.people.is_empty() && s.wait.is_empty(), "the navigator goes around them, as before");
+    }
+
+    /// "obstacle" and "around": no stop at 3 m, at cruise there, and stood about
+    /// `stop_distance` short of the person: straight, and on a circle.
+    #[test]
+    fn people_as_an_obstacle_brake_before_contact_only() {
+        let c = SafetyConfig::default();
+        for mode in [PeopleMode::Obstacle, PeopleMode::Around] {
+            for (steer, along) in [(0.0, 10.0), (0.03, 8.0), (-0.03, 8.0)] {
+                let r = drive_at("person", along, 1.2, steer, mode, ConeMode::Around);
+                let case = format!("{mode:?}, steering {steer}");
+                assert!(!r.stop_person, "{case}: stopped for the person");
+                assert!(r.speed_at_3m >= 1.0, "{case}: {:.2} m/s 3 m from the person", r.speed_at_3m);
+                assert!(r.gap > 0.5 * c.stop_distance && r.gap < c.stop_distance + 0.25, "{case}: stood {:.2} m from them", r.gap);
+            }
+        }
+        // The navigator: waits behind them ("obstacle"), or goes around a wider disc.
+        let o = sorted("person", 4.0, 0.0, PeopleMode::Obstacle, ConeMode::Around);
+        assert!(o.person.is_none() && o.around.is_empty() && o.people.is_empty() && !o.wait.is_empty());
+        let a = sorted("person", 4.0, 0.0, PeopleMode::Around, ConeMode::Around);
+        assert!(a.person.is_none() && a.around.is_empty() && a.wait.is_empty());
+        let widest = |p: &[(f64, f64)]| p.iter().map(|q| (q.0 - 4.0).hypot(q.1)).fold(0.0, f64::max);
+        assert!((widest(&a.people) - (c.person_radius + 0.3)).abs() < 1e-6 && (widest(&a.points) - c.person_radius).abs() < 1e-6);
+    }
+
+    /// "ignore": nothing slows the car for a person, nothing goes around them.
+    #[test]
+    fn people_ignored_are_not_braked_for() {
+        for steer in [0.0, 0.03] {
+            let r = drive_at("person", 8.0, 1.2, steer, PeopleMode::Ignore, ConeMode::Around);
+            assert!(!r.stop_person && r.gap < 0.0 && r.speed_at_3m == 1.2, "steering {steer}: stood {:.2} m away", r.gap);
+        }
+        assert_eq!(sorted("person", 4.0, 0.0, PeopleMode::Ignore, ConeMode::Around), Sorted::default());
+        // Other classes are as they were.
+        assert!(drive_at("car", 10.0, 1.2, 0.0, PeopleMode::Ignore, ConeMode::Ignore).gap > 0.0);
+        assert!(drive_at("dog", 10.0, 1.2, 0.0, PeopleMode::Ignore, ConeMode::Ignore).gap > 0.0);
+    }
+
+    /// Cones: braked for "around" (driven around on a route) and "obstacle" (waited
+    /// behind), and not at all "ignore" (nor driven around).
+    #[test]
+    fn cones_by_mode() {
+        let c = SafetyConfig::default();
+        for mode in [ConeMode::Around, ConeMode::Obstacle] {
+            let r = drive_at("traffic cone", 10.0, 1.2, 0.0, PeopleMode::Stop, mode);
+            assert!(r.gap > 0.5 * c.stop_distance && r.gap < c.stop_distance + 0.25, "{mode:?}: stood {:.2} m away", r.gap);
+        }
+        let a = sorted("traffic cone", 4.0, 0.0, PeopleMode::Stop, ConeMode::Around);
+        assert!(!a.around.is_empty() && a.wait.is_empty());
+        let o = sorted("traffic cone", 4.0, 0.0, PeopleMode::Stop, ConeMode::Obstacle);
+        assert!(o.around.is_empty() && !o.wait.is_empty());
+        for class in ["traffic cone", "cone"] {
+            let r = drive_at(class, 8.0, 1.2, 0.0, PeopleMode::Stop, ConeMode::Ignore);
+            assert!(r.gap < 0.0 && r.speed_at_3m == 1.2, "{class}: stood {:.2} m away", r.gap);
+            assert_eq!(sorted(class, 4.0, 0.0, PeopleMode::Stop, ConeMode::Ignore), Sorted::default(), "{class}: no braking, no detour");
+        }
+        // A person is still stopped for with cones ignored.
+        assert!(drive_at("person", 10.0, 1.2, 0.0, PeopleMode::Stop, ConeMode::Ignore).stop_person);
     }
 }
