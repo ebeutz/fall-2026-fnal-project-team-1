@@ -19,6 +19,8 @@ use robocar_core::config::Config;
 use robocar_core::control::Control;
 use robocar_core::msgs::{Detections, Fix, Gamepad, Imu, Lighting, Magnetic, MagneticReference};
 use robocar_core::vesc::{Reply, VescDriver};
+use robocar_hw::ld06::Revolution;
+use robocar_sim::ld06::{LidarModel, Ld06, Receiver};
 use robocar_sim::physics::{Held, Physics};
 use robocar_sim::sensors::{exposure_for, SensorGen};
 use robocar_sim::vesc::EmulatedVesc;
@@ -90,6 +92,11 @@ pub struct Setup {
     /// The scene's light over time (log10, in `robocar_autonomy::lighting` units: 2.5
     /// daylight, 0 dusk, -1.5 a dark street); sent with each camera frame when given.
     pub light: Option<fn(f64) -> f64>,
+    /// The optional LD06 lidar (`robocar_sim::ld06`; its bytes read back by the car's
+    /// parser), where `cfg.lidar` says it sits; None: no lidar, as shipped.
+    pub lidar: Option<LidarModel>,
+    /// Windows in which the lidar's USB cable is out.
+    pub lidar_off: Vec<(f64, f64)>,
 }
 
 impl Default for Setup {
@@ -119,6 +126,8 @@ impl Default for Setup {
             ground: None,
             slip: Vec::new(),
             light: None,
+            lidar: None,
+            lidar_off: Vec::new(),
         }
     }
 }
@@ -163,6 +172,8 @@ enum Msg {
     /// hPa, and when.
     Pressure(f64, f64),
     Lighting(Lighting),
+    /// A lidar revolution and when its last packet arrived.
+    Lidar(Revolution, f64),
     ToVesc(Vec<u8>),
     FromVesc(Vec<u8>),
 }
@@ -187,6 +198,8 @@ pub struct Sim {
     events: Vec<(f64, Event)>,
     /// The wheels are held (`Event::Blocked`).
     blocked: bool,
+    /// The lidar, the car's end of its serial line, and its random numbers.
+    lidar: Option<(Ld06, Receiver, robocar_sim::rng::Rng)>,
 }
 
 impl std::ops::Deref for Sim {
@@ -236,6 +249,11 @@ impl Sim {
             press_b: false,
             events,
             blocked: false,
+            lidar: setup.lidar.clone().map(|m| {
+                let mut rng = robocar_sim::rng::Rng::new(setup.seed ^ 0x1d06);
+                let start = rng.uniform() * 360.0;
+                (Ld06::new(m, start), Receiver::default(), rng)
+            }),
             setup,
         };
         if sim.setup.mag.enabled {
@@ -363,6 +381,10 @@ impl Sim {
                     self.control.on_pressure(hpa, stamp)
                 }
                 Msg::Lighting(l) => self.control.on_lighting(&l),
+                Msg::Lidar(rev, t) => {
+                    let stamp = self.at(t);
+                    self.control.on_lidar(&rev, stamp, at_now)
+                }
                 Msg::ToVesc(bytes) => {
                     let reply = self.vesc_reads(&bytes, now);
                     if !reply.is_empty() {
@@ -482,6 +504,23 @@ impl Sim {
         self.sense_imu(now);
         self.sense_mag(now);
         self.sense_baro(now);
+        self.sense_lidar(now);
+    }
+
+    /// The lidar's bytes in this tick, through the car's parser (none while unplugged:
+    /// what was half received is gone).
+    fn sense_lidar(&mut self, now: f64) {
+        let Some((l, rx, rng)) = self.lidar.as_mut() else { return };
+        if within(&self.setup.lidar_off, now) {
+            rx.reset();
+            return;
+        }
+        let active: Vec<Obstacle> = self.setup.obstacles.iter().filter(|o| o.active(now)).copied().collect();
+        let bytes = l.step(&active, now, self.car.pose, DT, rng);
+        let revs = rx.push(&bytes);
+        for rev in revs {
+            self.send(0, Msg::Lidar(rev, now));
+        }
     }
 
     fn sense_imu(&mut self, now: f64) {

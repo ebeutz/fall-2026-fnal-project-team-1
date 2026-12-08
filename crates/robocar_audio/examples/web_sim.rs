@@ -26,6 +26,9 @@
 //! - `estop`: a tap on the screen's emergency stop button (shares the 3 s rule);
 //! - `night` / `day`: the torch stand-in's scene goes dark (2 lux) or daylit (300 lux);
 //! - `noflash` / `flash`: the pretend phone has no flashlight, or has one again;
+//! - `lidar` / `nolidar`: a simulated LD06 lidar on the simulated car, or unplugged (as
+//!   the website's Simulator section does, and `[simulator] lidar = true` from the start);
+//!   `wall`: a wall 4 m ahead of the simulated car, which only the lidar sees;
 //! - `quit`.
 //!
 //! Environment: `LISTEN` (default `127.0.0.1:8000`), `DATA_DIR` (default: a folder under
@@ -295,7 +298,7 @@ fn main() {
 
     let background = Arc::new(AtomicBool::new(false));
     {
-        let (car, taps, background, torch) = (car.clone(), taps.clone(), background.clone(), torch.clone());
+        let (car, taps, background, torch, sim) = (car.clone(), taps.clone(), background.clone(), torch.clone(), sim.clone());
         std::thread::spawn(move || {
             for line in std::io::stdin().lock().lines().map_while(Result::ok) {
                 match line.trim() {
@@ -326,6 +329,13 @@ fn main() {
                     "noflash" | "flash" => {
                         torch.set_flash(line.trim() == "flash");
                         say(&format!("torch stand-in: {}", line.trim()));
+                    }
+                    "lidar" | "nolidar" | "wall" => {
+                        let r = match line.trim() {
+                            "wall" => sim.action("wall", Some("4")),
+                            on => sim.action("lidar", Some(if on == "lidar" { "on" } else { "off" })),
+                        };
+                        say(&format!("simulator: {}", r.unwrap_or_else(|e| e)));
                     }
                     "quit" => std::process::exit(0),
                     other => say(&format!("unknown input {other:?}")),

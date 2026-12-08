@@ -128,7 +128,7 @@ impl Drive for FakeCar {
                 s.active = false;
                 Ok("off".into())
             }
-            "cone" | "person" | "car" | "clear" if s.active => Ok(action.into()),
+            "cone" | "person" | "car" | "wall" | "lidar" | "clear" if s.active => Ok(action.into()),
             _ => Err(format!("no {action}")),
         }
     }

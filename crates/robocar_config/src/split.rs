@@ -12,7 +12,7 @@
 use toml::Table;
 
 /// Every table the app knows.
-pub const ALL_TABLES: [&str; 8] = ["vesc", "teleop", "safety", "navigator", "detector", "audio", "camera", "simulator"];
+pub const ALL_TABLES: [&str; 9] = ["vesc", "teleop", "safety", "navigator", "lidar", "detector", "audio", "camera", "simulator"];
 
 #[derive(Debug, Default)]
 pub struct Split {

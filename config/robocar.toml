@@ -253,6 +253,42 @@ avoid_person_margin = 0.30
 front_x = 0.45
 rear_x = 0.10
 
+[lidar]
+# The optional LD06 lidar (LDROBOT: all round, 10 scans a second, to 12 m) on the phone's
+# USB through a powered OTG hub, with the VESC (README, "The lidar"). Its points are
+# obstacles as the camera's are, so the car also brakes for walls, posts and kerbs the
+# camera does not know, and when reversing. It adds to the camera and never replaces it:
+# without camera frames the car does not drive. "auto" (shipped): used when one is plugged
+# in; one that was there and is lost holds the car at lost_speed until the emergency stop
+# is engaged and released (then it drives on the camera alone, as without one). "on": the
+# car needs one (lost_speed without it, from the start). "off": not looked for.
+enabled = "auto"
+# Where it sits (m): its axis x ahead of the rear axle and y left of the centre line; the
+# scan plane height above the ground (lower things, a kerb, a fallen cone, pass under it).
+# yaw_deg: where its 0 degree mark points, degrees counter-clockwise from straight ahead
+# (check it with a box in front of the car and the website's scan). clockwise: the LD06
+# counts its angles clockwise seen from above (true); false for one mounted upside down.
+x = 0.25
+y = 0.0
+height = 0.19
+yaw_deg = 0.0
+clockwise = true
+# Points nearer than range_min (m: dust, the car's own mount) or farther than range_max
+# (m) are dropped, and those weaker than min_intensity (0 to 255; bright sunlight gives
+# weak false points: try 15 outdoors). Points inside the car's outline ([safety]) are
+# always dropped.
+range_min = 0.05
+range_max = 12.0
+min_intensity = 0
+# Directions not used, one "from..to" a line, in degrees counter-clockwise from straight
+# ahead (0 ahead, 90 left, -90 right, 180 behind), the sector going counter-clockwise from
+# "from" to "to": "150..-150" leaves out the back (posts of the phone's mount, a cable).
+mask = []
+# A scan older than timeout (s) is no scan. A lidar lost (unplugged, no power, its motor
+# stopped) limits the speed to lost_speed (m/s; 0 = do not move), as said above.
+timeout = 0.3
+lost_speed = 0.0
+
 [detector]
 # LibreYOLO9t (YOLOv9-T, COCO classes) run with TensorFlow Lite. The model is packed into the APK.
 # The least score (0..1) of an object the model finds.
@@ -382,3 +418,7 @@ wheelbase = 0.33
 # "Person ahead", "Cone ahead", "Parked car ahead") added as the camera would see them.
 # false: the virtual obstacles alone, seen perfectly (the camera picture is still shown).
 real_camera = true
+# true: a simulated LD06 lidar on the simulated car, where [lidar] puts it. The website's
+# Simulator section puts it on and takes it off (as if unplugged), and adds walls that only
+# it sees.
+lidar = false

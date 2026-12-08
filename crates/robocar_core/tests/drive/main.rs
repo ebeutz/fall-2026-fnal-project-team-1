@@ -39,6 +39,7 @@
 
 mod rng;
 mod gnss;
+mod lidar;
 mod modes;
 mod nav_matrix;
 mod scenarios;

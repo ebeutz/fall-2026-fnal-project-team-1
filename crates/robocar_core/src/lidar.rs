@@ -684,4 +684,94 @@ mod tests {
         f.configure(&LidarConfig { enabled: LidarMode::Off, ..LidarConfig::default() });
         assert_eq!(f.limit(2.0), None);
     }
+
+    /// The governor with camera frames (nothing seen) every 50 ms and the lidar's scan of a
+    /// wall every 100 ms, the controller asking for `speed`; what it sends at `until`.
+    fn governed(wall: Option<Vec<(f64, f64)>>, speed: f64, scans_until: f64, until: f64) -> (f64, crate::safety::SafetyOut) {
+        use crate::msgs::Cmd;
+        let cfg = crate::config::Config::default();
+        let mut g = governor(&cfg);
+        let mut t: f64 = 0.0;
+        let mut out = None;
+        while t <= until + 1e-9 {
+            g.on_frame(Vec::new(), None, true, t, t);
+            if let Some(w) = wall.as_ref().filter(|_| t <= scans_until + 1e-9 && ((t * 20.0).round() as i64) % 2 == 0) {
+                g.lidar.on_scan(w.clone(), 450, 0.1, t - 0.1, t, &Outline::from(&cfg.safety));
+            }
+            g.on_teleop(Cmd { speed, steer: 0.0 }, t);
+            out = Some(g.tick(t));
+            t += 0.05;
+        }
+        let out = out.unwrap();
+        (out.cmd.map_or(0.0, |c| c.speed), out)
+    }
+
+    /// A wall across the way at `x` m (the car's frame), a point every 5 cm.
+    fn wall_at(x: f64) -> Vec<(f64, f64)> {
+        (-20..=20).map(|i| (x, i as f64 * 0.05)).collect()
+    }
+
+    #[test]
+    fn the_governor_takes_the_lidars_points_with_the_cameras() {
+        use robocar_autonomy::codes::safety as st;
+        // Nothing seen by the camera: full speed asked, full speed given.
+        let (v, _) = governed(None, 1.0, 0.0, 2.0);
+        assert_eq!(v, 1.0);
+        // A wall 0.3 m ahead of the bumper (within stop_distance) the camera does not see:
+        // stopped for it.
+        let (v, out) = governed(Some(wall_at(0.45 + 0.3)), 1.0, 10.0, 2.0);
+        assert_eq!((v, out.status.state), (0.0, st::STOP_OBSTACLE), "{}", out.status.reason);
+        assert!(out.status.reason.starts_with("obstacle 0."), "{}", out.status.reason);
+        // Far: slowed to what stops in time.
+        let (v, _) = governed(Some(wall_at(0.45 + 2.0)), 2.0, 10.0, 2.0);
+        assert!(v > 0.2 && v < 2.0, "{v}");
+        // Behind (rear_x 0.1): backing up into it is stopped, driving away is not.
+        let (v, out) = governed(Some(wall_at(-0.1 - 0.25)), -0.5, 10.0, 2.0);
+        assert_eq!(v, 0.0, "{}", out.status.reason);
+        assert!(out.status.reason.contains("behind"), "{}", out.status.reason);
+        assert_eq!(governed(Some(wall_at(-0.1 - 0.25)), 1.0, 10.0, 2.0).0, 1.0);
+    }
+
+    #[test]
+    fn a_stale_scan_is_no_scan_and_a_lost_lidar_holds_the_car() {
+        use robocar_autonomy::codes::safety as st;
+        // The scans stop at 1 s: by 1.5 s (0.3 s old) the wall is not used, and the lidar
+        // is lost: lost_speed (0) holds the car, with the lidar's reason.
+        let (v, out) = governed(Some(wall_at(5.0)), 1.0, 1.0, 1.5);
+        assert_eq!((v, out.status.state), (0.0, st::STOP_OBSTACLE));
+        assert!(out.status.reason.starts_with("lidar lost: not driving"), "{}", out.status.reason);
+        // lost_speed 0.5: limited to it.
+        let cfg = crate::config::Config { lidar: LidarConfig { lost_speed: 0.5, ..LidarConfig::default() }, ..Default::default() };
+        let mut g = governor(&cfg);
+        g.on_frame(Vec::new(), None, true, 0.0, 0.0);
+        g.lidar.on_scan(wall_at(5.0), 450, 0.1, -0.1, 0.0, &Outline::from(&cfg.safety));
+        let mut out = None;
+        for i in 0..30 {
+            let t = i as f64 * 0.05;
+            g.on_frame(Vec::new(), None, true, t, t);
+            g.on_teleop(crate::msgs::Cmd { speed: -1.0, steer: 0.0 }, t);
+            out = Some(g.tick(t));
+        }
+        let last = out.take().unwrap();
+        assert_eq!((last.cmd.unwrap().speed, last.status.state), (-0.5, st::SLOW), "reversing too: {}", last.status.reason);
+        assert_eq!(last.status.reason, "lidar lost: limited to 0.50 m/s (engage and release the emergency stop to drive without it)");
+        // The stop engaged and released: the loss is accepted, the car drives as without one.
+        g.set_estop(true, 1.5);
+        g.set_estop(false, 1.6);
+        for i in 0..10 {
+            let t = 1.6 + i as f64 * 0.05;
+            g.on_frame(Vec::new(), None, true, t, t);
+            g.on_teleop(crate::msgs::Cmd { speed: 1.0, steer: 0.0 }, t);
+            out = Some(g.tick(t));
+        }
+        assert_eq!(out.unwrap().cmd.unwrap().speed, 1.0);
+    }
+
+    #[test]
+    fn what_it_says_reads_as_sentences() {
+        use robocar_autonomy::audio_policy::sentence_problem;
+        for s in [CONNECTED_ALERT, LOST_ALERT] {
+            assert_eq!(sentence_problem(s), None, "{s}");
+        }
+    }
 }

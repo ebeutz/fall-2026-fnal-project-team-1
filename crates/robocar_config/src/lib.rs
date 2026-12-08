@@ -104,7 +104,8 @@ pub fn defaults() -> toml::Table {
 }
 
 /// Whether a change of `[table] key` takes effect while the app runs ([`Live::apply`]):
-/// the car's tables (the car is rebuilt with them, see `Car::reconfigure`), the detector's
+/// the car's tables, `[lidar]` with them (the car is rebuilt with them, see
+/// `Car::reconfigure`; the app's lidar thread looks again within 2 s after "off"), the detector's
 /// thresholds and geometry, the sound's switches and voice, the headlight (`[camera]`
 /// `torch`, `torch_on_lux`, `torch_off_lux`: the camera takes them through its open
 /// session). The rest at the app's next start: the model (`accelerator`, `threads`,
@@ -114,7 +115,7 @@ pub fn defaults() -> toml::Table {
 /// (`[simulator]`). A key not named here (a new one) needs a restart until it is.
 pub fn live(table: &str, key: &str) -> bool {
     match table {
-        "vesc" | "teleop" | "safety" | "navigator" => true,
+        "vesc" | "teleop" | "safety" | "navigator" | "lidar" => true,
         "detector" => !matches!(key, "accelerator" | "threads" | "class_names" | "camera_x" | "camera_yaw_deg" | "hfov_deg"),
         "audio" => matches!(key, "volume" | "auto_music" | "announcements" | "announce_detections" | "voice" | "speech_rate"),
         "camera" => matches!(key, "torch" | "torch_on_lux" | "torch_off_lux"),
@@ -169,6 +170,8 @@ mod tests {
     #[test]
     fn what_applies_live() {
         assert!(live("teleop", "max_speed") && live("vesc", "anything_new") && live("audio", "volume") && live("detector", "conf"));
+        // The lidar's whole table: its pose, its mask, "auto" / "on" / "off".
+        assert!(live("lidar", "enabled") && live("lidar", "yaw_deg") && live("lidar", "mask") && live("lidar", "lost_speed"));
         // The camera's height and tilt correction apply to the next frame (the detector's
         // `reconfigure`), keeping the tilt learnt standing still.
         assert!(live("detector", "camera_height") && live("detector", "tilt_offset_deg") && live("detector", "camera_pitch_deg"));

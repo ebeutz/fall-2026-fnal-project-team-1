@@ -831,7 +831,7 @@ fn status_json_schema() {
         keys.sort();
         let mut want = vec![
             "navigator_online", "mode", "route", "recording", "recorded_points", "waypoint_index", "waypoint_count", "route_length_m", "remaining_m", "latitude", "longitude", "heading_deg", "speed", "fix", "message",
-            "safety_online", "safety", "safety_reason", "driver", "estop", "camera_online", "seen", "camera_calibration", "position_error_m", "compass", "lighting", "steering", "alert", "headlight", "protections_off",
+            "safety_online", "safety", "safety_reason", "driver", "estop", "camera_online", "seen", "camera_calibration", "position_error_m", "compass", "lighting", "steering", "alert", "headlight", "protections_off", "lidar",
         ];
         want.sort();
         assert_eq!(keys, want);
@@ -867,6 +867,17 @@ fn status_json_schema() {
         } else {
             assert!(d["headlight"].is_null());
         }
+        // The optional lidar: null without one, else its state, its line and its last scan.
+        if let Some(l) = d["lidar"].as_object() {
+            let mut keys: Vec<&str> = l.keys().map(String::as_str).collect();
+            keys.sort();
+            assert_eq!(keys, ["hz", "line", "nearest_direction", "nearest_m", "points", "scan", "state"]);
+            assert!(["live", "lost", "absent"].contains(&l["state"].as_str().unwrap()) && l["line"].is_string() && l["points"].is_u64());
+            assert!((l["hz"].is_number() || l["hz"].is_null()) && (l["nearest_m"].is_number() || l["nearest_m"].is_null()));
+            assert!(l["scan"].as_array().unwrap().iter().all(|p| p.as_array().is_some_and(|p| p.len() == 2)));
+        } else {
+            assert!(d["lidar"].is_null());
+        }
     };
     // Nothing known (the defaults are NaN).
     let st = s.status();
@@ -892,6 +903,47 @@ fn status_json_schema() {
     // The page renders the same snapshot.
     let page = s.page();
     assert!(page.contains("waypoint 2/4") && page.contains("in path"));
+}
+
+/// The optional lidar on the page and in the status: nothing without one; live, its line
+/// in the Driving section and its scan drawn from above; lost, a warning, no scan.
+#[test]
+fn the_lidar_on_the_page_and_in_the_status() {
+    let s = site("lidar");
+    let base = s.page();
+    assert!(!base.contains("Lidar sees") && !base.contains("lidar:"));
+    assert_eq!(s.status()["drive"]["lidar"], Value::Null);
+    let live = LidarView {
+        state: "live",
+        line: "lidar: 10 Hz, 450 pts, nearest 1.2 m ahead".into(),
+        hz: 10.0,
+        points: 450,
+        nearest: 1.2,
+        nearest_dir: "ahead",
+        scan: vec![(1.65, 0.0), (0.0, 2.0), (-1.0, -0.5), (f32::NAN, 1.0)],
+    };
+    s.car.snapshot.lock().unwrap().lidar = Some(live);
+    let page = s.page();
+    assert!(page.contains("<p>lidar: 10 Hz, 450 pts, nearest 1.2 m ahead</p>"), "the line under Driving");
+    assert!(page.contains("Lidar sees") && page.contains("aria-label=\"Lidar scan seen from above, the car's front up\""));
+    // Three points drawn (the NaN one left out), the car's front up: 1.65 m ahead is above
+    // the middle, 2 m left is left of it.
+    let svg = &page[page.find("aria-label=\"Lidar scan").unwrap()..];
+    let svg = &svg[..svg.find("</svg>").unwrap()];
+    assert_eq!(svg.matches("r=\"1.6\"").count(), 3);
+    assert!(!svg.contains("NaN") && !svg.contains("inf"));
+    let st = s.status();
+    let l = &st["drive"]["lidar"];
+    assert_eq!((l["state"].as_str(), l["points"].as_u64(), l["nearest_m"].as_f64(), l["nearest_direction"].as_str()), (Some("live"), Some(450), Some(1.2), Some("ahead")));
+    assert_eq!(l["scan"][3], json!([null, 1.0]));
+    // Lost: a warning (without its "!"), and no scan.
+    s.car.snapshot.lock().unwrap().lidar = Some(LidarView { state: "lost", line: "!lidar unplugged: no scan for 3 s; lidar lost: not driving".into(), nearest: f64::NAN, ..LidarView::default() });
+    let page = s.page();
+    assert!(page.contains("<p class=\"warn\">lidar unplugged: no scan for 3 s; lidar lost: not driving</p>"));
+    assert!(!page.contains("Lidar scan seen from above"));
+    let st = s.status();
+    assert_eq!(st["drive"]["lidar"]["line"], json!("lidar unplugged: no scan for 3 s; lidar lost: not driving"));
+    assert_eq!(st["drive"]["lidar"]["nearest_m"], Value::Null);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1171,6 +1223,15 @@ fn the_simulator_section_buttons_and_api() {
     assert_eq!(st["route"][1], json!([0.0, 10.0]));
     assert_eq!(st["obstacles"][0]["class"], "person");
     assert_eq!(st["speed"], 0.75);
+    // The simulated lidar: off, its button puts it on; a wall only it sees.
+    assert_eq!(st["lidar"], Value::Null);
+    assert!(page.contains("Simulated lidar: <b>off</b>") && page.contains("Put a simulated lidar on the car") && page.contains("value=\"wall\""));
+    assert_eq!(s.form("/simulator", "action=lidar&value=on").header("Location"), Some("/?d=sim#simulator"));
+    assert_eq!(s.api("/api/simulator", r#"{"action":"wall","value":4}"#).status, 200);
+    assert_eq!(s.car.take_log(), vec!["sim lidar on", "sim wall 4"]);
+    s.car.sim.lock().unwrap().as_mut().unwrap().lidar = Some(true);
+    assert!(s.get("/").text().contains("Unplug the simulated lidar"));
+    assert_eq!(s.status()["simulator"]["lidar"], true);
     // Obstacles from the form (the distance in "value") and the API; off from both.
     assert_eq!(s.form("/simulator", "action=person&value=7.5").header("Location"), Some("/?d=sim#simulator"));
     assert!(s.get("/?d=sim").text().contains("Simulator: virtual obstacles changed"));

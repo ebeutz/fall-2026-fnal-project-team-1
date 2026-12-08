@@ -549,3 +549,51 @@ fn a_simulated_fix_within_a_second() {
         r.assert_clean("first fix");
     }
 }
+
+/// The simulated lidar, as the website's Simulator section plays with it: a wall (which
+/// the camera does not see) put ahead of the car driving at 1 m/s by controller; with the
+/// lidar on the car stands short of it, without it drives into it. Then the lidar taken
+/// off mid-drive: "Lidar lost.", the car stops, the screen and the website say so; put
+/// back, "Lidar connected." and it drives again.
+#[test]
+fn a_wall_and_the_simulated_lidar() {
+    for lidar in [true, false] {
+        let mut r = armed(Opts { sim: SimConfig { lidar, ..at_start() }, ..Opts::default() }, None);
+        r.stick(Some((1.0, 0.0)));
+        assert!(r.run_until(4.0, |r| r.speed() > 0.9));
+        r.sim.action("wall", Some("6")).unwrap();
+        r.run(12.0);
+        println!("a wall 6 m ahead at 1 m/s, simulated lidar {lidar}: {} collisions, nearest {:.2} m; {}", r.sim.collisions(), r.watch.min_gap, r.snap.safety_reason);
+        if lidar {
+            assert_eq!(r.sim.collisions(), 0);
+            assert_eq!(r.speed(), 0.0, "{}", r.snap.safety_reason);
+            assert!(r.voice.said("Lidar connected."));
+            let l = r.snap.lidar.clone().expect("the lidar's line");
+            assert_eq!(l.state, "live");
+            assert!(l.line.starts_with("lidar: 10 Hz,") && l.line.contains("nearest") && l.line.ends_with("ahead"), "{}", l.line);
+            assert_eq!(r.web().simulator().unwrap().lidar, Some(true));
+        } else {
+            assert!(r.sim.collisions() > 0, "the camera does not see walls");
+            assert!(r.snap.lidar.is_none());
+        }
+        r.assert_clean("wall");
+    }
+
+    // Taken off while driving, then put back.
+    let mut r = armed(Opts { sim: SimConfig { lidar: true, ..at_start() }, ..Opts::default() }, None);
+    r.stick(Some((1.0, 0.0)));
+    assert!(r.run_until(4.0, |r| r.speed() > 0.9));
+    let t = r.t();
+    r.sim.action("lidar", Some("off")).unwrap();
+    assert!(r.run_until(3.0, |r| r.speed() == 0.0), "stops without its lidar: {}", r.snap.safety_reason);
+    r.run(1.0);
+    assert!(r.voice.said_after(t, "Lidar lost."));
+    assert!(r.snap.safety_reason.starts_with("lidar lost: not driving"), "{}", r.snap.safety_reason);
+    assert!(r.snap.lidar.as_ref().is_some_and(|l| l.state == "lost" && l.line.starts_with("!lidar unplugged")));
+    assert!(r.car.screen_lines().iter().any(|l| l.starts_with("!lidar unplugged")), "{:?}", r.car.screen_lines());
+    let t = r.t();
+    r.sim.action("lidar", None).unwrap();
+    assert!(r.run_until(5.0, |r| r.speed() > 0.9), "drives again: {}", r.snap.safety_reason);
+    assert!(r.voice.said_after(t, "Lidar connected."));
+    r.assert_clean("lidar off and on");
+}
