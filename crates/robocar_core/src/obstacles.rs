@@ -2,7 +2,8 @@
 //! frame.
 //!
 //! On the Raspberry Pi they came from the LD06 lidar (a full circle around the car, ten
-//! times a second) and the OAK-D's stereo depth (low things ahead). The phone has neither.
+//! times a second) and the OAK-D's stereo depth (low things ahead). The phone has no depth;
+//! an LD06 on USB is optional ([`crate::lidar`]: its points join these). Without it:
 //! Every object the camera names and places on the ground becomes a circle of points
 //! ([`lidar::obstacle_points`]) whose radius depends on its class, and that is all there
 //! is:

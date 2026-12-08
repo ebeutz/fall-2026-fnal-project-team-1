@@ -1,6 +1,6 @@
 [package]
 name = "robocar_hw"
-description = "The VESC motor controller's serial protocol (framing, commands, telemetry), without ROS and without any I/O."
+description = "The VESC motor controller's serial protocol (framing, commands, telemetry) and the LD06 lidar's packets (CRC, framing, revolutions), without ROS and without any I/O."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

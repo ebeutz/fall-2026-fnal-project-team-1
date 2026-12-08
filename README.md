@@ -15,11 +15,13 @@ cones and parked cars (both as shipped: see [People and traffic cones](#people-a
 is controlled from a website the phone serves. The phone's own screen shows what the camera
 sees and has an emergency stop bar.
 
-**Read [Known limits](#known-limits) before the car goes on the ground.** There is no lidar
-and no depth camera any more: the car only avoids what its camera model recognises. Walls,
-kerbs, posts and anything else the model has no name for are not seen. And **nothing has run
-on a real phone yet**: [First drive](#first-drive-what-only-the-car-can-settle) lists what
-has to be checked first.
+**Read [Known limits](#known-limits) before the car goes on the ground.** There is no depth
+camera any more, and the lidar is optional: without it the car only avoids what its camera
+model recognises. Walls, kerbs, posts and anything else the model has no name for are not
+seen. An LD06 lidar on USB adds walls and posts at its height, ahead and behind
+([The lidar](#the-lidar-optional)); its support has not run on a phone or with a real LD06.
+And **nothing has run on a real phone yet**: [First drive](#first-drive-what-only-the-car-can-settle)
+lists what has to be checked first.
 
 Hardware: see [HARDWARE.md](HARDWARE.md). The project objectives and how far each one is met:
 [OBJECTIVES.md](OBJECTIVES.md).
@@ -733,16 +735,19 @@ marked "(ignored)" on the website.
 ### What the camera cannot see
 
 On the Pi, the LD06 lidar saw everything around the car at its own height ten times a
-second, and the OAK-D's stereo depth saw low things ahead. The phone has neither. Its
-obstacles are **the objects the camera's model names**, each made into a disc whose radius
+second, and the OAK-D's stereo depth saw low things ahead. The phone has no depth, and the
+lidar is optional ([The lidar](#the-lidar-optional)). Without it, its obstacles are **the
+objects the camera's model names**, each made into a disc whose radius
 depends on its class (`person_radius` 0.3 m, `vehicle_radius` 1.0 m, `cone_radius` 0.2 m,
 `other_radius` 0.3 m, under `[safety]`), placed where the detector puts it. That is all
 there is:
 
 * **What the model has no name for is not there**: walls, kerbs, steps, posts, fences,
   hedges, furniture, holes. The car drives into them, by controller and on a route alike.
+  With the lidar, those as high as its scan plane (`height`, 0.19 m) are obstacles too;
+  kerbs, steps and holes below it are still not seen.
 * **Only what is in the picture**: about 65° ahead. Nothing beside or behind the car, and
-  nothing too close below the lens.
+  nothing too close below the lens (the lidar, where there is one, sees all round).
 * **Distances are estimates.** There is no depth: the distance comes from where the bottom
   of the box meets the ground, with the camera's height (`camera_height`) and its tilt, and
   from the object's typical size, weighed by how good each is
@@ -757,6 +762,97 @@ there is:
   so, and routes wait (below).
 * An object is used until the next frame replaces it, never longer: an object kept from an
   older frame would be in the wrong place once the car has moved.
+
+### The lidar (optional)
+
+An LDROBOT **LD06** lidar (the Pi car's) can be plugged into the phone beside the VESC. It
+measures the distance all round the car, 4500 times a second in one plane at its own
+height, ten turns a second, out to 12 m. Its points become obstacles for the safety
+governor alongside the camera's discs. **Its support is written and tested on the PC
+only: it has not run on a phone, or with a real LD06** (see *What only a phone can show*
+below).
+
+**What it adds.** Walls, posts, fences, parked bicycles, furniture: anything as high as its
+scan plane, whether the camera's model has a name for it or not, ahead, beside and
+**behind** the car. The governor brakes for them as for the camera's objects, by controller
+and on a route, forward and **reversing** (the car's rear is `rear_x` under `[safety]`
+behind the rear axle; backing up, the room along the same steering circle behind the car
+is checked). Driven at a wall by the controller at 1.5 m/s, the simulated car stops about
+0.4 m short of it; without the lidar it drives into it. **What it does not change:** people
+are still found by the camera alone (the person rules, `person_stop_distance` and the rest,
+are the camera's); things lower than the scan plane (kerbs, steps, a fallen cone) are not
+seen; and **the camera is still required**: with no camera frames the car does not drive,
+lidar or not. The navigator does not steer around what only the lidar sees: a wall across
+a route stops the car (the governor) and the route waits there.
+
+**Connecting it.** The LD06 sends 230400 baud serial; its USB adapter board is a Silicon
+Labs **CP2102** (`10C4:EA60`), sometimes a WCH **CH340** (`1A86:7523`) or a CH9102
+(`1A86:55D4`). The app sets each up itself (there are no drivers on Android). With the VESC
+there are two USB devices, so the phone needs a **USB OTG hub**:
+
+```
+ phone USB-C ── OTG hub (powered) ─┬─ VESC
+                                   └─ LD06 adapter (CP2102) ── LD06
+```
+
+* **Power: 5 V, about 180 mA for the LD06** (its motor starts higher). A phone's OTG port
+  may not give that on top of the VESC link: use a **powered hub**, or feed the LD06's 5 V
+  and ground from the car's 5 V BEC (the ESC's or a separate one) and leave only TX and
+  ground to the adapter. Never join two 5 V supplies: with the BEC feeding the LD06, cut
+  the adapter's 5 V to it.
+* **Permission.** Android asks once per plug-in for each device ("Allow Robocar to access
+  ..."). The app asks for one device at a time (a second dialog while one is up is lost):
+  the screen shows `lidar ...: waiting for the VESC's USB dialog first` until the first is
+  answered. A refused dialog is asked again after unplugging and plugging back in.
+* **Unplugged and plugged back** (or the hub losing power): the app looks again every
+  second and opens it again, as for the VESC.
+* The screen says what the link does while no scans come: `lidar <name>: USB open, no data:
+  is it powered?` (wired but no power, or TX not connected), `data but no scans` (the wrong
+  device or rate).
+
+**Mounting and measuring.** Mount it level, high enough that the car's own body, wheels
+and the phone's mount are below or outside its plane, and where nothing of the car blocks
+much of its view. Then, under `[lidar]`: `x` and `y` (its axis ahead of the rear axle and
+left of the centre line, m), `height` (its scan plane above the floor), and `yaw_deg`
+(where its 0° mark points, degrees counter-clockwise from straight ahead). To check
+`yaw_deg`, put a box about 1 m straight ahead and look at the website's scan (*Lidar sees*,
+the car's front up): the box must be straight above the car's arrow. `clockwise` is
+`true` for an LD06 the right way up (its angles go clockwise seen from above); `false` only
+for one mounted upside down. Parts of the car in its view (mount posts, a cable) go in
+`mask`, one direction range a line, e.g. `150..-150` for the back. Points inside the car's
+outline under `[safety]` are always dropped, and those nearer than `range_min` or weaker
+than `min_intensity` (bright sunlight gives weak false points: try 15 outdoors).
+
+**On the screen and the website.** A line `lidar: 10 Hz, 450 pts, nearest 1.2 m ahead`
+(the nearest point, from the car's outline); the website has it under Driving, a drawing of
+the last scan under *Lidar sees*, and the same in the status JSON (`drive.lidar`: state,
+line, rate, points, nearest, the scan in metres in the car's frame). The car says "Lidar
+connected." when scans start and "Lidar lost." when they stop. With no lidar ever plugged
+in nothing is shown and nothing changes.
+
+**When it is lost.** A scan older than `timeout` (0.3 s) is no scan. A lidar that was there
+and is gone (unplugged, no power, its motor stopped) holds the car at `lost_speed` (0: it
+stops), the screen says `lidar unplugged: no scan for 3 s; lidar lost: not driving (engage
+and release the emergency stop to drive without it)`, and once it is back the car drives on
+by itself. Engaging and releasing the emergency stop accepts the loss: the car then drives
+on the camera alone, as without a lidar, until one sends scans again. `enabled` under
+`[lidar]`: `"auto"` (shipped) as described; `"on"` requires a lidar (no driving without
+one, from the start, and the release does not do without it); `"off"` never opens one.
+All of `[lidar]` applies from the Settings page without restarting.
+
+**In the simulator** the website's Simulator section has *Put a simulated lidar on the car*
+(an LD06 emulated byte for byte, read by the same parser as the real one, mounted where
+`[lidar]` says) and *Wall ahead (lidar only)*; `lidar = true` under `[simulator]` puts it on
+from the start. Taking it off while driving shows the loss as above.
+
+**What only a phone can show**, in order: that the CP2102 or CH340 opens (the screen's line
+turns from `USB open, no data` to `lidar: 10 Hz, ...`; `adb logcat | grep -i lidar` shows
+the chip and any refused set-up request); that the hub carries the VESC and the lidar
+together and the two permission dialogs come one after the other; that the LD06 has enough
+power with the motor running (its rate stays near 10 Hz); `yaw_deg` and `clockwise` with
+the box test above; that unplugging it while driving slowly stops the car and says "Lidar
+lost."; and that the car stops short of a wall (cardboard first) by controller at walking
+pace, then reversing.
 
 ### Following a GPS route
 
@@ -1130,8 +1226,9 @@ One file, `robocar.toml`, with a table per part: `[vesc]` (gains, servo limits, 
 `[teleop]` (the controller's speeds), `[safety]` (car outline, stopping, speed limits,
 obstacle radii), `[navigator]` (cruising, pursuit, GPS, detours, recording), `[detector]`
 (classes, accelerator, where the camera sits, cone colours), `[audio]` (sound, voice, the
-website's address and its camera view), `[camera]` (stream size and rate) and `[simulator]` (trying the app
-without the car). `config/robocar.toml` is the
+website's address and its camera view), `[camera]` (stream size and rate), `[lidar]` (the
+optional lidar: whether it is used, where it sits, what of its scan is used) and
+`[simulator]` (trying the app without the car). `config/robocar.toml` is the
 shipped one, with every key documented; the defaults in the code are the same values.
 Edit it on the website's [Settings](#settings) page (checked before it is saved, applied
 without restarting the app for most keys), or over USB (see [Files on the phone](#files-on-the-phone)).
@@ -1156,6 +1253,8 @@ No phone and no car were available. Everything ran on Linux (x86_64) without har
   rule, the VESC protocol against CRC check values and fuzzed input, and that the shipped
   `robocar.toml` parses for every part.
 * **The app's own logic**, also on the host: the USB descriptor parsing and the usbfs I/O,
+  the lidar adapters' set-up requests (CP210x, CH34x and its baud divisor) and descriptors,
+  which device is the VESC and which the lidar on a hub, one permission dialog at a time,
   the GNSS fix conversion, the gamepad mapping, the screen's drawing and touch areas, the
   emergency stop bar, the configuration split, the camera's colour conversion and rotation,
   field of view, tilt, yaw rate and orientation from sensor readings. The Android parts
@@ -1187,8 +1286,17 @@ No phone and no car were available. Everything ran on Linux (x86_64) without har
   the screen's button and map with empty and nonsense data, are tested in `robocar_audio`
   and `robocar_android`.
 
-  The Pi's scenarios with walls, kerbs and reversing at a wall are gone: on the phone the
-  car would fail them ([What the camera cannot see](#what-the-camera-cannot-see)).
+  The Pi's scenarios with walls, kerbs and reversing at a wall are gone for the camera
+  alone: without the lidar the car fails them ([What the camera cannot see](#what-the-camera-cannot-see)).
+* **The lidar** ([The lidar](#the-lidar-optional)): the LD06 packet parser (CRC, framing,
+  resynchronising after garbage, whole revolutions); its points in the car's frame, the
+  masks and limits; the governor with its points (stopping for a wall ahead and behind, a
+  stale scan, a lost lidar holding the car, the loss accepted); the screen's line, the
+  website's line, drawing and JSON. Closed-loop (`tests/drive/lidar.rs`), with an emulated
+  LD06 whose bytes go through the same parser: a wall the camera cannot see (stopped short
+  with the lidar, driven into without), reversing at a wall, the lidar unplugged mid-drive
+  and plugged back, and never plugged in; and in the in-app simulator, the website's wall
+  and lidar buttons. Nothing of it has run on a phone or with a real LD06.
 * **The model conversion**: `onnx2tflite`'s output is run op by op against tract (the ONNX
   reference) on small graphs for every kind of operation the model uses, and on the real
   model when `ROBOCAR_TEST_ONNX` names it. With `ROBOCAR_TFLITE_LIB` (a TensorFlow Lite
@@ -1215,10 +1323,17 @@ No phone and no car were available. Everything ran on Linux (x86_64) without har
 
 What the software does not solve. Each is a decision for whoever drives the car.
 
-* **No lidar, no depth: only recognised objects are obstacles.** Walls, kerbs, steps,
-  posts, fences, unknown objects and anything beside or behind the car are not seen, by
-  controller or on a route. Drive only where the way is open, with a hand on the
+* **Without the lidar, no depth: only recognised objects are obstacles.** Walls, kerbs,
+  steps, posts, fences, unknown objects and anything beside or behind the car are not seen,
+  by controller or on a route. Drive only where the way is open, with a hand on the
   controller. See [What the camera cannot see](#what-the-camera-cannot-see).
+* **The lidar is optional and its support untested on a phone.** The USB set-up of its
+  adapter (CP2102, CH340), the hub with the VESC, the permission dialogs, its power and the
+  mounting have only been tested against the chips' documented protocols and a simulated
+  LD06 ([The lidar](#the-lidar-optional) lists what to check). With it, things lower than
+  its plane (kerbs, steps) are still not seen, people are still the camera's alone, the
+  camera is still required, and a route does not go around what only the lidar sees: it
+  stops there and waits.
 * **Distances are estimated** from where an object meets the ground and from its typical
   size ([How far away](#how-far-away)). They are only as good as `camera_height`, the tilt
   learnt standing still and the field of view; a child is taken for a further adult by
@@ -1251,7 +1366,8 @@ What the software does not solve. Each is a decision for whoever drives the car.
 * **Kerbs are found by touching them.** The camera does not see them; the stall watch stops
   the car after `stall_time` against one. It does not prevent the touch.
 * **Collisions are not detected.** The car does not notice hitting something it did not see
-  coming: the camera (people, cones, vehicles) and the stall watch are what protect it, and
+  coming: the camera (people, cones, vehicles), the lidar where there is one, and the stall
+  watch are what protect it, and
   the E-STOP is pressed by a person.
 * **A phone without a gyroscope** steers by the steering angle between fixes: heading
   errors grow faster, and in a bad GPS stretch the car waits sooner, up to 10 m off the
@@ -1300,7 +1416,7 @@ What the software does not solve. Each is a decision for whoever drives the car.
   them returns, or the app restarts (the screen says so); meanwhile only the cones found
   by their colour are obstacles and routes wait. A call that stalls and then returns
   (more than 3 s) only costs a reload.
-* **Nothing has run on a real phone.** Everything Android-specific (USB, GNSS, the camera,
+* **Nothing has run on a real phone.** Everything Android-specific (USB, the lidar, GNSS, the camera,
   the sensors' signs, text-to-speech, the controller, the accelerators) is untested
   hardware-side. The next section lists it.
 

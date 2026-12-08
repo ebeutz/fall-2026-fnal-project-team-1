@@ -1,8 +1,9 @@
 # Robocar hardware (UCSD robocar, team 1)
 
 The car's computer is an Android phone mounted on the car, running the robocar app. It
-replaced the Raspberry Pi 5, the OAK-D Lite camera, the GNSS receiver and the LD06 lidar
-(dropped). The VESC and the Xbox controller stay.
+replaced the Raspberry Pi 5, the OAK-D Lite camera and the GNSS receiver. The VESC and the
+Xbox controller stay; the LD06 lidar is optional (section 4; its support is untested on a
+phone).
 
 ```
  phone (the robocar app)
@@ -13,6 +14,8 @@ replaced the Raspberry Pi 5, the OAK-D Lite camera, the GNSS receiver and the LD
    Wi-Fi ───────── the website, port 8000
    Bluetooth ───── Xbox controller
    USB-C ── OTG adapter ── USB cable ── VESC ── motor, steering servo
+            (or a powered OTG hub ─┬─ VESC
+                                   └─ LD06 lidar's USB adapter, optional)
 ```
 
 ## 1. Compute, camera, GNSS, sensors: the phone
@@ -74,6 +77,21 @@ replaced the Raspberry Pi 5, the OAK-D Lite camera, the GNSS receiver and the LD
   is the throttle, right stick left/right the steering, RB is turbo, B the emergency stop.
 - A controller that goes out of range keeps its last state until Android drops the
   Bluetooth link: test how long that takes (README, First drive).
+
+## 4. Optional: LD06 lidar
+
+- LDROBOT LD06: 360°, 10 turns a second, 4500 points a second, 0.02-12 m; serial 230400
+  baud 8N1, one way (it sends, nothing is sent to it).
+- Its USB adapter: Silicon Labs CP2102 (`10C4:EA60`), or WCH CH340 (`1A86:7523`, also
+  `1A86:5523`) or CH9102 (`1A86:55D4`). The app speaks to each itself (no driver to
+  install). Other adapters (FTDI, PL2303) are not supported.
+- **A USB OTG hub** between the phone and both the VESC and the lidar. Android asks once
+  per device and plug-in whether *Robocar* may use it; the app asks for one at a time.
+- **Power: 5 V, about 180 mA** (more while its motor starts). Use a **powered hub**, or
+  feed the LD06's 5 V and ground from the car's 5 V BEC and connect only its TX and ground
+  to the adapter's RX and ground. Never connect two 5 V supplies together.
+- Mount it level, with as little of the car as possible in its plane; measure `x`, `y`,
+  `height` and `yaw_deg` under `[lidar]` in `robocar.toml` (README, The lidar).
 
 ## Power
 

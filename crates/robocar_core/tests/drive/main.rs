@@ -17,11 +17,15 @@
 //! * `world.rs`: cones, people, parked cars (`robocar_sim::world`); the gap between them
 //!   and the car's outline.
 //! * `scenarios.rs`: the drives and what must come of them.
+//! * `lidar.rs`: the optional LD06 lidar (`robocar_sim::ld06`, its bytes read by the car's
+//!   parser): a wall the camera cannot see, ahead and reversing, with and without it; the
+//!   lidar unplugged mid-drive; never plugged in.
 //!
-//! Known limits, no longer driven here: on the Raspberry Pi the LD06 lidar saw everything
-//! around the car at its own height, and the stereo depth what was below it. The phone's
-//! camera only sees what its model names, ahead. So these Pi scenarios are gone, and on the
-//! phone the car would fail them:
+//! Known limits, no longer driven here without the lidar: on the Raspberry Pi the LD06
+//! lidar saw everything around the car at its own height, and the stereo depth what was
+//! below it. The phone's camera only sees what its model names, ahead. So these Pi
+//! scenarios are gone, and on the phone without the optional lidar (`lidar.rs` drives the
+//! wall ahead and behind with it) the car would fail them:
 //! * a wall (or fence, hedge, kerb, step) across the route: not seen; the car drives into
 //!   it, by hand or on a route;
 //! * driving at a wall with the controller (the governor stopped the car short of it);

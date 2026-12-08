@@ -155,11 +155,12 @@ fn shipped_keys(table: &str) -> BTreeSet<String> {
 }
 
 /// Every table of the app, the struct that reads it and where that struct is.
-const TABLES: [(&str, &str, &str); 8] = [
+const TABLES: [(&str, &str, &str); 9] = [
     ("vesc", "VescConfig", include_str!("../src/config.rs")),
     ("teleop", "TeleopConfig", include_str!("../src/config.rs")),
     ("safety", "SafetyConfig", include_str!("../src/config.rs")),
     ("navigator", "NavConfig", include_str!("../src/config.rs")),
+    ("lidar", "LidarConfig", include_str!("../src/lidar.rs")),
     ("detector", "DetectorConfig", include_str!("../../robocar_vision/src/lib.rs")),
     ("audio", "AudioConfig", include_str!("../../robocar_audio/src/config.rs")),
     ("camera", "CameraConfig", include_str!("../../robocar_config/src/camera.rs")),

@@ -1,6 +1,6 @@
 //! Lidar geometry: how far the car can drive before it hits something, and which way is
-//! open. On the phone there is no lidar: the points are the rings `obstacle_points` makes
-//! around the camera's objects.
+//! open. On the phone the points are the rings `obstacle_points` makes around the camera's
+//! objects, and the optional LD06's scan points (`robocar_core::lidar`).
 //!
 //! Points are moved into the car's frame with its origin at the middle of the rear axle
 //! (x forward, y left), which is where the bicycle model turns about. The car sweeps a
