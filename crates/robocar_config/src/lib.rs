@@ -169,6 +169,9 @@ mod tests {
     #[test]
     fn what_applies_live() {
         assert!(live("teleop", "max_speed") && live("vesc", "anything_new") && live("audio", "volume") && live("detector", "conf"));
+        // The camera's height and tilt correction apply to the next frame (the detector's
+        // `reconfigure`), keeping the tilt learnt standing still.
+        assert!(live("detector", "camera_height") && live("detector", "tilt_offset_deg") && live("detector", "camera_pitch_deg"));
         assert!(!live("audio", "listen") && !live("detector", "accelerator") && !live("camera", "fps") && !live("simulator", "enabled") && !live("audio", "a_new_key"));
         // The headlight: live; the rest of the camera's table waits for a restart.
         assert!(live("camera", "torch") && live("camera", "torch_on_lux") && live("camera", "torch_off_lux"));

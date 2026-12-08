@@ -28,7 +28,7 @@
 //! holds the heading. The governor and the navigator get the steering's real reach.
 
 use crate::config::Config;
-use crate::msgs::{Cmd, Detections, Fix, Gamepad, Imu, Lighting, Magnetic, MagneticReference};
+use crate::msgs::{CameraGround, Cmd, Detections, Fix, Gamepad, Imu, Lighting, Magnetic, MagneticReference};
 use crate::navigator::{NavStatus, Navigator};
 use crate::obstacles::{self, Radii};
 use crate::safety::{CameraView, Governor, SafetyStatus};
@@ -327,6 +327,15 @@ impl Control {
             _ => return None,
         };
         Some(rate - self.navigator.estimator().gyro_bias())
+    }
+
+    /// What the camera's detector needs of the car to learn its tilt standing still: how
+    /// long it has stood (None without fresh wheel speeds: then nobody knows) and the
+    /// slope it stands on.
+    pub fn camera_ground(&self, now: Instant) -> CameraGround {
+        let t = self.secs(now);
+        let fresh = self.wheels.is_some_and(|(at, _)| t - at < 0.5);
+        CameraGround { standing_s: fresh.then(|| self.motion.standing_since().map_or(0.0, |since| (t - since).max(0.0))), grade: self.grade.grade(t) }
     }
 
     /// The car's horizontal speed by the wheels now (0 if not heard for half a second).
@@ -669,6 +678,32 @@ mod tests {
             }
         }
         c.governor.estop()
+    }
+
+    /// The camera learns its tilt only while the car stands: how long it has, 0 while the
+    /// wheels turn, and None without wheel speeds (no VESC).
+    #[test]
+    fn the_camera_is_told_how_long_the_car_has_stood() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = Instant::now();
+        let at = |s: f64| t0 + Duration::from_secs_f64(s);
+        let mut c = Control::new(Config::default(), dir.path().to_path_buf(), t0);
+        assert_eq!(c.camera_ground(at(0.0)).standing_s, None);
+        let feed = |c: &mut Control, from: f64, to: f64, v: f64| {
+            for k in (from * 200.0) as u64..(to * 200.0) as u64 {
+                let t = k as f64 / 200.0;
+                c.on_imu(&Imu { stamp: at(t), accel: [0.0; 3], yaw_rate: 0.0, pitch: 0.05, roll: 0.0 });
+                if k % 4 == 0 {
+                    c.on_odometry(v, 0.0, at(t));
+                }
+            }
+        };
+        feed(&mut c, 0.0, 3.0, 0.0);
+        let s = c.camera_ground(at(3.0)).standing_s.unwrap();
+        assert!(s > 2.0 && s < 3.0, "{s}");
+        feed(&mut c, 3.0, 4.0, 1.0);
+        assert_eq!(c.camera_ground(at(4.0)).standing_s, Some(0.0));
+        assert_eq!(c.camera_ground(at(5.0)).standing_s, None, "the wheels not heard for a second");
     }
 
     /// The accelerometer never engages the emergency stop, whatever shakes the phone:

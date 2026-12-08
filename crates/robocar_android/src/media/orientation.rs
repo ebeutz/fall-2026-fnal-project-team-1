@@ -122,6 +122,20 @@ mod tests {
         assert!(up_vector([0.0, 0.0, 0.1]).is_none());
     }
 
+    /// What the accelerometer makes of the car speeding up and braking: the phone upright,
+    /// the back camera (-z) looking ahead. Speeding up at 2 m/s² adds 2 m/s² towards the
+    /// back (+z) to the 9.81 up: the "up" leans back and the camera seems to look 11.5° up,
+    /// so the ground puts everything further; braking the other way, 11.5° down, everything
+    /// nearer: a person 10 m ahead read 1.2 m. Hence the tilt learnt standing still, held
+    /// while driving (robocar_vision).
+    #[test]
+    fn speeding_up_looks_up_braking_looks_down() {
+        let a = 2.0;
+        let speeding_up = camera_pitch_deg(up_vector([0.0, G, -a]).unwrap());
+        let braking = camera_pitch_deg(up_vector([0.0, G, a]).unwrap());
+        assert!((speeding_up + 11.5).abs() < 0.1 && (braking - 11.5).abs() < 0.1, "{speeding_up} {braking}");
+    }
+
     #[test]
     fn yaw_rate_about_up() {
         // Flat face-up, turning counter-clockwise seen from above: +z rotation.

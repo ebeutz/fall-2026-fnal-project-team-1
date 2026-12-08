@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use image::codecs::jpeg::JpegEncoder;
 use image::{Rgb, RgbImage};
 use robocar_core::drive::SimSnapshot;
-use robocar_core::msgs::Detections;
+use robocar_core::msgs::{Detection, Detections};
 use tiny_http::{Header, Request, Response};
 
 /// The paths of the stream and of the still.
@@ -531,6 +531,17 @@ impl Kind {
     }
 }
 
+/// A box's label: "person 12m+-3" (the distance and half its 68 % interval; the
+/// picture's font has no ±), "person 2.1m", "person".
+fn box_label(o: &Detection) -> String {
+    let m = |v: f32| if v < 10.0 { format!("{v:.1}") } else { format!("{v:.0}") };
+    match (o.distance.is_finite(), o.distance_sigma.is_finite() && o.distance_sigma > 0.0) {
+        (true, true) => format!("{} {}m+-{}", o.class_name, m(o.distance), m(o.distance_sigma)),
+        (true, false) => format!("{} {}m", o.class_name, m(o.distance)),
+        _ => o.class_name.clone(),
+    }
+}
+
 /// The picture as sent: scaled to `cfg.width` (not up), the boxes with their class and
 /// distance, and the SIMULATION band.
 pub fn render(frame: &Frame, cfg: &FeedConfig, overlay: Overlay) -> RgbImage {
@@ -554,7 +565,7 @@ pub fn render(frame: &Frame, cfg: &FeedConfig, overlay: Overlay) -> RgbImage {
             let (x1, y1) = ((o.x1.min(o.x2) * sx) as i32, (o.y1.min(o.y2) * sy) as i32);
             let (x2, y2) = ((o.x1.max(o.x2) * sx) as i32, (o.y1.max(o.y2) * sy) as i32);
             rect_outline(&mut img, x1, y1, x2, y2, if o.in_path { 3 } else { 2 }, color);
-            let label = if o.distance.is_finite() { format!("{} {:.1}m", o.class_name, o.distance) } else { o.class_name.clone() };
+            let label = box_label(o);
             // Above the box, or inside it at the top of the picture.
             let ly = if y1 >= 10 { y1 - 10 } else { y1.max(0) + 2 };
             // Kept inside the picture where it fits.
@@ -634,7 +645,6 @@ pub fn draw_text(img: &mut RgbImage, x: i32, y: i32, text: &str, color: Rgb<u8>,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use robocar_core::msgs::Detection;
 
     fn frame(w: u32, h: u32, objects: Vec<Detection>) -> Frame {
         let d = Detections { stamp: Instant::now(), width: w, height: h, inference_ms: 30.0, objects };
@@ -642,7 +652,7 @@ mod tests {
     }
 
     fn det(class: &str, x1: f32, y1: f32, x2: f32, y2: f32) -> Detection {
-        Detection { class_name: class.into(), score: 0.9, x1, y1, x2, y2, distance: 3.25, bearing: 0.0, x: f32::NAN, y: f32::NAN, in_path: false }
+        Detection { class_name: class.into(), score: 0.9, x1, y1, x2, y2, distance: 3.25, bearing: 0.0, x: f32::NAN, y: f32::NAN, in_path: false, distance_sigma: f32::NAN, range_method: Default::default(), ground_distance: f32::NAN }
     }
 
     #[test]
@@ -657,6 +667,10 @@ mod tests {
         assert_eq!(*img.get_pixel(250, 220), Kind::Other.color());
         // Inside a box: the picture.
         assert_eq!(*img.get_pixel(100, 150), Rgb([0, 80, 0]));
+        let mut far = det("person", 0.0, 0.0, 1.0, 1.0);
+        assert_eq!(box_label(&far), "person 3.2m");
+        (far.distance, far.distance_sigma) = (12.3, 2.6);
+        assert_eq!(box_label(&far), "person 12m+-2.6");
         // A label above the person's box: black with lit pixels in its colour.
         let label: Vec<_> = (50..130).map(|x| *img.get_pixel(x, 94)).collect();
         assert!(label.contains(&Rgb([0, 0, 0])) && label.contains(&Kind::Person.color()));

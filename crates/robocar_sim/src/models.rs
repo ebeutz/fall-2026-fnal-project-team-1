@@ -216,11 +216,43 @@ pub struct CameraModel {
     pub bearing_noise: f64,
     /// Probability that an object is missed in a frame.
     pub miss: f64,
+    /// Make the detector's boxes and place them as the app does, with a phone's errors,
+    /// in place of `range_noise` (None: the true distance with `range_noise`).
+    pub pixels: Option<PixelCamera>,
+}
+
+/// The phone's camera as pixels: each object's box from where it really is, and its
+/// distance from that box by `robocar_autonomy::camera_range` (the ground and the size,
+/// as robocar-vision places it) with the tilt and the box's bottom wrong by a set amount.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PixelCamera {
+    /// The lens over the ground, m.
+    pub height: f64,
+    /// Its real tilt, + = down, deg.
+    pub pitch_deg: f64,
+    /// What the detector takes the tilt to be, less the real tilt, deg (+: it thinks the
+    /// camera looks further down than it does, which brings the ground nearer).
+    pub tilt_error_deg: f64,
+    /// What the detector takes the tilt's σ to be, deg (0.7: learnt standing still).
+    pub sigma_tilt_deg: f64,
+    /// The box's bottom lower than the feet, px.
+    pub bottom_error_px: f64,
+    pub width: u32,
+    pub rows: u32,
+    /// Place by the ground alone (the size only for a box without its bottom), as the app
+    /// did before the size was weighed against it.
+    pub ground_only: bool,
+}
+
+impl Default for PixelCamera {
+    fn default() -> Self {
+        PixelCamera { height: 0.20, pitch_deg: 0.0, tilt_error_deg: 0.0, sigma_tilt_deg: 0.7, bottom_error_px: 0.0, width: 640, rows: 480, ground_only: false }
+    }
 }
 
 impl Default for CameraModel {
     fn default() -> Self {
-        CameraModel { enabled: true, rate_hz: 10.0, latency: 0.15, hfov_deg: 65.0, yaw_deg: 0.0, range: 15.0, min_range: 0.3, range_noise: 0.05, bearing_noise: 0.01, miss: 0.1 }
+        CameraModel { enabled: true, rate_hz: 10.0, latency: 0.15, hfov_deg: 65.0, yaw_deg: 0.0, range: 15.0, min_range: 0.3, range_noise: 0.05, bearing_noise: 0.01, miss: 0.1, pixels: None }
     }
 }
 

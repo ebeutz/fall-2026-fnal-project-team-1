@@ -118,7 +118,10 @@ fn a_tilted_camera_and_one_that_is_aimed_aside() {
     // Camera coordinates of the person's feet (3 m ahead, 0.2 m down).
     let (z, yc) = (3.0 * th.cos() + 0.2 * th.sin(), -3.0 * th.sin() + 0.2 * th.cos());
     let bottom = (H as f64 / 2.0 + f * yc / z) as f32;
-    let b = BBox { x1: 300.0, y1: bottom - 150.0, x2: 340.0, y2: bottom };
+    // A person's height: the size now counts too (a box of 150 px, a 0.9 m child at this
+    // distance, used to be the fixture).
+    let top = pixel(&tilted, 3.0, 0.0, 1.7).1 as f32;
+    let b = BBox { x1: 300.0, y1: top, x2: 340.0, y2: bottom };
     let o = &place(&[person(b)], &tilted, W, H, &DetectorConfig::default())[0];
     assert!((o.distance - 3.0).abs() < 0.02, "{o:?}");
     // Aimed 10° to the left: something straight ahead of the camera is 10° left of the car.
@@ -129,14 +132,21 @@ fn a_tilted_camera_and_one_that_is_aimed_aside() {
 }
 
 #[test]
-fn without_the_feet_in_view_the_distance_comes_from_the_size() {
+fn without_the_feet_in_view_the_distance_is_a_bound() {
     let g = level();
     let f = g.cal.focal_px(W);
-    // A person so near that the box is cut off by the bottom of the image: 1.7 m tall,
-    // 400 px high.
+    // A box cut off by the bottom of the image, 400 px high. This used to be placed by its
+    // size, 1.7 m tall: 2.1 m. But a person standing 2.1 m ahead has their feet in view
+    // (row 287): with the feet below the picture they are nearer than where its bottom row
+    // meets the ground, 0.41 m (0.45 m with the tilt's error).
     let b = BBox { x1: 200.0, y1: 80.0, x2: 440.0, y2: H as f32 };
     let o = &place(&[person(b)], &g, W, H, &DetectorConfig::default())[0];
-    assert!((o.distance as f64 - f * 1.7 / 400.0).abs() < 0.02 && o.in_path, "{o:?}");
+    assert!(o.distance < 0.6 && o.in_path && o.range_method == RangeMethod::Edge, "{o:?}");
+    // Cut by the top only (the head out of view): the feet place them, as before.
+    let near = standing(&g, 1.0, 0.0, 1.7, 0.5);
+    assert!(near.y1 < 0.0);
+    let o = &place(&[person(BBox { y1: 0.0, ..near })], &g, W, H, &DetectorConfig::default())[0];
+    assert!((o.distance - 1.0).abs() < 0.03 && o.in_path, "{o:?}");
     // A stop sign does not stand on the ground; an unknown class gets no distance.
     let sign = Found { class: "stop sign".into(), ..person(BBox { x1: 300.0, y1: 100.0, x2: 340.0, y2: 140.0 }) };
     assert!((place(std::slice::from_ref(&sign), &g, W, H, &DetectorConfig::default())[0].distance as f64 - f * 0.75 / 40.0).abs() < 0.02);
@@ -163,7 +173,7 @@ fn cone_frame(bottom: u32) -> Arc<RgbImage> {
 #[test]
 fn cones_are_found_by_colour_and_must_stand_on_the_floor() {
     let mut d = Detector::new(fast(), None);
-    let gravity = CameraPose { hfov_deg: None, pitch_deg: Some(0.0) };
+    let gravity = CameraPose { hfov_deg: None, pitch_deg: Some(0.0), ..CameraPose::default() };
     // Its foot 120 rows below the middle of a level camera 20 cm up: 0.8 m ahead, 37 cm tall.
     let out = d.process(&cone_frame(360), Instant::now(), gravity);
     assert_eq!(out.objects.len(), 1, "{:?}", out.objects);
@@ -191,7 +201,7 @@ fn frames_the_model_did_not_see_have_no_inference_time() {
     let ready = Arc::new(AtomicBool::new(false));
     // A person in the middle of the model input, which is the camera's frame.
     let mut d = detector(fast(), vec![(0, [320.0, 200.0, 60.0, 200.0])], ready.clone());
-    let pose = CameraPose { hfov_deg: Some(66.0), pitch_deg: Some(0.0) };
+    let pose = CameraPose { hfov_deg: Some(66.0), pitch_deg: Some(0.0), ..CameraPose::default() };
     // While it loads: frames go on at once, with cones but nothing from the model.
     let t = Instant::now();
     for _ in 0..5 {
@@ -264,8 +274,8 @@ fn the_tilt_follows_gravity_smoothly_and_can_be_forgotten() {
     let mut d = Detector::new(fast(), None);
     let t0 = Instant::now();
     let at = |ms: u64| t0 + Duration::from_millis(ms);
-    let pose = |p: f64| CameraPose { hfov_deg: Some(70.0), pitch_deg: Some(p) };
-    assert!(d.calibration_summary().contains("field of view 66.0° (configured)") && d.calibration_summary().contains("tilted 0.0° down (configured)"));
+    let pose = |p: f64| CameraPose { hfov_deg: Some(70.0), pitch_deg: Some(p), ..CameraPose::default() };
+    assert!(d.calibration_summary().contains("field of view 66.0° (configured)") && d.calibration_summary().contains("tilted 0.0° down (configured, ±2.1°)"));
     let g = d.geometry_for(at(0), pose(5.0));
     assert_eq!((g.cal.pitch_deg, g.cal.hfov_deg, g.pitch_from_gravity, g.hfov_from_camera), (5.0, 70.0, true, true));
     // A jolt to 15° for one frame 100 ms later moves it by about a tenth.
@@ -290,7 +300,7 @@ fn the_tilt_follows_gravity_smoothly_and_can_be_forgotten() {
     d.process(&grey(), at(9300), pose(3.0));
     assert_eq!(
         d.calibration_summary(),
-        "field of view 70.0° (camera), aimed straight ahead (configured), 0.40 m ahead of the rear axle and 0.20 m high (configured), tilted 3.0° down (gravity)"
+        "field of view 70.0° (camera), aimed straight ahead (configured), 0.40 m ahead of the rear axle and 0.20 m high (configured), tilted 3.0° down (gravity, ±1.1°)"
     );
 }
 
@@ -740,7 +750,7 @@ fn objects_above_the_horizon_and_odd_poses() {
     // ground under it; the distance comes from the size.
     let b = BBox { x1: 300.0, y1: 40.0, x2: 340.0, y2: 200.0 };
     let o = &place(&[person(b)], &g, W, H, &cfg)[0];
-    assert!((o.distance as f64 - f * 1.7 / 160.0).abs() < 0.05, "{o:?}");
+    assert!((o.distance as f64 / (f * 1.7 / 160.0) - 1.0).abs() < 0.05 && o.range_method == RangeMethod::Size, "{o:?}");
     // An object too small to measure and not on the ground: no distance, never in path.
     let tiny = BBox { x1: 300.0, y1: 100.0, x2: 302.0, y2: 102.0 };
     let o = &place(&[person(tiny)], &g, W, H, &cfg)[0];
@@ -749,11 +759,11 @@ fn objects_above_the_horizon_and_odd_poses() {
     let mut d = Detector::new(fast(), None);
     let t = Instant::now();
     for (hfov, pitch) in [(f64::NAN, f64::NAN), (f64::INFINITY, f64::NEG_INFINITY), (0.0, 90.0), (10.0, -70.0), (170.0, 81.0)] {
-        let g = d.geometry_for(t, CameraPose { hfov_deg: Some(hfov), pitch_deg: Some(pitch) });
+        let g = d.geometry_for(t, CameraPose { hfov_deg: Some(hfov), pitch_deg: Some(pitch), ..CameraPose::default() });
         assert_eq!((g.cal.hfov_deg, g.cal.pitch_deg, g.hfov_from_camera, g.pitch_from_gravity), (66.0, 0.0, false, false), "{hfov} {pitch}");
     }
     // The limits themselves are taken.
-    let g = d.geometry_for(t, CameraPose { hfov_deg: Some(20.0), pitch_deg: Some(80.0) });
+    let g = d.geometry_for(t, CameraPose { hfov_deg: Some(20.0), pitch_deg: Some(80.0), ..CameraPose::default() });
     assert_eq!((g.cal.hfov_deg, g.cal.pitch_deg), (20.0, 80.0));
     // A configured field of view outside 20..150 is held to it.
     for (hfov, want) in [(5.0, 20.0), (179.0, 150.0)] {
@@ -781,10 +791,11 @@ fn aim_and_the_path_band() {
     // object's near edge counts. Range 4 m, and nothing behind the camera's 0.2 m.
     let (cfg, g) = camera(0.2, 0.0, 66.0);
     let thing = |class: &str, ahead: f64, near_edge: f64| {
-        // A 0.4 m wide object whose near edge is `near_edge` m to the left.
+        // A 0.4 m wide object whose near edge is `near_edge` m to the left, as tall as its
+        // class (the size counts in the distance now: they were all 1 m).
         let left = near_edge + 0.2;
         let (u, bottom) = pixel(&g, ahead, left, 0.0);
-        let (_, top) = pixel(&g, ahead, left, 1.0);
+        let (_, top) = pixel(&g, ahead, left, robocar_autonomy::camera_range::class_prior(class, 0.45).unwrap().height);
         let half = g.cal.focal_px(W) * 0.2 / ahead;
         let f = Found { class: class.into(), score: 0.9, bbox: BBox { x1: (u - half) as f32, y1: top as f32, x2: (u + half) as f32, y2: bottom as f32 }, by_colour: false };
         place(&[f], &g, W, H, &cfg)[0].in_path
@@ -795,7 +806,8 @@ fn aim_and_the_path_band() {
     // Narrower margins narrow the band.
     let narrow = DetectorConfig { person_margin: 0.0, ..cfg.clone() };
     let (u, bottom) = pixel(&g, 2.0, 0.4, 0.0);
-    let f = Found { class: "person".into(), score: 0.9, bbox: BBox { x1: u as f32 - 5.0, y1: bottom as f32 - 100.0, x2: u as f32 + 5.0, y2: bottom as f32 }, by_colour: false };
+    let top = pixel(&g, 2.0, 0.4, 1.7).1;
+    let f = Found { class: "person".into(), score: 0.9, bbox: BBox { x1: u as f32 - 5.0, y1: top as f32, x2: u as f32 + 5.0, y2: bottom as f32 }, by_colour: false };
     assert!(place(std::slice::from_ref(&f), &g, W, H, &cfg)[0].in_path && !place(&[f], &g, W, H, &narrow)[0].in_path);
 }
 
@@ -816,7 +828,7 @@ fn cones(img: &Arc<RgbImage>, cfg: DetectorConfig, pose: CameraPose) -> Vec<Dete
     Detector::new(cfg, None).process(img, Instant::now(), pose).objects.into_iter().filter(|o| o.class_name == "traffic cone").collect()
 }
 
-const GRAVITY: CameraPose = CameraPose { hfov_deg: None, pitch_deg: Some(0.0) };
+const GRAVITY: CameraPose = CameraPose { hfov_deg: None, pitch_deg: Some(0.0), standing_s: None, grade: None };
 
 #[test]
 fn cones_of_every_orange_and_size() {
@@ -887,7 +899,7 @@ fn orange_things_that_are_not_cones() {
             let img = Arc::new(img);
             assert!(cones(&img, fast(), GRAVITY).is_empty(), "{colour:?} {ahead} m: with the tilt measured, not on the floor");
             // Tilted down 15°, the same things are still above the horizon.
-            let tilted = CameraPose { hfov_deg: None, pitch_deg: Some(15.0) };
+            let tilted = CameraPose { hfov_deg: None, pitch_deg: Some(15.0), ..CameraPose::default() };
             let (_, gt) = camera(0.2, 15.0, 66.0);
             let _ = gt;
             assert!(cones(&img, fast(), tilted).is_empty() || bottom > H as f64 / 2.0, "{colour:?} {ahead} m, tilted");
@@ -1186,7 +1198,7 @@ fn real_model_on_blank_noise_and_night_frames() {
     }
     for img in odd {
         let img = Arc::new(img);
-        let out = until_seen(&mut d, &img, CameraPose { hfov_deg: Some(66.0), pitch_deg: Some(0.0) });
+        let out = until_seen(&mut d, &img, CameraPose { hfov_deg: Some(66.0), pitch_deg: Some(0.0), ..CameraPose::default() });
         assert!(out.people_checked(), "{}: {}", img.width(), d.model_status());
         for o in &out.objects {
             assert!(o.x1 >= 0.0 && o.x2 <= img.width() as f32 && o.y1 >= 0.0 && o.y2 <= img.height() as f32, "{o:?}");
@@ -1195,7 +1207,7 @@ fn real_model_on_blank_noise_and_night_frames() {
     }
     if let Some(p) = photo {
         let p = Arc::new(p);
-        let out = until_seen(&mut d, &p, CameraPose { hfov_deg: Some(66.0), pitch_deg: Some(0.0) });
+        let out = until_seen(&mut d, &p, CameraPose { hfov_deg: Some(66.0), pitch_deg: Some(0.0), ..CameraPose::default() });
         assert!(out.objects.iter().any(|o| o.class_name == "person" && o.distance.is_finite()), "{}", summary(&out));
     }
 }

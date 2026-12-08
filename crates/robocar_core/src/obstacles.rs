@@ -81,7 +81,7 @@ mod tests {
     use std::time::Instant;
 
     fn det(class: &str, x: f32, y: f32, in_path: bool) -> Detection {
-        Detection { class_name: class.into(), score: 0.8, x1: 0.0, y1: 0.0, x2: 1.0, y2: 1.0, distance: x.hypot(y), bearing: y.atan2(x), x, y, in_path }
+        Detection { class_name: class.into(), score: 0.8, x1: 0.0, y1: 0.0, x2: 1.0, y2: 1.0, distance: x.hypot(y), bearing: y.atan2(x), x, y, in_path, distance_sigma: f32::NAN, range_method: Default::default(), ground_distance: f32::NAN }
     }
 
     #[test]

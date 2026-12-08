@@ -18,6 +18,7 @@
 
 pub mod audio_policy;
 pub mod camera_calib;
+pub mod camera_range;
 pub mod codes;
 pub mod commands;
 pub mod compass;

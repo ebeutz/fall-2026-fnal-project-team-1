@@ -632,6 +632,9 @@ mod tests {
             x: 3.0,
             y: 0.0,
             in_path: true,
+            distance_sigma: 0.2,
+            range_method: robocar_core::msgs::RangeMethod::Ground,
+            ground_distance: 3.25,
         }
     }
 

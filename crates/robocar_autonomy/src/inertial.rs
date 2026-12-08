@@ -248,6 +248,12 @@ impl MotionWatch {
         self.still_since.is_some()
     }
 
+    /// Since when the car has stood still (wheels at rest, nothing asked, the phone
+    /// quiet), s; None while it moves.
+    pub fn standing_since(&self) -> Option<f64> {
+        self.still_since
+    }
+
     /// The stall has been reported and the car not told to stop since.
     pub fn stalled(&self) -> bool {
         self.stalled

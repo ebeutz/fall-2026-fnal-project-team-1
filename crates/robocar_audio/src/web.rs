@@ -932,7 +932,7 @@ fn seen_html(d: &DriveSnapshot) -> String {
         .seen
         .iter()
         .map(|o| {
-            let dist = if o.distance.is_finite() { format!(" {:.1} m", o.distance) } else { String::new() };
+            let dist = escape_html(&o.distance_text());
             let path = if o.in_path { " <b class=\"warn\">in path</b>" } else { "" };
             format!("<li>{}{dist}{path}</li>", escape_html(&o.class))
         })
@@ -1483,7 +1483,7 @@ impl App {
                     "driver": d.source,
                     "estop": d.estop,
                     "camera_online": d.camera_online,
-                    "seen": d.seen.iter().map(|o| json!({"class": o.class, "distance_m": num(o.distance as f64), "in_path": o.in_path})).collect::<Vec<_>>(),
+                    "seen": d.seen.iter().map(|o| json!({"class": o.class, "distance_m": num(o.distance as f64), "in_path": o.in_path, "sigma_m": num(if o.sigma > 0.0 { o.sigma as f64 } else { f64::NAN }), "method": o.method.label(), "ground_m": num(o.ground as f64)})).collect::<Vec<_>>(),
                     "camera_calibration": d.camera_calibration,
                     "position_error_m": num(d.position_error),
                     "compass": d.compass,
@@ -1663,6 +1663,22 @@ mod tests {
     fn template_values_are_not_re_expanded() {
         let out = fill_template("a{{x}}b{{y}}c{{z}}", &[("x", "{{y}}"), ("y", "Y")]);
         assert_eq!(out, "a{{y}}bYc{{z}}");
+    }
+
+    /// The detections list says how sure each distance is and where it came from.
+    #[test]
+    fn the_seen_list_shows_each_distance_with_its_error() {
+        use robocar_core::drive::SeenObject;
+        use robocar_core::msgs::RangeMethod;
+        let seen = vec![
+            SeenObject { class: "person".into(), distance: 12.2, in_path: false, sigma: 3.1, method: RangeMethod::GroundRejected, ground: 4.1 },
+            SeenObject { class: "person".into(), distance: 2.1, in_path: true, sigma: 0.3, method: RangeMethod::Both, ground: f32::NAN },
+        ];
+        let d = DriveSnapshot { camera_online: true, seen, ..DriveSnapshot::default() };
+        assert_eq!(
+            seen_html(&d),
+            "<ul><li>person 12 m ±3 (size, ground rejected: 4.1 m)</li><li>person 2.1 m ±0.3 (ground+size) <b class=\"warn\">in path</b></li></ul>"
+        );
     }
 
     #[test]
@@ -2166,7 +2182,7 @@ mod tests {
                 source: t[3].into(),
                 estop: r & 64 != 0,
                 camera_online: r & 128 != 0,
-                seen: vec![SeenObject { class: t[4].into(), distance: n[7] as f32, in_path: r & 256 != 0 }],
+                seen: vec![SeenObject { class: t[4].into(), distance: n[7] as f32, in_path: r & 256 != 0, ..Default::default() }],
                 camera_calibration: t[5].into(),
                 position_error: n[8],
                 compass: t[6].into(),

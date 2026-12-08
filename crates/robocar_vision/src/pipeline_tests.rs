@@ -289,7 +289,7 @@ fn camera_frame(phone: Phone, buffer: &Nv21, range: YuvRange) -> (Arc<RgbImage>,
     let rotation = orientation::image_rotation(phone.sensor_orientation, turned);
     let (w, h, rgb) = yuv::yuv420_to_rgb(&buffer.planes(), rotation, range).unwrap();
     let rgb = RgbImage::from_raw(w as u32, h as u32, rgb).unwrap();
-    let pose = CameraPose { hfov_deg: LENS.hfov_deg(STREAM, rotation), pitch_deg: Some(orientation::camera_pitch_deg(up)) };
+    let pose = CameraPose { hfov_deg: LENS.hfov_deg(STREAM, rotation), pitch_deg: Some(orientation::camera_pitch_deg(up)), ..CameraPose::default() };
     (Arc::new(rgb), pose, rotation)
 }
 
@@ -602,7 +602,7 @@ fn a_model_slower_than_the_camera_drops_frames_and_the_age_is_counted() {
             }
         };
         let img = Arc::new(render(Cam { height: 0.2, pitch_deg: 0.0, hfov_deg: 66.0 }, 640, 480, &[person(4.5, 0.0)], None));
-        let pose = CameraPose { hfov_deg: Some(66.0), pitch_deg: Some(0.0) };
+        let pose = CameraPose { hfov_deg: Some(66.0), pitch_deg: Some(0.0), ..CameraPose::default() };
         let mut d = with_engine(DetectorConfig { max_rate: 15.0, ..DetectorConfig::default() }, move || Box::new(Slow(Duration::from_millis(model_ms))));
         let dir = std::env::temp_dir().join(format!("robocar_vision_slow_{}", std::process::id()));
         let t0 = Instant::now();
@@ -766,7 +766,7 @@ fn pipeline_with_the_real_model() {
         let cfg = DetectorConfig::default();
         let all = find_cones(&img, &cfg);
         let mut d = Detector::new(DetectorConfig { max_rate: 1000.0, ..cfg }, None);
-        let floor = d.process(&Arc::new(img), Instant::now(), CameraPose { hfov_deg: None, pitch_deg: Some(0.0) });
+        let floor = d.process(&Arc::new(img), Instant::now(), CameraPose { hfov_deg: None, pitch_deg: Some(0.0), ..CameraPose::default() });
         eprintln!("{photo_path}: {} orange blobs of cone shape {:?}; on the floor of a camera 20 cm up: {}", all.len(), all.iter().map(|c| c.bbox).collect::<Vec<_>>(), summary(&floor));
     }
     // The time of each stage, at the phone's size (release build for meaningful numbers).
@@ -809,7 +809,7 @@ fn pipeline_with_the_real_model() {
     });
     // A new detector each time: one kept would wait out its rate cap (60 frames/s at most).
     time("detector without the model (cones, placing)", 50, &mut || {
-        std::hint::black_box(Detector::new(cfg.clone(), None).process(&frame, Instant::now(), CameraPose { hfov_deg: Some(66.0), pitch_deg: Some(3.0) }));
+        std::hint::black_box(Detector::new(cfg.clone(), None).process(&frame, Instant::now(), CameraPose { hfov_deg: Some(66.0), pitch_deg: Some(3.0), ..CameraPose::default() }));
     });
     let _ = std::fs::remove_file(&tflite_file);
 }
@@ -828,7 +828,7 @@ fn a_cone_with_white_bands_is_one_cone_at_its_foot() {
                 let thing = Thing { kind, ahead, left: -0.3, wide, tall };
                 let img = Arc::new(render(Cam { height, pitch_deg: pitch, hfov_deg: hfov }, 640, 480, &[thing], None));
                 let cfg = DetectorConfig { max_rate: 1000.0, camera_height: height, ..DetectorConfig::default() };
-                let out = Detector::new(cfg, None).process(&img, Instant::now(), CameraPose { hfov_deg: Some(hfov), pitch_deg: Some(pitch) });
+                let out = Detector::new(cfg, None).process(&img, Instant::now(), CameraPose { hfov_deg: Some(hfov), pitch_deg: Some(pitch), ..CameraPose::default() });
                 let what = format!("{kind:?} {ahead} m ahead, camera {height} m up, tilted {pitch}°");
                 let foot_rows = 320.0 / (hfov / 2.0).to_radians().tan() * (((height / ahead).atan() + pitch.to_radians()).tan() - pitch.to_radians().tan());
                 // Too far and low to see (a few cells): nothing, which is no false cone.

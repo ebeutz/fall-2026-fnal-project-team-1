@@ -249,7 +249,7 @@ impl Rig {
                         let i = lock(&inputs).clone();
                         if i.camera && !i.paused {
                             let objects = match i.person {
-                                Some(d) => vec![Detection { class_name: "person".into(), score: 0.9, x1: 0.0, y1: 0.0, x2: 10.0, y2: 10.0, distance: d, bearing: 0.0, x: d + 0.4, y: 0.0, in_path: true }],
+                                Some(d) => vec![Detection { class_name: "person".into(), score: 0.9, x1: 0.0, y1: 0.0, x2: 10.0, y2: 10.0, distance: d, bearing: 0.0, x: d + 0.4, y: 0.0, in_path: true, distance_sigma: f32::NAN, range_method: Default::default(), ground_distance: f32::NAN }],
                                 None => Vec::new(),
                             };
                             let frame = Detections { stamp: c.now(), width: 640, height: 480, inference_ms: if i.model { 50.0 } else { 0.0 }, objects };

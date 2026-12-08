@@ -105,7 +105,7 @@ fn rig(cfg: SimConfig, routes: &[(&str, Vec<(f64, f64)>)], steering_file: Option
         while !stop.load(Ordering::SeqCst) {
             let ahead = person.load(Ordering::SeqCst) as f32 / 100.0;
             let objects = if ahead > 0.0 {
-                vec![Detection { class_name: "person".into(), score: 0.9, x1: 0.0, y1: 0.0, x2: 10.0, y2: 10.0, distance: ahead, bearing: 0.0, x: ahead + 0.4, y: 0.0, in_path: true }]
+                vec![Detection { class_name: "person".into(), score: 0.9, x1: 0.0, y1: 0.0, x2: 10.0, y2: 10.0, distance: ahead, bearing: 0.0, x: ahead + 0.4, y: 0.0, in_path: true, distance_sigma: f32::NAN, range_method: Default::default(), ground_distance: f32::NAN }]
             } else {
                 Vec::new()
             };

@@ -4,10 +4,11 @@
 //! camera with its detector. Every random number comes from one seeded generator, drawn
 //! in a fixed order, so a run is reproducible from its seed.
 
-use crate::models::{BaroModel, CameraModel, CarModel, GnssModel, GyroModel, ImuModel, MagModel};
+use crate::models::{BaroModel, CameraModel, CarModel, GnssModel, GyroModel, ImuModel, MagModel, PixelCamera};
 use crate::physics::Physics;
 use crate::rng::Rng;
 use crate::world::{Kind, Obstacle, Pose};
+use robocar_autonomy::camera_range::{self, Optics, RangeMethod, Seen};
 use robocar_autonomy::compass::field_for;
 use robocar_autonomy::geo::LocalFrame;
 use robocar_autonomy::inertial::G;
@@ -118,7 +119,9 @@ impl SensorGen {
             phys.v * true_rate + sigma * self.rng.gauss(),
             phys.accel * theta.sin() + sigma * self.rng.gauss(),
         ];
-        let pitch = m.mount_tilt - theta + 0.3 * phys.accel / G + 0.003 * self.rng.gauss();
+        // Speeding up tilts the gravity the phone measures backwards, as if the nose rose:
+        // the camera seems to look up (less down).
+        let pitch = m.mount_tilt - theta - 0.3 * phys.accel / G + 0.003 * self.rng.gauss();
         // Leaning with the side slope, and a little with the turn (as the pitch with the
         // acceleration).
         let roll = m.mount_roll + phys.side_slope.atan() + 0.3 * phys.v * true_rate / G + 0.003 * self.rng.gauss();
@@ -174,7 +177,16 @@ impl SensorGen {
             if fwd <= 0.0 || (bearing - c.yaw_deg.to_radians()).abs() > half_fov || near > c.range || near < c.min_range || self.rng.uniform() < c.miss {
                 continue;
             }
-            let near = near * (1.0 + c.range_noise * self.rng.gauss());
+            let (near, sigma, method, ground) = match &c.pixels {
+                Some(p) => match placed(p, c.hfov_deg, near * (bearing - c.yaw_deg.to_radians()).cos(), o.kind.class()) {
+                    Some((ahead, sigma, method, ground)) => {
+                        let k = near / (near * (bearing - c.yaw_deg.to_radians()).cos());
+                        (ahead * k, sigma * k, method, ground)
+                    }
+                    None => continue,
+                },
+                None => (near * (1.0 + c.range_noise * self.rng.gauss()), c.range_noise * near, RangeMethod::default(), f64::NAN),
+            };
             let b = bearing + c.bearing_noise * self.rng.gauss();
             let (x, y) = (car.camera_x + near * b.cos(), near * b.sin());
             // As robocar-vision: half_width 0.15, path_margin 0.15, person_margin 0.45,
@@ -193,10 +205,37 @@ impl SensorGen {
                 x: x as f32,
                 y: y as f32,
                 in_path,
+                distance_sigma: sigma as f32,
+                range_method: method,
+                ground_distance: ground as f32,
             });
         }
         objects
     }
+}
+
+/// The box an object of `class` `ahead` m in front of the lens makes in `p`, `hfov_deg`
+/// wide, and where the detector places it: (ahead, σ, how, the ground's distance). None
+/// out of the picture.
+fn placed(p: &PixelCamera, hfov_deg: f64, ahead: f64, class: &str) -> Option<(f64, f64, RangeMethod, f64)> {
+    let focal_px = p.width as f64 / 2.0 / (hfov_deg.to_radians() / 2.0).tan();
+    let rows = p.rows as f64;
+    let truth = Optics { focal_px, rows, height: p.height, pitch_deg: p.pitch_deg, sigma_pitch_deg: 0.0, sigma_height: 0.0, sigma_focal: 0.0 };
+    let believed = Optics { pitch_deg: p.pitch_deg + p.tilt_error_deg, sigma_pitch_deg: p.sigma_tilt_deg, sigma_height: 0.012, sigma_focal: 0.02, ..truth };
+    let prior = camera_range::class_prior(class, 0.45)?;
+    let bottom = truth.row(ahead, 0.0)? + p.bottom_error_px;
+    let top = truth.row(ahead, prior.height)?;
+    if top >= rows || bottom <= 0.0 {
+        return None;
+    }
+    let seen = Seen { top: top.max(0.0), bottom: bottom.min(rows), cut_top: top <= 0.0, cut_bottom: bottom >= rows, part: false };
+    if p.ground_only {
+        let ground = (!seen.cut_bottom).then(|| believed.ground_at(seen.bottom)).flatten().filter(|z| *z < 30.0);
+        let ahead = ground.unwrap_or(focal_px * prior.height / (seen.bottom - seen.top));
+        return Some((ahead, f64::NAN, if ground.is_some() { RangeMethod::Ground } else { RangeMethod::Size }, ground.unwrap_or(f64::NAN)));
+    }
+    let r = camera_range::estimate(&believed, &seen, Some(&prior))?;
+    Some((r.ahead, r.sigma(), r.method, r.ground.unwrap_or(f64::NAN)))
 }
 
 /// What the camera's auto exposure makes of the scene's light (log10, in
@@ -246,5 +285,27 @@ mod tests {
         let left = CameraModel { yaw_deg: 45.0, ..cam };
         assert!(s.camera(&left, &car, pose, &obstacles, true).is_empty());
         assert_eq!(s.camera(&CameraModel { hfov_deg: 120.0, ..left }, &car, pose, &obstacles, true).len(), 1);
+    }
+
+    /// The pixel camera places a person as the app does: right with the tilt right, and
+    /// with the tilt 2° too far down the ground (alone) brings one 12 m away into the
+    /// path; the ground weighed against the size puts them at 8 m, out of it.
+    #[test]
+    fn the_pixel_camera_places_by_the_box() {
+        let world = LocalFrame::new(LatLon { lat: 32.88, lon: -117.23 });
+        let mut s = SensorGen::new(3, world, &GnssModel::default());
+        let car = CarModel::default();
+        let far = [Obstacle::person((car.camera_x + 12.25, 0.0), f64::NEG_INFINITY, f64::INFINITY)];
+        let mut seen = |p: PixelCamera| {
+            let cam = CameraModel { miss: 0.0, range: 30.0, pixels: Some(p), ..CameraModel::default() };
+            s.camera(&cam, &car, Pose::default(), &far, true).remove(0)
+        };
+        let right = seen(PixelCamera::default());
+        assert!((right.distance - 12.0).abs() < 1.0 && !right.in_path, "{right:?}");
+        let tilted = PixelCamera { tilt_error_deg: 2.0, ..PixelCamera::default() };
+        let new = seen(tilted);
+        let old = seen(PixelCamera { ground_only: true, ..tilted });
+        assert!(new.distance > 6.0 && !new.in_path, "{new:?}");
+        assert!(old.distance < 4.0 && old.in_path, "{old:?}");
     }
 }

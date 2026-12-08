@@ -76,6 +76,17 @@ pub fn lens_geometry(focal: &[f32], physical: &[f32], pixels: &[i32], active: &[
     }
 }
 
+/// The lens as a frame was taken: LENS_INFO_AVAILABLE_FOCAL_LENGTHS lists every focal
+/// length a camera has (a zoom lens, or a logical camera made of several), and its first is
+/// not always the one in use; each capture result's LENS_FOCAL_LENGTH is. Without a
+/// plausible one (not yet heard, 0, NaN) the characteristics' first.
+pub fn lens_in_use(lens: LensGeometry, result_focal_mm: Option<f32>) -> LensGeometry {
+    match result_focal_mm.map(f64::from) {
+        Some(f) if f.is_finite() && f > 0.1 && f < 100.0 => LensGeometry { focal_mm: f, ..lens },
+        _ => lens,
+    }
+}
+
 /// The auto-exposure frame-rate range for `fps`: the upper end nearest to `fps` (at or above
 /// it on a tie, since extra frames are dropped), then the highest lower end, so the exposure
 /// stays short on a moving car instead of slowing down in dim light.
@@ -110,7 +121,12 @@ pub struct CameraInfo {
 impl CameraInfo {
     /// Horizontal field of view in degrees of the image rotated by `rotation`.
     pub fn hfov_deg(&self, rotation: u32) -> Option<f64> {
-        self.lens?.hfov_deg(self.stream, rotation)
+        self.hfov_deg_at(rotation, None)
+    }
+
+    /// The same with the focal length a capture result gave (`lens_in_use`).
+    pub fn hfov_deg_at(&self, rotation: u32, result_focal_mm: Option<f32>) -> Option<f64> {
+        lens_in_use(self.lens?, result_focal_mm).hfov_deg(self.stream, rotation)
     }
 
     /// The longest exposure auto exposure may choose (ms): one frame at the lower end of
@@ -317,6 +333,8 @@ mod ndk {
     /// State shared with the NDK callbacks and the watchdog thread.
     struct Shared {
         rotation: AtomicU32,
+        /// LENS_FOCAL_LENGTH of the latest capture result, mm (f32 bits; 0: none yet).
+        focal: AtomicU32,
         broken: AtomicBool,
         stop: AtomicBool,
         min_interval: Duration,
@@ -366,6 +384,7 @@ mod ndk {
             let (torch, generation) = headlight.settings();
             let shared = Arc::new(Shared {
                 rotation: AtomicU32::new(0),
+                focal: AtomicU32::new(0),
                 broken: AtomicBool::new(false),
                 stop: AtomicBool::new(false),
                 // Accept frames a quarter early so a camera running at exactly `fps` is not
@@ -442,7 +461,8 @@ mod ndk {
 
         /// Horizontal field of view in degrees of frames rotated by `rotation`.
         pub fn hfov_deg(&self, rotation: u32) -> Option<f64> {
-            self.info.hfov_deg(rotation)
+            let focal = f32::from_bits(self.shared.focal.load(Ordering::Relaxed));
+            self.info.hfov_deg_at(rotation, Some(focal))
         }
 
         /// One short line for the screen, e.g. "camera 0: 640x480 at 15.0 fps, torch on".
@@ -1012,7 +1032,8 @@ mod ndk {
     }
 
     /// Every frame's result: the exposure time, the sensitivity and the flash state auto
-    /// exposure used, for `Camera::lighting` and the torch policy.
+    /// exposure used, for `Camera::lighting` and the torch policy; the focal length, for
+    /// the field of view.
     unsafe extern "C" fn on_capture_completed(
         ctx: *mut c_void,
         _session: *mut ACameraCaptureSession,
@@ -1037,6 +1058,10 @@ mod ndk {
                 s == F::ACAMERA_FLASH_STATE_FIRED.0 as u8 || s == F::ACAMERA_FLASH_STATE_PARTIAL.0 as u8
             });
             lock(&shared.meter).on_result(exposure_ms, iso, flash, Instant::now());
+            // The focal length in use, for the field of view (`lens_in_use`).
+            if let Some(f) = result_entry(result, T::ACAMERA_LENS_FOCAL_LENGTH, ACAMERA_TYPE_FLOAT).and_then(|e| e.data.f.as_ref().copied()) {
+                shared.focal.store(f.to_bits(), Ordering::Relaxed);
+            }
         }));
     }
 
@@ -1273,6 +1298,32 @@ mod tests {
         assert_eq!(choose_size(&stream_sizes(&[JPEG, 640, 480, OUTPUT], YUV, OUTPUT), (640, 480)), None);
         assert_eq!(fps_ranges(&[15, 15, 7, 30, 99]), vec![(15, 15), (7, 30)]);
         assert!(fps_ranges(&[]).is_empty());
+    }
+
+    /// A logical camera lists its lenses' focal lengths, shortest first: the ultra-wide's
+    /// 2.2 mm would make the field of view of the main lens's frames 104° in place of 69°,
+    /// every ground distance too short. The capture result's focal length is the one used.
+    #[test]
+    fn the_focal_length_in_use_gives_the_field_of_view() {
+        let info = |focal: &[f32]| CameraInfo {
+            id: "0".into(),
+            sensor_orientation: 90,
+            stream: (640, 480),
+            fps_range: None,
+            continuous_af: true,
+            lens: lens_geometry(focal, &[5.6, 4.2], &[4000, 3000], &[0, 0, 4000, 3000]),
+            flash: false,
+            fast_noise_reduction: false,
+        };
+        let listed = info(&[2.2, 4.1]);
+        let first = listed.hfov_deg(0).unwrap();
+        let used = listed.hfov_deg_at(0, Some(4.1)).unwrap();
+        assert!(first > 100.0 && (used - 68.6).abs() < 0.5, "{first} {used}");
+        assert_eq!(listed.hfov_deg_at(0, Some(0.0)), Some(first), "none heard yet");
+        assert_eq!(listed.hfov_deg_at(0, Some(f32::NAN)), Some(first));
+        assert_eq!(info(&[4.1]).hfov_deg(0), Some(used));
+        // Upright on the car (rotated 90°) the width is the sensor's height.
+        assert!((listed.hfov_deg_at(90, Some(4.1)).unwrap() - 54.2).abs() < 0.5);
     }
 
     #[test]

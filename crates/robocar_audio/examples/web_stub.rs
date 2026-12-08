@@ -179,7 +179,7 @@ fn scene(name: &str) -> DriveSnapshot {
         camera_calibration: "field of view 66.0° (camera), 0.20 m high, tilted 7.5° down (gravity)".into(),
         ..Default::default()
     };
-    let seen = |class: &str, distance: f32, in_path: bool| SeenObject { class: class.into(), distance, in_path };
+    let seen = |class: &str, distance: f32, in_path: bool| SeenObject { class: class.into(), distance, in_path, ..Default::default() };
     match name {
         "offline" => DriveSnapshot::default(),
         "driving" => DriveSnapshot {

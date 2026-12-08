@@ -16,7 +16,7 @@ use crate::config::{Config, VescConfig};
 use crate::control::Control;
 use crate::drive::{Drive, DriveSnapshot, RemoteInput, RemoteView, SeenObject};
 use crate::headlight::{Headlight, HeadlightSettings, HeadlightView, TorchMode};
-use crate::msgs::{Cmd, Detections, Fix, Gamepad, Imu, Lighting, Magnetic, MagneticReference};
+use crate::msgs::{CameraGround, Cmd, Detections, Fix, Gamepad, Imu, Lighting, Magnetic, MagneticReference};
 use crate::navigator::NavStatus;
 use crate::platform::{AudioSink, Clock, VescTransport, WallClock};
 use crate::safety::SafetyStatus;
@@ -446,7 +446,14 @@ impl Car {
     pub fn on_detections(&self, d: &Detections) {
         let now = self.clock.now();
         lock(&self.control).on_detections(d, now);
-        let seen: Vec<SeenObject> = d.objects.iter().map(|o| SeenObject { class: o.class_name.clone(), distance: o.distance, in_path: o.in_path }).collect();
+        let seen: Vec<SeenObject> = d.objects.iter().map(|o| SeenObject {
+                class: o.class_name.clone(),
+                distance: o.distance,
+                in_path: o.in_path,
+                sigma: o.distance_sigma,
+                method: o.range_method,
+                ground: if o.range_method == crate::msgs::RangeMethod::GroundRejected { o.ground_distance } else { f32::NAN },
+            }).collect();
         {
             let mut r = lock(&self.reported);
             if let Some((_, last)) = &r.seen {
@@ -488,6 +495,12 @@ impl Car {
     /// The camera's calibration, for the website.
     pub fn set_camera_calibration(&self, summary: String) {
         lock(&self.reported).calibration = summary;
+    }
+
+    /// How long the car has stood still and the slope it is on, for the camera's tilt
+    /// (`robocar_vision::CameraPose`).
+    pub fn camera_ground(&self) -> CameraGround {
+        lock(&self.control).camera_ground(self.clock.now())
     }
 
     /// True once after the website asked for the camera to be calibrated again.

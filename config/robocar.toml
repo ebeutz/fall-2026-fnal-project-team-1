@@ -257,14 +257,21 @@ threads = 4
 max_rate = 15.0
 # Where the phone sits on the car (m, from the rear axle and above the ground) and where its
 # back camera looks (yaw, + = left). Measure these: distances come from where an object
-# meets the ground in the picture, so the height matters.
+# meets the ground in the picture and from its size; the height matters most (lens to
+# floor, to the centimetre: 1 cm off is 5 % on every ground distance).
 camera_x = 0.40
 camera_height = 0.20
 camera_yaw_deg = 0.0
 # Used only when the phone does not report them: the horizontal field of view (degrees),
-# and the tilt (degrees, down positive; normally from the phone's gravity sensor).
+# and the tilt (degrees, down positive; normally learnt from gravity while the car stands
+# still, then held while it drives).
 hfov_deg = 66.0
 camera_pitch_deg = 0.0
+# Added to the tilt the phone measures (degrees, + = down): the lens's own tilt in the
+# phone, which gravity cannot see. Set it from the distance check (README, First drive):
+# a person at a known distance whose "ground" distance reads too short needs a negative
+# offset. 0 = none; -20..20.
+tilt_offset_deg = 0.0
 # An object is "in path" when within half_width + path_margin of the car's centre line
 # (person_margin for people) and nearer than in_path_range (m).
 half_width = 0.15

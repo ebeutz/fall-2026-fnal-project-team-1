@@ -231,6 +231,61 @@ fn a_person_crosses_the_path() {
     }
 }
 
+/// A person standing in the path 20 m ahead, the car driven at them by hand at 2 m/s, the
+/// camera's boxes placed as the app places them (`PixelCamera`: 0.20 m up, the tilt 2°
+/// wrong either way, the box's bottom 3 px low). The car must not stop for them while they
+/// are far (the user's report: it stopped for people really far away), and must stop
+/// short of them when they are near. The ground alone, as before, with the tilt 2° too far
+/// down, slowed from 19 m and stopped 9 m short of them. Then a person stepping out 2.5 m
+/// in front of the car: stopped for, without touching, with the tilt 2° wrong either way.
+#[test]
+fn a_far_person_does_not_stop_the_car_a_near_one_does() {
+    fn stick(t: f64) -> Option<(f64, f64)> {
+        (t >= 1.0).then_some((2.0, 0.0))
+    }
+    let mut legacy_stop = 0.0;
+    for (tilt, ground_only) in [(0.0, false), (2.0, false), (-2.0, false), (2.0, true)] {
+        let pixels = PixelCamera { tilt_error_deg: tilt, bottom_error_px: 3.0, ground_only, ..Default::default() };
+        let camera = CameraModel { range: 25.0, pixels: Some(pixels), ..Default::default() };
+        let person = 20.0;
+        let setup = Setup { teleop: Some(stick), gyro: true_gyro(), camera, obstacles: vec![Obstacle::person((person, 0.0), 0.0, 1e9)], ..Default::default() };
+        let mut sim = Sim::new(setup);
+        sim.run_until(25.0);
+        // The gap from the bumper (0.45 m ahead of the pose) to the person's near side.
+        let gap = |s: &Sample| person - 0.25 - s.pose.x - 0.45;
+        let first = |states: &[u8]| sim.out.trace.iter().find(|s| states.contains(&s.safety_state)).map(gap);
+        let (stop, slow) = (first(&[st::STOP_PERSON]), first(&[st::SLOW, st::STOP_PERSON]));
+        println!("person 20 m ahead, tilt {tilt:+}° wrong{}: first slowed {slow:.1?} m from them, first stopped {stop:.1?} m, standing {:.2} m from them", if ground_only { ", the ground alone" } else { "" }, sim.out.min_gap);
+        assert!(sim.out.contact_speed.is_none(), "tilt {tilt}: touched at {:?}", sim.out.contact_speed);
+        assert!(stop.is_some() && sim.v == 0.0, "tilt {tilt}: never stopped");
+        if ground_only {
+            legacy_stop = stop.unwrap();
+        } else {
+            // With the tilt right, slowed within the path's 4 m and stopped at
+            // person_stop_distance (3 m); with it 2° too far down the ground brings them
+            // nearer than they are (a 5 m person reads 3-4 m: 2° is four times the standing
+            // tilt's σ), but never from further than 7 m (slowing) or 5.5 m (stopping).
+            let (slow_max, stop_max) = if tilt == 0.0 { (4.5, 3.5) } else { (7.0, 5.5) };
+            assert!(slow.unwrap() < slow_max && stop.unwrap() < stop_max, "tilt {tilt}: held back {slow:?} / {stop:?} m from them");
+            assert!(sim.out.min_gap > 0.3 && stop.unwrap() > 1.0, "tilt {tilt}: stopped only {stop:?}, came to {}", sim.out.min_gap);
+        }
+    }
+    assert!(legacy_stop > 6.0, "the ground alone stopped {legacy_stop} m short");
+    for tilt in [-2.0, 0.0, 2.0] {
+        let pixels = PixelCamera { tilt_error_deg: tilt, bottom_error_px: 3.0, ..Default::default() };
+        let camera = CameraModel { range: 25.0, pixels: Some(pixels), ..Default::default() };
+        let mut probe = Sim::new(Setup { teleop: Some(stick), gyro: true_gyro(), ..Default::default() });
+        probe.run_until(6.0);
+        let x = probe.pose.x + 0.45 + 2.5 + 0.25;
+        let setup = Setup { teleop: Some(stick), gyro: true_gyro(), camera, obstacles: vec![Obstacle::person((x, probe.pose.y), 6.0, 1e9)], ..Default::default() };
+        let mut sim = Sim::new(setup);
+        sim.run_until(15.0);
+        let stop = sim.out.trace.iter().find(|s| s.t >= 6.0 && s.safety_state == st::STOP_PERSON).map(|s| s.t - 6.0);
+        println!("person steps out 2.5 m ahead at 2 m/s, tilt {tilt:+}° wrong: stopped for after {stop:.2?} s, standing {:.2} m from them", sim.out.min_gap);
+        assert!(sim.out.contact_speed.is_none() && stop.is_some_and(|t| t <= 0.31), "tilt {tilt}: {stop:?}, {:?}", sim.out.contact_speed);
+    }
+}
+
 // ------------------------------------------------------------------------------------
 // What the camera reports, and how the car's outline meets it.
 

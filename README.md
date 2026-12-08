@@ -635,12 +635,14 @@ there is:
 * **Only what is in the picture**: about 65° ahead. Nothing beside or behind the car, and
   nothing too close below the lens.
 * **Distances are estimates.** There is no depth: the distance comes from where the bottom
-  of the box meets the ground, with the camera's height (`camera_height`) and its tilt (from
-  the phone's gravity sensor), and from the object's typical size when the ground contact is
-  not in the picture. A small error in either goes a long way: with the lens 0.20 m high, an
-  object 4 m ahead is about 3° below the horizon, so 1° of tilt error puts it at about 3 m
-  or about 6 m. Measure `camera_height`, mount the phone rigidly, and check the distances
-  on the screen against a tape measure.
+  of the box meets the ground, with the camera's height (`camera_height`) and its tilt, and
+  from the object's typical size, weighed by how good each is
+  ([How far away](#how-far-away)). The ground alone goes wrong quickly far away: with the
+  lens 0.20 m high, an object 4 m ahead is about 3° below the horizon, so 1° of tilt error
+  puts it at about 3 m or about 6 m; a person 10 m ahead with the tilt 2° too far down
+  was put 3.6 m away, in the path, and the car stopped for them. The size does not care
+  about the tilt but takes a child for a far adult. Measure `camera_height`, mount the
+  phone rigidly, and check the distances against a tape measure (First drive, step 16).
 * **While the model is not running** (loading, failed, `--no-tflite`), a frame has only the
   cones found by their colour: people and vehicles are not obstacles then. The governor says
   so, and routes wait (below).
@@ -882,14 +884,68 @@ What the geometry needs comes from the phone where it can, from `[detector]` oth
 | | From |
 |---|---|
 | horizontal field of view | the camera's own characteristics (focal length and sensor size); else `hfov_deg` |
-| tilt | the phone's gravity sensor, smoothed over about a second; else `camera_pitch_deg` |
+| tilt | the phone's gravity sensor, learnt while the car stands still for 2 s and held while it drives (plus `tilt_offset_deg`); before the car has stood still, the gravity sensor smoothed over about a second; else `camera_pitch_deg` |
 | height above the ground | `camera_height` (measure it) |
 | position ahead of the rear axle | `camera_x` |
 | aim left or right | `camera_yaw_deg` |
 
 The website and the screen show the result, for example "field of view 66.0° (camera),
 aimed straight ahead (configured), 0.40 m ahead of the rear axle and 0.20 m high
-(configured), tilted 7.5° down (gravity)". Nothing else is learnt.
+(configured), tilted 7.5° down (learnt standing still, ±0.7°)": each value with where it
+came from, and the tilt with the error the distances take it to have. Only the tilt is
+learnt; *Recalibrate camera* on the website forgets it.
+
+Why the tilt is learnt standing still: driving, the gravity sensor leans with every
+acceleration (atan(a/9.81): 2 m/s² is 11.5°). Braking it says the camera looks further
+down, so every ground distance shrinks (a person 10 m ahead read 1.2 m at the end of a
+2 m/s² stop, and the car stopped for them); speeding up, everything moves away (a person
+3 m ahead read 4.7 m). The phone is rigidly mounted, so its tilt to the car does not
+change: it is measured when gravity is gravity alone (wheels at rest, the phone quiet, for
+2 s), with the slope the car stands on added back when the car knows it, and kept. Before
+the car has first stood still the gravity sensor is used as it is (±3° while driving).
+
+#### How far away
+
+Every object that stands on the ground gets two distances, each with its error:
+
+- **the ground**: where the box's bottom meets the ground, h / tan(tilt + angle below the
+  picture's centre). Its error is an angle: the tilt's (0.5° learnt standing still, 1°
+  from gravity at rest, 3° from gravity while driving, 2° from `camera_pitch_deg`; 0.5°
+  more for the ground's own unevenness), 2 px plus 2 % of the box for its bottom edge,
+  and 1.2 cm of `camera_height`. An angle error matters as the distance squared: 2 m
+  ahead it is ±10 %, 10 m ahead ±3 m or more;
+- **the size**: the focal length times the class's height over the box's height (a person
+  1.7 m; smaller ones, children and people sitting, ±35 % in log, larger ±15 %, none taller
+  than 2.3 m). Good to about 15-35 % at any distance; it takes a child for an adult
+  further away.
+
+The two are combined where both fit (the least squares of their errors, in log distance,
+with a 68 % interval). When they disagree beyond their errors (χ² over 6.6, 1 %), one
+goes: a ground further than the size is dropped (nothing is taller than the size allows),
+and so is a ground nearer than the size when it says 2 m or more (a tilt error, much more
+likely than a person half the height); nearer than 2 m the ground is kept, and the car
+stops. A box cut by the bottom of the picture has no ground: the object is at most as far
+as where the bottom row meets the ground. One cut at the top has no size: the object is at
+least as tall as the box. A person wider than tall (sitting, lying, bent) and the colour
+detector's cones (part of a cone) count as possibly much smaller. Other classes (traffic
+lights, signs) get the size alone.
+
+With every combination of the tilt 3° wrong either way, the box's bottom 2 px high to 5 px
+low and the field of view 5° off (`cargo test -p robocar_vision range_tests --
+--nocapture` prints the table): an adult 10-25 m ahead was in the path (4 m) in 15-24 of
+84 cases before and in none now, and half the distances are within 10 % (before, 15 %;
+nine in ten within 20-35 %, before 70-87 %). With the tilt right, adults are within 25 %
+at every distance. Near ones stay near: within 2 m everyone, child or adult, is in the path
+with the tilt 2° wrong; within 3 m nobody is put more than 1.75 times too far with it 1°
+wrong, or 2.2 times at 3° (before, 3.2). The unavoidable case is a child near the car with
+the tilt wrong upwards: the ground and the size then both say too far. Children further
+away read about 1.6-1.9 times too far (the size takes them for adults): they are far.
+
+The website's list says it, for example "person 12 m ±3 (size, ground rejected: 4.1 m)" or
+"person 2.1 m ±0.3 (ground+size)": the distance, half its 68 % interval, and what it came
+from ("ground", "size", "ground+size", "size, ground rejected", "ground, size rejected",
+"cut by the edge"); `/api/status` has the same as `distance_m`, `sigma_m`, `method` and
+`ground_m`. The camera view's boxes say "person 12m+-3".
 
 The phone may sit portrait or landscape, either way up: the picture is turned upright in
 90° steps. A phone that leans sideways is not corrected: mount it level. Landscape is best: the model's
@@ -1050,9 +1106,12 @@ What the software does not solve. Each is a decision for whoever drives the car.
   posts, fences, unknown objects and anything beside or behind the car are not seen, by
   controller or on a route. Drive only where the way is open, with a hand on the
   controller. See [What the camera cannot see](#what-the-camera-cannot-see).
-* **Distances are estimated** from where an object meets the ground. They are only as good
-  as `camera_height` and the tilt, and wrong for things that do not stand on the ground in
-  view (a car's bonnet cut off by the bottom of the picture, a person half out of frame).
+* **Distances are estimated** from where an object meets the ground and from its typical
+  size ([How far away](#how-far-away)). They are only as good as `camera_height`, the tilt
+  learnt standing still and the field of view; a child is taken for a further adult by
+  the size, and near the car with the tilt wrong upwards both say too far (up to 1.75
+  times 3 m ahead with 1° of error). Things that do not stand on the ground (a balcony, a
+  dog on a wall) get the size alone; a box cut by the picture's edge, a bound.
 * **A parked car square across the route** is often not got round: the car stops about
   1.5 m short of it and waits for good ("blocked: no way around near the route, waiting";
   it does not reverse). In the simulation a parked car dead centre on the route, or up to
@@ -1203,10 +1262,20 @@ computer.
     this, as the car does not drive at full lock otherwise), the servo offset until it runs
     straight, and 5 m driven against the speed shown (`speed_to_erpm_gain`). Measure
     `camera_x` and `camera_height` (lens to floor).
-16. **Distances.** A person and a cone at 1, 2 and 4 m straight ahead: the distances on the
-    screen within about 10 %. If they are all too long or too short, check `camera_height`
-    and the tilt. A cone 1 m to the left is placed left (yaw sign). A real cone is a
-    `traffic cone`; somebody in an orange top is not.
+16. **Distances.** Stand the car still for 3 s on level ground (the website's calibration
+    line then says "learnt standing still"; the field of view should say "(camera)" and be
+    60-80° for a phone's main camera: over 85° is the ultra-wide's lens data, and every
+    distance is then too short). A person at 2, 5 and 10 m straight ahead, measured with a
+    tape: the website's list says how each was placed. At 2 m it should be "ground+size"
+    within about 10 %. If the ground's distances are off (the near ones most), correct the
+    tilt: `tilt_offset_deg` += degrees(atan(h / true) - atan(h / shown)), with h
+    `camera_height`, from a person 2-3 m away (the ground's own distance, as "ground" or in
+    "size, ground rejected: N m"); a positive result means the camera looks further down
+    than the phone says. If every distance is off by the same ratio, `camera_height` is
+    wrong. At 10 m the person must not be in the path, and the list should say "size" or
+    "ground+size" with about ±3. Then a cone at 1 m and a seated person at 2 m: both near.
+    A cone 1 m to the left is placed left (yaw sign). A real cone is a `traffic cone`;
+    somebody in an orange top is not.
 17. **Steering by the gyroscope.** By controller at 1-1.5 m/s with the stick centred, on
     level ground: the car drives straight, and the screen's steering line goes from
     "learning" to "steering trim ±N°, learnt" within a minute or so; N is the servo's trim

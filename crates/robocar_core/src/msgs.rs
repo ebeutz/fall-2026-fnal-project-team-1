@@ -3,6 +3,8 @@
 
 use std::time::Instant;
 
+pub use robocar_autonomy::camera_range::RangeMethod;
+
 /// One object the camera sees (was robocar_interfaces/Detection).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Detection {
@@ -23,6 +25,24 @@ pub struct Detection {
     pub y: f32,
     /// In the band the car is about to drive through.
     pub in_path: bool,
+    /// How well the distance is known: half its 68 % interval, m (NaN if unknown).
+    pub distance_sigma: f32,
+    /// What the distance came from (`RangeMethod::label`).
+    pub range_method: RangeMethod,
+    /// The distance from where the box meets the ground alone, m (NaN: none), to check
+    /// the camera's height and tilt against a tape measure.
+    pub ground_distance: f32,
+}
+
+/// What the car knows of the ground it stands on, for the camera's tilt
+/// (`Car::camera_ground`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CameraGround {
+    /// How long the car has been standing still (wheels stopped, the phone quiet), s: 0
+    /// while it moves. None: not known (no wheel speeds, no VESC).
+    pub standing_s: Option<f64>,
+    /// The slope it is on, rise over run, + uphill ahead; None: not known.
+    pub grade: Option<f64>,
 }
 
 /// Everything found in one camera frame (was robocar_interfaces/Detections).

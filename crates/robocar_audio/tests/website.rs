@@ -750,7 +750,7 @@ fn hostile_snapshot(p: &str) -> DriveSnapshot {
         source: p.into(),
         estop: false,
         camera_online: true,
-        seen: vec![SeenObject { class: p.into(), distance: 3.5, in_path: true }, SeenObject { class: p.into(), distance: f32::NAN, in_path: false }],
+        seen: vec![SeenObject { class: p.into(), distance: 3.5, in_path: true, ..Default::default() }, SeenObject { class: p.into(), distance: f32::NAN, in_path: false, ..Default::default() }],
         camera_calibration: p.into(),
         position_error: 2.5,
         compass: p.into(),
@@ -844,6 +844,9 @@ fn status_json_schema() {
         }
         for o in d["seen"].as_array().unwrap() {
             assert!(o["class"].is_string() && o["in_path"].is_boolean() && (o["distance_m"].is_number() || o["distance_m"].is_null()));
+            // The distance's σ and where it came from ("ground+size", "size, ground
+            // rejected", ...; "" unknown), and the ground's own when it was rejected.
+            assert!(o["method"].is_string() && (o["sigma_m"].is_number() || o["sigma_m"].is_null()) && (o["ground_m"].is_number() || o["ground_m"].is_null()));
         }
         // The headlight: null where there is none, else its switch, whether it is lit and why.
         if let Some(h) = d["headlight"].as_object() {

@@ -2,6 +2,7 @@
 //! state, and a way to send commands. `car::Car` implements it in the app; tests use a fake.
 
 use crate::headlight::{HeadlightView, TorchMode};
+pub use crate::msgs::RangeMethod;
 pub use crate::remote::{RemoteInput, RemoteView};
 
 /// One object the camera sees.
@@ -11,6 +12,35 @@ pub struct SeenObject {
     /// m; NaN if unknown.
     pub distance: f32,
     pub in_path: bool,
+    /// Half the distance's 68 % interval, m; 0 or NaN if unknown.
+    pub sigma: f32,
+    /// What the distance came from.
+    pub method: RangeMethod,
+    /// Where the box meets the ground, m, when that was not taken (rejected); else NaN.
+    pub ground: f32,
+}
+
+impl SeenObject {
+    /// " 12 m ±3 (size, ground rejected: 4.1 m)", or "" without a distance.
+    pub fn distance_text(&self) -> String {
+        range_text(self.distance, self.sigma, self.method, self.ground)
+    }
+}
+
+/// A camera distance for people: " 2.1 m ±0.3 (ground+size)", " 12 m ±3 (size, ground
+/// rejected: 4.1 m)"; "" without a distance. Metres to 0.1 below 10 m, whole beyond.
+pub fn range_text(distance: f32, sigma: f32, method: RangeMethod, ground: f32) -> String {
+    if !distance.is_finite() {
+        return String::new();
+    }
+    let m = |v: f32| if v < 10.0 { format!("{v:.1}") } else { format!("{v:.0}") };
+    let sigma = if sigma.is_finite() && sigma > 0.0 { format!(" ±{}", if sigma < 1.0 { format!("{sigma:.1}") } else { format!("{sigma:.0}") }) } else { String::new() };
+    let how = match method {
+        RangeMethod::None => String::new(),
+        RangeMethod::GroundRejected if ground.is_finite() => format!(" ({}: {} m)", method.label(), m(ground)),
+        _ => format!(" ({})", method.label()),
+    };
+    format!(" {} m{sigma}{how}", m(distance))
 }
 
 /// The car's state as last reported on its topics.
@@ -169,5 +199,19 @@ pub trait Drive: Send + Sync {
     /// during the emergency stop. Err: there is no headlight here.
     fn set_headlight(&self, _mode: TorchMode) -> Result<(), String> {
         Err("there is no headlight here".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distances_as_people_read_them() {
+        assert_eq!(range_text(12.04, 3.2, RangeMethod::GroundRejected, 4.13), " 12 m ±3 (size, ground rejected: 4.1 m)");
+        assert_eq!(range_text(2.06, 0.31, RangeMethod::Both, f32::NAN), " 2.1 m ±0.3 (ground+size)");
+        assert_eq!(range_text(0.55, 0.0, RangeMethod::Edge, f32::NAN), " 0.6 m (cut by the edge)");
+        assert_eq!(range_text(3.5, f32::NAN, RangeMethod::None, f32::NAN), " 3.5 m");
+        assert_eq!(range_text(f32::NAN, 1.0, RangeMethod::Size, 1.0), "");
     }
 }

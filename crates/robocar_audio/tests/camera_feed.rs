@@ -37,7 +37,7 @@ fn picture() -> Arc<RgbImage> {
 }
 
 fn person() -> Detections {
-    let o = Detection { class_name: "person".into(), score: 0.9, x1: 100.0, y1: 100.0, x2: 300.0, y2: 400.0, distance: 3.0, bearing: 0.0, x: f32::NAN, y: f32::NAN, in_path: true };
+    let o = Detection { class_name: "person".into(), score: 0.9, x1: 100.0, y1: 100.0, x2: 300.0, y2: 400.0, distance: 3.0, bearing: 0.0, x: f32::NAN, y: f32::NAN, in_path: true, distance_sigma: f32::NAN, range_method: Default::default(), ground_distance: f32::NAN };
     Detections { stamp: Instant::now(), width: 640, height: 480, inference_ms: 30.0, objects: vec![o] }
 }
 

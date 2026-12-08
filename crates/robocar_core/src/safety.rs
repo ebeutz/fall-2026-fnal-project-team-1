@@ -1088,7 +1088,7 @@ mod tests {
                         width: 640,
                         height: 480,
                         inference_ms: 50.0,
-                        objects: vec![Detection { class_name: class.into(), score: 0.9, x1: 0.0, y1: 0.0, x2: 1.0, y2: 1.0, distance: 4.0, bearing: 0.0, x: 4.0, y: (side * y) as f32, in_path: false }],
+                        objects: vec![Detection { class_name: class.into(), score: 0.9, x1: 0.0, y1: 0.0, x2: 1.0, y2: 1.0, distance: 4.0, bearing: 0.0, x: 4.0, y: (side * y) as f32, in_path: false, distance_sigma: f32::NAN, range_method: Default::default(), ground_distance: f32::NAN }],
                     };
                     let mut g = Governor::new(c.clone());
                     seen(&mut g, &points(&d, &radii), None, 1.0);

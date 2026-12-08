@@ -116,7 +116,9 @@ fn detector_loop(s: Arc<Shared>, app: AndroidApp, cfg: DetectorConfig, model: Pa
         detector.wait_turn();
         if let Some(frame) = cam.wait_newer(last_stamp, Duration::from_millis(200)) {
             last_stamp = Some(frame.stamp);
-            let pose = CameraPose { hfov_deg: cam.hfov_deg(frame.rotation), pitch_deg: s.sensors.camera_pitch_deg() };
+            // The tilt learnt while the car stands, held while it drives (robocar_vision).
+            let ground = s.car.camera_ground();
+            let pose = CameraPose { hfov_deg: cam.hfov_deg(frame.rotation), pitch_deg: s.sensors.camera_pitch_deg(), standing_s: ground.standing_s, grade: ground.grade };
             let hfov = pose.hfov_deg.filter(|f| f.is_finite() && (20.0..=150.0).contains(f)).unwrap_or(cfg_hfov);
             if view != Some(hfov) {
                 view = Some(hfov);

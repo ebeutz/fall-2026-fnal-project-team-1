@@ -43,7 +43,7 @@ fn main() -> Result<()> {
         cfg.classes.clear();
     }
     let mut det = Detector::new(cfg, Some(model.into()));
-    let pose = CameraPose { hfov_deg: None, pitch_deg: Some(pitch) };
+    let pose = CameraPose { hfov_deg: None, pitch_deg: Some(pitch), ..CameraPose::default() };
     let (w, h) = frame;
 
     let t = Instant::now();

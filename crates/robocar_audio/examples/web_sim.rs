@@ -205,6 +205,9 @@ fn test_pattern(t: f64) -> (RgbImage, Vec<Detection>) {
         x: f32::NAN,
         y: f32::NAN,
         in_path,
+        distance_sigma: 0.1 * distance,
+        range_method: robocar_core::msgs::RangeMethod::Both,
+        ground_distance: distance,
     };
     let objects = vec![
         d("person", walk, 175.0, walk + 80.0, 402.0, 4.0, (200.0..360.0).contains(&walk)),
