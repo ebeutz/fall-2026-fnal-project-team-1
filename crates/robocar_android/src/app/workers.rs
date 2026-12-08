@@ -85,7 +85,7 @@ fn detector_loop(s: Arc<Shared>, app: AndroidApp, cfg: DetectorConfig, model: Pa
             if last_open_try.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(2)) {
                 last_open_try = Some(now);
                 if permissions::granted(permissions::CAMERA) {
-                    match Camera::open(s.camera_cfg.clone()) {
+                    match Camera::open(s.camera_cfg.clone(), s.car.headlight()) {
                         Ok(c) => camera = Some(c),
                         Err(e) => {
                             log::warn!("camera: {e}");

@@ -28,7 +28,7 @@ use robocar_core::drive::{Drive, DriveSnapshot, RemoteInput, RemoteView};
 use serde_json::{json, Value};
 use tiny_http::{Header, Method, Request, Response};
 
-use crate::web::{escape_html, fill_template, local_host};
+use crate::web::{escape_html, fill_template, headlight_json, headlight_label, local_host};
 
 pub const PAGE_PATH: &str = "/drive";
 pub const SCRIPT_PATH: &str = "/drive.js";
@@ -256,6 +256,7 @@ pub fn status_json(d: &DriveSnapshot, v: &RemoteView) -> Value {
         "who": who_text(d, v),
         "slot": slot_text(v),
         "line": speed_text(d),
+        "headlight": headlight_json(d.headlight.as_ref()),
     })
 }
 
@@ -272,6 +273,9 @@ fn render_page(d: &DriveSnapshot, v: &RemoteView) -> String {
             ("slot", &escape_html(&slot_text(v))),
             ("timeout", &timeout),
             ("turbo_hidden", if v.turbo { "" } else { " hidden" }),
+            ("headlight", &escape_html(&d.headlight.as_ref().map(headlight_label).unwrap_or_default())),
+            ("headlight_hidden", if d.headlight.is_some() { "" } else { " hidden" }),
+            ("headlight_class", if d.headlight.is_some_and(|h| h.lit()) { " class=\"lit\"" } else { "" }),
         ],
     )
 }

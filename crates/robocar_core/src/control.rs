@@ -111,11 +111,13 @@ fn light_alert(class: Light, torch: bool) -> &'static str {
     }
 }
 
-/// Every sentence `Control` can say (for the test that they read as sentences).
+/// Every sentence `Control` can say, and the car's headlight switch (for the test that
+/// they read as sentences).
 #[cfg(test)]
 pub(crate) fn every_alert() -> Vec<String> {
     let lights = [Light::Day, Light::Dusk, Light::Night, Light::TooDark].into_iter().flat_map(|l| [light_alert(l, false), light_alert(l, true)]);
-    let mut all: Vec<String> = lights.chain([IMPACT_ALERT, STALL_ALERT, BLIND_ALERT, STEERING_ALERT, crate::remote::WEB_DRIVING_ALERT, crate::remote::WEB_GONE_ALERT]).map(str::to_string).collect();
+    let headlight = crate::headlight::every_sentence();
+    let mut all: Vec<String> = lights.chain([IMPACT_ALERT, STALL_ALERT, BLIND_ALERT, STEERING_ALERT, crate::remote::WEB_DRIVING_ALERT, crate::remote::WEB_GONE_ALERT]).chain(headlight).map(str::to_string).collect();
     all.sort();
     all.dedup();
     all
@@ -553,7 +555,8 @@ impl Control {
         lines.push(self.steering.describe());
         lines.push(self.grade.describe(t));
         lines.push(match self.light.class(t) {
-            Some(l) => format!("light: {}{}", l.name(), if self.light.torch() { ", headlight on" } else { "" }),
+            // The headlight's switch and state are added by the car (`Car::sensor_lines`).
+            Some(l) => format!("light: {}", l.name()),
             None => "light: not known".into(),
         });
         lines

@@ -18,12 +18,15 @@ pub mod sensors;
 pub mod vesc;
 pub mod world;
 
-// The app's simulator: the same world in real time, driven through `Car::run_vesc`.
+// The app's simulator: the same world in real time, driven through `Car::run_vesc`;
+// and a stand-in for the camera's torch, to run the headlight without the phone.
 pub mod clock;
 pub mod config;
 pub mod engine;
 pub mod link;
 pub mod simulator;
+pub mod torch;
 
 pub use config::SimConfig;
 pub use simulator::{Hooks, Simulator, WithSimulator};
+pub use torch::TorchStandIn;

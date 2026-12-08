@@ -34,6 +34,7 @@ pub use tiny_http::Limits as ServerLimits;
 use crate::audio::{Audio, Outcome, Status};
 use crate::camera::{self, CameraFeed, Overlay};
 use robocar_core::drive::{Drive, DriveSnapshot, SimSnapshot};
+use robocar_core::headlight::{HeadlightView, Lamp, TorchMode};
 
 /// The Settings page (`/settings`): robocar.toml, the music files, the learnt values.
 mod settings_pages;
@@ -48,6 +49,9 @@ const PAGE_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src '
 const ROUTE_EXTENSIONS: [&str; 7] = ["gpx", "kml", "geojson", "json", "csv", "txt", "url"];
 /// Words the navigator reads as a command after "record" (`robocar_autonomy::commands`).
 const RESERVED_RECORD_NAMES: [&str; 4] = ["stop", "save", "cancel", "mark"];
+/// How long a switch of the headlight waits for the camera to apply it (it looks four
+/// times a second) before the page is shown anyway.
+const HEADLIGHT_WAIT: Duration = Duration::from_millis(1200);
 
 /// Results of driving actions, shown on the page after the redirect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,10 +79,12 @@ pub enum DriveOutcome {
     Simulated,
     /// It did not (why, in its note).
     SimRefused,
+    /// The headlight's switch was turned (what it is now, in its note).
+    Headlight,
 }
 
 impl DriveOutcome {
-    const ALL: [DriveOutcome; 17] = [
+    const ALL: [DriveOutcome; 18] = [
         DriveOutcome::Sent,
         DriveOutcome::EStopOn,
         DriveOutcome::EStopOff,
@@ -96,6 +102,7 @@ impl DriveOutcome {
         DriveOutcome::SimUnchanged,
         DriveOutcome::Simulated,
         DriveOutcome::SimRefused,
+        DriveOutcome::Headlight,
     ];
 
     pub fn code(self) -> &'static str {
@@ -117,6 +124,7 @@ impl DriveOutcome {
             DriveOutcome::SimUnchanged => "sim-unchanged",
             DriveOutcome::Simulated => "sim",
             DriveOutcome::SimRefused => "sim-refused",
+            DriveOutcome::Headlight => "headlight",
         }
     }
 
@@ -143,12 +151,13 @@ impl DriveOutcome {
             DriveOutcome::SimUnchanged => "Simulator: nothing changed (it already was on, or off, as asked)",
             DriveOutcome::Simulated => "Simulator: virtual obstacles changed (see the map in the Simulator section)",
             DriveOutcome::SimRefused => "The simulator did not do that: see why in the Simulator section",
+            DriveOutcome::Headlight => "Headlight",
         }
     }
 
     fn http_status(self) -> u16 {
         match self {
-            DriveOutcome::Sent | DriveOutcome::EStopOn | DriveOutcome::EStopOff | DriveOutcome::RouteSaved | DriveOutcome::RouteDeleted | DriveOutcome::Recalibrating | DriveOutcome::SimOn | DriveOutcome::SimOff | DriveOutcome::SimUnchanged | DriveOutcome::Simulated => 200,
+            DriveOutcome::Sent | DriveOutcome::EStopOn | DriveOutcome::EStopOff | DriveOutcome::RouteSaved | DriveOutcome::RouteDeleted | DriveOutcome::Recalibrating | DriveOutcome::SimOn | DriveOutcome::SimOff | DriveOutcome::SimUnchanged | DriveOutcome::Simulated | DriveOutcome::Headlight => 200,
             DriveOutcome::UnknownRoute => 404,
             DriveOutcome::ReleaseTooSoon | DriveOutcome::SimRefused => 409,
             DriveOutcome::Failed => 500,
@@ -931,6 +940,54 @@ fn seen_html(d: &DriveSnapshot) -> String {
     format!("<ul>{items}</ul>")
 }
 
+/// A word for the lamp's state, for the JSON.
+fn lamp_code(lamp: Lamp) -> &'static str {
+    match lamp {
+        Lamp::CameraClosed => "camera-closed",
+        Lamp::NoFlash => "no-flash",
+        Lamp::Switching => "switching",
+        Lamp::Lit => "lit",
+        Lamp::Out => "out",
+        Lamp::PutOut => "put-out",
+    }
+}
+
+/// The drive page's headlight button: "Headlight: Auto · out (light enough)".
+pub(crate) fn headlight_label(h: &HeadlightView) -> String {
+    format!("Headlight: {} · {}", h.mode.label(), h.state_text())
+}
+
+/// The headlight in the status JSON (`/api/status`, `/drive/status`): its switch, whether it
+/// is lit (as the camera reports it), why not, and the same as a text; null where there is
+/// none.
+pub(crate) fn headlight_json(h: Option<&HeadlightView>) -> Value {
+    match h {
+        None => Value::Null,
+        Some(h) => json!({ "mode": h.mode.name(), "lit": h.lit(), "state": lamp_code(h.lamp), "text": h.text(), "label": headlight_label(h) }),
+    }
+}
+
+/// The Headlight section: the switch as three plain forms' buttons (the one in force
+/// pressed), and what is really lit.
+fn headlight_html(d: &DriveSnapshot) -> String {
+    let Some(h) = &d.headlight else {
+        return "<p>This car has no headlight to switch here.</p>".into();
+    };
+    let warn = matches!(h.lamp, Lamp::CameraClosed | Lamp::NoFlash | Lamp::PutOut);
+    let mut s = format!(
+        "<p{}>Headlight: <b>{}</b> · {}</p><form method=\"post\" action=\"/headlight\"><div class=\"row\" role=\"group\" aria-label=\"Headlight\">",
+        if warn { " class=\"warn\"" } else { "" },
+        h.mode.label(),
+        escape_html(h.state_text())
+    );
+    for m in TorchMode::ALL {
+        let on = m == h.mode;
+        let _ = write!(s, "<button name=\"mode\" value=\"{}\"{} aria-pressed=\"{on}\">{}</button>", m.name(), if on { " class=\"on\"" } else { "" }, m.label());
+    }
+    s += "</div></form>";
+    s
+}
+
 fn calibration_html(d: &DriveSnapshot) -> String {
     let text = if d.camera_calibration.is_empty() { "not reported yet".to_string() } else { d.camera_calibration.clone() };
     format!("<p><b>Calibration</b>: {}</p>", escape_html(&text))
@@ -1171,7 +1228,25 @@ impl App {
                     Err((e, why)) => json_reply(e.http_status(), &json!({ "error": format!("{}: {why}", e.message()) })),
                 }
             }
-            ("/" | "/api/status" | "/speak" | "/music" | "/auto" | "/drive" | "/record" | "/route" | "/simulator" | "/api/speak" | "/api/music" | "/api/drive" | "/api/route" | "/api/simulator", _) => {
+            // The headlight's switch: never moves the car, works during the emergency stop.
+            ("/headlight", Method::Post) => {
+                let body = body!();
+                match self.headlight(form_field(&body, "mode").as_deref().unwrap_or_default()) {
+                    Ok(view) => {
+                        note.why = view.text();
+                        redirect_drive(DriveOutcome::Headlight, "headlight")
+                    }
+                    Err(e) => redirect_drive(e, "headlight"),
+                }
+            }
+            ("/api/headlight", Method::Post) => {
+                let data: Value = serde_json::from_str(&body!()).unwrap_or(Value::Null);
+                match self.headlight(data.get("mode").and_then(Value::as_str).unwrap_or_default()) {
+                    Ok(view) => json_reply(200, &json!({ "ok": true, "result": format!("Headlight: {}", view.text()), "headlight": headlight_json(Some(&view)) })),
+                    Err(e) => json_reply(e.http_status(), &json!({ "error": e.message() })),
+                }
+            }
+            ("/" | "/api/status" | "/speak" | "/music" | "/auto" | "/drive" | "/record" | "/route" | "/simulator" | "/headlight" | "/api/speak" | "/api/music" | "/api/drive" | "/api/route" | "/api/simulator" | "/api/headlight", _) => {
                 text(405, "Method not allowed")
             }
             _ => text(404, "Not found"),
@@ -1197,6 +1272,30 @@ impl App {
                 log::warn!("navigator command '{cmd}': {e}");
                 DriveOutcome::Failed
             }
+        }
+    }
+
+    /// Turn the headlight's switch to `mode` ("auto", "on", "off", or "next": the one after
+    /// the current, as the drive page's button steps through them), then wait up to
+    /// [`HEADLIGHT_WAIT`] for the camera to apply it, so the page shows what is lit, not
+    /// "switching".
+    fn headlight(&self, mode: &str) -> Result<HeadlightView, DriveOutcome> {
+        let current = self.drive.snapshot().headlight;
+        let mode = match (mode.trim(), current) {
+            ("next", Some(h)) => h.mode.next(),
+            (m, _) => TorchMode::parse(m).ok_or(DriveOutcome::BadRequest)?,
+        };
+        if let Err(e) = self.drive.set_headlight(mode) {
+            log::warn!("headlight: {e}");
+            return Err(DriveOutcome::Failed);
+        }
+        let deadline = Instant::now() + HEADLIGHT_WAIT;
+        loop {
+            let Some(view) = self.drive.snapshot().headlight else { return Err(DriveOutcome::Failed) };
+            if view.lamp != Lamp::Switching || Instant::now() >= deadline {
+                return Ok(view);
+            }
+            thread::sleep(Duration::from_millis(50));
         }
     }
 
@@ -1391,6 +1490,7 @@ impl App {
                     "lighting": d.lighting,
                     "steering": d.steering,
                     "alert": d.alert,
+                    "headlight": headlight_json(d.headlight.as_ref()),
                 },
                 "routes": list_routes(&self.routes_dir),
                 "simulator": self.drive.simulator().map_or(Value::Null, |s| sim_json(&s)),
@@ -1532,6 +1632,7 @@ fn render_page_full(status: &Status, d: &DriveSnapshot, sim: Option<&SimSnapshot
             ("seen", &seen_html(d)),
             ("camera_feed", camera),
             ("camera_calibration", &calibration_html(d)),
+            ("headlight", &headlight_html(d)),
             ("sensors", &sensors_html(d)),
             ("track_options", &track_options),
             ("now_playing", &now_playing),
@@ -2072,6 +2173,10 @@ mod tests {
                 lighting: t[7].into(),
                 steering: t[8].into(),
                 alert: t[9].into(),
+                headlight: (r & 8192 != 0).then(|| HeadlightView {
+                    mode: TorchMode::ALL[(r >> 44) as usize % 3],
+                    lamp: [Lamp::CameraClosed, Lamp::NoFlash, Lamp::Switching, Lamp::Lit, Lamp::Out, Lamp::PutOut][(r >> 46) as usize % 6],
+                }),
             };
             let sim = (r & 512 != 0).then(|| SimSnapshot {
                 active: r & 1024 != 0,
@@ -2095,6 +2200,15 @@ mod tests {
             assert_eq!(json["drive"]["message"], json!(d.message));
             assert_eq!(json["drive"]["route"], json!(d.route));
             assert_eq!(json["drive"]["seen"][0]["class"], json!(d.seen[0].class));
+            match &d.headlight {
+                Some(h) => {
+                    assert_eq!(json["drive"]["headlight"]["mode"], json!(h.mode.name()));
+                    assert_eq!(json["drive"]["headlight"]["lit"], json!(h.lamp == Lamp::Lit));
+                    let pressed = format!("value=\"{}\" class=\"on\" aria-pressed=\"true\"", h.mode.name());
+                    assert!(html.contains(&pressed) && html.matches("aria-pressed=\"true\"").count() == 1, "round {round}");
+                }
+                None => assert!(json["drive"]["headlight"].is_null() && !html.contains("action=\"/headlight\"")),
+            }
             if let Some(s) = &sim {
                 assert_eq!(json["simulator"]["note"], json!(s.note));
                 let api: Value = serde_json::from_str(&sim_json(s).to_string()).unwrap();

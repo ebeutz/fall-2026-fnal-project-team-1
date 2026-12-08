@@ -317,6 +317,9 @@ fn start(app: &AndroidApp, process: &'static Process) -> Arc<Shared> {
     let vesc_cfg = core_cfg.vesc.clone();
     let car = Car::start(core_cfg, car_dirs, Arc::new(AudioHandle(audio.clone())));
     car.set_announce_detections(audio_cfg.announce_detections);
+    // The headlight's switch starts as `[camera] torch` at every start (a switch turned
+    // while running is not kept); the camera reads it from the car.
+    car.configure_headlight(camera_cfg.headlight(), false);
     // The simulator engages the emergency stop as a tap on its button does (the release
     // waits 3 s), and takes the earth's field at its start from Android.
     let hooks = Hooks {

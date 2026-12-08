@@ -7,6 +7,10 @@
 // phone stop it even if the release never arrives. The page also lets go at once when it
 // is hidden or loses the focus.
 //
+// The headlight's button, the L key and a plugged-in controller's Start step the
+// headlight through Auto, On and Off (POST /api/headlight {"mode": "next"}); without
+// JavaScript the button is a plain form that goes back to the car's page.
+//
 // The only script of the website; served from the car (CSP script-src 'self').
 'use strict';
 
@@ -58,8 +62,10 @@
   }
 
   // A controller plugged into this computer: LB (button 4) held to drive, as on the car;
-  // left stick up/down throttle, right stick left/right steering, RB turbo, B the stop.
+  // left stick up/down throttle, right stick left/right steering, RB turbo, B the stop,
+  // Start (button 9) the headlight.
   let padB = false;
+  let padStart = false;
   function gamepadStick() {
     const pads = navigator.getGamepads ? navigator.getGamepads() : [];
     for (const g of pads) {
@@ -67,6 +73,9 @@
       const b = g.buttons[1] && g.buttons[1].pressed;
       if (b && !padB) emergencyStop();
       padB = b;
+      const start = g.buttons[9] && g.buttons[9].pressed;
+      if (start && !padStart) headlight();
+      padStart = start;
       if (!(g.buttons[4] && g.buttons[4].pressed)) continue;
       return { x: deadzone(g.axes[2] || 0), y: -deadzone(g.axes[1] || 0), turbo: !!(g.buttons[5] && g.buttons[5].pressed) };
     }
@@ -185,6 +194,11 @@
       releaseAll();
       return;
     }
+    if (e.code === 'KeyL' && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      headlight();
+      return;
+    }
     const k = KEYS[e.code];
     if (!k || e.ctrlKey || e.metaKey || e.altKey) return;
     e.preventDefault();
@@ -223,9 +237,38 @@
     emergencyStop();
   });
 
+  // ---- the headlight: Auto, On, Off, one step a press; never moves the car ----
+
+  const headlightForm = $('headlight');
+  const headlightButton = $('headlight-button');
+  let headlightBusy = false;
+  function showHeadlight(h) {
+    if (!h || typeof h.label !== 'string') return;
+    setText('headlight-button', h.label);
+    headlightButton.classList.toggle('lit', !!h.lit);
+    headlightForm.hidden = false;
+  }
+  function headlight() {
+    if (headlightBusy || headlightForm.hidden) return;
+    headlightBusy = true;
+    post('/api/headlight', { mode: 'next' })
+      .then((r) => r.json().then((j) => ({ ok: r.ok, j })))
+      .then(({ ok, j }) => {
+        if (ok) showHeadlight(j.headlight);
+        else setText('net', 'Headlight: ' + (j.error || 'the car refused'));
+      })
+      .catch(() => setText('net', 'Headlight: no answer from the car.'))
+      .finally(() => { headlightBusy = false; });
+  }
+  headlightForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    headlight();
+  });
+
   // ---- the car's state ----
 
   function show(s) {
+    if (s && s.headlight) showHeadlight(s.headlight);
     if (!s || typeof s !== 'object') return;
     if (typeof s.line === 'string') setText('line', s.line);
     if (typeof s.who === 'string') setText('who', s.who);

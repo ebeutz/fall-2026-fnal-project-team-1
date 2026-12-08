@@ -21,7 +21,7 @@ use robocar_core::drive::Drive;
 use robocar_core::msgs::Detections;
 use robocar_core::platform::AudioSink;
 use robocar_core::Config;
-use robocar_sim::{Hooks, SimConfig, Simulator, WithSimulator};
+use robocar_sim::{Hooks, SimConfig, Simulator, TorchStandIn, WithSimulator};
 
 /// What the car says.
 #[derive(Default)]
@@ -348,4 +348,74 @@ fn the_governor_and_the_stop_hold_against_the_website() {
     let fastest = hold(&r, &cookie, r#"{"throttle":1}"#, 2.0);
     assert!(fastest < 0.05, "moved under the emergency stop: {fastest}");
     assert_eq!(status(r.port, &cookie)["estop"], true);
+}
+
+/// The headlight from the drive page, against the real car with the torch stand-in (as in
+/// `web_sim`): the button is in the page (and its one script), one press steps it through
+/// Auto, On and Off within the camera's look (about a second), as the torch really does,
+/// the car says it once, the status and the screen show it, and none of it moves the car
+/// or releases the emergency stop. A closed camera puts it out; open again, it is back.
+#[test]
+fn the_headlight_from_the_drive_page() {
+    let r = rig("drive-headlight", Config::default());
+    simulate(&r);
+    let torch = TorchStandIn::new(r.car.headlight());
+    torch.spawn();
+    r.car.set_estop(true);
+    let cookie = open_page(r.port);
+    assert!(wait(2.0, || status(r.port, &cookie)["headlight"]["state"] == "out"));
+
+    let page = raw(r.port, &request("GET", "/drive", &[("Cookie", &cookie)], b"")).text();
+    assert_eq!(page.matches("<script").count(), 1);
+    assert!(page.contains("<form id=\"headlight\" method=\"post\" action=\"/headlight\">"), "{page}");
+    assert!(page.contains("<button id=\"headlight-button\" name=\"mode\" value=\"next\">Headlight: Auto · out (light enough)</button>"), "{page}");
+    let js = raw(r.port, &request("GET", "/drive.js", &[], b"")).text();
+    assert!(js.contains("/api/headlight") && js.contains("KeyL") && js.contains("buttons[9]"));
+
+    let press = || {
+        let reply = raw(r.port, &request("POST", "/api/headlight", &[ORIGIN, ("Cookie", &cookie), ("Content-Type", "application/json")], br#"{"mode":"next"}"#));
+        assert_eq!(reply.status, 200, "{}", reply.text());
+        reply.json()["headlight"].clone()
+    };
+    let asked = Instant::now();
+    let h = press();
+    assert!(asked.elapsed() < Duration::from_millis(1300), "{:?}", asked.elapsed());
+    assert_eq!((h["mode"].as_str(), h["lit"].as_bool(), h["label"].as_str()), (Some("on"), Some(true), Some("Headlight: On · lit")), "{h}");
+    assert!(r.car.headlight().lit());
+    assert!(wait(1.0, || r.said.has("Headlight on.")));
+    let s = status(r.port, &cookie);
+    assert_eq!((s["headlight"]["mode"].as_str(), s["headlight"]["lit"].as_bool(), s["estop"].as_bool()), (Some("on"), Some(true), Some(true)), "{s}");
+    assert!(wait(2.0, || r.car.screen_lines().iter().any(|l| l.starts_with("light: ") && l.ends_with("; headlight on: lit"))), "{:?}", r.car.screen_lines());
+    let main = raw(r.port, &request("GET", "/", &[], b"")).text();
+    assert!(main.contains("<p>Headlight: <b>On</b> · lit</p>"));
+
+    // Without the script: the plain form, back to the car's page.
+    let form = raw(r.port, &request("POST", "/headlight", &[ORIGIN, ("Content-Type", "application/x-www-form-urlencoded")], b"mode=next"));
+    assert_eq!((form.status, form.header("Location")), (303, Some("/?d=headlight#headlight")));
+    assert_eq!(r.car.headlight().view().mode.name(), "off");
+    assert!(!r.car.headlight().lit());
+    assert!(wait(1.0, || r.said.has("Headlight off.")));
+    let h = press();
+    assert_eq!((h["mode"].as_str(), h["state"].as_str()), (Some("auto"), Some("out")), "{h}");
+    assert!(wait(1.0, || r.said.has("Headlight automatic.")));
+
+    // Another site cannot switch it.
+    let evil = raw(r.port, &request("POST", "/api/headlight", &[("Origin", "http://evil.example"), ("Cookie", &cookie), ("Content-Type", "application/json")], br#"{"mode":"on"}"#));
+    assert_eq!(evil.status, 403);
+    assert_eq!(r.car.headlight().view().mode.name(), "auto");
+
+    // The camera closes (the app off the screen): out, and the page says why; it follows
+    // the switch again once open.
+    assert_eq!(press()["mode"], "on");
+    torch.set_open(false);
+    assert!(wait(1.0, || status(r.port, &cookie)["headlight"]["state"] == "camera-closed"));
+    assert!(!r.car.headlight().lit());
+    assert!(raw(r.port, &request("GET", "/", &[], b"")).text().contains("Headlight: <b>On</b> · the camera is not open, so it is out"));
+    torch.set_open(true);
+    assert!(wait(1.0, || r.car.headlight().lit()));
+
+    // None of it moved the car or released the stop; the stop did not hold it back.
+    assert!(r.car.snapshot().estop);
+    assert!(r.sim.snapshot().speed.abs() < 0.05);
+    assert_eq!(r.said.0.lock().unwrap().iter().filter(|s| s.starts_with("Headlight")).count(), 4, "{:?}", r.said.0.lock().unwrap());
 }

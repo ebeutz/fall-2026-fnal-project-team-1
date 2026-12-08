@@ -1,7 +1,7 @@
 //! What the website needs from the rest of the car: the latest navigator / safety / camera
 //! state, and a way to send commands. `car::Car` implements it in the app; tests use a fake.
 
-
+use crate::headlight::{HeadlightView, TorchMode};
 pub use crate::remote::{RemoteInput, RemoteView};
 
 /// One object the camera sees.
@@ -60,6 +60,9 @@ pub struct DriveSnapshot {
     /// The last thing the car said about itself within 30 s (an impact, a stall, the
     /// light changing); "" if none.
     pub alert: String,
+    /// The headlight (the phone's flashlight): its switch and whether it is lit; None where
+    /// there is none (a car without the app's camera, the tests' fakes).
+    pub headlight: Option<HeadlightView>,
 }
 
 impl Default for DriveSnapshot {
@@ -95,6 +98,7 @@ impl Default for DriveSnapshot {
             lighting: String::new(),
             steering: String::new(),
             alert: String::new(),
+            headlight: None,
         }
     }
 }
@@ -160,5 +164,10 @@ pub trait Drive: Send + Sync {
     /// "car" (`value`: metres ahead of the simulated car) and "clear". Ok: what happened.
     fn simulator_action(&self, _action: &str, _value: Option<&str>) -> Result<String, String> {
         Err("there is no simulator here".into())
+    }
+    /// Turn the headlight's switch (`Auto`, `On`, `Off`). Never moves the car, and works
+    /// during the emergency stop. Err: there is no headlight here.
+    fn set_headlight(&self, _mode: TorchMode) -> Result<(), String> {
+        Err("there is no headlight here".into())
     }
 }

@@ -258,7 +258,7 @@ impl App {
             let _ = write!(out, "<p class=\"msg\">Saved, not applied yet: {}.</p>", escape_html(&key_list(&pending.live)));
         }
         out += "<form method=\"post\" action=\"/settings/apply\"><button class=\"primary\">Apply saved settings now</button></form>";
-        out += "<p>Applying engages the emergency stop and waits for the car to stand (it refuses while the car still moves), then puts the settings in force without restarting the app: the car, the sound and the detector take them; the website, the camera and the VESC's USB link keep running. A loaded route is loaded again; a route being driven has to be started again; a recording must be saved first. Release the emergency stop on the car's page afterwards (3 seconds after the last tap, as always).</p>";
+        out += "<p>Applying engages the emergency stop and waits for the car to stand (it refuses while the car still moves), then puts the settings in force without restarting the app: the car, the sound, the detector and the headlight take them; the website, the camera and the VESC's USB link keep running. A loaded route is loaded again; a route being driven has to be started again; a recording must be saved first. Release the emergency stop on the car's page afterwards (3 seconds after the last tap, as always).</p>";
         let restart_how = escape_html(&s.app().restart_how());
         if !pending.restart.is_empty() {
             let _ = write!(out, "<p class=\"msg\">Saved, in force after the app restarts: {}. {restart_how}</p>", escape_html(&key_list(&pending.restart)));

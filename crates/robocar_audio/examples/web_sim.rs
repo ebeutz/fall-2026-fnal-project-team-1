@@ -13,14 +13,19 @@
 //! simulator adds its virtual obstacles, as it does to the real camera's; the website's
 //! camera view shows a test pattern instead, with a person walking across, a cone and a
 //! car boxed as the detector would box them, though the car is told of none), no controller,
-//! no phone sensors (the simulator's replace them anyway), speech written by a stand-in
-//! that prints what it is asked to say, and a sound output that plays to nowhere.
+//! no phone sensors (the simulator's replace them anyway), a stand-in for the camera's
+//! torch (`robocar_sim::TorchStandIn`: the headlight's switch works and the light comes on
+//! at once; the scene is daylit until told otherwise), speech written by a stand-in that
+//! prints what it is asked to say, and a sound output that plays to nowhere.
 //!
 //! Every line the car says and every change of the emergency stop is printed. Lines typed
 //! on standard input:
 //! - `background` / `foreground`: the app leaves the screen or comes back (as on the
-//!   phone, a release is refused while in the background);
+//!   phone, a release is refused while in the background, and the camera closes, which
+//!   puts the headlight out);
 //! - `estop`: a tap on the screen's emergency stop button (shares the 3 s rule);
+//! - `night` / `day`: the torch stand-in's scene goes dark (2 lux) or daylit (300 lux);
+//! - `noflash` / `flash`: the pretend phone has no flashlight, or has one again;
 //! - `quit`.
 //!
 //! Environment: `LISTEN` (default `127.0.0.1:8000`), `DATA_DIR` (default: a folder under
@@ -38,8 +43,10 @@ use robocar_autonomy::audio_policy::Mood;
 use robocar_core::car::{Car, Dirs};
 use robocar_audio::settings::Settings;
 use robocar_core::drive::{Drive, DriveSnapshot, RemoteInput, RemoteView};
+use robocar_core::headlight::TorchMode;
 use robocar_core::msgs::{Detection, Detections};
-use robocar_sim::{Hooks, SimConfig, Simulator, WithSimulator};
+use robocar_sim::torch::DAYLIGHT_LUX;
+use robocar_sim::{Hooks, SimConfig, Simulator, TorchStandIn, WithSimulator};
 use std::error::Error;
 use std::io::BufRead;
 use std::num::NonZero;
@@ -152,6 +159,10 @@ impl Drive for Paused {
         say("recalibrate camera");
         Drive::recalibrate_camera(&*self.car)
     }
+    fn set_headlight(&self, mode: TorchMode) -> Result<(), String> {
+        say(&format!("headlight {}", mode.name()));
+        Drive::set_headlight(&*self.car, mode)
+    }
     fn remote_drive(&self, id: &str, client: &str, input: Option<RemoteInput>) -> Result<RemoteView, String> {
         if input.is_some() && self.background.load(Ordering::SeqCst) {
             return Err("the car's app is not on the phone's screen: open it first".into());
@@ -237,6 +248,11 @@ fn main() {
     let audio = Arc::new(Audio::new(Some(virtual_device()), music, a.voice(), a.volume, a.auto_music, a.announcements, Box::new(PrintSynth), cache));
     let car = Car::start(loaded.core.clone(), Dirs { routes: routes.clone(), data: learnt }, Arc::new(AudioHandle(audio.clone())));
     car.set_announce_detections(a.announce_detections);
+    // The headlight starts from `[camera] torch`, as on the phone; the stand-in plays the
+    // camera's torch.
+    car.configure_headlight(loaded.camera.headlight(), false);
+    let torch = TorchStandIn::new(car.headlight());
+    torch.spawn();
     let taps = Arc::new(EstopTaps::default());
     let hooks = {
         let (car, taps) = (car.clone(), taps.clone());
@@ -276,23 +292,37 @@ fn main() {
 
     let background = Arc::new(AtomicBool::new(false));
     {
-        let (car, taps, background) = (car.clone(), taps.clone(), background.clone());
+        let (car, taps, background, torch) = (car.clone(), taps.clone(), background.clone(), torch.clone());
         std::thread::spawn(move || {
             for line in std::io::stdin().lock().lines().map_while(Result::ok) {
                 match line.trim() {
                     "background" => {
                         // The app engages the stop when it leaves the screen.
                         background.store(true, Ordering::SeqCst);
+                        torch.set_open(false);
                         taps.engage_with(Instant::now(), || car.set_estop(true));
                         say("app in the background: estop true");
                     }
                     "foreground" => {
                         background.store(false, Ordering::SeqCst);
+                        torch.set_open(true);
                         say("app on the screen");
                     }
                     "estop" => {
                         taps.engage_with(Instant::now(), || car.set_estop(true));
                         say("estop true (screen)");
+                    }
+                    "night" => {
+                        torch.set_lux(2.0);
+                        say("torch stand-in: night");
+                    }
+                    "day" => {
+                        torch.set_lux(DAYLIGHT_LUX);
+                        say("torch stand-in: day");
+                    }
+                    "noflash" | "flash" => {
+                        torch.set_flash(line.trim() == "flash");
+                        say(&format!("torch stand-in: {}", line.trim()));
                     }
                     "quit" => std::process::exit(0),
                     other => say(&format!("unknown input {other:?}")),

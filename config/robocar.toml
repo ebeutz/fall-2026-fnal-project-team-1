@@ -326,6 +326,10 @@ fps = 15
 # scene ahead is darker than torch_on_lux and puts it out when it is brighter than
 # torch_off_lux (lux, as the camera and the light sensor measure them), "on" lights it
 # whenever the camera runs, "off" never. It warms the phone and draws about a watt.
+# torch is the mode the app starts in: the website's Headlight buttons, the drive page's
+# button (or its L key) and the controller's Start switch it while the car runs, at once
+# and without reopening the camera (not remembered after a restart). These three keys
+# apply without a restart; the rest of [camera] waits for the next start.
 torch = "auto"
 torch_on_lux = 5.0
 torch_off_lux = 50.0

@@ -11,6 +11,7 @@ button.estop{width:100%;background:#d62828;color:#fff;border:3px solid #ff8787;f
 #pad::before{content:"";position:absolute;left:50%;top:6%;bottom:6%;border-left:1px dashed #52647c}#pad::after{content:"";position:absolute;top:50%;left:6%;right:6%;border-top:1px dashed #52647c}
 #knob{position:absolute;left:50%;top:50%;width:30%;height:30%;margin:-15% 0 0 -15%;border-radius:50%;background:#2f6bc8;border:2px solid #8fb8f5;pointer-events:none;z-index:1}
 .small{font-size:14px}label{display:block;text-align:center;margin:6px}
+#headlight button{width:100%;margin:6px 0;min-height:48px}#headlight button.lit{background:#5c4a00;border-color:#ffd43b;color:#fff3bf}
 </style><script src="/drive.js" defer></script></head><body>
 <header><h1>Drive</h1><a href="/">Car page</a></header>
 <form id="estop" method="post" action="/drive"><button class="estop" name="action" value="estop">EMERGENCY STOP</button></form>
@@ -22,6 +23,8 @@ button.estop{width:100%;background:#d62828;color:#fff;border:3px solid #ff8787;f
 <p id="net"></p>
 <div id="pad" role="application" aria-label="Joystick: hold, then drag up to go forward, down to reverse, sideways to steer"><div id="knob"></div></div>
 <label id="turbo-box"{{turbo_hidden}}><input type="checkbox" id="turbo"> Turbo</label>
+<form id="headlight" method="post" action="/headlight"{{headlight_hidden}}><button id="headlight-button" name="mode" value="next"{{headlight_class}}>{{headlight}}</button></form>
 <noscript><p class="estop-on">Driving needs JavaScript. The EMERGENCY STOP above works without it.</p></noscript>
-<p class="small"><b>Hold to drive.</b> The car moves only while you hold the joystick, a key (arrows or WASD; Space = stop, Esc = emergency stop) or LB on a controller plugged into this computer; let go and it stops. If this page stops sending (tab hidden, page closed, Wi-Fi lost, phone locked) the car stops within {{timeout}} s. The car's own controller (LB held) wins over this page, this page over a route, and the safety governor limits the speed as always. One browser drives at a time.</p>
+<p class="small"><b>Hold to drive.</b> The car moves only while you hold the joystick, a key (arrows or WASD; Space = stop, Esc = emergency stop) or LB on a controller plugged into this computer (B = emergency stop); let go and it stops. If this page stops sending (tab hidden, page closed, Wi-Fi lost, phone locked) the car stops within {{timeout}} s. The car's own controller (LB held) wins over this page, this page over a route, and the safety governor limits the speed as always. One browser drives at a time.</p>
+<p class="small"><b>Headlight:</b> the button, the L key or Start on a plugged-in controller steps it through Auto, On and Off. It never moves the car and works during the emergency stop.</p>
 </body></html>

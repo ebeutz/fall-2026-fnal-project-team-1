@@ -13,6 +13,7 @@
 //!   while no activity exists ([`Lifecycle::location_wanted`]).
 
 use robocar_core::drive::{Drive, DriveSnapshot, RemoteInput, RemoteView};
+use robocar_core::headlight::TorchMode;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
@@ -247,6 +248,12 @@ impl<D: Drive + ?Sized, P: Fn() -> bool + Send + Sync> Drive for PausedDrive<D, 
 
     fn remote_view(&self, id: &str) -> RemoteView {
         self.car.remote_view(id)
+    }
+
+    /// The headlight works in the background too: the camera is closed then, so it is out
+    /// until the app comes back, and then follows the switch.
+    fn set_headlight(&self, mode: TorchMode) -> Result<(), String> {
+        self.car.set_headlight(mode)
     }
 }
 

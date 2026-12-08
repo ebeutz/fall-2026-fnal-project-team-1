@@ -1,9 +1,9 @@
 //! Putting a new `robocar.toml` in force while the app runs (the Settings page's "Apply"),
 //! without *Force stop*: the car is rebuilt with its new tables (`Car::reconfigure`: the
 //! emergency stop engaged, the car standing), the sound takes its new switches and voice,
-//! and the detector its new thresholds. The website, the camera, the USB link to the VESC
-//! and the simulator keep running. What cannot change while running ([`crate::live`] is
-//! false) waits for the next start.
+//! the detector its new thresholds, and the headlight its switch and thresholds. The
+//! website, the camera, the USB link to the VESC and the simulator keep running. What
+//! cannot change while running ([`crate::live`] is false) waits for the next start.
 
 use crate::{load, Loaded};
 use robocar_audio::settings::ConfigApp;
@@ -64,6 +64,18 @@ impl Live {
         if a.voice != b.voice || a.speech_rate != b.speech_rate {
             self.audio.set_voice(b.voice());
             done.push("the voice");
+        }
+        // The headlight: the camera takes it through its open session. A new `torch` is
+        // the start mode and switches it now too; new thresholds alone keep the switch as
+        // it was turned while running.
+        let (a, b) = (&old.camera, &new.camera);
+        if a.torch != b.torch || !same(&(a.torch_on_lux, a.torch_off_lux), &(b.torch_on_lux, b.torch_off_lux)) {
+            let mut settings = b.headlight();
+            if a.torch == b.torch {
+                settings.mode = self.car.headlight().mode();
+            }
+            self.car.configure_headlight(settings, true);
+            done.push("the headlight");
         }
         if !same(&old.detector, &new.detector) {
             if let Some(d) = &self.detector {

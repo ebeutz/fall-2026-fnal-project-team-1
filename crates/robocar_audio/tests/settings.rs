@@ -699,3 +699,36 @@ fn dechunked(mut r: Reply) -> Reply {
     r.body = out;
     r
 }
+
+/// The headlight's keys apply while running (the rest of `[camera]` waits for a restart):
+/// a new `torch` switches it now, new thresholds alone keep the switch as it was turned.
+#[test]
+fn the_headlight_keys_apply_while_running() {
+    use robocar_core::headlight::TorchMode;
+    let r = rig("set-headlight");
+    let page = r.get("/settings").text();
+    for key in ["torch", "torch_on_lux", "torch_off_lux"] {
+        assert!(!field(&page, "camera", key).contains("applies after the app restarts"), "[camera] {key}: {}", field(&page, "camera", key));
+    }
+    assert!(field(&page, "camera", "fps").contains("applies after the app restarts"));
+    assert_eq!(r.car.headlight().mode(), TorchMode::Auto, "the shipped start mode");
+
+    let msg = shown_message(&r.submit("/settings", &page_form(&page, &[("camera.torch", "on"), ("action", "apply")])));
+    assert!(msg.starts_with("Saved: [camera] torch. Applied (in force now: the headlight)"), "{msg}");
+    assert_eq!(r.car.headlight().mode(), TorchMode::On);
+    assert!(r.file_text().contains("torch = \"on\""));
+
+    // Switched while running (the website, the controller), then only a threshold changes:
+    // the switch stays where it was turned.
+    assert!(r.car.set_headlight(TorchMode::Off).mode == TorchMode::Off);
+    let page = r.get("/settings").text();
+    let msg = shown_message(&r.submit("/settings", &page_form(&page, &[("camera.torch_on_lux", "8"), ("action", "apply")])));
+    assert!(msg.contains("the headlight"), "{msg}");
+    assert_eq!(r.car.headlight().mode(), TorchMode::Off);
+    assert_eq!(r.car.headlight().settings().0.on_lux, 8.0);
+    // A restart-only key alone does not touch it.
+    let page = r.get("/settings").text();
+    let msg = shown_message(&r.submit("/settings", &page_form(&page, &[("camera.fps", "20"), ("action", "apply")])));
+    assert!(!msg.contains("the headlight") && msg.contains("After the app restarts: [camera] fps"), "{msg}");
+    assert_eq!(r.car.headlight().mode(), TorchMode::Off);
+}

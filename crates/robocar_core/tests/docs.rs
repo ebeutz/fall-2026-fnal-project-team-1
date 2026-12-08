@@ -544,6 +544,7 @@ fn the_readme_quotes_the_apps_own_words() {
     let car = [
         include_str!("../src/car.rs"),
         include_str!("../src/control.rs"),
+        include_str!("../src/headlight.rs"),
         include_str!("../src/safety.rs"),
         include_str!("../src/navigator.rs"),
         include_str!("../../robocar_autonomy/src/codes.rs"),
@@ -558,9 +559,9 @@ fn the_readme_quotes_the_apps_own_words() {
     let readme = words(README);
     let mut checked = 0;
     for (code, phrases) in [
-        (&website, &["EMERGENCY STOP", "Release emergency stop", "Start route", ">Pause<", ">Resume<", ">Stop<", "Drive the route back to its start", "Drive straight there", "Recalibrate camera", "Calibrate compass", "Reset steering trim", "Turn the simulator on", "Person ahead", "Cone ahead", "Parked car ahead", "SIMULATION"][..]),
+        (&website, &["EMERGENCY STOP", "Release emergency stop", "Start route", ">Pause<", ">Resume<", ">Stop<", "Drive the route back to its start", "Drive straight there", "Recalibrate camera", "Calibrate compass", "Reset steering trim", "Headlight", "/api/headlight", "Turn the simulator on", "Person ahead", "Cone ahead", "Parked car ahead", "SIMULATION"][..]),
         (&screen, &["EMERGENCY STOP", "STOPPED - tap to RELEASE", "SIMULATOR ON (no car)", "SIMULATION", "The app was in the background: emergency stop engaged", "Permission missing", "Website: ", "VESC: simulated", "USB open, no answer from the VESC yet", "GPS: off"][..]),
-        (&car, &["turning blind: straighten the wheels", "camera: not running (no driving)", "SIMULATION: no car", "waiting: the camera is not looking for people", "blocked: no way around near the route, waiting", "waiting for GPS to settle", "compass: not calibrated, turn a full circle", "compass: waiting for a GPS fix", "compass: disturbed (", "slope: not known (no barometer)", "steering trim ", "the gyroscope turns against the steering", "controller connected", "slowing for an obstacle", "stopped: obstacle", "stopped: person in path", "no camera frames", "ready: ", "; trying again in ", "Turning blind: straighten the wheels"][..]),
+        (&car, &["turning blind: straighten the wheels", "camera: not running (no driving)", "SIMULATION: no car", "waiting: the camera is not looking for people", "blocked: no way around near the route, waiting", "waiting for GPS to settle", "compass: not calibrated, turn a full circle", "compass: waiting for a GPS fix", "compass: disturbed (", "slope: not known (no barometer)", "steering trim ", "the gyroscope turns against the steering", "Start = headlight", "Headlight on.", "Headlight off.", "Headlight automatic.", "this phone has no flashlight", "the camera is not open, so it is out", "Android put it out (the phone may be too hot)", "controller connected", "slowing for an obstacle", "stopped: obstacle", "stopped: person in path", "no camera frames", "ready: ", "; trying again in ", "Turning blind: straighten the wheels"][..]),
         (&voice.to_string(), &["Starting the route ", "Person ahead. Stopping.", "Thank you. The path is clear. Resuming.", "Obstacle ahead. Going around it.", "Stop sign ahead.", "Waiting for the camera.", "We have arrived at the destination.", "Emergency stop."][..]),
     ] {
         for p in phrases {

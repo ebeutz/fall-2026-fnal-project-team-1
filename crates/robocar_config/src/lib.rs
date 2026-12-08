@@ -105,17 +105,19 @@ pub fn defaults() -> toml::Table {
 
 /// Whether a change of `[table] key` takes effect while the app runs ([`Live::apply`]):
 /// the car's tables (the car is rebuilt with them, see `Car::reconfigure`), the detector's
-/// thresholds and geometry, the sound's switches and voice. The rest at the app's next
-/// start: the model (`accelerator`, `threads`, `class_names`) and where the camera sits
-/// (`camera_x`, `camera_yaw_deg`, `hfov_deg`: the phone's sensors and the simulator take
-/// them at the start), the camera stream (`[camera]`), the website itself (`listen`, its
-/// camera view) and the simulator (`[simulator]`). A key not named here (a new one) needs
-/// a restart until it is.
+/// thresholds and geometry, the sound's switches and voice, the headlight (`[camera]`
+/// `torch`, `torch_on_lux`, `torch_off_lux`: the camera takes them through its open
+/// session). The rest at the app's next start: the model (`accelerator`, `threads`,
+/// `class_names`) and where the camera sits (`camera_x`, `camera_yaw_deg`, `hfov_deg`: the
+/// phone's sensors and the simulator take them at the start), the camera stream (the rest
+/// of `[camera]`), the website itself (`listen`, its camera view) and the simulator
+/// (`[simulator]`). A key not named here (a new one) needs a restart until it is.
 pub fn live(table: &str, key: &str) -> bool {
     match table {
         "vesc" | "teleop" | "safety" | "navigator" => true,
         "detector" => !matches!(key, "accelerator" | "threads" | "class_names" | "camera_x" | "camera_yaw_deg" | "hfov_deg"),
         "audio" => matches!(key, "volume" | "auto_music" | "announcements" | "announce_detections" | "voice" | "speech_rate"),
+        "camera" => matches!(key, "torch" | "torch_on_lux" | "torch_off_lux"),
         _ => false,
     }
 }
@@ -168,5 +170,8 @@ mod tests {
     fn what_applies_live() {
         assert!(live("teleop", "max_speed") && live("vesc", "anything_new") && live("audio", "volume") && live("detector", "conf"));
         assert!(!live("audio", "listen") && !live("detector", "accelerator") && !live("camera", "fps") && !live("simulator", "enabled") && !live("audio", "a_new_key"));
+        // The headlight: live; the rest of the camera's table waits for a restart.
+        assert!(live("camera", "torch") && live("camera", "torch_on_lux") && live("camera", "torch_off_lux"));
+        assert!(!live("camera", "width") && !live("camera", "height") && !live("camera", "a_new_key"));
     }
 }

@@ -1,4 +1,4 @@
-//! The car: [`Control`] behind a mutex, the 20 Hz control thread, the VESC link, the car's
+//! The car:[`Control`] behind a mutex, the 20 Hz control thread, the VESC link, the car's
 //! voice and music, and what the website and the phone's screen show.
 //!
 //! The app feeds it: GPS fixes, the phone's motion sensors (accelerometer, gyroscope,
@@ -15,6 +15,7 @@
 use crate::config::{Config, VescConfig};
 use crate::control::Control;
 use crate::drive::{Drive, DriveSnapshot, RemoteInput, RemoteView, SeenObject};
+use crate::headlight::{Headlight, HeadlightSettings, HeadlightView, TorchMode};
 use crate::msgs::{Cmd, Detections, Fix, Gamepad, Imu, Lighting, Magnetic, MagneticReference};
 use crate::navigator::NavStatus;
 use crate::platform::{AudioSink, Clock, VescTransport, WallClock};
@@ -136,6 +137,10 @@ pub struct Car {
     /// The simulator drives (see [`Car::set_simulation`]); changed under the control lock.
     simulating: AtomicBool,
     data: PathBuf,
+    /// The phone's flashlight as a headlight: the switch, and what the camera reports.
+    headlight: Arc<Headlight>,
+    /// The controller's Start was down at the last state (it steps the headlight on a press).
+    start_was_down: AtomicBool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -184,6 +189,8 @@ impl Car {
             announce_detections: AtomicBool::new(true),
             simulating: AtomicBool::new(false),
             data: dirs.data,
+            headlight: Arc::default(),
+            start_was_down: AtomicBool::new(false),
         });
         let c = car.clone();
         clock.spawn("robocar-control", Box::new(move || c.control_loop())).expect("cannot start the control thread");
@@ -208,7 +215,7 @@ impl Car {
                 let web_driver = c.remote.driver().map(str::to_string);
                 let safety = due(&mut last_status, now, 100).then(|| c.safety_status().clone());
                 let nav = due(&mut last_nav, now, 200).then(|| c.nav_status(now));
-                let sensors = nav.is_some().then(|| (c.sensor_lines(now), c.compass_line(), c.light_line(now), c.steering_line()));
+                let sensors = nav.is_some().then(|| (self.sensor_lines(&c, now), c.compass_line(), c.light_line(now), c.steering_line()));
                 let t = c.secs(now);
                 let mut learned = (c.compass.take_learned(), c.steering.take_learned(t));
                 // What is learnt from a simulated car is not this car's: not kept.
@@ -373,10 +380,66 @@ impl Car {
     /// current state at least every 100 ms while a controller is connected (as the Pi's
     /// joystick node repeated it at 20 Hz), and with `connected: false` when it goes. The
     /// controller counts as gone `joy_timeout` after the last call.
+    ///
+    /// A press of Start (≡, Menu) steps the headlight's switch: Auto, On, Off, Auto. Start is
+    /// small, between the sticks, away from B (the emergency stop) and from the fingers
+    /// that drive (LB, RB, both sticks), so it is not pressed by accident; and it never moves
+    /// the car.
     pub fn on_gamepad(&self, pad: Gamepad) {
         let now = self.clock.now();
         lock(&self.control).on_gamepad(pad, now);
         lock(&self.reported).pad = Some((pad, now));
+        let start = pad.connected && pad.start;
+        if start && !self.start_was_down.swap(start, Ordering::SeqCst) {
+            self.cycle_headlight();
+        } else if !start {
+            self.start_was_down.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// The headlight: the switch, and what the camera reports (the app's camera reads the
+    /// switch from it and reports to it).
+    pub fn headlight(&self) -> Arc<Headlight> {
+        self.headlight.clone()
+    }
+
+    /// The headlight's settings from robocar.toml (`[camera] torch`, `torch_on_lux`,
+    /// `torch_off_lux`): at the start (`announce` false: the switch starts as the file
+    /// says, silently), and from the Settings page's Apply (a change of the switch is said,
+    /// as any other turn of it).
+    pub fn configure_headlight(&self, settings: HeadlightSettings, announce: bool) {
+        if self.headlight.configure(settings) && announce {
+            self.announce(self.headlight.view().sentence());
+        }
+    }
+
+    /// Turn the headlight's switch: it takes effect within about a second (the camera
+    /// applies it through its open session). A change is said once ("Headlight on.", or
+    /// why it cannot be lit); the same mode again changes and says nothing. Never moves the
+    /// car, and works during the emergency stop.
+    pub fn set_headlight(&self, mode: TorchMode) -> HeadlightView {
+        if self.headlight.set_mode(mode) {
+            let view = self.headlight.view();
+            log::info!("headlight: {}", view.text());
+            self.announce(view.sentence());
+        }
+        self.headlight.view()
+    }
+
+    /// Step the headlight's switch: Auto, On, Off, Auto (the controller's Start, the
+    /// screen's button).
+    pub fn cycle_headlight(&self) -> HeadlightView {
+        self.set_headlight(self.headlight.mode().next())
+    }
+
+    /// The control's status lines about the phone's sensors, the light's with the
+    /// headlight: "light: night; headlight auto: lit".
+    fn sensor_lines(&self, c: &Control, now: Instant) -> Vec<String> {
+        let mut lines = c.sensor_lines(now);
+        if let Some(light) = lines.iter_mut().find(|l| l.starts_with("light:")) {
+            light.push_str(&format!("; {}", self.headlight.view().line()));
+        }
+        lines
     }
 
     /// A camera frame's detections.
@@ -603,7 +666,7 @@ impl Car {
         };
         lines.push(vesc);
         lines.push(match &r.pad {
-            Some((p, t)) if p.connected && fresh(*t, now, 1.0) => "controller connected: hold LB to drive, B = emergency stop".into(),
+            Some((p, t)) if p.connected && fresh(*t, now, 1.0) => "controller connected: hold LB to drive, B = emergency stop, Start = headlight".into(),
             _ => "controller: not connected".into(),
         });
         if let Some(who) = &r.web_driver {
@@ -662,6 +725,7 @@ impl Drive for Car {
         d.lighting = r.lighting.clone();
         d.steering = r.steering.clone();
         d.alert = r.alert.as_ref().filter(|(_, t)| fresh(*t, now, 30.0)).map(|(a, _)| a.clone()).unwrap_or_default();
+        d.headlight = Some(self.headlight.view());
         if let Some((seen, t)) = &r.seen {
             d.camera_online = fresh(*t, now, 2.0);
             if d.camera_online {
@@ -711,6 +775,11 @@ impl Drive for Car {
 
     fn recalibrate_camera(&self) -> Result<(), String> {
         self.recalibrate.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn set_headlight(&self, mode: TorchMode) -> Result<(), String> {
+        Car::set_headlight(self, mode);
         Ok(())
     }
 
@@ -818,6 +887,20 @@ mod tests {
         fn take(&self) -> Vec<String> {
             std::mem::take(&mut *self.0.lock().unwrap())
         }
+
+        /// Waits at least `min`, then until nothing new has been said for 300 ms (at most
+        /// 5 s more: a busy test machine runs the car's loop late), and takes it all.
+        fn settled(&self, min: Duration) -> Vec<String> {
+            std::thread::sleep(min);
+            let until = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let n = self.0.lock().unwrap().len();
+                std::thread::sleep(Duration::from_millis(300));
+                if self.0.lock().unwrap().len() == n || std::time::Instant::now() > until {
+                    return self.take();
+                }
+            }
+        }
     }
 
     /// Turning the simulator on engages the emergency stop and says so ("Simulation on.
@@ -829,30 +912,116 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let said = Arc::new(Said::default());
         let car = Car::start(Config::default(), Dirs { routes: dir.path().to_path_buf(), data: dir.path().join("data") }, said.clone());
-        std::thread::sleep(Duration::from_millis(400));
-        said.take();
+        said.settled(Duration::from_millis(400));
         // What robocar_sim does to turn on: the stop, the simulation, the sentence.
         let on = "Simulation on. Emergency stop engaged; release it to drive the simulated car.";
         car.set_estop(true);
         car.set_simulation(true);
         car.announce(on);
-        std::thread::sleep(Duration::from_millis(700));
-        assert_eq!(said.take(), vec![on]);
+        assert_eq!(said.settled(Duration::from_millis(700)), vec![on]);
         car.set_estop(false);
-        std::thread::sleep(Duration::from_millis(500));
-        assert_eq!(said.take(), vec!["Emergency stop released."]);
+        assert_eq!(said.settled(Duration::from_millis(500)), vec!["Emergency stop released."]);
         // The website's button: said.
         Drive::set_estop(&*car, true).unwrap();
-        std::thread::sleep(Duration::from_millis(500));
-        assert_eq!(said.take(), vec!["Emergency stop."]);
+        assert_eq!(said.settled(Duration::from_millis(500)), vec!["Emergency stop."]);
         // Turned off (the stop already engaged): one sentence, and the next stop is said.
         car.set_simulation(false);
         car.announce("Simulation off. Emergency stop engaged.");
         car.set_estop(false);
         std::thread::sleep(Duration::from_millis(500));
         car.set_estop(true);
-        std::thread::sleep(Duration::from_millis(500));
-        assert_eq!(said.take(), vec!["Simulation off. Emergency stop engaged.", "Emergency stop released.", "Emergency stop."]);
+        assert_eq!(said.settled(Duration::from_millis(500)), vec!["Simulation off. Emergency stop engaged.", "Emergency stop released.", "Emergency stop."]);
+        car.shutdown();
+    }
+
+    /// The headlight's switch through the website's `Drive`: it records the mode, says each
+    /// change once (never that it is lit when the camera cannot light it), shows in the
+    /// snapshot and on the screen's light line, works during the emergency stop and never
+    /// moves the car.
+    #[test]
+    fn the_headlight_switch_is_said_once_and_shown() {
+        use crate::headlight::{CameraReport, Lamp};
+        let dir = tempfile::tempdir().unwrap();
+        let said = Arc::new(Said::default());
+        let car = Car::start(Config::default(), Dirs { routes: dir.path().to_path_buf(), data: dir.path().join("data") }, said.clone());
+        // `[camera] torch = "off"` at the start: silent.
+        car.configure_headlight(HeadlightSettings { mode: TorchMode::Off, ..HeadlightSettings::default() }, false);
+        car.set_estop(true);
+        std::thread::sleep(Duration::from_millis(400));
+        said.take();
+        let snap = car.snapshot();
+        assert_eq!(snap.headlight, Some(HeadlightView { mode: TorchMode::Off, lamp: Lamp::CameraClosed }));
+        // No camera yet: the mode is recorded, and the car says why it is not lit.
+        Drive::set_headlight(&*car, TorchMode::On).unwrap();
+        assert_eq!(car.snapshot().headlight.unwrap().mode, TorchMode::On);
+        // The camera opens, on a phone without a flash.
+        let h = car.headlight();
+        h.report(Some(CameraReport { flash: false, generation: h.settings().1, asked: false, lit: false, settled: true }));
+        Drive::set_headlight(&*car, TorchMode::Auto).unwrap();
+        // The same mode twice: said once.
+        Drive::set_headlight(&*car, TorchMode::Auto).unwrap();
+        // With a flash, lit.
+        h.report(Some(CameraReport { flash: true, generation: h.settings().1, asked: false, lit: false, settled: true }));
+        car.set_headlight(TorchMode::On);
+        h.report(Some(CameraReport { flash: true, generation: h.settings().1, asked: true, lit: true, settled: true }));
+        assert_eq!(car.snapshot().headlight, Some(HeadlightView { mode: TorchMode::On, lamp: Lamp::Lit }));
+        Drive::set_headlight(&*car, TorchMode::Off).unwrap();
+        assert_eq!(
+            said.take(),
+            vec!["Headlight on, but the camera is not open.", "Headlight automatic, but this phone has no flashlight.", "Headlight on.", "Headlight off."]
+        );
+        // The alert line shows the last, and the light line the state.
+        assert_eq!(car.snapshot().alert, "Headlight off.");
+        car.on_lighting(&Lighting { stamp: car.clock.now(), ambient_lux: None, image_brightness: Some(0.4), exposure_ms: Some(5.0), iso: Some(100), torch: false });
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(car.screen_lines().iter().any(|l| l.starts_with("light: ") && l.ends_with("; headlight off: switching")), "{:?}", car.screen_lines());
+        h.report(Some(CameraReport { flash: true, generation: h.settings().1, asked: false, lit: false, settled: true }));
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(car.screen_lines().iter().any(|l| l.ends_with("; headlight off: out")), "{:?}", car.screen_lines());
+        // All of it during the emergency stop, which stays engaged, the car standing.
+        let snap = car.snapshot();
+        assert!(snap.estop && snap.speed == 0.0);
+        assert!(lock(&car.vesc_cmd).is_none_or(|c| c.speed == 0.0));
+        car.shutdown();
+    }
+
+    /// The controller's Start steps the switch, once a press (the state repeats at 20 Hz);
+    /// nothing else on the controller touches it, and a disconnect is no press.
+    #[test]
+    fn the_controllers_start_steps_the_headlight() {
+        let dir = tempfile::tempdir().unwrap();
+        let said = Arc::new(Said::default());
+        let car = Car::start(Config::default(), Dirs { routes: dir.path().to_path_buf(), data: dir.path().join("data") }, said.clone());
+        let pad = Gamepad { connected: true, ..Gamepad::default() };
+        let mode = || car.headlight().mode();
+        assert_eq!(mode(), TorchMode::Auto);
+        // Held for a second (20 repeats): one step.
+        for _ in 0..20 {
+            car.on_gamepad(Gamepad { start: true, ..pad });
+        }
+        assert_eq!(mode(), TorchMode::On);
+        car.on_gamepad(pad);
+        car.on_gamepad(Gamepad { start: true, ..pad });
+        assert_eq!(mode(), TorchMode::Off);
+        car.on_gamepad(pad);
+        car.on_gamepad(Gamepad { start: true, ..pad });
+        assert_eq!(mode(), TorchMode::Auto);
+        // Driving, the emergency stop and the other buttons do not.
+        car.on_gamepad(pad);
+        for b in [Gamepad { lb: true, rb: true, left_y: 1.0, right_x: -1.0, ..pad }, Gamepad { a: true, ..pad }, Gamepad { b: true, ..pad }, Gamepad { x: true, y: true, select: true, ..pad }] {
+            car.on_gamepad(b);
+            car.on_gamepad(pad);
+        }
+        assert_eq!(mode(), TorchMode::Auto);
+        // Start held while the controller goes: no press; held when it comes back: one.
+        car.on_gamepad(Gamepad { start: true, connected: false, ..pad });
+        assert_eq!(mode(), TorchMode::Auto);
+        car.on_gamepad(Gamepad { start: true, ..pad });
+        assert_eq!(mode(), TorchMode::On);
+        std::thread::sleep(Duration::from_millis(300));
+        let said = said.take();
+        assert_eq!(said.iter().filter(|s| s.starts_with("Headlight")).count(), 4, "{said:?}");
+        assert!(car.screen_lines().iter().any(|l| l.contains("Start = headlight")));
         car.shutdown();
     }
 
@@ -901,7 +1070,7 @@ mod tests {
     fn the_cars_own_sentences_read_as_sentences() {
         use robocar_autonomy::audio_policy::sentence_problem;
         let all = crate::control::every_alert();
-        assert_eq!(all.len(), 11);
+        assert_eq!(all.len(), 18, "{all:#?}");
         for text in all {
             assert_eq!(sentence_problem(&text), None);
         }

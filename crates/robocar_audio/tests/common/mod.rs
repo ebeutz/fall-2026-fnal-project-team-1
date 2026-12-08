@@ -18,6 +18,7 @@ use robocar_audio::audio::{Audio, Synthesizer, Voice};
 use robocar_audio::camera::CameraFeed;
 use robocar_audio::web::{self, App, EstopTaps};
 use robocar_core::drive::{Drive, DriveSnapshot, SimSnapshot};
+use robocar_core::headlight::TorchMode;
 use rodio::mixer::Mixer;
 
 /// A folder of its own under the system temp directory, removed when dropped.
@@ -96,6 +97,19 @@ impl Drive for FakeCar {
 
     fn simulator(&self) -> Option<SimSnapshot> {
         self.sim.lock().unwrap().clone()
+    }
+
+    /// Records "headlight <mode>" and turns the snapshot's switch; Err where the snapshot
+    /// has no headlight.
+    fn set_headlight(&self, mode: TorchMode) -> Result<(), String> {
+        if self.broken.load(Ordering::SeqCst) {
+            return Err("car gone".into());
+        }
+        let mut s = self.snapshot.lock().unwrap();
+        let Some(h) = s.headlight.as_mut() else { return Err("there is no headlight here".into()) };
+        h.mode = mode;
+        self.log.lock().unwrap().push(format!("headlight {}", mode.name()));
+        Ok(())
     }
 
     /// Records "sim <action> <value>"; "on" refuses while a VESC is connected (not

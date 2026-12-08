@@ -27,7 +27,8 @@ use robocar_autonomy::geo::{course_to_yaw, LatLon, LocalFrame};
 use robocar_core::car::Car;
 use robocar_core::config::VescConfig;
 use robocar_core::drive::{Drive, DriveSnapshot, RemoteInput, RemoteView, SimSnapshot};
-use robocar_core::msgs::{Detections, Fix, MagneticReference};
+use robocar_core::headlight::TorchMode;
+use robocar_core::msgs::{Detections, Fix, Lighting, MagneticReference};
 use robocar_core::navigator::load_route;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -330,7 +331,9 @@ impl Simulator {
                 Out::Magnetic(m) => magnetic.push(m),
                 Out::Pressure(hpa, stamp) => self.car.on_pressure(hpa, stamp),
                 Out::Detections(d) => self.car.on_detections(&d),
-                Out::Lighting(l) => self.car.on_lighting(&l),
+                // The simulated scene with the headlight as it really is (on the phone, the
+                // real camera's torch; on the PC, its stand-in).
+                Out::Lighting(l) => self.car.on_lighting(&Lighting { torch: self.car.headlight().lit(), ..l }),
             }
         }
         if !imu.is_empty() {
@@ -552,5 +555,9 @@ where
 
     fn simulator_action(&self, action: &str, value: Option<&str>) -> Result<String, String> {
         self.sim.action(action, value)
+    }
+
+    fn set_headlight(&self, mode: TorchMode) -> Result<(), String> {
+        self.drive.set_headlight(mode)
     }
 }

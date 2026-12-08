@@ -231,9 +231,12 @@ route and the
 safety governor's state, the GPS fix and its accuracy, the camera's frame rate, the VESC's
 battery voltage and firmware (or why it is not connected), the controller, the sensors,
 problems in `robocar.toml`, and `Website: http://192.168.1.23:8000` for each network the
-phone is on. The model's line is `loading`, `ready: <where it runs>, 85 ms` or `failed: ...;
-trying again in 20 s`, where *where it runs* names the NNAPI accelerator, the GPU delegate or
-`XNNPACK CPU, 4 threads`, and how many of the model's operations it took.
+phone is on. The light's line also has the headlight (`light: night; headlight auto: lit`),
+and the controller's line says which buttons do what (`controller connected: hold LB to
+drive, B = emergency stop, Start = headlight`). The model's line is `loading`, `ready: <where
+it runs>, 85 ms` or `failed: ...; trying again in 20 s`, where *where it runs* names the
+NNAPI accelerator, the GPU delegate or `XNNPACK CPU, 4 threads`, and how many of the model's
+operations it took.
 
 The **bar at the bottom** is the emergency stop. Red, `EMERGENCY STOP`: a tap stops the car.
 Yellow, `STOPPED - tap to RELEASE`: a tap releases it, but only 3 s after the last tap on
@@ -296,10 +299,13 @@ RX/RY on pads Android has no layout file for), so there are no numbers to config
 | **RB** (with LB) | turbo: up to `turbo_speed` (2.0 m/s) |
 | right stick left/right | steering, up to `max_steering`; within `deadzone` (0.08) of the centre, straight ahead |
 | **B** | emergency stop (released on the screen or the website) |
+| **Start** (≡, *Menu*) | headlight: one press steps it Auto → On → Off → Auto (see [At night](#at-night)) |
 
 `invert_throttle` and `invert_steering` under `[teleop]` flip a direction. Releasing LB
 gives one stop command, and the navigator may drive again. The controller wins over a route
-and over the website's drive page while LB is held.
+and over the website's drive page while LB is held. **Start**, the small button in the
+middle that no stick or shoulder is near, only turns the headlight; it never moves the car
+and works during the emergency stop. The car says the new setting ("Headlight on.").
 
 The steering stick asks for a circle, and the gyroscope makes the car drive it (see
 [Steering by the gyroscope](#steering-by-the-gyroscope)): the same stick turns the car the
@@ -340,6 +346,8 @@ The page has:
   car's latest alert (an impact, a stall, the light changing);
 - typed messages to speak, quick phrases, and an on/off switch for announcements;
 - music: situation music on/off, a track list, play/pause/stop, volume;
+- the **Headlight**: *Auto*, *On* and *Off* (the one in force is highlighted), and whether
+  the phone's flashlight is really lit (see [At night](#at-night));
 - the **Simulator** (below): on/off, a map of the simulated car, virtual obstacles;
 - *Settings*: every key of `robocar.toml`, the music files (see [Settings](#settings)).
 
@@ -350,7 +358,9 @@ the same browser cannot. Requests that name the phone by a public DNS name are r
 web page whose own name was pointed at the phone's address could otherwise read the car's
 position and send commands as if it were the car's page. Open the page by the phone's IP
 address (or a local name such as `phone.local` or `phone.lan`). It also has a JSON API (`/api/status`, `/api/drive`, `/api/route`,
-`/api/speak`, `/api/music`), as the Pi version did, and `/api/simulator`.
+`/api/speak`, `/api/music`), as the Pi version did, `/api/simulator`, and `/api/headlight`
+(`{"mode": "auto"}`, `"on"`, `"off"` or `"next"`; the status JSON's `drive.headlight` has
+the mode and whether it is lit).
 
 **The live camera view** (under *Camera*) is an MJPEG stream, `/camera.mjpg`, shown in an
 `<img>` (no JavaScript); *Open a still* is `/camera.jpg`, one picture, for browsers that show
@@ -378,7 +388,9 @@ car from a browser: a phone, a tablet or a laptop on the same network. The page 
 view, the car's speed, the governor's reason, the emergency stop's state and who is driving,
 and a joystick to drag with a finger or the mouse. On a laptop the arrow keys or WASD drive
 too (Space lets go, Esc is the emergency stop), and so does a controller plugged into the
-laptop, with LB held as on the car (B is the emergency stop). It is the one page of the
+laptop, with LB held as on the car (B is the emergency stop). Its **Headlight** button
+("Headlight: Auto · out (light enough)"), the L key and a plugged-in controller's Start step
+the headlight Auto → On → Off; none of them moves the car. It is the one page of the
 website with JavaScript: one small file from the car (`/drive.js`); its Content Security
 Policy allows that file and nothing else, and every other page stays script-free.
 
@@ -450,11 +462,15 @@ stop*. Like the main page it has no script: every button is a form.
   VESC, the camera and the website keep running.
   - **In force at once**: all of `[vesc]`, `[teleop]`, `[safety]` and `[navigator]`;
     `[detector]` except the keys below; `[audio]` `volume`, `auto_music`,
-    `announcements`, `announce_detections`, `voice` and `speech_rate`.
+    `announcements`, `announce_detections`, `voice` and `speech_rate`; `[camera]` `torch`,
+    `torch_on_lux` and `torch_off_lux` (the camera takes them through its open session; a
+    new `torch` switches the headlight now, new thresholds alone keep it as it was
+    switched).
   - **After a restart** (marked "applies after the app restarts" on the page, and listed
     as "Saved, in force after the app restarts" until then): `[detector]` `accelerator`,
     `threads`, `class_names`, `camera_x`, `camera_yaw_deg` and `hfov_deg`; `[audio]`
-    `listen` and the camera view's `camera_feed*`; all of `[camera]` and `[simulator]`.
+    `listen` and the camera view's `camera_feed*`; the rest of `[camera]`, and all of
+    `[simulator]`.
     Android gives an app no clean way to restart itself, so the page says how: Settings →
     Apps → Robocar → *Force stop*, then open the app again.
 - **Learnt values**: *Calibrate compass*, *Reset steering trim* and *Recalibrate camera*
@@ -894,7 +910,26 @@ after 2 s darker than `torch_on_lux` (5 lux, judged from the camera's exposure a
 the light sensor as a check) and goes out after 5 s brighter than `torch_off_lux` (50 lux). It
 stays on at least 10 s and off at least 5 s, and if it keeps going out soon after lighting
 (a wall close ahead that it lights itself) it waits longer before trying again; it goes out
-whenever the camera closes. The detector is not changed in the dark: on simulated night
+whenever the camera closes.
+
+**Switching it while the car runs.** `torch` is only the mode the app starts in. The
+website's *Headlight* section (*Auto*, *On*, *Off*), the drive page's button or its L key,
+and the controller's **Start** (Auto → On → Off) switch it at once: the camera takes the
+new mode through its open session within about a second, without reopening. The car says
+it once ("Headlight on.", "Headlight off.", "Headlight automatic."), and the website, the
+status JSON and the screen's light line (`light: night; headlight on: lit`) show what the
+camera reports, not what was asked: "this phone has no flashlight", "the camera is not
+open, so it is out" (the app in the background: it lights again when the app comes back),
+or "Android put it out (the phone may be too hot)". Switched back to *Auto* it starts from
+the state it is in (lit stays lit, dark stays dark), then follows the light with the usual
+2 s and 5 s, without the least times above, which are against the torch switching itself
+and not against a person. Switching never moves the car and works during the emergency
+stop. It is not remembered: after a restart the headlight is `torch` again (change that on
+the Settings page, where it applies at once). On the PC, `web_sim` plays the torch with a
+stand-in, lit at once; type `night`, `day`, `noflash`, `flash`, `background` or
+`foreground` on its input to try the rest.
+
+The detector is not changed in the dark: on simulated night
 pictures people scored within about 0.1 of daylight down to 1/128 of the light and almost
 nothing was found below that, and a lower `conf` would only add false people (each one
 stops the car). Slowing down and waiting in the dark is the governor's job (see *Light*

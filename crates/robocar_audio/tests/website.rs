@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use common::*;
 use robocar_audio::web::ESTOP_RELEASE_HOLD;
 use robocar_core::drive::{DriveSnapshot, SeenObject};
+use robocar_core::headlight::{HeadlightView, Lamp, TorchMode};
 use serde_json::{json, Value};
 
 const ROUTE_CSV: &str = "32.8801,-117.2340\n32.8805,-117.2345\n32.8810,-117.2350";
@@ -25,7 +26,7 @@ const ROUTE_GEOJSON: &str = r#"{"type":"LineString","coordinates":[[-117.2340,32
 fn assert_navigator_takes(cmds: &[String]) {
     for c in cmds {
         // The car itself takes these (robocar_core::car), not the navigator.
-        if c.starts_with("estop ") || ["recalibrate camera", "calibrate compass", "reset steering"].contains(&c.as_str()) {
+        if c.starts_with("estop ") || c.starts_with("headlight ") || ["recalibrate camera", "calibrate compass", "reset steering"].contains(&c.as_str()) {
             continue;
         }
         robocar_autonomy::commands::parse(c).unwrap_or_else(|e| panic!("the navigator refuses {c:?}: {e}"));
@@ -35,7 +36,7 @@ fn assert_navigator_takes(cmds: &[String]) {
 // ---------------------------------------------------------------------------------------
 // Endpoints and methods
 
-const POST_ONLY: [&str; 12] = ["/speak", "/music", "/auto", "/drive", "/record", "/route", "/simulator", "/api/speak", "/api/music", "/api/drive", "/api/route", "/api/simulator"];
+const POST_ONLY: [&str; 14] = ["/speak", "/music", "/auto", "/drive", "/record", "/route", "/simulator", "/headlight", "/api/speak", "/api/music", "/api/drive", "/api/route", "/api/simulator", "/api/headlight"];
 
 #[test]
 fn every_endpoint_answers_its_methods_and_nothing_else() {
@@ -756,6 +757,7 @@ fn hostile_snapshot(p: &str) -> DriveSnapshot {
         lighting: p.into(),
         steering: p.into(),
         alert: p.into(),
+        headlight: Some(HeadlightView { mode: TorchMode::On, lamp: Lamp::PutOut }),
     }
 }
 
@@ -823,7 +825,7 @@ fn status_json_schema() {
         keys.sort();
         let mut want = vec![
             "navigator_online", "mode", "route", "recording", "recorded_points", "waypoint_index", "waypoint_count", "route_length_m", "remaining_m", "latitude", "longitude", "heading_deg", "speed", "fix", "message",
-            "safety_online", "safety", "safety_reason", "driver", "estop", "camera_online", "seen", "camera_calibration", "position_error_m", "compass", "lighting", "steering", "alert",
+            "safety_online", "safety", "safety_reason", "driver", "estop", "camera_online", "seen", "camera_calibration", "position_error_m", "compass", "lighting", "steering", "alert", "headlight",
         ];
         want.sort();
         assert_eq!(keys, want);
@@ -842,6 +844,16 @@ fn status_json_schema() {
         }
         for o in d["seen"].as_array().unwrap() {
             assert!(o["class"].is_string() && o["in_path"].is_boolean() && (o["distance_m"].is_number() || o["distance_m"].is_null()));
+        }
+        // The headlight: null where there is none, else its switch, whether it is lit and why.
+        if let Some(h) = d["headlight"].as_object() {
+            let mut keys: Vec<&str> = h.keys().map(String::as_str).collect();
+            keys.sort();
+            assert_eq!(keys, ["label", "lit", "mode", "state", "text"]);
+            assert!(h["lit"].is_boolean() && ["auto", "on", "off"].contains(&h["mode"].as_str().unwrap()));
+            assert!(["camera-closed", "no-flash", "switching", "lit", "out", "put-out"].contains(&h["state"].as_str().unwrap()));
+        } else {
+            assert!(d["headlight"].is_null());
         }
     };
     // Nothing known (the defaults are NaN).
@@ -1238,4 +1250,95 @@ fn a_result_in_a_link_shows_only_if_it_is_what_this_client_did() {
     assert_eq!(s.form("/auto", "music=off").header("Location"), Some("/?r=ok#music"));
     assert_eq!(status_line(&s.get("/?d=released&r=ok").text()), "Command accepted");
     assert_eq!(status_line(&s.get("/?d=estop").text()), "Connected");
+}
+
+// ---------------------------------------------------------------------------------------
+// The headlight
+
+/// The Headlight section: three plain form buttons (the switch in force pressed), the
+/// state as the camera reports it; a post turns the switch and comes back to the section
+/// with what it is now; the same Host and Origin rules as every other post; the status JSON
+/// has it; the page still has no script; nothing of it moves the car or touches the stop.
+#[test]
+fn the_headlight_switch_on_the_page_and_in_the_api() {
+    let s = site("headlight");
+    // A car without a headlight: the section says so, and a post is refused.
+    assert!(s.page().contains("This car has no headlight to switch here."));
+    assert!(s.status()["drive"]["headlight"].is_null());
+    assert_eq!(s.form("/headlight", "mode=on").header("Location"), Some("/?d=failed#headlight"));
+    assert_eq!(s.api("/api/headlight", r#"{"mode":"on"}"#).status, 500);
+    s.car.snapshot.lock().unwrap().headlight = Some(HeadlightView { mode: TorchMode::Auto, lamp: Lamp::Out });
+    s.car.estop.store(true, Ordering::SeqCst);
+
+    let page = s.page();
+    assert!(!page.contains("<script"), "the page stays script-free");
+    assert!(page.contains("<a href=\"#headlight\">Headlight</a>") && page.contains("<section id=\"headlight\"><h2>Headlight</h2>"));
+    assert!(page.contains("<p>Headlight: <b>Auto</b> · out (light enough)</p>"), "{page}");
+    assert!(page.contains("<form method=\"post\" action=\"/headlight\">"));
+    assert!(page.contains("<button name=\"mode\" value=\"auto\" class=\"on\" aria-pressed=\"true\">Auto</button>"));
+    assert!(page.contains("<button name=\"mode\" value=\"on\" aria-pressed=\"false\">On</button>"));
+    assert!(page.contains("<button name=\"mode\" value=\"off\" aria-pressed=\"false\">Off</button>"));
+    let st = s.status()["drive"]["headlight"].clone();
+    assert_eq!(st, json!({ "mode": "auto", "lit": false, "state": "out", "text": "Auto: out (light enough)", "label": "Headlight: Auto · out (light enough)" }));
+
+    // On: POST, 303 to the section, GET shows it pressed and what came of it.
+    let r = s.form("/headlight", "mode=on");
+    assert_eq!((r.status, r.header("Location")), (303, Some("/?d=headlight#headlight")));
+    let page = s.get("/?d=headlight").text();
+    assert_eq!(status_line(&page), "Headlight: On: out");
+    assert!(page.contains("value=\"on\" class=\"on\" aria-pressed=\"true\">On</button>") && page.matches("aria-pressed=\"true\"").count() == 1);
+    assert_eq!(s.status()["drive"]["headlight"]["mode"], json!("on"));
+    // Lit as the camera reports it; a phone without a flash, a closed camera, a hot
+    // phone: the page says so instead of "lit".
+    for (lamp, said, warn) in [
+        (Lamp::Lit, "· lit</p>", false),
+        (Lamp::NoFlash, "· this phone has no flashlight</p>", true),
+        (Lamp::CameraClosed, "· the camera is not open, so it is out</p>", true),
+        (Lamp::PutOut, "· out: Android put it out (the phone may be too hot)</p>", true),
+    ] {
+        s.car.snapshot.lock().unwrap().headlight = Some(HeadlightView { mode: TorchMode::On, lamp });
+        let page = s.page();
+        assert!(page.contains(said), "{lamp:?}");
+        assert_eq!(page.contains("<p class=\"warn\">Headlight: <b>On</b>"), warn, "{lamp:?}");
+        assert_eq!(s.status()["drive"]["headlight"]["lit"], json!(lamp == Lamp::Lit));
+    }
+    // Off and back to Auto; "next" steps (the drive page's button); case and spaces.
+    assert_eq!(s.form("/headlight", "mode=off").header("Location"), Some("/?d=headlight#headlight"));
+    assert_eq!(s.form("/headlight", "mode=+AUTO+").header("Location"), Some("/?d=headlight#headlight"));
+    assert_eq!(s.form("/headlight", "mode=next").header("Location"), Some("/?d=headlight#headlight"));
+    assert_eq!(s.car.take_log(), ["headlight on", "headlight off", "headlight auto", "headlight on"]);
+    // Nonsense: refused, nothing turned.
+    for body in ["mode=bright", "mode=", "", "mode=on%00", "modes=on", "mode=auto;off"] {
+        assert_eq!(s.form("/headlight", body).header("Location"), Some("/?d=bad-request#headlight"), "{body}");
+    }
+    // The JSON API, as a script (or the drive page) would use it.
+    let r = s.api("/api/headlight", r#"{"mode":"off"}"#);
+    assert_eq!(r.status, 200);
+    assert_eq!(r.json()["headlight"]["mode"], json!("off"));
+    for body in [r#"{"mode":"dim"}"#, r#"{"mode":1}"#, r#"{}"#, "mode=on", "{"] {
+        assert_eq!(s.api("/api/headlight", body).status, 400, "{body}");
+    }
+    assert_eq!(s.car.take_log(), ["headlight off"]);
+
+    // Only the car's own page, by the phone's address: no Origin, another site's, a public
+    // DNS name (rebinding).
+    let post = |path: &str, headers: &[(&str, &str)], body: &str| raw(s.port, &request("POST", path, headers, body.as_bytes())).status;
+    for h in [
+        &[("Host", "192.168.1.23:8000")][..],
+        &[("Host", "192.168.1.23:8000"), ("Origin", "http://evil.example")],
+        &[("Host", "192.168.1.23:8000"), ("Sec-Fetch-Site", "cross-site")],
+        &[("Host", "192.168.1.23:8000"), ("Referer", "http://evil.example/")],
+        &[("Host", "evil.example:8000"), ("Origin", "http://evil.example:8000")],
+        &[("Host", "evil.example:8000"), ("X-Car-Request", "1")],
+    ] {
+        assert_eq!(post("/headlight", h, "mode=on"), 403, "{h:?}");
+        assert_eq!(post("/api/headlight", h, r#"{"mode":"on"}"#), 403, "{h:?}");
+    }
+    assert!(s.car.log().is_empty(), "{:?}", s.car.log());
+    for h in [&[("Host", "192.168.1.23:8000"), ("Origin", "http://192.168.1.23:8000")][..], &[("Host", "192.168.1.23:8000"), ("Sec-Fetch-Site", "same-origin")]] {
+        assert_eq!(post("/headlight", h, "mode=on"), 303, "{h:?}");
+    }
+    // None of it moved the car or released the stop.
+    assert!(s.car.take_log().iter().all(|c| c.starts_with("headlight ")));
+    assert!(s.car.estop.load(Ordering::SeqCst));
 }
