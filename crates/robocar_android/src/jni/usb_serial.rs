@@ -249,12 +249,25 @@ impl DialogGate {
 
     /// Whether `role` may show its dialog now; if so it holds the gate from `now`.
     pub fn try_ask(&mut self, role: Role, now: Instant) -> bool {
+        if let GateView::Other(_) = self.view(role, now) {
+            return false;
+        }
+        self.holder = Some((role, now));
+        true
+    }
+
+    /// The gate as `role` sees it at `now`: a holder whose [`DialogGate::HOLD`] is over
+    /// holds it no longer.
+    pub fn view(&self, role: Role, now: Instant) -> GateView {
         match self.holder {
-            Some((r, since)) if r != role && now.saturating_duration_since(since) < Self::HOLD => false,
-            _ => {
-                self.holder = Some((role, now));
-                true
+            Some((r, since)) if now.saturating_duration_since(since) < Self::HOLD => {
+                if r == role {
+                    GateView::Mine
+                } else {
+                    GateView::Other(r)
+                }
             }
+            _ => GateView::Free,
         }
     }
 
@@ -264,11 +277,17 @@ impl DialogGate {
             self.holder = None;
         }
     }
+}
 
-    /// Who is waiting for an answer, if anyone.
-    pub fn holder(&self) -> Option<Role> {
-        self.holder.map(|(r, _)| r)
-    }
+/// The [`DialogGate`] as one role sees it at one moment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GateView {
+    /// No dialog is held: nobody asked, it was answered, or its [`DialogGate::HOLD`] is over.
+    Free,
+    /// This role's own dialog, shown less than [`DialogGate::HOLD`] ago.
+    Mine,
+    /// Another role's dialog, shown less than [`DialogGate::HOLD`] ago: this one waits.
+    Other(Role),
 }
 
 #[cfg(test)]
@@ -401,20 +420,26 @@ mod tests {
         let t0 = Instant::now();
         let at = |s: u64| t0 + Duration::from_secs(s);
         let mut g = DialogGate::default();
+        assert_eq!(g.view(Role::Vesc, at(0)), GateView::Free);
         assert!(g.try_ask(Role::Vesc, at(0)));
-        assert_eq!(g.holder(), Some(Role::Vesc));
+        assert_eq!(g.view(Role::Vesc, at(0)), GateView::Mine);
+        assert_eq!(g.view(Role::Lidar, at(0)), GateView::Other(Role::Vesc));
         // The lidar waits while the VESC's dialog is up; the VESC may ask again.
         assert!(!g.try_ask(Role::Lidar, at(1)));
         assert!(g.try_ask(Role::Vesc, at(2)));
         // Answered: the lidar's turn.
         g.done(Role::Vesc);
+        assert_eq!(g.view(Role::Lidar, at(3)), GateView::Free);
         assert!(g.try_ask(Role::Lidar, at(3)));
         // Done by the other does not release it.
         g.done(Role::Vesc);
-        assert_eq!(g.holder(), Some(Role::Lidar));
+        assert_eq!(g.view(Role::Vesc, at(4)), GateView::Other(Role::Lidar));
         // Left unanswered: after HOLD the VESC gets its turn.
         assert!(!g.try_ask(Role::Vesc, at(32)));
+        assert_eq!(g.view(Role::Vesc, at(33)), GateView::Free);
+        assert_eq!(g.view(Role::Lidar, at(33)), GateView::Free, "the lidar's own hold is over too");
         assert!(g.try_ask(Role::Vesc, at(33)));
         assert!(!g.try_ask(Role::Lidar, at(34)));
+        assert_eq!(g.view(Role::Lidar, at(34)), GateView::Other(Role::Vesc));
     }
 }

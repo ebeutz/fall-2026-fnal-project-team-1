@@ -801,9 +801,13 @@ there are two USB devices, so the phone needs a **USB OTG hub**:
   ground to the adapter. Never join two 5 V supplies: with the BEC feeding the LD06, cut
   the adapter's 5 V to it.
 * **Permission.** Android asks once per plug-in for each device ("Allow Robocar to access
-  ..."). The app asks for one device at a time (a second dialog while one is up is lost):
-  the screen shows `lidar ...: waiting for the VESC's USB dialog first` until the first is
-  answered. A refused dialog is asked again after unplugging and plugging back in.
+  ..."). The app asks for one device at a time (a second dialog while one is up is lost).
+  The screen and the website say, for each device: `allow USB access in the dialog` while
+  its own dialog is up; `waiting for the VESC's USB permission dialog to close` (or the
+  lidar's) while the other one's is, until it is answered or for 30 s at most; `no USB
+  access (refused, or no answer in 30 s): replug to ask again` once its own went unanswered
+  that long (the app is not told of a refusal). A refused dialog is asked again after
+  unplugging and plugging back in.
 * **Unplugged and plugged back** (or the hub losing power): the app looks again every
   second and opens it again, as for the VESC.
 * The screen says what the link does while no scans come: `lidar <name>: USB open, no data:

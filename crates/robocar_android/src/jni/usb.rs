@@ -12,9 +12,9 @@
 //! from the list ([`usb_serial::pick`]), and they take turns at the permission dialog
 //! ([`DialogGate`]). The lidar's adapter (CP210x, CH34x) is set up by its chip's requests.
 
-use super::usb_access::{AccessPrompt, Next};
+use super::usb_access::{Access, AccessPrompt, Next};
 use super::usb_desc::{find_cdc, interfaces_to_claim, CdcPorts};
-use super::usb_serial::{self, Chip, DialogGate, Listed, Role};
+use super::usb_serial::{self, Chip, DialogGate, GateView, Listed, Role};
 use super::usbfs::UsbSerial;
 use super::{app_context, broadcast_intent, caught, system_service, to_string, with_env, JResult};
 use ::jni::objects::{JByteArray, JObject, JObjectArray};
@@ -38,9 +38,10 @@ pub enum Found {
     /// Not plugged in.
     None,
     /// Plugged in, the user has not allowed access (yet). The name ("/dev/bus/usb/001/004")
-    /// changes with every plug-in.
+    /// changes with every plug-in; `access` says where its dialog stands ([`Access::note`]).
     NoPermission {
         name: String,
+        access: Access,
     },
     Ready {
         name: String,
@@ -92,11 +93,6 @@ impl UsbHost {
         self.chip
     }
 
-    /// Another role's dialog is up, and this one waits for its turn to ask.
-    pub fn waiting_for(&self) -> Option<Role> {
-        gate().holder().filter(|r| *r != self.role)
-    }
-
     /// Look for this role's device; ask for access once per plug-in (see
     /// [`AccessPrompt`]), when no other role's dialog is up ([`DialogGate`]).
     pub fn find(&mut self) -> Result<Found, String> {
@@ -119,23 +115,32 @@ impl UsbHost {
             return Ok(Found::None);
         };
         self.chip = chip;
+        let now = Instant::now();
         match next {
             Next::Open => {
                 gate().done(role);
                 Ok(Found::Ready { name, device })
             }
-            // Another role's dialog is up: ask at a later look (not recorded as asked).
-            Next::Ask if !gate().try_ask(role, Instant::now()) => Ok(Found::NoPermission { name }),
             Next::Ask => {
+                // One lock for the try and what is said: the other thread may not come
+                // in between.
+                {
+                    let mut g = gate();
+                    if !g.try_ask(role, now) {
+                        // Another role's dialog is up: ask at a later look (not recorded as
+                        // asked).
+                        return Ok(Found::NoPermission { name, access: Access { asked: false, gate: g.view(role, now) } });
+                    }
+                }
                 if let Err(e) = self.request_permission(&device) {
                     gate().done(role);
                     return Err(e);
                 }
                 self.prompt.asked(&name);
                 log::info!("{} {name}: asked the user for USB access", role.label());
-                Ok(Found::NoPermission { name })
+                Ok(Found::NoPermission { name, access: Access { asked: true, gate: GateView::Mine } })
             }
-            Next::Wait | Next::Absent => Ok(Found::NoPermission { name }),
+            Next::Wait | Next::Absent => Ok(Found::NoPermission { name, access: Access { asked: next == Next::Wait, gate: gate().view(role, now) } }),
         }
     }
 

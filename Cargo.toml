@@ -54,8 +54,19 @@ toml = "0.9"
 [patch.crates-io]
 tiny_http = { path = "third_party/tiny_http" }
 
+# Release builds (the APK's library) are built for size: everything at "s", in one unit
+# with full LTO, symbols stripped. The per-frame code stays at full speed: the camera
+# picture's conversion (robocar_android's media/yuv.rs) and the detector's pre- and
+# post-processing (robocar_vision). The model itself runs in TensorFlow Lite's own library.
+# Stripped library: 5.3 MB with opt-level 3 and thin LTO, 3.9 MB with this.
 [profile.release]
-opt-level = 3
-lto = "thin"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
 strip = true
+
+[profile.release.package.robocar_android]
+opt-level = 3
+[profile.release.package.robocar_vision]
+opt-level = 3
 

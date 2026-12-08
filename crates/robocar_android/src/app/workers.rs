@@ -8,6 +8,7 @@ use super::start::{prepare_model, Shared};
 use crate::jni::gnss::{self, Gnss};
 use crate::jni::permissions;
 use crate::jni::usb::{Found, UsbHost};
+use crate::jni::usb_serial::Role;
 use crate::media::camera::{lighting_without_camera, Camera};
 use crate::media::orientation;
 use crate::media::sensors::{CompassMount, MountAction, COMPASS_MOUNT_FILE};
@@ -249,7 +250,7 @@ fn vesc_loop(s: Arc<Shared>) {
         match found {
             Ok(Found::None) if s.sim.active() => set("VESC: simulated (no VESC connected)".into()),
             Ok(Found::None) => set("!VESC: not connected (USB OTG)".into()),
-            Ok(Found::NoPermission { name }) => set(format!("!VESC {name}: allow USB access in the dialog (replug to ask again)")),
+            Ok(Found::NoPermission { name, access }) => set(access.note(Role::Vesc, &name)),
             Ok(Found::Ready { name, device }) => match h.open(&device) {
                 Ok(mut link) => {
                     set(format!("!VESC {name}: USB open, no answer from the VESC yet"));

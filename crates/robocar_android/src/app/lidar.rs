@@ -96,10 +96,7 @@ mod phone {
             let Some(h) = host.as_mut() else { continue };
             match h.find() {
                 Ok(Found::None) => set(None),
-                Ok(Found::NoPermission { name }) => set(Some(match h.waiting_for() {
-                    Some(other) => format!("!lidar {name}: waiting for the {}'s USB dialog first", other.label()),
-                    None => format!("!lidar {name}: allow USB access in the dialog (replug to ask again)"),
-                })),
+                Ok(Found::NoPermission { name, access }) => set(Some(access.note(Role::Lidar, &name))),
                 Ok(Found::Ready { name, device }) => match h.open(&device) {
                     Ok(mut link) => {
                         log::info!("lidar {name}: open ({})", link.chip.label());
