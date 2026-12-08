@@ -107,4 +107,8 @@ impl ConfigApp for Live {
     fn restart_how(&self) -> String {
         self.restart_how.clone()
     }
+
+    fn retired(&self, table: &str, key: &str) -> bool {
+        robocar_core::config::retired(table, key)
+    }
 }

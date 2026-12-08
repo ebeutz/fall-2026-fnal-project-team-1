@@ -278,8 +278,9 @@ after editing it **over USB**, restart the app (Settings → Apps → Robocar �
 then open it again; closing the app's screen leaves the car's threads running with the old
 settings). Saved on the Settings page, it is checked first and applied with *Apply*. Every
 key is optional and documented in the file; an unknown key or a value of the wrong type is
-shown on the screen, and that table runs on its defaults. Music and routes are picked up
-without a restart.
+shown on the screen, and that table runs on its defaults. A key that an older version of
+the app had and this one no longer uses is ignored (the Settings page drops it from the
+file at the next save). Music and routes are picked up without a restart.
 
 Uninstalling the app deletes this folder.
 
@@ -343,7 +344,7 @@ The page has:
 - the phone's sensors: how well the position is known, the compass, the light and the
   steering trim, with *Calibrate compass* (then drive or carry the car round one full
   circle) and *Reset steering trim* (after adjusting the servo or its linkage), and the
-  car's latest alert (an impact, a stall, the light changing);
+  car's latest alert (a stall, the light changing);
 - typed messages to speak, quick phrases, and an on/off switch for announcements;
 - music: situation music on/off, a track list, play/pause/stop, volume;
 - the **Headlight**: *Auto*, *On* and *Off* (the one in force is highlighted), and whether
@@ -540,7 +541,7 @@ simulator cannot be turned on while a VESC is connected (or before the app has l
                                                                    ▼
  GNSS (LocationManager) ── fix ──┐                        ┌─▶ safety governor ── command ──▶ VESC
  gyroscope, accelerometer,       │                        │   (people, room ahead,         (USB OTG)
- compass, barometer ─────────────┼──▶ navigator ── cmd ───┤    slope, light, impact,          │
+ compass, barometer ─────────────┼──▶ navigator ── cmd ───┤    slope, light,                  │
  VESC telemetry ── speed ────────┘    (Kalman filter,     │    emergency stop)                │
                                        route, detours)    │                                   │
  Xbox controller (Bluetooth) ── LB, sticks, B ── teleop ──┘                                   │
@@ -604,11 +605,6 @@ Every command to the VESC passes through it. Each cycle it takes the controller'
   the brakes' `brake_capacity` (3 m/s²): the governor plans with that share of `decel` and
   drives at most `max_speed` times its square root. On a 15 % slope down to a parked car the
   simulated car stopped 1.4 m short or more; planned as if level (no barometer), as close as 0.07 m.
-- **Impact.** The accelerometer, in the car's level frame: a deceleration of `impact_accel`
-  (8 m/s² over 30 ms) that the wheels confirm (they lose half their speed within 0.3 s) is a
-  collision with something the camera did not see. Emergency stop, said on the screen, the
-  website and by voice. Hard braking (4 m/s² at most) and bumps (which the wheels do not
-  confirm) stay below it.
 - **Stall.** Told to drive at `min_speed` or more while the wheels do not turn for
   `stall_time` (2 s; twice as long uphill): a kerb, a wall, too steep. A route pauses and
   says so; by controller the throttle is cut until the stick is let go, then it drives
@@ -733,8 +729,8 @@ dealt with:
 **The slope** comes from the barometer: the height gained over the last 8 m driven, slow but
 true, and from the phone's tilt, at once but including how the phone sits in its mount. The
 mount's tilt is learned from the two while driving. The slope makes the governor brake
-earlier downhill, gives the stall watch longer uphill, keeps hills from looking like
-impacts or stalls, and makes the odometry count horizontal metres. A phone without a
+earlier downhill, gives the stall watch longer uphill, and makes the odometry count
+horizontal metres. A phone without a
 barometer says "slope: not known (no barometer)", and the car drives as if level.
 
 **When the GPS is poor**, a running route waits: "waiting for GPS: ±12 m (needs 6 m)" while
@@ -1038,7 +1034,7 @@ No phone and no car were available. Everything ran on Linux (x86_64) without har
   and settings rather than a few examples. Every `robocar.toml` key with the wrong type,
   `nan`, `inf`, zero or negative; every way the emergency stop can be asked for; frames of
   every size and odd camera poses; people, cars and cones at every distance and offset;
-  impacts, stalls and wheel slip; damaged VESC frames; malformed and oversized website
+  stalls and wheel slip; damaged VESC frames; malformed and oversized website
   requests; malformed models; the model loading on one thread and running on another. About
   900 tests in all (`cargo test --workspace`); over 100 bugs they found were fixed, each
   with the test that found it.
@@ -1075,8 +1071,10 @@ What the software does not solve. Each is a decision for whoever drives the car.
   on a long side slope takes it for the phone's lean in the mount and learns some trim from
   it, which level ground takes back out.
 * **Kerbs are found by touching them.** The camera does not see them; the stall watch stops
-  the car after `stall_time` against one, and the impact watch after hitting something
-  hard. Neither prevents the touch.
+  the car after `stall_time` against one. It does not prevent the touch.
+* **Collisions are not detected.** The car does not notice hitting something it did not see
+  coming: the camera (people, cones, vehicles) and the stall watch are what protect it, and
+  the E-STOP is pressed by a person.
 * **A phone without a gyroscope** steers by the steering angle between fixes: heading
   errors grow faster, and in a bad GPS stretch the car waits sooner, up to 10 m off the
   route (in the simulation, after a 50 s stretch; it then turns back to the route and
@@ -1226,11 +1224,9 @@ computer.
     straight kerb on a map): the website's heading should be within about 10°. Note what the
     compass line says with the motor running hard: "disturbed (...)" there means the
     phone sits too close to the motor or the battery cables.
-19. **Impact and stall.** By controller at walking pace, drive gently into a cardboard box
-    held in place: "Impact!" and the emergency stop, or, if too soft for that, "Stalled"
-    within 2-4 s. Drive into a kerb: "Stalled" and the throttle cut until the stick is let
-    go. Drive hard over a bump and brake hard: no impact. If bumps trigger it, raise
-    `impact_accel`; if the box does not, the phone may sit loose in its mount.
+19. **Stall.** By controller at walking pace, drive gently into a cardboard box held in
+    place: "Stalled" within 2-4 s. Drive into a kerb: "Stalled" and the throttle cut until
+    the stick is let go.
 20. **Braking.** From 1 and 2 m/s to zero: measure the distance. `decel` must not be
     more than the car really does, `reaction_time` not less than its delay. `max_speed`
     (`[safety]`) and `turbo_speed` ship at 2.0 m/s; raise them only after measuring the

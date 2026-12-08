@@ -57,8 +57,8 @@ pub struct DriveSnapshot {
     /// The steering by the gyroscope: "steering trim +1.8°, learnt; gyro correction
     /// +0.2°" ("" = not heard).
     pub steering: String,
-    /// The last thing the car said about itself within 30 s (an impact, a stall, the
-    /// light changing); "" if none.
+    /// The last thing the car said about itself within 30 s (a stall, the light
+    /// changing); "" if none.
     pub alert: String,
     /// The headlight (the phone's flashlight): its switch and whether it is lit; None where
     /// there is none (a car without the app's camera, the tests' fakes).

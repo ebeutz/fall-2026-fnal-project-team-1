@@ -1,4 +1,4 @@
-//! The phone's other sensors in the loop: the accelerometer (impacts, stalls), the
+//! The phone's other sensors in the loop: the accelerometer and the stall watch, the
 //! magnetometer (the heading at the start) and the barometer (slopes), and the light (dusk
 //! falling during a route). The numbers printed are the ones in the README.
 
@@ -30,41 +30,31 @@ fn said(sim: &Sim, what: &str) -> Option<f64> {
 // ------------------------------------------------------------------------------------
 // The accelerometer.
 
-/// A post (a short piece of wall, 2 m wide: wider than the GPS is off) on the route, which the camera does not see: the car hits it at cruise speed.
-/// The accelerometer (confirmed by the wheels) engages the emergency stop, and the car
-/// says so. Without the accelerometer the motor pushes on until the stall watch stops it.
+/// A post (a short piece of wall, 2 m wide: wider than the GPS is off) on the route, which
+/// the camera does not see: the car hits it at cruise speed, the motor pushes on, and the
+/// stall watch pauses the route `stall_time` later and says so. The same with or without
+/// an accelerometer; nothing engages the emergency stop.
 #[test]
-fn an_impact_stops_the_car() {
-    for seed in 1..=3 {
-        let mut setup = straight_route(seed);
+fn a_post_on_the_route_is_a_stall() {
+    for (seed, imu) in [(1, imu()), (2, imu()), (3, imu()), (1, ImuModel::default())] {
+        let mut setup = Setup { imu, ..straight_route(seed) };
         setup.obstacles = vec![Obstacle::post((20.0, 0.0), 1.0)];
         let mut sim = Sim::new(setup);
         sim.run_until(40.0);
         let hit = sim.out.contact_speed.unwrap_or(f64::NAN);
         let at = sim.out.trace.iter().find(|s| s.gap <= 0.0).map_or(f64::NAN, |s| s.t);
-        let impact = said(&sim, "Impact!");
-        println!("post on the route, seed {seed}: hit at {hit:.2} m/s at {at:.1} s, \"Impact!\" at {:.2} s; then: {}", impact.unwrap_or(f64::NAN), sim.control.safety_status().reason);
-        assert!(impact.is_some_and(|t| t - at < 0.3), "{:?}", sim.out.alerts);
-        assert!(sim.control.governor.estop());
-        assert!(sim.control.safety_status().reason.starts_with("emergency stop: impact"), "{}", sim.control.safety_status().reason);
+        let stall = said(&sim, "Stalled");
+        println!("post on the route, seed {seed}, accelerometer {}: hit at {hit:.2} m/s at {at:.1} s, \"Stalled\" at {:.1} s", imu.enabled, stall.unwrap_or(f64::NAN));
+        assert!(stall.is_some_and(|t| t - at < 3.0), "{:?}", sim.out.alerts);
+        assert!(!sim.control.governor.estop());
         assert_eq!(sim.nav_mode(), mode::PAUSED);
-        assert!(sim.v == 0.0);
     }
-    // Without the accelerometer: stalled, two seconds of pushing later.
-    let mut setup = Setup { imu: ImuModel::default(), ..straight_route(1) };
-    setup.obstacles = vec![Obstacle::post((20.0, 0.0), 1.0)];
-    let mut sim = Sim::new(setup);
-    sim.run_until(40.0);
-    let at = sim.out.trace.iter().find(|s| s.gap <= 0.0).map_or(f64::NAN, |s| s.t);
-    let stall = said(&sim, "Stalled");
-    println!("post on the route, no accelerometer: hit at {at:.1} s, \"Stalled\" at {:.1} s", stall.unwrap_or(f64::NAN));
-    assert!(stall.is_some_and(|t| t - at < 3.0) && said(&sim, "Impact!").is_none());
 }
 
-/// Braking hard, bumps and the vibration of driving are not impacts: a person steps out in
-/// front of the car, the car brakes as hard as it can, on a rough road.
+/// Braking hard, bumps and the vibration of driving raise no alert (no stall): a person
+/// steps out in front of the car, the car brakes as hard as it can, on a rough road.
 #[test]
-fn hard_braking_is_not_an_impact() {
+fn hard_braking_on_a_rough_road_raises_no_alert() {
     for seed in 1..=3 {
         let mut setup = straight_route(seed);
         setup.imu.vibration = 1.0;
@@ -249,7 +239,7 @@ fn downhill_the_car_brakes_earlier() {
             gaps.push(sim.out.min_gap);
             touched += usize::from(sim.out.contact_speed.is_some());
             top = top.max(sim.out.trace.iter().filter(|s| s.pose.x > 15.0).map(|s| s.v).fold(0.0, f64::max));
-            assert!(said(&sim, "Impact").is_none() && said(&sim, "Stalled").is_none(), "{:?}", sim.out.alerts);
+            assert!(said(&sim, "Stalled").is_none(), "{:?}", sim.out.alerts);
         }
         let nearest = gaps.iter().cloned().fold(f64::INFINITY, f64::min);
         println!("15 % down at a parked car, {name:12}: top speed on the slope {top:.2} m/s, stopped >= {nearest:.2} m short of it, touched it {touched}/4");
@@ -259,7 +249,7 @@ fn downhill_the_car_brakes_earlier() {
     assert!(results[1].0 < results[0].0, "{results:?}");
 }
 
-/// Up a 15 % slope on a route: slower, more current, and no stall or impact taken for one;
+/// Up a 15 % slope on a route: slower, more current, and no stall taken for one;
 /// and down it on the way back. The slope is on the screen.
 #[test]
 fn hills_are_not_stalls() {

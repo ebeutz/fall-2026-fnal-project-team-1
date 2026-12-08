@@ -21,7 +21,7 @@
 //! leaves of `brake_capacity`, and the top speed is lowered by the square root of that
 //! share, so the car keeps its stopping distance on a hill; uphill it is not counted on. In
 //! the dark ([`Governor::set_light`]) the speed is limited for the camera's motion blur
-//! and the reaction time is longer. An emergency stop can carry its reason (an impact).
+//! and the reaction time is longer.
 //!
 //! The circles it checks are what the car really drives ([`Governor::set_steering`]): the
 //! one asked for, the one the car reaches when that is beyond its lock as the steering has
@@ -245,7 +245,6 @@ impl SafetyConfig {
         fix("stop_distance", &mut c.stop_distance, |v| !(v < 0.0), d.stop_distance);
         // NaN would switch these off (0 does, on purpose).
         fix("free_growth_rate", &mut c.free_growth_rate, |v| !v.is_nan(), d.free_growth_rate);
-        fix("impact_accel", &mut c.impact_accel, |v| !v.is_nan(), d.impact_accel);
         fix("stall_time", &mut c.stall_time, |v| !v.is_nan(), d.stall_time);
         // Not a positive number, the night's speed limit or the downhill braking is gone.
         let positive = |v: f64| v.is_finite() && v > 0.0;
@@ -339,8 +338,6 @@ pub struct Governor {
     grade: Option<f64>,
     /// The light's speed limit (m/s), added reaction time (s) and why.
     light: (f64, f64, String),
-    /// Why the emergency stop is on, if it was not a person's choice.
-    estop_why: String,
     /// The steering angles the car really reaches (right, left), rad, and the curvature it
     /// is driving now by the gyroscope (1/m), if known.
     reach: Option<(f64, f64)>,
@@ -383,7 +380,6 @@ impl Governor {
             reach: None,
             driven: None,
             light: (f64::INFINITY, 0.0, String::new()),
-            estop_why: String::new(),
             view: CameraView::default(),
         }
     }
@@ -434,12 +430,6 @@ impl Governor {
             }
             _ => 1.0,
         }
-    }
-
-    /// Engage the emergency stop for a reason the car found itself (an impact).
-    pub fn estop_because(&mut self, why: &str, now: f64) {
-        self.set_estop(true, now);
-        self.estop_why = why.to_string();
     }
 
     fn geometry(&self) -> CarGeometry {
@@ -506,9 +496,6 @@ impl Governor {
             }
         }
         self.estop = on;
-        if !on {
-            self.estop_why.clear();
-        }
     }
 
     /// One control cycle.
@@ -702,7 +689,6 @@ impl Governor {
             st::SLOW => format!("obstacle {:.1} m ahead: limited to {:.2} m/s", arc.unwrap_or(0.0), d.limit),
             st::NO_SCAN if d.limit > 0.0 => format!("the camera is not running: obstacles are not seen, limited to {:.2} m/s", d.limit),
             st::NO_SCAN => "the camera is not running: obstacles are not seen, not driving".to_string(),
-            st::ESTOP if !self.estop_why.is_empty() => format!("emergency stop: {}", self.estop_why),
             st::ESTOP => "emergency stop".to_string(),
             _ if self.light.0 < c.max_speed && requested.abs() > self.light.0 + 1e-9 => format!("{}: limited to {:.1} m/s", self.light.2, self.light.0),
             _ if !camera_ok => "camera detections unavailable: people are not checked".to_string(),
@@ -801,15 +787,6 @@ mod tests {
         g.set_light(0.0, 0.0, "");
         g.on_teleop(Cmd { speed: 2.0, steer: 0.0 }, 1.05);
         assert_eq!(g.tick(1.05).cmd.unwrap().speed, 2.0);
-        // An impact's emergency stop says why.
-        g.estop_because("impact at 1.2 m/s", 1.1);
-        g.on_teleop(Cmd { speed: 2.0, steer: 0.0 }, 1.1);
-        let o = g.tick(1.1);
-        assert_eq!((o.status.state, o.cmd.unwrap().speed), (st::ESTOP, 0.0));
-        assert_eq!(o.status.reason, "emergency stop: impact at 1.2 m/s");
-        g.set_estop(false, 1.2);
-        g.on_teleop(Cmd { speed: 2.0, steer: 0.0 }, 1.2);
-        assert_eq!(g.tick(1.2).status.reason, "");
     }
 
     #[test]
@@ -920,16 +897,15 @@ mod tests {
     }
 
     /// The emergency stop from every source the governor hears (the screen, the website,
-    /// the app going to the background, the controller's B: all `set_estop(true)`; an
-    /// impact: `estop_because`; the start: `estop_at_start`) holds the car at zero in both
+    /// the app going to the background, the controller's B: all `set_estop(true)`; the
+    /// start: `estop_at_start`) holds the car at zero in both
     /// directions, by controller and by route, with or without a camera, and sends that
     /// zero every cycle even when nobody commands. Only `set_estop(false)` lets go.
     #[test]
     fn the_emergency_stop_holds_whatever_asks_and_only_a_release_ends_it() {
         type Engage = fn(&mut Governor, f64);
-        let engage: [(&str, Engage); 3] = [
+        let engage: [(&str, Engage); 2] = [
             ("set_estop", |g, t| g.set_estop(true, t)),
-            ("impact", |g, t| g.estop_because("impact at 1.0 m/s", t)),
             ("estop_at_start", |_, _| {}),
         ];
         for (how, engage) in engage {
@@ -950,12 +926,10 @@ mod tests {
                 g.on_frame(Vec::new(), None, true, t, t);
                 assert_eq!(g.tick(t).cmd, Some(Cmd::default()), "{how} at {t}");
             }
-            // Engaging again changes nothing; the reason of an impact stays until the release.
+            // Engaging again changes nothing.
             g.set_estop(true, 10.0);
             assert!(g.estop());
-            if how == "impact" {
-                assert_eq!(g.tick(10.0).status.reason, "emergency stop: impact at 1.0 m/s");
-            }
+            assert_eq!(g.tick(10.0).status.reason, "emergency stop");
             g.set_estop(false, 10.05);
             g.on_frame(Vec::new(), None, true, 10.05, 10.05);
             assert_eq!(sent(&mut g, 1.0, 0.0, 10.05), 1.0, "{how}: released");
@@ -1319,7 +1293,7 @@ mod tests {
     type Set = fn(&mut SafetyConfig, f64);
 
     /// Every number in `[safety]`, to be set to anything.
-    pub(crate) const FIELDS: [(&str, Set); 30] = [
+    pub(crate) const FIELDS: [(&str, Set); 29] = [
         ("half_width", |c, v| c.half_width = v),
         ("margin", |c, v| c.margin = v),
         ("front_x", |c, v| c.front_x = v),
@@ -1343,7 +1317,6 @@ mod tests {
         ("vehicle_radius", |c, v| c.vehicle_radius = v),
         ("cone_radius", |c, v| c.cone_radius = v),
         ("other_radius", |c, v| c.other_radius = v),
-        ("impact_accel", |c, v| c.impact_accel = v),
         ("stall_time", |c, v| c.stall_time = v),
         ("blur_px", |c, v| c.blur_px = v),
         ("blur_distance", |c, v| c.blur_distance = v),

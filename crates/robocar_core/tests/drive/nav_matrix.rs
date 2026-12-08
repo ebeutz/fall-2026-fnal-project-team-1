@@ -311,7 +311,7 @@ fn cheap_and_biased_gyroscopes() {
 }
 
 /// A poor barometer (0.1 hPa of noise) in a storm (the pressure falling 3 hPa an hour)
-/// on level ground: no impact or stall taken from it, the slope shown within ±10 %, and the
+/// on level ground: no stall taken from it, the slope shown within ±10 %, and the
 /// route arrives. The bound is the barometer's own: 0.1 hPa is 0.8 m of height, low-passed
 /// over 1 s at 10 Hz about 0.2 m, so the difference over the 8 m window is about ±3 % (one
 /// sigma); the storm adds 0.6 % (0.006 hPa in the 7 s those 8 m take). 8 % (the unit test's

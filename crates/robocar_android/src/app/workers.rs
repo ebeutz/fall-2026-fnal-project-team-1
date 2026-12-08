@@ -161,7 +161,7 @@ fn detector_loop(s: Arc<Shared>, app: AndroidApp, cfg: DetectorConfig, model: Pa
 }
 
 /// The motion sensors into the car every 20 ms: the accelerometer with the gyroscope's yaw
-/// rate (`Car::on_imu`, about 100 samples a second; impacts, stalls, standing still, the
+/// rate (`Car::on_imu`, about 100 samples a second; wheel slip, standing still, the
 /// tilt), the magnetometer (`on_magnetic`, 50 a second) and the barometer (`on_pressure`,
 /// 10 a second). A phone whose accelerometer gives nothing (no gravity yet) still passes the
 /// gyroscope's yaw rate alone, in place of the steering-angle estimate.

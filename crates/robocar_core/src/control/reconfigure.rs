@@ -23,7 +23,7 @@ impl Control {
     /// Built again from `cfg`: the governor (engaged, with the camera's view it had), the
     /// navigator (with the route it had loaded, unless `[navigator] route` changed; its
     /// position estimate starts again from the next GPS fix), the obstacles' radii, the
-    /// impact and stall watch and the steering loop (with the trim and gain it had learnt,
+    /// stall watch and the steering loop (with the trim and gain it had learnt,
     /// while `learn_trim` stays on). Everything else is kept as it is.
     pub fn reconfigure(&mut self, cfg: Config, now: Instant) -> Result<(), String> {
         if !self.governor.estop() {

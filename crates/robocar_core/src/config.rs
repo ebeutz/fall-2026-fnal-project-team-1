@@ -10,7 +10,9 @@
 //! The same file holds other parts' tables (`[detector]`, `[audio]`, `[camera]`):
 //! [`Config::from_toml`] reads only its own and leaves the rest alone. A key it does not
 //! know inside one of its own tables is an error that names the key, so that a typo does
-//! not silently leave a safety setting at its default.
+//! not silently leave a safety setting at its default. The exceptions are the keys of
+//! [`RETIRED`]: settings the car no longer has, still in the copies of the file on phones
+//! (it is copied at the first start and never overwritten), read and ignored.
 
 use serde::{Deserialize, Serialize};
 
@@ -25,6 +27,17 @@ pub struct Config {
 
 /// The tables `Config` reads; every other top-level table belongs to somebody else.
 const TABLES: [&str; 4] = ["vesc", "teleop", "safety", "navigator"];
+
+/// Keys (table, key) that older shipped files have and the car no longer uses. A user's
+/// `robocar.toml` is copied from the APK once and kept, so they stay in it: whatever their
+/// value, they are ignored (no error, which would put the whole table on its defaults).
+/// The Settings page does not show them and drops them from the file when it saves.
+pub const RETIRED: [(&str, &str); 1] = [("safety", "impact_accel")];
+
+/// Whether `[table] key` is a retired key ([`RETIRED`]).
+pub fn retired(table: &str, key: &str) -> bool {
+    RETIRED.contains(&(table, key))
+}
 
 impl Config {
     /// Read the car's tables from the text of `robocar.toml`. Missing tables and keys take
@@ -57,6 +70,7 @@ impl Config {
                 errors.push(format!("robocar.toml: [{name}] is not a table"));
                 continue;
             };
+            let table = &table.iter().filter(|(k, _)| !retired(name, k)).map(|(k, v)| (k.clone(), v.clone())).collect::<toml::Table>();
             let read = match name {
                 "vesc" => parse(name, table).map(|t| cfg.vesc = t),
                 "teleop" => parse::<TeleopConfig>(name, table).and_then(TeleopConfig::validated).map(|t| cfg.teleop = t),
@@ -287,10 +301,6 @@ pub struct SafetyConfig {
     pub cone_radius: f64,
     /// Everything else the camera names (dogs, stop signs, ...).
     pub other_radius: f64,
-    /// A horizontal deceleration this hard (m/s², over 30 ms, from the phone's
-    /// accelerometer) that the wheels confirm is a collision: emergency stop. The camera
-    /// does not see walls and posts; hitting one is the first the car knows of it. 0: off.
-    pub impact_accel: f64,
     /// Told to drive at `min_speed` or more for this long without the wheels turning: the
     /// car is blocked (a kerb, a wall, too steep) and stops trying, s (twice as long
     /// uphill). 0: off.
@@ -347,7 +357,6 @@ impl Default for SafetyConfig {
             vehicle_radius: 1.0,
             cone_radius: 0.2,
             other_radius: 0.3,
-            impact_accel: 8.0,
             stall_time: 2.0,
             blur_px: 4.0,
             blur_distance: 4.0,
@@ -534,5 +543,24 @@ mod tests {
         // from_toml still refuses the file, with every table's error.
         let e = Config::from_toml("[teleop]\nmax_sped = 2.0\n[navigator]\ncruise_speed = nan\n").unwrap_err();
         assert!(e.contains("max_sped") && e.contains("cruise_speed"), "{e}");
+    }
+
+    /// A phone's own robocar.toml, copied from an older APK, still has `[safety]
+    /// impact_accel`: it loads without an error whatever its value, and the other
+    /// `[safety]` values in it are kept (an error would have put the table on its defaults).
+    #[test]
+    fn an_old_file_with_a_retired_key_loads_and_keeps_its_table() {
+        for value in ["8.0", "0", "12", "nan", "\"off\""] {
+            let text = format!("[safety]\ndecel = 1.5\nmax_speed = 1.2\nimpact_accel = {value}\nstall_time = 3.0\n");
+            let (c, errors) = Config::from_toml_tables(&text);
+            assert_eq!(errors, Vec::<String>::new(), "impact_accel = {value}");
+            assert_eq!((c.safety.decel, c.safety.max_speed, c.safety.stall_time), (1.5, 1.2, 3.0), "impact_accel = {value}");
+            assert!(Config::from_toml(&text).is_ok());
+        }
+        assert!(retired("safety", "impact_accel") && !retired("teleop", "impact_accel") && !retired("safety", "stall_time"));
+        // Only where it was: elsewhere it is an unknown key like any other.
+        assert!(Config::from_toml("[navigator]\nimpact_accel = 8.0\n").unwrap_err().contains("impact_accel"));
+        // Nothing writes it back.
+        assert!(!toml::to_string(&Config::default()).unwrap().contains("impact_accel"));
     }
 }

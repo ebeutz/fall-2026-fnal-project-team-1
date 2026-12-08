@@ -262,9 +262,9 @@ impl Default for Announcer {
 
 impl Announcer {
     /// The car has just said, in its own words, that the emergency stop is engaged
-    /// ("Simulation on. Emergency stop engaged; ...", "Impact! Emergency stop. ..."): the
-    /// "Emergency stop." for that engagement, if it comes within a few seconds, is not
-    /// said after it. Any other engagement still is.
+    /// ("Simulation on. Emergency stop engaged; ..."): the "Emergency stop." for that
+    /// engagement, if it comes within a few seconds, is not said after it. Any other
+    /// engagement still is.
     pub fn estop_told(&mut self, now: Instant) {
         self.estop_told = Some(now);
     }

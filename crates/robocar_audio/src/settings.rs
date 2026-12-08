@@ -44,6 +44,12 @@ pub trait ConfigApp: Send + Sync {
     fn apply(&self, running: &str, text: &str) -> Result<String, String>;
     /// How to restart the app, for settings that need it.
     fn restart_how(&self) -> String;
+    /// Whether `[table] key` is a setting an older version of the app had and this one
+    /// ignores (still in files copied from an older APK): not on the page, not a problem,
+    /// and dropped from the file when the page saves it.
+    fn retired(&self, _table: &str, _key: &str) -> bool {
+        false
+    }
 }
 
 /// How a key is edited on the page, from its default's type (or the shipped value's).
@@ -200,7 +206,7 @@ impl Settings {
             let mut ks: Vec<String> = keys(&a).into_iter().chain(keys(&b)).collect();
             ks.sort();
             ks.dedup();
-            for k in ks {
+            for k in ks.into_iter().filter(|k| !self.app.retired(&t, k)) {
                 let same = match (self.effective(&a, &t, &k), self.effective(&b, &t, &k)) {
                     (Some(x), Some(y)) => same_value(x, y),
                     (None, None) => true,
@@ -319,8 +325,19 @@ impl Settings {
             return Ok(Vec::new());
         }
         let new = edit::apply_changes(&text, &changes).map_err(|e| vec![Problem { text: e, ..Problem::default() }])?;
+        // Retired keys go with the save (said nowhere: they did nothing).
+        let new = edit::drop_keys(&new, &self.retired_keys(&new)).map_err(|e| vec![Problem { text: e, ..Problem::default() }])?;
         self.save_text(&new)?;
         Ok(changes.into_iter().map(|c| (c.table, c.key)).collect())
+    }
+
+    /// The retired keys ([`ConfigApp::retired`]) that `text` has, as (table, key).
+    pub fn retired_keys(&self, text: &str) -> Vec<(String, String)> {
+        let file = plain(text).unwrap_or_default();
+        file.iter()
+            .filter_map(|(t, v)| Some((t, v.as_table()?)))
+            .flat_map(|(t, keys)| keys.keys().filter(|k| self.app.retired(t, k)).map(move |k| (t.clone(), k.clone())))
+            .collect()
     }
 
     /// The file with `[table]` (or everything, `None`) as shipped.

@@ -15,15 +15,11 @@
 //!   heading between GPS courses is the integral of that reading).
 //! * **Wheel slip**: the wheels speeding up (or locking) faster than the car does. The
 //!   odometry is then trusted less until it grips again.
-//! * **Impacts**: a sharp horizontal deceleration while moving that the wheels confirm
-//!   (their speed falls with it). The camera does not see walls, kerbs or posts: hitting
-//!   one is the first sign of it. The car stops (emergency stop) and says so.
 //! * **Stalls**: the car is told to drive and does not move: blocked by something the
 //!   camera cannot see (a kerb, a wall, a slope too steep). It stops trying and says so.
 //!
 //! The phone's vibration in its mount is the main noise: a single 100 Hz sample can read
-//! several m/s² on a rough surface, so every decision here takes a few samples and, for an
-//! impact, the wheels' agreement.
+//! several m/s² on a rough surface, so every decision here takes a few samples.
 
 use std::collections::VecDeque;
 
@@ -66,7 +62,7 @@ impl LevelFrame {
         let cam_h = unit([cam[0] - along * up[0], cam[1] - along * up[1], cam[2] - along * up[2]])?;
         // The car's forward is the camera's turned back by the mount's yaw about up. A yaw
         // that is not a number (`nan` is valid TOML) made every axis NaN, and with them
-        // every reading: no impacts, no stalls, no standing still. Taken as 0 instead.
+        // every reading: no slip, no standing still. Taken as 0 instead.
         let mount_yaw = if mount_yaw.is_finite() { mount_yaw } else { 0.0 };
         let (c, s) = (mount_yaw.cos(), (-mount_yaw).sin());
         let ux = cross(up, cam_h);
@@ -105,9 +101,6 @@ impl LevelFrame {
 /// Thresholds of [`MotionWatch`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MotionParams {
-    /// Horizontal deceleration (m/s², over 30 ms) that counts as hitting something,
-    /// when the wheels confirm it; 0 = never.
-    pub impact_accel: f64,
     /// Driven for this long (s) at `min_speed` or more without moving: stalled; 0 = never.
     pub stall_time: f64,
     /// The lowest speed the VESC drives, m/s.
@@ -118,15 +111,13 @@ pub struct MotionParams {
 
 impl Default for MotionParams {
     fn default() -> Self {
-        MotionParams { impact_accel: 8.0, stall_time: 2.0, min_speed: 0.2, slip_accel: 2.0 }
+        MotionParams { stall_time: 2.0, min_speed: 0.2, slip_accel: 2.0 }
     }
 }
 
 /// Something [`MotionWatch`] noticed.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Motion {
-    /// Hit something at `speed` (m/s) with this deceleration (m/s²).
-    Impact { speed: f64, accel: f64 },
     /// Told to drive, does not move.
     Stalled,
     /// Standing still since `since`, with the gyroscope's mean reading (rad/s) and its
@@ -142,8 +133,6 @@ pub struct MotionWatch {
     imu: VecDeque<(f64, f64, f64, f64)>,
     /// Recent wheel speeds (t, m/s).
     wheels: VecDeque<(f64, f64)>,
-    /// A jolt waiting for the wheels to confirm it: (t, speed before, accel).
-    jolt: Option<(f64, f64, f64)>,
     still_since: Option<f64>,
     /// Gyro sum, sum of squares and count while standing.
     still_gyro: (f64, f64, u32),
@@ -164,11 +153,11 @@ impl MotionWatch {
     }
 
     /// One accelerometer/gyroscope sample in the level frame.
-    pub fn on_imu(&mut self, t: f64, accel: [f64; 3], yaw_rate: f64) -> Option<Motion> {
-        // A phone without a gyroscope (yaw_rate NaN) still has an accelerometer: impacts,
-        // slip and standing still are seen; the gyroscope's bias is not measured then.
+    pub fn on_imu(&mut self, t: f64, accel: [f64; 3], yaw_rate: f64) {
+        // A phone without a gyroscope (yaw_rate NaN) still has an accelerometer: slip and
+        // standing still are seen; the gyroscope's bias is not measured then.
         if !accel.iter().all(|a| a.is_finite()) {
-            return None;
+            return;
         }
         self.imu.push_back((t, accel[0], accel[1], yaw_rate));
         while self.imu.front().is_some_and(|s| s.0 < t - 1.0) {
@@ -180,23 +169,6 @@ impl MotionWatch {
             g.1 += yaw_rate * yaw_rate;
             g.2 += 1;
         }
-        // An impact: the mean of the last 30 ms against the direction of travel (or
-        // sideways), while the wheels turned.
-        let p = self.params;
-        let speed = self.speed_at(t - 0.1);
-        if p.impact_accel > 0.0 && speed.abs() > 0.3 && self.jolt.is_none() {
-            let recent: Vec<_> = self.imu.iter().filter(|s| s.0 > t - 0.03).collect();
-            if recent.len() >= 2 {
-                let n = recent.len() as f64;
-                let (f, l) = (recent.iter().map(|s| s.1).sum::<f64>() / n, recent.iter().map(|s| s.2).sum::<f64>() / n);
-                let against = -f * speed.signum();
-                let jolt = against.max(l.abs());
-                if jolt > p.impact_accel {
-                    self.jolt = Some((t, speed, jolt));
-                }
-            }
-        }
-        self.check_jolt(t)
     }
 
     /// The wheels' speed (VESC, m/s) at `t`, and the speed the car is asked to drive.
@@ -249,9 +221,6 @@ impl MotionWatch {
                 self.stalled = false;
             }
         }
-        if let Some(m) = self.check_jolt(t) {
-            return Some(m);
-        }
         // Standing for 2 s: the gyroscope's mean is its bias (once every 2 s).
         if let Some(since) = self.still_since {
             let (s, s2, n) = self.still_gyro;
@@ -284,10 +253,6 @@ impl MotionWatch {
         self.stalled
     }
 
-    fn speed_at(&self, t: f64) -> f64 {
-        self.wheels.iter().rev().find(|w| w.0 <= t).or(self.wheels.front()).map_or(0.0, |w| w.1)
-    }
-
     /// The accelerometer's spread and the gyroscope over the last 0.5 s are what a phone
     /// on a car at rest reads.
     fn quiet(&self, t: f64) -> bool {
@@ -300,22 +265,6 @@ impl MotionWatch {
         let (mf, ml) = (s.iter().map(|x| x.1).sum::<f64>() / n, s.iter().map(|x| x.2).sum::<f64>() / n);
         let var = s.iter().map(|x| (x.1 - mf).powi(2) + (x.2 - ml).powi(2)).sum::<f64>() / n;
         var.sqrt() < 0.3 && mf.hypot(ml) < 0.3 && s.iter().all(|x| !x.3.is_finite() || x.3.abs() < 0.05)
-    }
-
-    /// A jolt is an impact when the wheels lost half their speed (or 0.5 m/s) within
-    /// 0.3 s of it: a bump in the road shakes the phone, a wall stops the car.
-    fn check_jolt(&mut self, t: f64) -> Option<Motion> {
-        let (at, before, accel) = self.jolt?;
-        let now = self.wheels.back().map_or(before, |w| w.1);
-        let lost = before.abs() - now.abs();
-        if lost >= (0.5 * before.abs()).min(0.5) && self.wheels.back().is_some_and(|w| w.0 > at) {
-            self.jolt = None;
-            return Some(Motion::Impact { speed: before.abs(), accel });
-        }
-        if t - at > 0.3 {
-            self.jolt = None;
-        }
-        None
     }
 }
 
@@ -372,7 +321,7 @@ mod tests {
         let mut t = from;
         let mut k = 0u64;
         while t < until {
-            out.extend(w.on_imu(t, accel(t), 0.001));
+            w.on_imu(t, accel(t), 0.001);
             if k % 5 == 0 {
                 out.extend(w.on_wheels(t, speed(t), asked));
             }
@@ -380,20 +329,6 @@ mod tests {
             t += 0.01;
         }
         out
-    }
-
-    #[test]
-    fn a_wall_is_an_impact_a_bump_is_not() {
-        let mut w = MotionWatch::new(MotionParams::default());
-        // Driving at 1.5 m/s with vibration spikes of 12 m/s² on single samples.
-        let ms = feed(&mut w, 0.0, 3.0, |_| 1.5, |t| [if (t * 100.0) as u64 % 37 == 0 { -12.0 } else { 0.0 }, 0.0, 0.0], 1.5);
-        assert!(ms.iter().all(|m| !matches!(m, Motion::Impact { .. })), "{ms:?}");
-        // A bump: 30 ms of -10 m/s², the wheels go on.
-        let ms = feed(&mut w, 3.0, 4.0, |_| 1.5, |t| [if (3.5..3.53).contains(&t) { -10.0 } else { 0.0 }, 0.0, 0.0], 1.5);
-        assert!(ms.iter().all(|m| !matches!(m, Motion::Impact { .. })), "{ms:?}");
-        // A wall at 4.5 s: -40 m/s² for 40 ms and the wheels stop.
-        let ms = feed(&mut w, 4.0, 5.0, |t| if t < 4.52 { 1.5 } else { 0.0 }, |t| [if (4.5..4.54).contains(&t) { -40.0 } else { 0.0 }, 0.0, 0.0], 1.5);
-        assert!(ms.iter().any(|m| matches!(m, Motion::Impact { speed, .. } if (*speed - 1.5).abs() < 1e-9)), "{ms:?}");
     }
 
     #[test]
@@ -447,7 +382,7 @@ mod tests {
         let mut out = Vec::new();
         for k in 0..400 {
             let t = k as f64 * 0.01;
-            out.extend(w.on_imu(t, [0.0; 3], f64::NAN));
+            w.on_imu(t, [0.0; 3], f64::NAN);
             if k % 5 == 0 {
                 out.extend(w.on_wheels(t, 0.0, 0.0));
             }
@@ -464,8 +399,8 @@ mod tests {
         let mut out = Vec::new();
         for k in 0..300 {
             let t = k as f64 * 0.01;
-            out.extend(w.on_imu(t, [n, 0.0, 0.0], 0.0));
-            out.extend(w.on_imu(t, [0.0, i, 0.0], 0.0));
+            w.on_imu(t, [n, 0.0, 0.0], 0.0);
+            w.on_imu(t, [0.0, i, 0.0], 0.0);
             out.extend(w.on_wheels(t, n, 1.0));
             out.extend(w.on_wheels(t, i, 1.0));
             out.extend(w.on_wheels(t, 0.0, n));
@@ -481,23 +416,12 @@ mod tests {
         assert_eq!(LevelFrame::new([0.0, 9.8, 0.0], i), LevelFrame::new([0.0, 9.8, 0.0], 0.0));
     }
 
-    /// The phone mounted turned (its forward is the car's left): a wall still stops the
-    /// car, as a jolt sideways.
+    /// A stall time of 0 switches the stall watch off.
     #[test]
-    fn an_impact_with_the_phone_turned_in_its_mount() {
-        let mut w = MotionWatch::new(MotionParams::default());
+    fn stall_watch_switched_off() {
+        let mut w = MotionWatch::new(MotionParams { stall_time: 0.0, ..MotionParams::default() });
         feed(&mut w, 0.0, 1.0, |_| 1.5, |_| [0.0; 3], 1.5);
-        let ms = feed(&mut w, 1.0, 2.0, |t| if t < 1.52 { 1.5 } else { 0.0 }, |t| [0.0, if (1.5..1.54).contains(&t) { 40.0 } else { 0.0 }, 0.0], 1.5);
-        assert!(ms.iter().any(|m| matches!(m, Motion::Impact { .. })), "{ms:?}");
-    }
-
-    /// A stall time of 0 switches the stall watch off; an impact threshold of 0 the impact
-    /// watch.
-    #[test]
-    fn watches_switched_off() {
-        let mut w = MotionWatch::new(MotionParams { stall_time: 0.0, impact_accel: 0.0, ..MotionParams::default() });
-        feed(&mut w, 0.0, 1.0, |_| 1.5, |_| [0.0; 3], 1.5);
-        let ms = feed(&mut w, 1.0, 10.0, |t| if t < 1.52 { 1.5 } else { 0.0 }, |t| [if (1.5..1.54).contains(&t) { -40.0 } else { 0.0 }, 0.0, 0.0], 1.5);
+        let ms = feed(&mut w, 1.0, 10.0, |t| if t < 1.52 { 1.5 } else { 0.0 }, |_| [0.0; 3], 1.5);
         assert!(ms.iter().all(|m| matches!(m, Motion::Standing { .. })), "{ms:?}");
     }
 }

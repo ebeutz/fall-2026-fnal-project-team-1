@@ -449,6 +449,48 @@ fn the_file_is_downloaded_and_uploaded() {
     assert_eq!(r.file_text(), mine);
 }
 
+/// A phone's own robocar.toml, copied from an older APK, still has `[safety]
+/// impact_accel`, a setting the car no longer has (the file is never overwritten). The app
+/// loads it without a complaint and keeps the rest of `[safety]`; the page neither shows it
+/// nor calls it an error; saving the form drops it (with its comment) and changes nothing
+/// else; the text editor and an upload accept a file that still has it.
+#[test]
+fn an_old_file_with_a_retired_key_is_accepted_and_dropped_at_the_next_save() {
+    let r = rig("set-retired");
+    let retired = "# The phone's accelerometer: a deceleration this hard (m/s^2, over 30 ms) that the wheels\n# confirm (they lose half their speed within 0.3 s) is a collision with something the\n# camera did not see: emergency stop, said on the screen, the website and by voice.\n# Braking (at most 4 m/s^2) and bumps stay below it. 0: off.\nimpact_accel = 8.0\n";
+    let stall = "# Told to drive at min_speed or more";
+    assert_eq!(robocar_config::SHIPPED.matches(stall).count(), 1);
+    let mine = robocar_config::SHIPPED.replacen("\ndecel = 1.0\n", "\ndecel = 1.2\n", 1).replacen("\ncone_radius = 0.2\n", "\ncone_radius = 0.25\n", 1);
+    let old = mine.replacen(stall, &format!("{retired}{stall}"), 1);
+    assert!(old.contains("\nimpact_accel = 8.0\n"));
+    assert_eq!(robocar_config::check(&old), Vec::<String>::new());
+    let loaded = robocar_config::load(&old);
+    assert_eq!((loaded.core.safety.decel, loaded.core.safety.cone_radius), (1.2, 0.25), "the rest of [safety] is kept");
+    std::fs::write(&r.file, &old).unwrap();
+
+    let page = r.get("/settings").text();
+    let settings = &page[..page.find("id=\"advanced\"").unwrap()];
+    assert!(!settings.contains("impact_accel") && !settings.contains("which the app does not know"), "not shown, no error");
+    assert!(field(&page, "safety", "decel").contains("value=\"1.2\""));
+
+    // A save of the form: the change, and the retired key gone with its comment.
+    let after = r.submit("/settings", &page_form(&page, &[("teleop.max_speed", "0.7")]));
+    assert_eq!(shown_message(&after), "Saved: [teleop] max_speed. Apply to put it in force.");
+    assert_eq!(r.file_text(), mine.replacen("max_speed = 1.0", "max_speed = 0.7", 1));
+    assert_eq!(std::fs::read_to_string(r.backup()).unwrap(), old);
+    assert!(!after[..after.find("id=\"advanced\"").unwrap()].contains("impact_accel"));
+
+    // The whole file as text, and as an upload: saved as it is.
+    let after = r.submit("/settings/text", &format!("text={}", enc(&old)));
+    assert!(shown_message(&after).starts_with("Saved the whole file"), "{}", shown_message(&after));
+    assert_eq!(r.file_text(), old);
+    std::fs::write(&r.file, robocar_config::SHIPPED).unwrap();
+    let reply = r.multipart("/settings/upload", &[("file", Some("robocar.toml"), old.as_bytes())]);
+    assert_eq!(reply.status, 303);
+    assert!(shown_message(&r.get("/settings?r=1").text()).starts_with("Saved"));
+    assert_eq!(r.file_text(), old);
+}
+
 /// Restoring the shipped values asks first; one table, or the whole file.
 #[test]
 fn shipped_values_are_restored_after_a_confirmation() {

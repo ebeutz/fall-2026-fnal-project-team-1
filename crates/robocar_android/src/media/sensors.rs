@@ -10,7 +10,7 @@
 //! gravity and the mount's yaw, `camera_yaw_deg`) and queued for the app to pass on:
 //! - `Imu`: the acceleration without gravity (the raw accelerometer less the gravity
 //!   sensor, or less its own 1 s low-pass on a phone without one, which then loses a
-//!   steady acceleration after about a second: impacts and jolts are still seen), the yaw
+//!   steady acceleration after about a second: wheel slip is still seen), the yaw
 //!   rate and the camera's pitch, one per accelerometer sample (100 Hz);
 //! - `Magnetic`: the magnetometer, 50 Hz. The uncalibrated sensor where there is one:
 //!   Android's own calibration assumes a phone that turns freely in a constant field, and
@@ -328,7 +328,7 @@ mod ndk {
     use std::sync::atomic::Ordering;
     use std::time::Instant;
 
-    /// 100 Hz: plenty for 20 Hz odometry and for a 30 ms impact, and under Android 12's
+    /// 100 Hz: plenty for 20 Hz odometry and for wheel slip, and under Android 12's
     /// 200 Hz cap for apps without HIGH_SAMPLING_RATE_SENSORS.
     const PERIOD_US: i32 = 10_000;
     /// The compass: 50 Hz (also under Android 12's cap for magnetometers).

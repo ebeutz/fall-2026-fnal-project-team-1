@@ -177,6 +177,22 @@ pub fn apply_changes(text: &str, changes: &[Change]) -> Result<String, String> {
     Ok(doc.to_string())
 }
 
+/// `text` without the keys `keys` (table, key), each with the comment above it, which
+/// describes it (no comment line is left for it, as `remove` leaves one for an optional
+/// key). Err when the file is not TOML.
+pub fn drop_keys(text: &str, keys: &[(String, String)]) -> Result<String, String> {
+    if keys.is_empty() {
+        return Ok(text.to_string());
+    }
+    let mut doc: DocumentMut = without_bom(text).parse().map_err(|e: toml_edit::TomlError| format!("robocar.toml: {}", e.message()))?;
+    for (table, key) in keys {
+        if let Some(t) = doc.get_mut(table).and_then(Item::as_table_mut) {
+            t.remove(key);
+        }
+    }
+    Ok(doc.to_string())
+}
+
 /// `text` with `[table]` as the shipped file has it (its comments and values). Err when
 /// the user's file is not TOML (restore the whole file then).
 pub fn restore_table(text: &str, shipped: &str, table: &str) -> Result<String, String> {
@@ -237,6 +253,14 @@ mod tests {
         // NaN is written as TOML's nan, for the loaders to refuse.
         let out = apply_changes(FILE, &[ch("a", "x", Some(toml::Value::Float(f64::NAN)))]).unwrap();
         assert!(out.contains("x = nan  # trailing"), "{out}");
+    }
+
+    #[test]
+    fn dropping_a_key_takes_its_comment() {
+        assert_eq!(drop_keys(FILE, &[]).unwrap(), FILE);
+        let out = drop_keys(FILE, &[("a".into(), "x".into()), ("b".into(), "nothing".into()), ("c".into(), "x".into())]).unwrap();
+        assert_eq!(out, FILE.replace("# Speed (m/s).\nx = 1.0  # trailing\n", ""));
+        assert!(drop_keys("[a\n", &[("a".into(), "x".into())]).is_err());
     }
 
     #[test]

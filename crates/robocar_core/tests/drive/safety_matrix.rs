@@ -481,8 +481,8 @@ fn a_wider_camera_drives_tighter_turns() {
 // The emergency stop.
 
 /// The emergency stop by each source while driving by hand at 2.5 m/s (the website and the
-/// screen, B, the app going to the background: all the same call; an impact; on at the
-/// start): the car stops, B cannot release it, and only a release lets the controller
+/// screen, B, the app going to the background: all the same call; on at the start): the
+/// car stops, B cannot release it, and only a release lets the controller
 /// drive again.
 #[test]
 fn the_emergency_stop_by_hand_from_every_source() {
@@ -513,59 +513,11 @@ fn the_emergency_stop_by_hand_from_every_source() {
     }
 }
 
-/// An impact (a post the camera does not see) at 1 m/s by hand: the emergency stop, the
-/// car says so, and the controller drives again only after a release.
-#[test]
-fn an_impact_by_hand_holds_until_released() {
-    fn stick(t: f64) -> Option<(f64, f64)> {
-        (t >= 1.0).then_some((1.0, 0.0))
-    }
-    let setup = Setup { teleop: Some(stick), imu: imu(), obstacles: vec![Obstacle::post((8.0, 0.0), 0.1)], events: vec![(14.0, Event::Estop(false))], ..Default::default() };
-    let mut sim = Sim::new(setup);
-    sim.run_until(13.0);
-    let impact = said(&sim, "Impact!");
-    println!("post hit by hand at 1 m/s: \"Impact!\" at {impact:?}, {}", sim.control.safety_status().reason);
-    assert!(impact.is_some() && sim.control.governor.estop() && sim.v == 0.0);
-    // Released (whoever releases has looked): the stick is still forward, into the post;
-    // the car pushes against it and the stall watch cuts the throttle.
-    sim.run_until(20.0);
-    assert!(!sim.control.governor.estop());
-}
-
 // ------------------------------------------------------------------------------------
-// Impacts and stalls: what they are and what they are not.
-
-/// A fast, tight turn is not an impact: at turbo speed and full lock the car's sideways
-/// acceleration (v²/r, about 8 m/s² at 3 m/s on a 1.1 m circle) is as large as a jolt, and
-/// letting go of the stick in the turn loses half the wheels' speed within 0.3 s, which is
-/// what confirms an impact.
-#[test]
-fn a_fast_tight_turn_is_not_an_impact() {
-    fn turn(t: f64) -> Option<(f64, f64)> {
-        (1.0..6.0).contains(&t).then_some((3.0, 0.4))
-    }
-    fn turn_right(t: f64) -> Option<(f64, f64)> {
-        (1.0..6.0).contains(&t).then_some((3.0, -0.4))
-    }
-    for (name, stick) in [("left", turn as Stick), ("right", turn_right)] {
-        for seed in 1..=3 {
-            // As shipped (`blind_turns` off) the car does not drive this turn at all (the
-            // camera sees none of it); the impact watch must not take it for one when it is.
-            let mut setup = Setup { seed, teleop: Some(stick), imu: imu(), ..Default::default() };
-            setup.cfg.safety.blind_turns = true;
-            let mut sim = Sim::new(setup);
-            sim.run_until(10.0);
-            let lateral = sim.out.trace.iter().filter(|s| s.t > 3.0 && s.t < 6.0).map(|s| s.v * s.v * s.steer.tan().abs() / 0.33).fold(0.0, f64::max);
-            println!("full lock {name} at 3 m/s, seed {seed}, then let go: sideways {lateral:.1} m/s², alerts {:?}", sim.out.alerts);
-            assert!(said(&sim, "Impact").is_none() && !sim.control.governor.estop(), "{:?}", sim.out.alerts);
-            assert!(lateral > 6.0, "{lateral}");
-        }
-    }
-}
+// Stalls: what they are and what they are not.
 
 /// Up a 15 % slope the stall watch waits twice as long (the motor needs longer to get
-/// going); on the level `stall_time`. The car crawls (0.25 m/s, below the impact watch's
-/// 0.3 m/s) and is held (a kerb). A wall (a post the camera does not see) touched at a crawl
+/// going); on the level `stall_time`. The car crawls (0.25 m/s) and is held (a kerb). A wall (a post the camera does not see) touched at a crawl
 /// is found the same way, and by controller the throttle is cut until let go.
 #[test]
 fn stalls_on_a_slope_and_against_a_wall() {
@@ -593,7 +545,6 @@ fn stalls_on_a_slope_and_against_a_wall() {
         sim.run_until(25.0);
         let stall = said(&sim, "Stalled").map(|t| t - 13.0);
         println!("crawling, held at 13 s, {name} (\"{slope}\"): \"Stalled\" {stall:?} s later, alerts {:?}", sim.out.alerts);
-        assert!(said(&sim, "Impact").is_none());
         when.push(stall);
     }
     let (level, up) = (when[0].expect("level"), when[1].expect("uphill"));
@@ -605,7 +556,7 @@ fn stalls_on_a_slope_and_against_a_wall() {
     sim.run_until(20.0);
     let touched = sim.out.trace.iter().find(|s| s.gap <= 0.0).map(|s| s.t);
     let stall = said(&sim, "Stalled");
-    println!("a wall at a crawl: touched at {touched:?} s, \"Stalled\" at {stall:?}, impact: {:?}", said(&sim, "Impact"));
+    println!("a wall at a crawl: touched at {touched:?} s, \"Stalled\" at {stall:?}");
     assert!(stall.is_some_and(|s| touched.is_some_and(|t| s - t < 3.0)), "{:?}", sim.out.alerts);
     assert!(sim.control.safety_status().reason.starts_with("stalled"), "{}", sim.control.safety_status().reason);
 }
@@ -630,10 +581,10 @@ fn standing_still_is_not_a_stall_whatever_min_speed_is() {
 }
 
 /// The wheels spin for a moment (wet grass, gravel: the odometry reads three times the true
-/// speed for half a second while the car speeds up): not an impact, not a stall, and the car
-/// still stops for a parked car ahead.
+/// speed for half a second while the car speeds up): not a stall, and the car still stops
+/// for a parked car ahead.
 #[test]
-fn wheel_slip_is_neither_an_impact_nor_a_stall() {
+fn wheel_slip_is_not_a_stall() {
     for seed in 1..=3 {
         let setup = Setup { seed, teleop: Some(at_20), imu: imu(), gyro: true_gyro(), slip: vec![(1.2, 1.7, 3.0), (4.0, 4.3, 2.0)], obstacles: vec![Obstacle::vehicle((20.0, 0.0))], ..Default::default() };
         let mut sim = Sim::new(setup);
@@ -660,7 +611,6 @@ fn uphill_at_a_parked_car() {
         sim.run_until(30.0);
         println!("15 % up at a parked car at {speed} m/s: stopped {:.2} m short, alerts {:?}", sim.out.min_gap, sim.out.alerts);
         assert!(sim.out.contact_speed.is_none() && sim.out.min_gap > 0.2);
-        assert!(said(&sim, "Impact").is_none());
     }
 }
 

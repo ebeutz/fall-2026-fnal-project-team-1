@@ -349,22 +349,6 @@ fn the_emergency_stop_from_each_source() {
     r.assert_clean("E-STOP");
 }
 
-/// An impact the camera did not see (a post, as a wall): the accelerometer's emergency
-/// stop, said and shown.
-#[test]
-fn an_impact_engages_the_stop() {
-    let mut r = armed(Opts::default(), None);
-    r.place(Obstacle::post((6.0, 0.0), 0.1));
-    r.stick(Some((1.0, 0.0)));
-    assert!(r.run_until(10.0, |r| r.car.snapshot().estop), "{}", r.snap.safety_reason);
-    r.run(1.0);
-    assert_eq!(r.speed(), 0.0);
-    assert!(r.snap.safety_reason.contains("impact"), "{}", r.snap.safety_reason);
-    assert!(r.voice.said("Impact! Emergency stop."), "{:?}", lock(&r.voice.said));
-    println!("into a post at 1 m/s: {:?}", r.watch.contacts);
-    r.assert_clean("impact");
-}
-
 /// A real person in front of the phone's camera (who stays where they are relative to the
 /// phone, as the simulated car does not move the phone): within `person_stop_distance`
 /// (3 m) the car stops, says so and goes on once they leave; further away it drives at

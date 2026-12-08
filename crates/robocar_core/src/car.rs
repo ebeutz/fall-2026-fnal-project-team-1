@@ -65,8 +65,8 @@ fn save(dir: &std::path::Path, file: &str, text: String) {
 }
 
 /// Whether `text` tells that the emergency stop is engaged ("Simulation on. Emergency stop
-/// engaged; ...", "Impact! Emergency stop. ..."): said by the car, the announcer's own
-/// "Emergency stop." for the same stop would only repeat it.
+/// engaged; ..."): said by the car, the announcer's own "Emergency stop." for the same stop
+/// would only repeat it.
 fn tells_of_estop(text: &str) -> bool {
     let t = text.to_lowercase();
     t.contains("emergency stop") && !t.contains("emergency stop released")
@@ -97,7 +97,7 @@ struct Reported {
     pad: Option<(Gamepad, Instant)>,
     vesc_volts: Option<(f64, Instant)>,
     firmware: Option<String>,
-    /// The last thing the car said about itself (an impact, a stall, the light), and when.
+    /// The last thing the car said about itself (a stall, the light), and when.
     alert: Option<(String, Instant)>,
     /// The phone's sensors (position, compass, slope, light), for the screen.
     sensors: Vec<String>,
@@ -1070,7 +1070,7 @@ mod tests {
     fn the_cars_own_sentences_read_as_sentences() {
         use robocar_autonomy::audio_policy::sentence_problem;
         let all = crate::control::every_alert();
-        assert_eq!(all.len(), 18, "{all:#?}");
+        assert_eq!(all.len(), 17, "{all:#?}");
         for text in all {
             assert_eq!(sentence_problem(&text), None);
         }

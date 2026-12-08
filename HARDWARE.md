@@ -26,8 +26,8 @@ replaced the Raspberry Pi 5, the OAK-D Lite camera, the GNSS receiver and the LD
   precise location permission.
 - **Gravity sensor (or accelerometer) and gyroscope**: the camera's tilt, which way up the
   picture is, and the car's turn rate for the navigator. Without a gyroscope the turn rate
-  comes from the steering angle, as on the Pi. The accelerometer also finds impacts and
-  wheel slip.
+  comes from the steering angle, as on the Pi. The accelerometer also finds wheel slip
+  and whether the car stands still.
 - **Magnetometer (compass), barometer, light sensor**, where the phone has them: the
   heading before the car moves, the slope (earlier braking downhill), and a check on the
   camera's own measure of the light. The screen says which are missing (`sensors: ...;

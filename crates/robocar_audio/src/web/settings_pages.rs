@@ -290,9 +290,9 @@ impl App {
                 }
                 out += "</div>";
             }
-            // Keys of the file the app does not know.
+            // Keys of the file the app does not know (a retired one it ignores: not shown).
             if let Some(ft) = file.get(&t.name).and_then(|v| v.as_table()) {
-                for (k, v) in ft.iter().filter(|(k, _)| s.schema.key(&t.name, k).is_none()) {
+                for (k, v) in ft.iter().filter(|(k, _)| s.schema.key(&t.name, k).is_none() && !s.app().retired(&t.name, k)) {
                     let _ = write!(out, "<p class=\"err\">Your file has <code>{}</code> = <code>{}</code>, which the app does not know (an error): remove it under <a href=\"#advanced\">Edit the whole file</a>.</p>", escape_html(k), escape_html(&value_shown(v)));
                 }
             }

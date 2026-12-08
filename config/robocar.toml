@@ -127,11 +127,6 @@ other_radius = 0.3
 # How fast the free room ahead may grow from one frame to the next (m/s), so one missed
 # detection does not let the car lunge forward.
 free_growth_rate = 2.0
-# The phone's accelerometer: a deceleration this hard (m/s^2, over 30 ms) that the wheels
-# confirm (they lose half their speed within 0.3 s) is a collision with something the
-# camera did not see: emergency stop, said on the screen, the website and by voice.
-# Braking (at most 4 m/s^2) and bumps stay below it. 0: off.
-impact_accel = 8.0
 # Told to drive at min_speed or more while the wheels do not turn for this long (s; twice
 # as long uphill): stalled (a kerb, a wall, too steep). The route pauses; by hand the
 # throttle is cut until the stick is let go. 0: off.

@@ -9,8 +9,8 @@
 //!
 //! The phone's own sensors, new on the phone, come in here too:
 //! * the accelerometer and gyroscope ([`Control::on_imu`]): standing still (the gyroscope's
-//!   bias), wheel slip, impacts (emergency stop) and stalls (the route pauses, the
-//!   controller's throttle is ignored until released), see `robocar_autonomy::inertial`;
+//!   bias), wheel slip and stalls (the route pauses, the controller's throttle is ignored
+//!   until released), see `robocar_autonomy::inertial`;
 //! * the magnetometer ([`Control::on_magnetic`]): a heading before the car has moved, see
 //!   `robocar_autonomy::compass`;
 //! * the barometer ([`Control::on_pressure`]) with the tilt: the slope, for braking
@@ -18,7 +18,7 @@
 //! * the light ([`Control::on_lighting`]): slower in the dark, routes wait when it is too
 //!   dark for the camera, see `robocar_autonomy::lighting`.
 //!
-//! What the car should say about them (an impact, a stall, the light changing) is queued
+//! What the car should say about them (a stall, the light changing) is queued
 //! in [`Control::take_alerts`] for the voice, the screen and the website.
 //!
 //! Last in each cycle, the steering by the gyroscope (`robocar_autonomy::steering`): the
@@ -36,7 +36,7 @@ use crate::remote::{Remote, RemoteInput, RemoteView};
 use crate::teleop::Teleop;
 use robocar_autonomy::compass::{Compass, CompassParams, Reference};
 use robocar_autonomy::grade::Grade;
-use robocar_autonomy::inertial::{Motion, MotionParams, MotionWatch, G};
+use robocar_autonomy::inertial::{Motion, MotionParams, MotionWatch};
 use robocar_autonomy::lighting::{blur_speed, Light, LightWatch};
 use robocar_autonomy::steering::{HeadingHold, SideSlope, SteerInput, SteeringLoop, SteeringParams};
 use std::path::PathBuf;
@@ -95,7 +95,6 @@ pub struct Control {
 const BLIND_REPEAT: f64 = 10.0;
 
 /// What the car says (and shows) when something happens to it.
-const IMPACT_ALERT: &str = "Impact! Emergency stop. Something the camera did not see?";
 const STALL_ALERT: &str = "Stalled: the car does not move. Stopping.";
 const BLIND_ALERT: &str = "Turning blind: straighten the wheels.";
 const STEERING_ALERT: &str = "Steering: the gyroscope turns against the steering; correction off until 'reset steering'.";
@@ -117,7 +116,7 @@ fn light_alert(class: Light, torch: bool) -> &'static str {
 pub(crate) fn every_alert() -> Vec<String> {
     let lights = [Light::Day, Light::Dusk, Light::Night, Light::TooDark].into_iter().flat_map(|l| [light_alert(l, false), light_alert(l, true)]);
     let headlight = crate::headlight::every_sentence();
-    let mut all: Vec<String> = lights.chain([IMPACT_ALERT, STALL_ALERT, BLIND_ALERT, STEERING_ALERT, crate::remote::WEB_DRIVING_ALERT, crate::remote::WEB_GONE_ALERT]).chain(headlight).map(str::to_string).collect();
+    let mut all: Vec<String> = lights.chain([STALL_ALERT, BLIND_ALERT, STEERING_ALERT, crate::remote::WEB_DRIVING_ALERT, crate::remote::WEB_GONE_ALERT]).chain(headlight).map(str::to_string).collect();
     all.sort();
     all.dedup();
     all
@@ -148,8 +147,8 @@ impl Control {
     /// the clock: any Instant before every one passed in.
     pub fn new(mut cfg: Config, routes: PathBuf, epoch: Instant) -> Control {
         // Every part reads the safety settings as the governor does: a value that would
-        // take a limit away is the shipped one (the obstacles' radii, the impact and stall
-        // watch, the night's limits).
+        // take a limit away is the shipped one (the obstacles' radii, the stall watch, the
+        // night's limits).
         cfg.safety = cfg.safety.checked();
         // The steering's reach comes from the servo's stops: as the VESC driver reads them.
         cfg.vesc = cfg.vesc.checked();
@@ -172,7 +171,6 @@ impl Control {
             // nothing asked was "stalled" after `stall_time`, said so and paused its route.
             // Less than STALL_MIN_SPEED is not driving, whatever the VESC can do.
             motion: MotionWatch::new(MotionParams {
-                impact_accel: cfg.safety.impact_accel,
                 stall_time: cfg.safety.stall_time,
                 min_speed: cfg.safety.min_speed.max(STALL_MIN_SPEED),
                 ..MotionParams::default()
@@ -225,9 +223,7 @@ impl Control {
         }
         self.grade.on_tilt(t, s.pitch);
         self.side.on_roll(t, s.roll);
-        if let Some(m) = self.motion.on_imu(t, s.accel, s.yaw_rate) {
-            self.on_motion(m, t);
-        }
+        self.motion.on_imu(t, s.accel, s.yaw_rate);
     }
 
     /// A magnetometer sample in the car's level frame.
@@ -284,14 +280,6 @@ impl Control {
 
     fn on_motion(&mut self, m: Motion, t: f64) {
         match m {
-            Motion::Impact { speed, accel } => {
-                if !self.governor.estop() {
-                    let why = format!("impact at {speed:.1} m/s ({:.1} g): something the camera did not see?", accel / G);
-                    self.governor.estop_because(&why, t);
-                    // The numbers are in the reason the screen and the website show.
-                    self.alert(IMPACT_ALERT.into());
-                }
-            }
             Motion::Stalled => {
                 self.stall_hold = true;
                 self.navigator.pause_for("paused: the car does not move although driven (a kerb, a wall, a slope too steep?); 'resume' to try again");
@@ -660,7 +648,7 @@ mod tests {
         assert_eq!(c.safety_status().state, st::ESTOP);
     }
 
-    /// Drive by controller from `t0` to `t1` with the wheels at `wheels(t)` m/s and the
+    /// Drive by controller from `from` to `to` s with the wheels at `wheels(t)` m/s and the
     /// accelerometer at `accel(t)`: IMU at 200 Hz, odometry at 50 Hz, the camera and the
     /// control loop at 20 Hz. True if the emergency stop came on.
     fn shake(c: &mut Control, t0: Instant, from: f64, to: f64, wheels: impl Fn(f64) -> f64, accel: impl Fn(f64) -> [f64; 3]) -> bool {
@@ -683,44 +671,19 @@ mod tests {
         c.governor.estop()
     }
 
-    /// What shakes the phone without the car hitting anything is no impact: a pothole (a
-    /// sharp jolt up and down), a bump (a short jolt back while the wheels go on), the
-    /// motor's and the road's vibration, the car braking hard by itself, a kick while it
-    /// stands, readings that are not numbers. A wall is: the stop is latched until a person
-    /// releases it.
+    /// The accelerometer never engages the emergency stop, whatever shakes the phone:
+    /// pulling away from a stop (the car rocks back on its springs, the wheels spin up
+    /// unevenly), a jolt sideways, a hard knock while the wheels slow.
     #[test]
-    fn impacts_true_and_false() {
+    fn the_accelerometer_never_engages_the_stop() {
         let dir = tempfile::tempdir().unwrap();
         let t0 = Instant::now();
         let mut c = Control::new(Config::default(), dir.path().to_path_buf(), t0);
-        let pothole = |t: f64| [0.0, 0.0, if (2.0..2.04).contains(&t) { 60.0 } else { 0.0 }];
-        assert!(!shake(&mut c, t0, 0.0, 3.0, |_| 1.0, pothole), "pothole");
-        let bump = |t: f64| [if (3.5..3.53).contains(&t) { -12.0 } else { 0.0 }, 0.0, 0.0];
-        assert!(!shake(&mut c, t0, 3.0, 4.0, |_| 1.0, bump), "bump");
-        // 15 m/s² at 100 Hz, each way: its 30 ms mean is small.
-        let vibration = |t: f64| [if ((t * 200.0).round() as i64) % 2 == 0 { 15.0 } else { -15.0 }, 5.0, 0.0];
-        assert!(!shake(&mut c, t0, 4.0, 6.0, |_| 1.0, vibration), "vibration");
-        // The car brakes by itself from 1 m/s at 6 m/s² (harder than it can on asphalt).
-        let wheels = |t: f64| if t < 6.5 { 1.0 } else { (1.0 - 6.0 * (t - 6.5)).max(0.0) };
-        let braking = |t: f64| [if (6.5..6.67).contains(&t) { -6.0 } else { 0.0 }, 0.0, 0.0];
-        assert!(!shake(&mut c, t0, 6.0, 7.5, wheels, braking), "hard braking");
-        // Standing: kicked.
-        let kick = |t: f64| [if (8.0..8.05).contains(&t) { -30.0 } else { 0.0 }, 20.0, 0.0];
-        assert!(!shake(&mut c, t0, 7.5, 9.0, |_| 0.0, kick), "a kick while standing");
-        // Readings that are not numbers.
-        assert!(!shake(&mut c, t0, 9.0, 10.0, |t| if t < 9.5 { 1.0 } else { f64::NAN }, |_| [f64::NAN, f64::INFINITY, f64::NAN]), "NaN");
-        assert!(c.take_alerts().iter().all(|a| !a.contains("Impact")));
-        // A wall at 11 s at 1.5 m/s: -40 m/s² for 40 ms and the wheels stop.
-        let wheels = |t: f64| if t < 11.02 { 1.5 } else { 0.0 };
-        let wall = |t: f64| [if (11.0..11.04).contains(&t) { -40.0 } else { 0.0 }, 0.0, 0.0];
-        assert!(shake(&mut c, t0, 10.0, 12.0, wheels, wall), "a wall");
-        assert!(c.take_alerts().iter().any(|a| a.contains("Impact")));
-        // Latched: the stick held, frames clear, for ten seconds.
-        assert!(shake(&mut c, t0, 12.0, 22.0, |_| 0.0, |_| [0.0; 3]));
-        assert_eq!(c.tick(t0 + Duration::from_secs_f64(22.0)), Some(Cmd::default()));
-        // Released by a person: drives again.
-        c.set_estop(false, t0 + Duration::from_secs_f64(22.0));
-        assert!(!shake(&mut c, t0, 22.0, 23.0, |_| 0.0, |_| [0.0; 3]));
-        assert_eq!(c.safety_status().state, st::CLEAR);
+        let off = |t: f64| if t < 1.0 { 0.0 } else if t < 1.3 { 1.2 } else { 0.5 };
+        let rock = |t: f64| [if (1.0..1.04).contains(&t) { -15.0 } else { 0.0 }, if (1.1..1.14).contains(&t) { 12.0 } else { 0.0 }, 0.0];
+        assert!(!shake(&mut c, t0, 0.0, 2.0, off, rock), "pulling away");
+        let knock = |t: f64| [if (2.5..2.54).contains(&t) { -40.0 } else { 0.0 }, 0.0, 0.0];
+        assert!(!shake(&mut c, t0, 2.0, 3.0, |t| if t < 2.52 { 1.5 } else { 0.4 }, knock), "a knock");
+        assert!(c.take_alerts().is_empty());
     }
 }
