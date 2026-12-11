@@ -42,7 +42,7 @@ impl Live {
                 return Err("the car is still moving: nothing applied; apply again once it stands".into());
             }
             self.car.reconfigure(new.core.clone())?;
-            done.push("the car's settings ([vesc] [teleop] [safety] [navigator])");
+            done.push("the car's settings ([vesc] [teleop] [safety] [navigator] [lidar])");
         }
         let (a, b) = (&old.audio, &new.audio);
         if a.volume != b.volume {

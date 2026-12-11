@@ -520,6 +520,14 @@ impl Car {
     /// Say `text` (the voice, and the alert line on the screen and the website). A text
     /// that tells of the emergency stop just engaged ("Simulation on. Emergency stop
     /// engaged; ...") is all that is said of it: not "Emergency stop." after it too.
+    /// The caller is about to engage the emergency stop and say why itself, within 3 s, in
+    /// a sentence that tells of the stop ("Simulation on. Emergency stop engaged; ..."): the
+    /// car does not also say "Emergency stop." when it sees the stop engage. Call it before
+    /// engaging: the car's own thread may see the stop before the caller's sentence.
+    pub fn will_tell_of_estop(&self) {
+        lock(&self.policy).announcer.estop_told(self.clock.now());
+    }
+
     pub fn announce(&self, text: &str) {
         log::warn!("{text}");
         let now = self.clock.now();
@@ -939,6 +947,28 @@ mod tests {
     /// Emergency stop engaged; ..."): that is all that is said of it. It used to be
     /// followed by "Emergency stop." from the change of the governor's state. A stop from
     /// the website's button is still said, as is one engaged again later.
+    /// The car's own thread sees the stop engage well before the sentence that tells of it
+    /// (the simulator starting its engine in between): still said once, by that sentence.
+    #[test]
+    fn a_stop_told_of_late_is_still_said_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let said = Arc::new(Said::default());
+        let car = Car::start(Config::default(), Dirs { routes: dir.path().to_path_buf(), data: dir.path().join("data") }, said.clone());
+        said.settled(Duration::from_millis(400));
+        car.will_tell_of_estop();
+        car.set_estop(true);
+        std::thread::sleep(Duration::from_millis(600));
+        let on = "Simulation on. Emergency stop engaged; release it to drive the simulated car.";
+        car.announce(on);
+        assert_eq!(said.settled(Duration::from_millis(500)), vec![on]);
+        // Released and engaged again: said, as any stop.
+        car.set_estop(false);
+        assert_eq!(said.settled(Duration::from_millis(500)), vec!["Emergency stop released."]);
+        car.set_estop(true);
+        assert_eq!(said.settled(Duration::from_millis(500)), vec!["Emergency stop."]);
+        car.shutdown();
+    }
+
     #[test]
     fn a_stop_the_car_tells_of_is_said_once() {
         let dir = tempfile::tempdir().unwrap();
@@ -947,6 +977,7 @@ mod tests {
         said.settled(Duration::from_millis(400));
         // What robocar_sim does to turn on: the stop, the simulation, the sentence.
         let on = "Simulation on. Emergency stop engaged; release it to drive the simulated car.";
+        car.will_tell_of_estop();
         car.set_estop(true);
         car.set_simulation(true);
         car.announce(on);

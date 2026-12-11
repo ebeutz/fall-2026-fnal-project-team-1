@@ -164,8 +164,12 @@ fn command(drive: &dyn Drive, request: &mut Request, client: Option<IpAddr>, id:
         return json_reply(413, &json!({ "error": "Request body too large" }));
     }
     let mut body = Vec::new();
-    if request.as_reader().take(MAX_COMMAND_BYTES + 1).read_to_end(&mut body).is_err() || body.len() as u64 > MAX_COMMAND_BYTES {
+    if request.as_reader().take(MAX_COMMAND_BYTES + 1).read_to_end(&mut body).is_err() {
         return json_reply(400, &json!({ "error": "Bad request body" }));
+    }
+    // A chunked body announces no length: too long is found by reading it.
+    if body.len() as u64 > MAX_COMMAND_BYTES {
+        return json_reply(413, &json!({ "error": "Request body too large" }));
     }
     let Ok(data) = serde_json::from_slice::<Value>(&body) else {
         return json_reply(400, &json!({ "error": "Expected JSON: {\"throttle\": -1..1, \"steer\": -1..1, \"turbo\": false} or {\"release\": true}" }));

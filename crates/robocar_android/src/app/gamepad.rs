@@ -154,7 +154,7 @@ pub struct Axes {
     pub gas: f32,
 }
 
-/// How often the state is repeated, as the joy node's autorepeat_rate did.
+/// How often the state is repeated: twice as often as the car requires (every 100 ms).
 pub const REPEAT: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Default)]

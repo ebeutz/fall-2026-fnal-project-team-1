@@ -188,6 +188,8 @@ impl Simulator {
             return Err("the VESC is being driven: unplug it to simulate".into());
         }
         let start = self.start_at(&st, route)?;
+        // "Simulation on. Emergency stop engaged; ..." below says it.
+        self.car.will_tell_of_estop();
         (self.hooks.engage_estop)();
         st.runs += 1;
         let reference = (self.hooks.field_at)(start.lat, start.lon);
@@ -218,6 +220,8 @@ impl Simulator {
         let mut st = lock(&self.st);
         let Some(run) = st.run.take() else { return false };
         // The stop first, then the link: the last commands to the simulated car are stops.
+        // The callers say why ("Simulation off. Emergency stop engaged.").
+        self.car.will_tell_of_estop();
         (self.hooks.engage_estop)();
         run.stop.store(true, Ordering::SeqCst);
         st.route = None;

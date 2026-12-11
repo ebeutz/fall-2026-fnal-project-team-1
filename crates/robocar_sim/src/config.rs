@@ -163,7 +163,7 @@ mod tests {
         assert_eq!(SimConfig::from_table(t), (SimConfig::default(), vec![]));
         let text = include_str!("../../../config/robocar.toml");
         let section = &text[text.find("[simulator]").unwrap()..];
-        for key in ["enabled", "gps_noise", "start_lat", "start_lon", "start_heading", "speed_lag", "max_accel", "wheelbase", "real_camera"] {
+        for key in ["enabled", "gps_noise", "start_lat", "start_lon", "start_heading", "speed_lag", "max_accel", "wheelbase", "real_camera", "lidar"] {
             assert!(section.contains(&format!("{key} = ")), "{key}");
         }
     }
