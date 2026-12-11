@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
-# Gives the GitHub CI build (.github/workflows/apk.yml) a stable signing key, so that every
-# APK it builds can replace the one installed on the phone (same key = an update; a new key
-# = uninstall first, which deletes the app's routes and settings).
+# Gives the GitHub CI build (.github/workflows/apk.yml) a private signing key in place of the
+# public test key in keys/test/, which every build uses by default. With the test key anyone
+# who can read the repository can sign an update the phone accepts; with this one only you.
+# A phone switching from builds signed with one key to the other must uninstall the app
+# first, which deletes its routes and settings.
 #
 # Run it on your own machine, once, from the repository:
 #   scripts/ci-signing-key.sh [OWNER/REPO]
 #
 # It
 #   1. makes the key with `apkpack keygen` in ~/.config/robocar (or $ROBOCAR_DEBUG_KEY_DIR),
-#      unless one is there already: the same key scripts/build-apk.sh signs local builds
-#      with, so CI builds and your own builds can replace each other on the phone;
+#      unless one is there already. Sign local builds with it too
+#      (ROBOCAR_DEBUG_KEY_DIR=~/.config/robocar scripts/build-apk.sh), so CI builds and your
+#      own can replace each other on the phone;
 #   2. stores it in the repository's Actions secrets ROBOCAR_SIGNING_KEY and
 #      ROBOCAR_SIGNING_CERT with the GitHub CLI (`gh auth login` first; you need admin
 #      rights on the repository);
@@ -25,7 +28,7 @@ set -euo pipefail
 die() { echo "ci-signing-key: $*" >&2; exit 1; }
 
 case "${1:-}" in
-  -h|--help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  -h|--help) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
 esac
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)

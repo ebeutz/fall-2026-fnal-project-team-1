@@ -80,7 +80,8 @@ slowly, with someone holding the controller.
 | `crates/robocar_config` | `robocar.toml` as the app reads it, in one place for the app and the Settings page: each table's loader, the check before a save, the defaults, which keys apply while running, and putting a new file in force |
 | `tools/apkpack` | Builds and signs the APK in Rust (manifest, icon, zip alignment, APK Signature Scheme v2 and v3), in place of aapt2, zipalign and apksigner |
 | `scripts/build-apk.sh` | Builds `target/robocar.apk` |
-| `scripts/ci-signing-key.sh` | Gives CI a stable signing key (repository secrets), run once on your machine |
+| `scripts/ci-signing-key.sh` | Gives CI a private signing key (repository secrets) in place of the test key, run once on your machine |
+| `keys/test/` | The public test signing key every build uses by default (local and CI) |
 | `scripts/build-tflite.sh` | Provides the TensorFlow Lite library: Google's prebuilt one for Android, built from source for Linux (host tests) |
 | `third_party/tflite` | Pinned versions and checksums for `build-tflite.sh`, and the CMake wrapper for the Linux build |
 | `.github/workflows/apk.yml` | CI: tests on the host, builds and checks the APK |
@@ -148,17 +149,20 @@ Environment variables:
 | Variable | |
 |---|---|
 | `ROBOCAR_KEY`, `ROBOCAR_CERT` | signing key (PKCS#8 PEM, ECDSA P-256 or RSA) and its certificate (PEM or DER); the script's header shows how to get them out of a Java keystore |
-| `ROBOCAR_DEBUG_KEY_DIR` | without the two above, a debug key is made once here and reused (default `~/.config/robocar`) |
+| `ROBOCAR_DEBUG_KEY_DIR` | without the two above, a key made once in this directory and reused; without it, the public test key in [`keys/test/`](keys/test/README.md) |
 | `ROBOCAR_MIN_SDK` | the lowest Android version (API level; default 28, Android 9) |
 | `ROBOCAR_CONFIG` | the `robocar.toml` to ship (default `config/robocar.toml`) |
 | `ROBOCAR_TFLITE_DIR` | use this TensorFlow Lite directory (with `lib/libtensorflowlite_c.so`) instead of running `build-tflite.sh` |
 | `ROBOCAR_VERSION_CODE`, `ROBOCAR_CARGO_FLAGS` | override the versionCode; extra cargo flags (CI passes `--locked`) |
 
 **Signing.** Android installs an update only if it is signed with the same key as the
-installed app. Keep the key directory (`~/.config/robocar`), or use one key everywhere with
-`ROBOCAR_KEY`/`ROBOCAR_CERT`. Otherwise the old app has to be uninstalled first, and
-uninstalling deletes its files on the phone: routes, music and the edited `robocar.toml`.
-To make a key once:
+installed app; otherwise the old app has to be uninstalled first, and uninstalling deletes
+its files on the phone: routes, music and the edited `robocar.toml`. By default every build
+is signed with the **test key in the repository**, [`keys/test/`](keys/test/README.md)
+(certificate SHA-256 `d116b80e…df39ee`), on any machine and in CI, so every build updates any
+other. That key is public: anyone with the repository can sign an update the phone accepts.
+For an app given to other people, sign with a private key (`ROBOCAR_KEY`/`ROBOCAR_CERT`); a
+phone switching between the two keys must uninstall the app first. To make a private key:
 
 ```bash
 cargo run -p apkpack -- keygen ~/.config/robocar
@@ -174,24 +178,24 @@ do not trigger it). The *test* job runs `cargo test --locked` and the app's own 
 and uploads it as the run's **`robocar-apk`** artifact. A `v*` tag also attaches it to that
 tag's GitHub release.
 
-With the repository secrets `ROBOCAR_SIGNING_KEY` and `ROBOCAR_SIGNING_CERT` (the contents
-of `debug-key.pem` and `debug-cert.pem` from `apkpack keygen`), CI signs with that key, and
-builds from CI and from your own machine can replace each other on the phone. Without them
-every run signs with a new key, and the phone refuses to update ("signatures do not match")
-until the old app is uninstalled; a `v*` tag then fails rather than release such a build.
+CI signs with the test key in [`keys/test/`](keys/test/README.md), as local builds do, so
+an APK from any CI run installs over one built on your machine and the other way round. The
+run checks that the APK carries that key's certificate, and its summary says which key
+signed it (a `v*` tag signed with the test key gets a warning).
 
-To set the secrets, run once on your own machine (needs `cargo` and the GitHub CLI, logged
-in with `gh auth login`, and admin rights on the repository):
+For a private key instead, set the repository secrets `ROBOCAR_SIGNING_KEY` and
+`ROBOCAR_SIGNING_CERT` (a PKCS#8 PEM key and its certificate); CI then signs with them. To
+make the key and set both, run once on your own machine (needs `cargo` and the GitHub CLI,
+logged in with `gh auth login`, and admin rights on the repository):
 
 ```bash
 scripts/ci-signing-key.sh
 ```
 
-It makes the key in `~/.config/robocar` (the one local builds sign with) unless it is there
-already, stores it in the two secrets and prints the certificate's SHA-256, which every CI
-run's summary shows too. Keep a copy of `~/.config/robocar` somewhere safe: GitHub cannot give
-the key back, and a phone takes a build signed with a new key only after the app (with its
-routes and settings) is uninstalled.
+It makes the key in `~/.config/robocar` unless it is there already and prints the
+certificate's SHA-256. Keep a copy of that directory somewhere safe (GitHub cannot give the
+key back), and sign local builds with it too (`ROBOCAR_DEBUG_KEY_DIR=~/.config/robocar`), or
+the phone takes builds from one place only.
 
 ## Installing and updating
 

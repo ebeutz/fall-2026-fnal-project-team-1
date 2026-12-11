@@ -9,14 +9,14 @@ use robocar_core::config::VescConfig;
 use robocar_hw::vesc::{self as proto, Command, Decoder, Values};
 
 /// The firmware's lowest regulated speed (`s_pid_min_erpm`): asked for less, it brakes.
-pub const MIN_ERPM: f64 = 900.0;
+const MIN_ERPM: f64 = 900.0;
 /// The firmware's own command timeout: the motor is released after this, s.
-pub const FIRMWARE_TIMEOUT: f64 = 1.0;
+const FIRMWARE_TIMEOUT: f64 = 1.0;
 /// The tachometer counts this many steps per electrical revolution (the firmware's count:
 /// six commutations).
 pub const TACHO_PER_EREV: f64 = 6.0;
 /// The battery the emulated VESC reports, V.
-pub const VOLTAGE: f64 = 12.0;
+const VOLTAGE: f64 = 12.0;
 
 /// What the motor does.
 #[derive(Clone, Copy, Debug, PartialEq)]

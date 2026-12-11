@@ -27,10 +27,10 @@
 #                      keytool -importkeystore -srckeystore my.jks -destkeystore my.p12 -deststoretype PKCS12
 #                      openssl pkcs12 -in my.p12 -nodes -nocerts | openssl pkcs8 -topk8 -nocrypt -out key.pem
 #                      openssl pkcs12 -in my.p12 -nokeys -clcerts | openssl x509 -out cert.pem
-#                    Without them a debug key is made once in ROBOCAR_DEBUG_KEY_DIR
-#                    (default ~/.config/robocar) and reused. Android installs an update only
-#                    if it is signed with the same key as the installed app, so keep that
-#                    directory (or uninstall the app first, which deletes its files).
+#                    Without them: the key in ROBOCAR_DEBUG_KEY_DIR if set (made there once
+#                    and reused), else the public test key in keys/test/, which CI uses too.
+#                    Android installs an update only if it is signed with the same key as
+#                    the installed app (else uninstall it first, which deletes its files).
 #   ROBOCAR_CONFIG   the robocar.toml to ship (default config/robocar.toml)
 #   ROBOCAR_MIN_SDK  overrides MIN_SDK below
 #   ROBOCAR_VERSION_CODE  overrides the versionCode derived from the workspace version
@@ -254,8 +254,12 @@ version_code=${ROBOCAR_VERSION_CODE:-$((major * 1000000 + minor * 1000 + patch))
 if [ -n "${ROBOCAR_KEY:-}" ] || [ -n "${ROBOCAR_CERT:-}" ]; then
   [ -n "${ROBOCAR_KEY:-}" ] && [ -n "${ROBOCAR_CERT:-}" ] || die "set both ROBOCAR_KEY and ROBOCAR_CERT"
   signing=(--key "$ROBOCAR_KEY" --cert "$ROBOCAR_CERT")
+elif [ -n "${ROBOCAR_DEBUG_KEY_DIR:-}" ]; then
+  signing=(--debug-key-dir "$ROBOCAR_DEBUG_KEY_DIR")
 else
-  signing=(--debug-key-dir "${ROBOCAR_DEBUG_KEY_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/robocar}")
+  # The public test key in the repository (keys/test/README.md): every build, local or
+  # from CI, can then update any other on the phone.
+  signing=(--key keys/test/robocar-test-key.pem --cert keys/test/robocar-test-cert.pem)
 fi
 
 libs=()

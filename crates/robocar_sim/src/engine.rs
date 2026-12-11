@@ -31,9 +31,9 @@ pub const MAX_CATCH_UP: f64 = 1.0;
 /// At most this many virtual obstacles; the oldest go.
 pub const MAX_OBSTACLES: usize = 20;
 /// The farthest ahead a virtual obstacle is put, m.
-pub const MAX_AHEAD: f64 = 50.0;
+const MAX_AHEAD: f64 = 50.0;
 /// A virtual wall's radius ([`Engine::add_wall`]), m.
-pub const WALL_RADIUS: f64 = 1.5;
+const WALL_RADIUS: f64 = 1.5;
 const TRAIL_STEP: f64 = 0.3;
 const TRAIL_MAX: usize = 3000;
 const FIXES_MAX: usize = 60;
@@ -430,10 +430,7 @@ impl Engine {
         let p = self.phys.pose;
         let d = self.car.outline.front_x + ahead + r;
         let c = (p.x + d * p.yaw.cos(), p.y + d * p.yaw.sin());
-        if self.obstacles.len() >= MAX_OBSTACLES {
-            self.obstacles.remove(0);
-        }
-        self.obstacles.push(Obstacle { c, r, kind, from: f64::NEG_INFINITY, until: f64::INFINITY });
+        self.place(Obstacle { c, r, kind, from: f64::NEG_INFINITY, until: f64::INFINITY });
         Ok(())
     }
 

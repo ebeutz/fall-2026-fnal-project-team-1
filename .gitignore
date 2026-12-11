@@ -4,8 +4,10 @@
 # APKs (scripts/build-apk.sh writes target/robocar.apk, caches in target/apk-cache/).
 *.apk
 *.idsig
-# Signing keys stay out of the repository (the debug key is in ~/.config/robocar/).
+# Signing keys stay out of the repository, except the public test key in keys/test/
+# (see keys/test/README.md).
 *.jks
 *.keystore
 *.p12
 *key.pem
+!/keys/test/robocar-test-key.pem

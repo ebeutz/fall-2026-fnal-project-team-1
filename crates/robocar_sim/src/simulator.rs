@@ -47,9 +47,9 @@ pub struct Hooks {
 }
 
 /// How far ahead the virtual obstacles go when not said, m.
-pub const DEFAULT_AHEAD: f64 = 5.0;
+const DEFAULT_AHEAD: f64 = 5.0;
 /// Most points of a line on the map (the website polls it).
-pub const MAP_POINTS: usize = 300;
+const MAP_POINTS: usize = 300;
 /// The real VESC's link waits at least this long after the emergency stop for commands
 /// computed before it to be gone.
 const STOP_SETTLE: Duration = Duration::from_millis(120);
@@ -124,8 +124,18 @@ impl Simulator {
 
     /// It can be turned on: no real VESC is connected.
     pub fn available(&self) -> bool {
-        let st = lock(&self.st);
+        self.available_in(&lock(&self.st))
+    }
+
+    fn available_in(&self, st: &State) -> bool {
         st.real_vesc == Some(false) && (st.run.is_some() || !self.car.vesc_connected())
+    }
+
+    /// `f` on the simulated world, while simulating.
+    fn with_engine<T>(&self, f: impl FnOnce(&mut Engine) -> Result<T, String>) -> Result<T, String> {
+        let st = lock(&self.st);
+        let run = st.run.as_ref().ok_or("the simulator is off")?;
+        f(&mut lock(&run.engine))
     }
 
     /// Where to start: a route's first point facing its second, the configured place, or
@@ -411,9 +421,7 @@ impl Simulator {
 
     /// Add a virtual obstacle `ahead` metres in front of the simulated car.
     pub fn add_obstacle(&self, kind: Kind, ahead: f64) -> Result<String, String> {
-        let st = lock(&self.st);
-        let run = st.run.as_ref().ok_or("the simulator is off")?;
-        lock(&run.engine).add_obstacle(kind, ahead)?;
+        self.with_engine(|e| e.add_obstacle(kind, ahead))?;
         Ok(format!("{} {ahead:.0} m ahead of the simulated car", kind.class()))
     }
 
@@ -458,7 +466,7 @@ impl Simulator {
     pub fn snapshot(&self) -> SimSnapshot {
         let route_name = self.car.snapshot().route;
         let mut st = lock(&self.st);
-        let available = st.real_vesc == Some(false) && (st.run.is_some() || !self.car.vesc_connected());
+        let available = self.available_in(&st);
         let mut s = SimSnapshot { active: st.run.is_some(), available, note: st.note.clone(), real_camera: self.cfg.real_camera, ..SimSnapshot::default() };
         if !available && st.run.is_none() {
             s.note = match st.real_vesc {
@@ -524,9 +532,7 @@ impl Simulator {
             "car" => self.add_obstacle(Kind::Vehicle, ahead()?),
             "wall" => {
                 let ahead = ahead()?;
-                let st = lock(&self.st);
-                let run = st.run.as_ref().ok_or("the simulator is off")?;
-                lock(&run.engine).add_wall(ahead)?;
+                self.with_engine(|e| e.add_wall(ahead))?;
                 Ok(format!("a wall {ahead:.0} m ahead of the simulated car (the camera does not see it; the lidar does)"))
             }
             "lidar" => match value.map(str::trim) {
@@ -535,12 +541,10 @@ impl Simulator {
                 Some("off") => self.set_lidar(Some(false)),
                 Some(v) => Err(format!("lidar: 'on' or 'off', not '{v}'")),
             },
-            "clear" => {
-                let st = lock(&self.st);
-                let run = st.run.as_ref().ok_or("the simulator is off")?;
-                lock(&run.engine).clear_obstacles();
+            "clear" => self.with_engine(|e| {
+                e.clear_obstacles();
                 Ok("virtual obstacles removed".into())
-            }
+            }),
             _ => Err(format!("unknown simulator action '{action}'")),
         }
     }

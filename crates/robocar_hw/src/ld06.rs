@@ -5,10 +5,9 @@
 //! 0.01 deg), timestamp (u16 LE, ms), CRC-8 (poly 0x4D) over the first 46 bytes.
 //! The LD06 turns clockwise seen from above: a point at 90 degrees is on the sensor's right.
 //!
-//! Ported from the Raspberry Pi version of the car (`main` branch), without the ROS
-//! `LaserScan` binning: on the phone the car takes the points of each revolution itself
-//! (`robocar_core::lidar`) and the app reads the bytes from the lidar's USB-serial
-//! adapter (`robocar_android::jni::usb_serial`).
+//! The app reads the bytes from the lidar's USB-serial adapter
+//! (`robocar_android::jni::usb_serial`); the car takes the points of each revolution
+//! itself (`robocar_core::lidar`).
 
 pub const BAUD: u32 = 230_400;
 pub const PACKET_LEN: usize = 47;
@@ -326,7 +325,7 @@ mod tests {
     fn partial_first_revolution_is_not_a_scan() {
         // The driver starts (or reconnects) with the lidar at 200 deg. The 160 deg up to the
         // first wrap are not a revolution: published as a scan, the other 200 deg would read
-        // as free space to the safety node.
+        // as free space to the safety governor.
         let mut asm = ScanAssembler::default();
         let revs = spin(&mut asm, 20_000, 100, &[]);
         assert_eq!(asm.incomplete, 1);

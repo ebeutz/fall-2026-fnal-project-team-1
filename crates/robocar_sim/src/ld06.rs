@@ -1,7 +1,7 @@
 //! A simulated LDROBOT LD06 lidar: the byte stream the spinning sensor sends on its own
 //! (230400 baud, one way), measured in the simulated world, for the app's simulator and
-//! the closed-loop tests. Ported from the Pi-era simulator; the packets are read back by
-//! the car's own parser (`robocar_hw::ld06`), as the app reads the real one.
+//! the closed-loop tests. The packets are read back by the car's own parser
+//! (`robocar_hw::ld06`), as the app reads the real one.
 //!
 //! The sensor, from its datasheet and development manual: 4500 measurements a second, 10
 //! revolutions a second, 12 measurements per 47-byte packet (header 0x54 0x2C, speed in
@@ -19,10 +19,10 @@ use crate::world::{Kind, Obstacle, Pose};
 use robocar_hw::ld06::{crc8, Framer, Revolution, ScanAssembler, PACKET_LEN, POINTS_PER_PACKET};
 
 /// The millisecond timestamp restarts from 0 when it reaches this.
-pub const TIMESTAMP_WRAP: f64 = 30_000.0;
+const TIMESTAMP_WRAP: f64 = 30_000.0;
 
 /// How tall each kind of thing is, m: the scan plane sees it if it is lower.
-pub fn height_of(kind: Kind) -> f64 {
+fn height_of(kind: Kind) -> f64 {
     match kind {
         Kind::Cone => 0.3,
         Kind::Person => 1.7,
@@ -60,7 +60,7 @@ impl Default for LidarModel {
 }
 
 /// One packet's bytes. Angles in hundredths of a degree (0..36000).
-pub fn encode_packet(speed_dps: u16, start_cdeg: u16, samples: &[(u16, u8); POINTS_PER_PACKET], end_cdeg: u16, timestamp_ms: u16) -> [u8; PACKET_LEN] {
+fn encode_packet(speed_dps: u16, start_cdeg: u16, samples: &[(u16, u8); POINTS_PER_PACKET], end_cdeg: u16, timestamp_ms: u16) -> [u8; PACKET_LEN] {
     let mut b = [0u8; PACKET_LEN];
     b[0] = 0x54;
     b[1] = 0x2c;
@@ -79,7 +79,7 @@ pub fn encode_packet(speed_dps: u16, start_cdeg: u16, samples: &[(u16, u8); POIN
 
 /// Where a ray from `o` along the unit vector `u` first meets a circle, m (None: it
 /// misses; 0: it starts inside).
-pub fn ray_circle(o: (f64, f64), u: (f64, f64), c: (f64, f64), r: f64) -> Option<f64> {
+fn ray_circle(o: (f64, f64), u: (f64, f64), c: (f64, f64), r: f64) -> Option<f64> {
     let d = (o.0 - c.0, o.1 - c.1);
     let b = d.0 * u.0 + d.1 * u.1;
     let cc = d.0 * d.0 + d.1 * d.1 - r * r;

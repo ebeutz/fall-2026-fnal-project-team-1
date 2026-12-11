@@ -1,10 +1,6 @@
-//! The devices' serial protocols, without ROS and without I/O: the VESC's ([`vesc`]) and
-//! the LD06 lidar's ([`ld06`]).
-//!
-//! On the Raspberry Pi this crate also found serial ports and joysticks through sysfs and
-//! spoke the GNSS receiver's protocol. On the phone the VESC and the (optional) lidar are
-//! USB devices the app opens through Android's UsbManager, and the GNSS receiver and the
-//! game controller are Android's.
+//! The devices' serial protocols, without I/O: the VESC's ([`vesc`]) and the LD06 lidar's
+//! ([`ld06`]). The app opens the VESC and the (optional) lidar as USB devices through
+//! Android's UsbManager and feeds their bytes to these parsers.
 
 pub mod ld06;
 pub mod vesc;
@@ -33,8 +29,8 @@ pub(crate) mod fuzz {
             (self.next() >> 56) as u8
         }
 
-        /// `len` bytes; with `alphabet`, only bytes from it (so that frames and sentences
-        /// that look almost right come up far more often than in uniform noise).
+        /// `len` bytes; with `alphabet`, only bytes from it (so that frames that look almost
+        /// right come up far more often than in uniform noise).
         pub fn bytes(&mut self, len: usize, alphabet: Option<&[u8]>) -> Vec<u8> {
             (0..len)
                 .map(|_| match alphabet {

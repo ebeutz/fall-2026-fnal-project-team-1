@@ -4,16 +4,11 @@
 # `robocar-apk` artifact and, for version tags (v*), attached to the GitHub release of that
 # tag.
 #
-# Signing: with the repository secrets ROBOCAR_SIGNING_KEY (PKCS#8 PEM, ECDSA P-256 or RSA)
-# and ROBOCAR_SIGNING_CERT (its certificate, PEM) every build is signed with that key.
-# Without them each run signs with a new debug key: a phone then refuses to update an
-# installed copy with the next build ("signatures do not match") and the old app must be
-# uninstalled first, which deletes its routes and settings; a v* tag fails instead. To set
-# the secrets, run once on your own machine (cargo, and gh logged in):
-#   scripts/ci-signing-key.sh
-# which makes the key in ~/.config/robocar (the one local builds use too) and stores
-# debug-key.pem in ROBOCAR_SIGNING_KEY and debug-cert.pem in ROBOCAR_SIGNING_CERT. Builds
-# from CI and from your machine are then interchangeable on the phone.
+# Signing: every build is signed with the public test key in keys/test/ (as local builds
+# are), so builds from CI and from any machine update each other on the phone. Anyone can
+# sign with that key: for a private one, set the repository secrets ROBOCAR_SIGNING_KEY
+# (PKCS#8 PEM, ECDSA P-256 or RSA) and ROBOCAR_SIGNING_CERT (its certificate, PEM), e.g. with
+# scripts/ci-signing-key.sh on your own machine; CI then signs with them instead.
 name: apk
 
 on:
@@ -164,12 +159,13 @@ jobs:
             echo "ROBOCAR_KEY=$RUNNER_TEMP/key.pem" >> "$GITHUB_ENV"
             echo "ROBOCAR_CERT=$RUNNER_TEMP/cert.pem" >> "$GITHUB_ENV"
             echo "Signing with the repository's key."
-          elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            echo "::error::A release ($GITHUB_REF_NAME) needs the ROBOCAR_SIGNING_KEY and ROBOCAR_SIGNING_CERT secrets (scripts/ci-signing-key.sh): a build signed with a throwaway key could not update an installed app."
-            exit 1
           else
-            echo "ROBOCAR_DEBUG_KEY_DIR=$RUNNER_TEMP/debug-key" >> "$GITHUB_ENV"
-            echo "::warning::No ROBOCAR_SIGNING_KEY/ROBOCAR_SIGNING_CERT secrets: signed with a debug key made for this run only. Phones must uninstall a previous build before installing this one. Run scripts/ci-signing-key.sh once to set them."
+            # scripts/build-apk.sh's default: keys/test/robocar-test-{key,cert}.pem.
+            echo "ROBOCAR_TEST_KEY=1" >> "$GITHUB_ENV"
+            echo "Signing with the public test key in keys/test/."
+            if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+              echo "::warning::Release $GITHUB_REF_NAME is signed with the public test key (keys/test/): anyone can sign an update for it. Set ROBOCAR_SIGNING_KEY/ROBOCAR_SIGNING_CERT for a private key."
+            fi
           fi
 
       - name: Build the APK
@@ -197,7 +193,18 @@ jobs:
             ls -l target/robocar.apk
             "$bt/apksigner" verify --print-certs target/robocar.apk | grep -i 'SHA-256'
             echo '```'
+            if [ -n "${ROBOCAR_TEST_KEY:-}" ]; then
+              echo "Signed with the public test key (keys/test/README.md)."
+            else
+              echo "Signed with the key in the repository secrets."
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
+          # The test key is the one in the repository, not some other key.
+          if [ -n "${ROBOCAR_TEST_KEY:-}" ]; then
+            "$bt/apksigner" verify --print-certs target/robocar.apk \
+              | grep -qi 'certificate SHA-256 digest: d116b80ede04307e0803bf00ec51c399cf5f3d3409a2a7cfe3a90c9a83df39ee' \
+              || { echo "::error::not signed with keys/test/robocar-test-cert.pem"; exit 1; }
+          fi
 
       - uses: actions/upload-artifact@v4
         with:
