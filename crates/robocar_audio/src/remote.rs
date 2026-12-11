@@ -20,15 +20,15 @@
 //! stays the website's own (`POST /drive` with `action=estop`, a plain form that works
 //! without JavaScript), open to everyone.
 
-use std::io::{Cursor, Read};
+use std::io::Read;
 use std::net::IpAddr;
 
 use robocar_autonomy::codes::safety as safety_state;
 use robocar_core::drive::{Drive, DriveSnapshot, RemoteInput, RemoteView};
 use serde_json::{json, Value};
-use tiny_http::{Header, Method, Request, Response};
+use tiny_http::{Method, Request, Response};
 
-use crate::web::{escape_html, fill_template, headlight_json, headlight_label, local_host};
+use crate::web::{escape_html, fill_template, header, headlight_json, headlight_label, json_reply, local_host, request_header, Reply};
 
 pub const PAGE_PATH: &str = "/drive";
 pub const SCRIPT_PATH: &str = "/drive.js";
@@ -44,24 +44,6 @@ const PAGE: &str = include_str!("drive.html");
 const SCRIPT: &str = include_str!("drive.js");
 /// A command is a few dozen bytes.
 const MAX_COMMAND_BYTES: u64 = 1024;
-
-type Reply = Response<Cursor<Vec<u8>>>;
-
-fn header(name: &str, value: &str) -> Header {
-    Header::from_bytes(name, value).expect("header is valid")
-}
-
-fn request_header<'a>(request: &'a Request, name: &'static str) -> Option<&'a str> {
-    request.headers().iter().find(|h| h.field.equiv(name)).map(|h| h.value.as_str())
-}
-
-fn json_reply(status: u16, body: &Value) -> Reply {
-    Response::from_string(body.to_string())
-        .with_status_code(status)
-        .with_header(header("Content-Type", "application/json"))
-        .with_header(header("Cache-Control", "no-store"))
-        .with_header(header("X-Content-Type-Options", "nosniff"))
-}
 
 /// Whether this module answers `path` asked with `method` (`POST /drive` is the main
 /// page's forms, not this).
@@ -87,7 +69,7 @@ pub fn may_change(request: &Request) -> bool {
 
 /// The browser's session: the `car_session` cookie, if it is one this site could have
 /// given (32 hex digits).
-pub fn session_id(request: &Request) -> Option<String> {
+fn session_id(request: &Request) -> Option<String> {
     request
         .headers()
         .iter()

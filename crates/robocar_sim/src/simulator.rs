@@ -135,7 +135,8 @@ impl Simulator {
     fn with_engine<T>(&self, f: impl FnOnce(&mut Engine) -> Result<T, String>) -> Result<T, String> {
         let st = lock(&self.st);
         let run = st.run.as_ref().ok_or("the simulator is off")?;
-        f(&mut lock(&run.engine))
+        let mut engine = lock(&run.engine);
+        f(&mut engine)
     }
 
     /// Where to start: a route's first point facing its second, the configured place, or

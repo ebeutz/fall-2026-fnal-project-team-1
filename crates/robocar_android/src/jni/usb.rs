@@ -1,7 +1,6 @@
 //! The VESC and the lidar on the phone's USB port (OTG, through a hub for both), through
 //! Android's USB host API.
 //!
-//! On the Pi the node found the VESC by its USB identity in sysfs and opened /dev/ttyACM*.
 //! An app may not open device files itself: it finds the device (0483:5740) in
 //! UsbManager.getDeviceList, asks the user for access once per plug-in
 //! (UsbManager.requestPermission shows a dialog), opens it (openDevice) and claims the CDC
@@ -30,7 +29,7 @@ pub const LIDAR_BAUD: u32 = robocar_hw::ld06::BAUD;
 static GATE: Mutex<DialogGate> = Mutex::new(DialogGate::new());
 
 fn gate() -> std::sync::MutexGuard<'static, DialogGate> {
-    GATE.lock().unwrap_or_else(|p| p.into_inner())
+    crate::lock(&GATE)
 }
 
 /// What looking for the device found.
@@ -64,12 +63,8 @@ pub struct UsbLink {
     connection: Global<JObject<'static>>,
     interfaces: Vec<Global<JObject<'static>>>,
     pub serial: UsbSerial,
-    pub ports: CdcPorts,
     pub chip: Chip,
 }
-
-/// The VESC's open link.
-pub type VescUsb = UsbLink;
 
 impl UsbHost {
     /// The VESC's.
@@ -86,11 +81,6 @@ impl UsbHost {
             }
             Ok(UsbHost { manager: env.new_global_ref(&m)?, role, chip: Chip::CdcAcm, prompt: AccessPrompt::default() })
         })
-    }
-
-    /// The chip of the device last found (`Found::Ready`).
-    pub fn chip(&self) -> Chip {
-        self.chip
     }
 
     /// Look for this role's device; ask for access once per plug-in (see
@@ -187,7 +177,7 @@ impl UsbHost {
                         Role::Lidar => UsbSerial::for_chip(fd, ports, chip, LIDAR_BAUD).map_err(|e| e.to_string()),
                     };
                     match serial {
-                        Ok(serial) => Ok(Ok(UsbLink { connection, interfaces, serial, ports, chip })),
+                        Ok(serial) => Ok(Ok(UsbLink { connection, interfaces, serial, chip })),
                         Err(e) => {
                             log::error!("{}: {e}", role.label());
                             close_connection(env, connection.as_obj(), &interfaces);

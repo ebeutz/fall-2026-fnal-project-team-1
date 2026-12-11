@@ -1,12 +1,10 @@
 //! What the safety governor and the navigator avoid: the objects in the camera's latest
 //! frame.
 //!
-//! On the Raspberry Pi they came from the LD06 lidar (a full circle around the car, ten
-//! times a second) and the OAK-D's stereo depth (low things ahead). The phone has no depth;
-//! an LD06 on USB is optional ([`crate::lidar`]: its points join these). Without it:
-//! Every object the camera names and places on the ground becomes a circle of points
-//! ([`lidar::obstacle_points`]) whose radius depends on its class, and that is all there
-//! is:
+//! The phone has no depth camera, and an LD06 lidar on USB is optional ([`crate::lidar`]:
+//! its points join these in the governor). Without it, every object the camera names and
+//! places on the ground becomes a circle of points ([`lidar::obstacle_points`]) whose
+//! radius depends on its class, and that is all there is:
 //!
 //! * What the model does not name is not seen: walls, kerbs, steps, posts, fences,
 //!   furniture, holes. Neither is anything outside the camera's field of view (about 65°
@@ -17,8 +15,7 @@
 //!   so and the navigator does not drive a route ([`crate::navigator`]).
 //! * The points of one frame are used until the next frame replaces them, never longer:
 //!   the car moves, and an object kept from an older frame would be in the wrong place (the
-//!   Pi's navigator once kept the cones of a camera that had stopped in front of the car
-//!   wherever it went).
+//!   cones of a camera that had stopped would stay in front of the car wherever it went).
 //!
 //! What a person or a traffic cone is to the car depends on `[safety] people` and `cones`
 //! ([`Sorted`]): something to stop for (people, as shipped), to go around on a route
@@ -145,10 +142,9 @@ pub fn sort(d: &Detections, radii: &Radii, people: PeopleMode, cones: ConeMode, 
 }
 
 /// The nearest person in the path, m. One the camera calls in the path but whose distance
-/// is not a number, or is less than 0, is as near as can be. Such a person used to be
-/// dropped here, and with no position for an obstacle either, the car would have driven on
-/// as if nobody were there. (robocar-vision does not call a person it cannot place in the
-/// path today; this must not depend on it.)
+/// is not a number, or is less than 0, is as near as can be: dropped, with no position for
+/// an obstacle either, the car would drive on as if nobody were there. (robocar_vision does
+/// not call a person it cannot place in the path; this must not depend on it.)
 pub fn nearest_person_in_path(d: &Detections) -> Option<f64> {
     let nearest = d
         .objects

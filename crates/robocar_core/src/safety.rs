@@ -1,5 +1,5 @@
-//! The safety governor (was `robocar-safety`): command mux and collision guard, between
-//! every driver and the VESC.
+//! The safety governor: command mux and collision guard, between every driver and the
+//! VESC.
 //!
 //! Each control cycle it takes the controller's command while that is fresh, else the
 //! navigator's, and passes it on with its speed limited (never its steering) so the car
@@ -8,15 +8,16 @@
 //! VESC driver's own timeout stops the motor; the emergency stop holds the car (zero
 //! speed, sent continuously) until it is released.
 //!
-//! Changes from the Pi: the obstacles are the camera's objects ([`crate::obstacles`]), not
-//! the lidar scan and the stereo depth. A camera that has sent no frame for
-//! `scan_timeout` is what a missing scan was: `blind_speed` (0: no driving), and the
-//! status says that the camera is not running. The age of the obstacles is the age of the
-//! frame they come from (capture to now, which includes the time the model took on it)
-//! instead of the lidar's revolution time. Reversing is checked only against what the
-//! camera sees ahead (the nose swinging out), not against anything behind the car.
+//! The obstacles are the camera's objects ([`crate::obstacles`]), with an optional lidar's
+//! points ([`crate::lidar`]). A camera that has sent no frame for `scan_timeout` means
+//! `blind_speed` (0: no driving), and the status says that the camera is not running. The
+//! age of the obstacles is the age of the frame they come from (capture to now, which
+//! includes the time the model took on it), or of the lidar's scan if that is older.
+//! Without a lidar, reversing is checked only
+//! against what the camera sees ahead (the nose swinging out), not against anything
+//! behind the car.
 //!
-//! New on the phone: downhill (the slope from the barometer and the tilt, see
+//! Downhill (the slope from the barometer and the tilt, see
 //! `robocar_autonomy::grade`) the braking assumed is the share of `decel` that gravity
 //! leaves of `brake_capacity`, and the top speed is lowered by the square root of that
 //! share, so the car keeps its stopping distance on a hill; uphill it is not counted on. In
@@ -269,7 +270,7 @@ impl SafetyConfig {
     }
 }
 
-/// What the governor is doing and why (was robocar_interfaces/SafetyStatus).
+/// What the governor is doing and why.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SafetyStatus {
     /// `robocar_autonomy::codes::safety`.
@@ -442,12 +443,12 @@ impl Governor {
         CarGeometry { half_width: c.half_width, margin: c.margin, lidar_x: 0.0, front_x: c.front_x, rear_x: c.rear_x }
     }
 
-    /// The controller's command (was `cmd_vel/teleop`).
+    /// The controller's command.
     pub fn on_teleop(&mut self, cmd: Cmd, now: f64) {
         self.teleop = Some((cmd, now));
     }
 
-    /// The navigator's command (was `cmd_vel/nav`).
+    /// The navigator's command.
     pub fn on_nav(&mut self, cmd: Cmd, now: f64) {
         self.nav = Some((cmd, now));
     }
@@ -467,9 +468,9 @@ impl Governor {
             self.people_checked_at = Some(now);
             self.person.frame(person, captured);
             // A frame in which only somebody further away is found does not release the
-            // nearer person for `person_hold`: it used to replace them, and a person 2.5 m
-            // ahead whom the detector missed in one frame let the car set off at full speed
-            // because somebody else stood 8 m away.
+            // nearer person for `person_hold`: otherwise a person 2.5 m ahead whom the
+            // detector missed in one frame would let the car set off at full speed because
+            // somebody else stood 8 m away.
             self.nearest.frame(None, captured);
             let held = self.nearest.person(self.cfg.person_hold);
             if let Some(d) = person.filter(|&d| held.is_none_or(|h| d <= h)) {
@@ -482,7 +483,7 @@ impl Governor {
         self.estop
     }
 
-    /// Engage (true) or release (false) the emergency stop (was `safety/estop`).
+    /// Engage (true) or release (false) the emergency stop.
     pub fn set_estop(&mut self, on: bool, now: f64) {
         if self.estop != on {
             if on {
@@ -572,7 +573,7 @@ impl Governor {
         // Backing up, the car follows the same circle the other way.
         let behind = points.map(|p| circles.iter().map(|&k| lidar::free_behind_arc(p, k, &geo, range)).fold(range, f64::min));
         // Not more room than a moment ago plus `free_growth_rate`: an object missing from
-        // one frame has not gone. (New on the phone; a frame never lost what a lidar saw.)
+        // one frame has not gone.
         let (arc, behind) = match (arc, behind) {
             (Some(a), Some(b)) => {
                 let (a, b) = match self.free_used {

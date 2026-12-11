@@ -1,4 +1,4 @@
-//! The navigator (was `robocar-navigator`): drive a GPS route, going around traffic cones
+//! The navigator: drive a GPS route, going around traffic cones
 //! and waiting for people.
 //!
 //! Commands (from the website, [`Navigator::command`]): `start [route]`, `stop`, `pause`,
@@ -38,17 +38,14 @@
 //! route and on a detour alike: tight corners are driven wider, at the speed the governor
 //! allows for what the camera sees (about 0.65 m/s), instead of standing at full lock.
 //!
-//! Changes from the Pi: the obstacles are the camera's objects of its latest frame
-//! ([`crate::obstacles`]) instead of the lidar scan, the stereo depth and the cones kept
-//! for 600 ms; what the camera does not see (walls, kerbs, anything beside the car) is not
-//! driven around. Because an object leaves the picture before the car has passed it, a
-//! detour now lasts until the car has driven (by odometry) past where the object was last
-//! seen, and until then it does not steer towards the object's side; on the Pi the detour
-//! ended once the way along the route was clear for a second, as the lidar kept seeing the
-//! object beside the car. The odometry's yaw rate is the phone's gyroscope while it reports. A GPS
-//! fix carries its velocity (`msgs::Fix`) instead of a separate `vel` message. Times are
-//! seconds on any clock that only moves forward, given by the caller, so the whole state
-//! machine runs on simulated time in the tests.
+//! The obstacles are the camera's objects of its latest frame ([`crate::obstacles`]); a
+//! lidar's points are the governor's only. What the camera does not see (walls, kerbs,
+//! anything beside the car) is not driven around. Because an object leaves the picture
+//! before the car has passed it, a detour lasts until the car has driven (by odometry)
+//! past where the object was last seen, and until then it does not steer towards the
+//! object's side. The odometry's yaw rate is the phone's gyroscope while it reports. Times
+//! are seconds on any clock that only moves forward, given by the caller, so the whole
+//! state machine runs on simulated time in the tests.
 
 use crate::config::NavConfig;
 use crate::msgs::{Cmd, Fix};
@@ -110,7 +107,7 @@ pub struct NavObstacles {
 const BLIND_MARGIN_STEP: f64 = 0.0087;
 const BLIND_MARGIN_MAX: f64 = 0.1;
 
-/// What the navigator is doing (was robocar_interfaces/NavStatus).
+/// What the navigator is doing.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NavStatus {
     /// `robocar_autonomy::codes::nav`.
@@ -467,7 +464,7 @@ impl Navigator {
         Ok(())
     }
 
-    /// A GPS fix (was `fix` and `vel`), measured at `measured` and arrived at `now`.
+    /// A GPS fix with its velocity, measured at `measured` and arrived at `now`.
     pub fn on_fix(&mut self, f: &Fix, measured: f64, now: f64) {
         let p = LatLon::new(f.lat, f.lon);
         if !p.is_valid() || !now.is_finite() {
@@ -688,12 +685,12 @@ impl Navigator {
         }
     }
 
-    /// The governor's state (was `safety/status`).
+    /// The governor's state.
     pub fn on_safety(&mut self, state: u8, estop: bool, now: f64) {
         self.safety = Some((state, estop, now));
     }
 
-    /// A command (was `nav/command`). The message, or what is wrong with the command,
+    /// A command (`start`, `stop`, ...). The message, or what is wrong with the command,
     /// becomes the status message.
     pub fn command(&mut self, text: &str) -> Result<String, String> {
         let result = commands::parse(text).and_then(|c| self.handle(c));
@@ -1248,7 +1245,7 @@ impl Navigator {
         }
     }
 
-    /// What it is doing (was `nav/status`, 5 Hz).
+    /// What it is doing.
     pub fn status(&self, now: f64) -> NavStatus {
         let fix_ok = self.fix.is_some_and(|(_, t)| now - t <= self.cfg.fix_timeout);
         let pos = self.fix.filter(|_| fix_ok).map(|(p, _)| p);

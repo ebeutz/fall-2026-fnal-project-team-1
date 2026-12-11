@@ -1,10 +1,9 @@
 //! The phone's own camera, motion sensors and light sensor, through the NDK (Camera2 +
 //! AImageReader, ASensorManager): no Java.
 //!
-//! On the Pi the OAK-D Lite gave the detector an upright colour image and stereo depth from a
-//! fixed mount whose tilt and field of view were configured. Here the phone can be mounted
-//! any way round, so the image is rotated upright from gravity, and the camera's tilt and
-//! field of view come from the accelerometer and the camera's own characteristics.
+//! The phone can be mounted any way round, so the image is rotated upright from gravity, and
+//! the camera's tilt and field of view come from the accelerometer and the camera's own
+//! characteristics.
 //!
 //! The math (colour conversion and rotation, field of view, pitch, yaw rate, orientation)
 //! builds and is tested on any machine; the NDK parts only build for Android.

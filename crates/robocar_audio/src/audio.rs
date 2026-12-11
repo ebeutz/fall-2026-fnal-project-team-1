@@ -10,9 +10,8 @@
 //! * running without a sound device (the website still drives the car).
 //!
 //! Speech is rendered to a WAV file by a [`Synthesizer`] and played through the same mixer
-//! as the music. On the Pi that was always espeak-ng; on the phone the app supplies one
-//! built on Android's TextToSpeech, and [`Espeak`] remains for Linux (tests, the desktop
-//! stub). The WAV files go to a private folder under a directory the app gives, since an
+//! as the music. On the phone the app supplies one built on Android's TextToSpeech;
+//! [`Espeak`] is for Linux (tests, the desktop stub). The WAV files go to a private folder under a directory the app gives, since an
 //! Android app cannot write the system temp directory.
 
 use std::collections::VecDeque;
@@ -365,9 +364,9 @@ impl Audio {
         Outcome::Accepted
     }
 
-    /// Pause the music playing. With nothing playing nothing changes: it used to set
-    /// "paused" all the same, which held back the situation music (it starts nothing while
-    /// paused) until someone thought of pressing Resume for music that never played.
+    /// Pause the music playing. With nothing playing nothing changes: "paused" would hold
+    /// back the situation music (it starts nothing while paused) until someone thought of
+    /// pressing Resume for music that never played.
     pub fn pause(&self) -> Outcome {
         let mut s = self.lock();
         if s.paused {
@@ -418,8 +417,7 @@ impl Audio {
         let mut s = self.lock();
         s.announcements = on;
         if !on {
-            // The car's own announcements wait no more; what a person typed is still said
-            // (it used to be dropped with them).
+            // The car's own announcements wait no more; what a person typed is still said.
             s.queue.retain(|q| q.expires.is_none());
         }
         Outcome::Accepted
@@ -516,7 +514,7 @@ impl Audio {
         let text = text.trim();
         let mut s = self.lock();
         // The same words already waiting are not queued again: a quick phrase tapped five
-        // times, or the car repeating itself, used to fill the queue with copies (said one
+        // times, or the car repeating itself, would fill the queue with copies (said one
         // after the other) and push out everything else waiting, a person's message included.
         // The one waiting stays where it is, and keeps the later of the two expiries.
         if let Some(q) = s.queue.iter_mut().find(|q| q.text == text) {
@@ -563,9 +561,9 @@ impl Audio {
                     }
                 }
             };
-            // A panic in the synthesizer (a JNI binding, say) used to end this thread
-            // with `speaking` still set: the music stayed paused, every track was refused
-            // ("Speech in progress") and nothing was said again until a restart.
+            // A panic in the synthesizer (a JNI binding, say) must not end this thread
+            // with `speaking` still set: the music would stay paused, every track be refused
+            // ("Speech in progress") and nothing be said again until a restart.
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.say(&text))) {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => log::warn!("speech failed: {e}"),
@@ -588,8 +586,7 @@ impl Audio {
 }
 
 /// Play a sound file and wait until it is over, but not forever: a sound output that
-/// stopped taking sound (on the Pi a USB speaker that hung or was unplugged; on the phone
-/// an output stream that is being reopened) would otherwise leave the car "speaking" for
+/// stopped taking sound (an output stream that is being reopened) would otherwise leave the car "speaking" for
 /// good, with the music paused and nothing said ever again.
 fn play_to_end(mixer: &Mixer, file: &Path, volume: f32, margin: Duration) -> Result<(), Box<dyn Error>> {
     let decoder = open_audio(file)?;
@@ -632,7 +629,7 @@ fn open_audio(path: &Path) -> Result<Decoder<BufReader<File>>, Box<dyn Error>> {
     Ok(Decoder::try_from(File::open(path)?)?)
 }
 
-/// Speech from the espeak-ng program (Linux: tests and the desktop stub; the Pi's voice).
+/// Speech from the espeak-ng program (Linux: tests and the desktop stub).
 pub struct Espeak;
 
 impl Synthesizer for Espeak {
@@ -719,7 +716,7 @@ impl Drop for PrivateTempDir {
 }
 
 /// The car's sound as `robocar_core` sees it: its announcements, the music for the driving
-/// situation, and the regular tick. On the Pi the ROS node of robocar-audio did this itself.
+/// situation, and the regular tick.
 pub struct AudioHandle(pub Arc<Audio>);
 
 impl AudioSink for AudioHandle {

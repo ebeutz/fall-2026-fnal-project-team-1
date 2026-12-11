@@ -48,8 +48,8 @@ impl ZipWriter {
         if self.entries.iter().any(|e| e.name == name) {
             return Err(format!("{name} is in the APK twice"));
         }
-        // The name's length is a u16 in the headers: a longer one used to be cut there,
-        // which broke the zip.
+        // The name's length is a u16 in the headers: a longer one would be cut there and
+        // break the zip.
         if name.len() > u16::MAX as usize {
             return Err(format!(
                 "{}...: entry name too long",

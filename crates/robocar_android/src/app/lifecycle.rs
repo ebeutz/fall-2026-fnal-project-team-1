@@ -48,7 +48,7 @@ impl<T> Default for Lifecycle<T> {
 
 impl<T: Clone + CarStop> Lifecycle<T> {
     fn lock(&self) -> MutexGuard<'_, Startup<T>> {
-        self.startup.lock().unwrap_or_else(|p| p.into_inner())
+        crate::lock(&self.startup)
     }
 
     /// The car and its threads, once started.

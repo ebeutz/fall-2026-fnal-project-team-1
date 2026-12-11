@@ -45,7 +45,7 @@ pub fn range_text(distance: f32, sigma: f32, method: RangeMethod, ground: f32) -
     format!(" {} m{sigma}{how}", m(distance))
 }
 
-/// The car's state as last reported on its topics.
+/// The car's state as last reported.
 #[derive(Clone, Debug)]
 pub struct DriveSnapshot {
     /// nav/status arrived recently (the navigator is running).
@@ -78,7 +78,7 @@ pub struct DriveSnapshot {
     /// detections arrived recently.
     pub camera_online: bool,
     pub seen: Vec<SeenObject>,
-    /// The camera's self-calibration, as robocar-detector reports it ("" = not heard).
+    /// The camera's geometry, as the detector reports it ("" = not heard).
     pub camera_calibration: String,
     /// How well the position is known (68 %, m; NaN: not known).
     pub position_error: f64,
@@ -182,7 +182,7 @@ pub struct SimSnapshot {
 
 pub trait Drive: Send + Sync {
     fn snapshot(&self) -> DriveSnapshot;
-    /// Send a robocar-navigator command (`start campus`, `stop`, ...).
+    /// Send a navigator command (`start campus`, `stop`, ...).
     fn command(&self, cmd: &str) -> Result<(), String>;
     /// Engage (true) or release (false) the emergency stop.
     fn set_estop(&self, on: bool) -> Result<(), String>;

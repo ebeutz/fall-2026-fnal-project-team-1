@@ -1,13 +1,11 @@
 //! Robocar autonomy: the decisions the car makes, as plain functions and small state
-//! machines tested with `cargo test -p robocar_autonomy`. On the phone `robocar_core` runs
-//! them (the navigator, the safety governor and the audio policy, in place of the ROS 2
-//! nodes of the Raspberry Pi) and `robocar_vision` the camera's.
+//! machines tested with `cargo test -p robocar_autonomy`. `robocar_core` runs them (the
+//! navigator, the safety governor and the audio policy) and `robocar_vision` the camera's.
 //!
-//! The phone has no stereo depth, and the lidar is optional: its obstacles are the objects
+//! The phone has no depth camera, and the lidar is optional: the obstacles are the objects
 //! the camera's model finds, each turned into a ring of points by `lidar::obstacle_points`
 //! (see `robocar_core::obstacles`), with an LD06's scan points when one is plugged in
-//! (`robocar_core::lidar`), and `lidar`'s geometry works on those points as it did on the
-//! scan. `depth_scan` (obstacles from an OAK-D depth image) is not used on the phone.
+//! (`robocar_core::lidar`), and `lidar`'s geometry works on those points.
 //!
 //! Conventions: the car's frame has x forward and y to the left (REP 103); angles are
 //! counter-clockwise in radians; the local map frame is ENU (x east, y north) in metres;
@@ -23,7 +21,6 @@ pub mod camera_range;
 pub mod codes;
 pub mod commands;
 pub mod compass;
-pub mod depth_scan;
 pub mod estimator;
 pub mod geo;
 pub mod grade;

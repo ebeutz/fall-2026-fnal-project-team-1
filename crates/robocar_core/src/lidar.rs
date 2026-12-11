@@ -1,11 +1,10 @@
 //! The optional LD06 lidar: its `[lidar]` table, its revolutions turned into obstacle
 //! points in the car's frame, and what the safety governor does with them.
 //!
-//! The Raspberry Pi version of the car had an LDROBOT LD06 on top: a full circle around the
-//! car at the lidar's own height, ten times a second. The phone dropped it; the camera's
-//! objects were all there was ([`crate::obstacles`]). Plugged into the phone again (a USB
-//! OTG hub, the VESC on the same hub; see the README), it adds what the camera's model has
-//! no name for (walls, posts, fences, kerbs as high as the scan plane) and everything
+//! An LDROBOT LD06 sees a full circle around the car at the lidar's own height, ten times
+//! a second. Plugged into the phone (a USB OTG hub, the VESC on the same hub; see the
+//! README), it adds to the camera's objects ([`crate::obstacles`]) what the camera's model
+//! has no name for (walls, posts, fences, kerbs as high as the scan plane) and everything
 //! beside and behind the car:
 //!
 //! * Each revolution's points ([`car_points`]) are put in the car's frame (x forward from
@@ -15,7 +14,7 @@
 //!   mount posts) or inside the car's outline (`[safety]` `half_width`, `front_x`,
 //!   `rear_x`).
 //! * The governor ([`crate::safety::Governor`]) adds them to the camera's discs while both
-//!   are fresh: the room along each steering circle, ahead and (new) behind, is then the
+//!   are fresh: the room along each steering circle, ahead and behind, is then the
 //!   room to the nearest of either. The lidar only ever adds obstacles: the camera's rules
 //!   stay as they are (people come from the camera alone, a camera that stops is no
 //!   driving, turning is no faster than the camera sees).

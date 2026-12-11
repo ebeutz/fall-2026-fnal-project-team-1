@@ -1,11 +1,11 @@
-//! What the parts of the car tell each other: the stand-ins for the ROS messages of the
-//! Raspberry Pi version (`robocar_interfaces/*`, `NavSatFix`, `Joy`, ...).
+//! What the parts of the car tell each other: the app's sensors, the camera's detections
+//! and the commands, as plain values.
 
 use std::time::Instant;
 
 pub use robocar_autonomy::camera_range::RangeMethod;
 
-/// One object the camera sees (was robocar_interfaces/Detection).
+/// One object the camera sees.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Detection {
     /// COCO class name ("person", "car", "stop sign", ...) or "traffic cone".
@@ -45,7 +45,7 @@ pub struct CameraGround {
     pub grade: Option<f64>,
 }
 
-/// Everything found in one camera frame (was robocar_interfaces/Detections).
+/// Everything found in one camera frame.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Detections {
     /// When the frame was captured.
@@ -66,7 +66,7 @@ impl Detections {
     }
 }
 
-/// A position from the phone's GNSS receiver (was sensor_msgs/NavSatFix + TwistStamped).
+/// A position from the phone's GNSS receiver, with its velocity.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Fix {
     /// When it arrived in the app.
@@ -143,8 +143,8 @@ pub struct MagneticReference {
     pub strength: f64,
 }
 
-/// The game controller's state (was sensor_msgs/Joy). Axes are -1..1 with up and left
-/// positive for the sticks (as the ROS joy driver reports them), triggers 0..1.
+/// The game controller's state. Axes are -1..1 with up and left positive for the sticks,
+/// triggers 0..1.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Gamepad {
     pub stamp: Option<Instant>,
@@ -168,7 +168,7 @@ pub struct Gamepad {
     pub connected: bool,
 }
 
-/// A speed and steering command (was geometry_msgs/Twist: linear.x, angular.z).
+/// A speed and steering command.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Cmd {
     /// m/s, negative = reverse.
@@ -179,8 +179,8 @@ pub struct Cmd {
 
 /// How light it is, for driving at night (from the app's camera and light sensor).
 ///
-/// The Pi had no light sensor; its OAK-D's auto exposure simply produced dark, noisy pictures
-/// at night and the detector found less in them without anyone being told.
+/// At night the camera's auto exposure gives dark, noisy pictures in which the detector
+/// finds less: the car has to know, and drive slower (`robocar_autonomy::lighting`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Lighting {
     pub stamp: Instant,

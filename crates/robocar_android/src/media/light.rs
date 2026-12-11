@@ -1,10 +1,10 @@
 //! The phone's ambient light sensor (ASensorManager, ASENSOR_TYPE_LIGHT), read on a thread
 //! and event queue of its own.
 //!
-//! The Pi had no light sensor. On the phone it is a second opinion next to the camera for
-//! night driving (`robocar_core::msgs::Lighting`): it does not depend on what the camera
-//! happens to look at, and the torch does not light it. It sits on the screen side, so with
-//! the camera looking ahead it reads the sky or the car behind, and a mount can shade it.
+//! It is a second opinion next to the camera for night driving
+//! (`robocar_core::msgs::Lighting`): it does not depend on what the camera happens to look
+//! at, and the torch does not light it. It sits on the screen side, so with the camera
+//! looking ahead it reads the sky or the car behind, and a mount can shade it.
 //! Many phones have one; on those without, `ambient_lux` is always None and the camera alone
 //! measures the light.
 //!
@@ -71,7 +71,6 @@ impl LuxFilter {
 struct Shared {
     stop: AtomicBool,
     filter: Mutex<LuxFilter>,
-    status: Mutex<String>,
 }
 
 /// The ambient light sensor. Reading never blocks for long: the sensor thread only holds the
@@ -88,7 +87,6 @@ impl LightSensor {
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
             filter: Mutex::new(LuxFilter::default()),
-            status: Mutex::new("light sensor: starting".into()),
         });
         #[cfg(target_os = "android")]
         let thread = {
@@ -100,26 +98,14 @@ impl LightSensor {
                 .ok()
         };
         #[cfg(not(target_os = "android"))]
-        let thread = {
-            *shared.status.lock().unwrap() = "light sensor: not on Android".into();
-            None
-        };
+        let thread = None;
         LightSensor { shared, thread }
     }
 
     /// The light falling on the phone's screen side, lux, low-passed; None without a sensor
     /// or before its first reading. Ready to pass to `Camera::lighting`.
     pub fn ambient_lux(&self) -> Option<f32> {
-        self.shared.filter.lock().unwrap_or_else(|e| e.into_inner()).lux(Instant::now())
-    }
-
-    /// One short line for the screen, e.g. "light sensor: 12 lux" or "no light sensor".
-    pub fn status(&self) -> String {
-        let s = self.shared.status.lock().map(|s| s.clone()).unwrap_or_default();
-        match self.ambient_lux() {
-            Some(lux) if s == "light sensor" => format!("light sensor: {lux:.0} lux"),
-            _ => s,
-        }
+        crate::lock(&self.shared.filter).lux(Instant::now())
     }
 }
 
@@ -164,13 +150,6 @@ mod ndk {
         ASensorManager_getInstance()
     }
 
-    fn set_status(shared: &Shared, s: &str) {
-        log::info!("{s}");
-        if let Ok(mut st) = shared.status.lock() {
-            *st = s.to_string();
-        }
-    }
-
     /// The light sensor thread: an ALooper of its own, woken by the event queue's fd, polled
     /// with a timeout so it notices `stop`.
     pub(super) fn run(shared: &Shared) {
@@ -180,29 +159,28 @@ mod ndk {
             let looper = ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS as i32);
             let mgr = manager();
             if looper.is_null() || mgr.is_null() {
-                set_status(shared, "light sensor: no sensor manager");
+                log::info!("light sensor: no sensor manager");
                 return;
             }
             let sensor = ASensorManager_getDefaultSensor(mgr, ASENSOR_TYPE_LIGHT);
             if sensor.is_null() {
-                set_status(shared, "no light sensor (the camera alone measures the light)");
+                log::info!("no light sensor (the camera alone measures the light)");
                 return;
             }
             let queue = ASensorManager_createEventQueue(mgr, looper, LOOPER_ID, None, null_mut());
             if queue.is_null() {
-                set_status(shared, "light sensor: cannot create an event queue");
+                log::info!("light sensor: cannot create an event queue");
                 return;
             }
             let enabled = ASensorEventQueue_registerSensor(queue, sensor, PERIOD_US, 0) >= 0
                 || (ASensorEventQueue_enableSensor(queue, sensor) >= 0
                     && ASensorEventQueue_setEventRate(queue, sensor, PERIOD_US) >= 0);
             if !enabled {
-                set_status(shared, "light sensor: cannot be enabled");
+                log::info!("light sensor: cannot be enabled");
                 ASensorManager_destroyEventQueue(mgr, queue);
                 return;
             }
-            // `LightSensor::status` adds the reading to this exact text.
-            set_status(shared, "light sensor");
+            log::info!("light sensor");
             let mut events: [ASensorEvent; 8] = std::mem::zeroed();
             while !shared.stop.load(Ordering::Relaxed) {
                 ALooper_pollOnce(200, null_mut(), null_mut(), null_mut());
@@ -213,7 +191,7 @@ mod ndk {
                     }
                     // Sensor timestamps are CLOCK_BOOTTIME nanoseconds.
                     let (now_ns, now) = (clock_ns(libc::CLOCK_BOOTTIME), Instant::now());
-                    let mut filter = shared.filter.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut filter = crate::lock(&shared.filter);
                     for ev in events[..n as usize].iter().filter(|e| e.type_ == ASENSOR_TYPE_LIGHT) {
                         // SAFETY: a light event's union holds its lux in `light`.
                         let lux = ev.__bindgen_anon_1.__bindgen_anon_1.light;
@@ -290,7 +268,6 @@ mod tests {
     fn off_android_there_is_no_reading() {
         let l = LightSensor::start();
         assert_eq!(l.ambient_lux(), None);
-        assert_eq!(l.status(), "light sensor: not on Android");
     }
 
     #[test]

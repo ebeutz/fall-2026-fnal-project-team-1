@@ -6,11 +6,7 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
-# A library only: the Android app (robocar_android) runs it. There are no features; the
-# workspace still declares the dependency with `default-features = false`, which is
-# harmless.
-[features]
-default = []
+# A library only: the Android app (robocar_android) runs it.
 
 [dependencies]
 robocar_autonomy.workspace = true

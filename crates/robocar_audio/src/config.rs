@@ -1,8 +1,7 @@
 //! The `[audio]` table of robocar.toml.
 //!
-//! On the Pi these were the ROS parameters of robocar-audio. `music_dir` and `routes_dir`
-//! are gone (the app's own folders are used), and so is `alsa_card`: Android picks the
-//! output itself (the phone's speaker, or whatever is connected to it).
+//! The music and routes folders are the app's own, and Android picks the sound output
+//! itself (the phone's speaker, or whatever is connected to it).
 
 use serde::{Deserialize, Serialize};
 
@@ -65,8 +64,8 @@ impl AudioConfig {
             None => return Ok(AudioConfig::default()),
             Some(audio) => audio.try_into().map_err(|e| format!("robocar.toml [audio]: {e}"))?,
         };
-        // "volume = 60" (meaning 60 %) used to play at full volume without a word, and
-        // "volume = nan" stayed NaN.
+        // "volume = 60" (meaning 60 %) must not play at full volume without a word, nor
+        // "volume = nan" stay NaN.
         if !(0.0..=1.0).contains(&cfg.volume) {
             return Err(format!("robocar.toml [audio]: volume must be from 0 to 1 (0.6 is 60 %), not {}", cfg.volume));
         }
@@ -144,7 +143,7 @@ mod tests {
 
     #[test]
     fn mistakes_are_reported_not_ignored() {
-        // A Pi-era key, a typo, a wrong type and broken TOML.
+        // A retired key (`alsa_card`), a typo, a wrong type and broken TOML.
         for bad in ["[audio]\nalsa_card = \"Device\"", "[audio]\nvolumee = 0.5", "[audio]\nvolume = \"loud\"", "[audio\n"] {
             assert!(AudioConfig::from_toml(bad).is_err(), "{bad:?}");
         }

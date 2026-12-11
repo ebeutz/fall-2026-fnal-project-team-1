@@ -1,8 +1,11 @@
 //! Splitting `robocar.toml` into the parts each crate parses. The code is in
 //! `robocar_config::split` (so the website's Settings page checks a file with exactly the
-//! code the app reads it with) and re-exported here; the tests stay with the app.
+//! code the app reads it with); the app uses `choose_text`, re-exported here, and the tests
+//! stay with the app.
 
-pub use robocar_config::split::{choose_text, core_config, split, to_text, wrapped, Split, ALL_TABLES};
+pub use robocar_config::split::choose_text;
+#[cfg(test)]
+use robocar_config::split::{core_config, split, to_text, wrapped, ALL_TABLES};
 #[cfg(test)]
 use toml::Table;
 

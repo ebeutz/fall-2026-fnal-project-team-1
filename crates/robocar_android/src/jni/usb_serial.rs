@@ -55,11 +55,9 @@ impl Chip {
     }
 }
 
-/// The VESC's USB identity (STM32 virtual COM port, as in HARDWARE.md).
-pub const VESC_ID: (u16, u16) = (0x0483, 0x5740);
-
 /// The USB identities the app knows: (vendor, product, what it is, its chip).
 pub const KNOWN: &[(u16, u16, Role, Chip)] = &[
+    // The VESC: an STM32 virtual COM port (as in HARDWARE.md).
     (0x0483, 0x5740, Role::Vesc, Chip::CdcAcm),
     // The LD06's own adapter board (and most CP2102 modules).
     (0x10c4, 0xea60, Role::Lidar, Chip::Cp210x),
@@ -310,7 +308,6 @@ mod tests {
         assert_eq!(identify(0x046d, 0xc31c), None);
         assert_eq!(identify(0x05e3, 0x0610), None);
         assert_eq!(identify(0x0403, 0x6001), None);
-        assert_eq!(VESC_ID, (KNOWN[0].0, KNOWN[0].1));
     }
 
     #[test]

@@ -108,7 +108,7 @@ mod android {
         /// Set language and speed when they changed. setLanguage fails until the engine is
         /// bound, so it is tried again with the next message.
         fn apply_voice(&self, voice: &Voice) -> Result<(), String> {
-            let mut applied = self.applied.lock().unwrap_or_else(|p| p.into_inner());
+            let mut applied = crate::lock(&self.applied);
             let want = (voice.voice.clone(), voice.rate);
             if applied.as_ref() == Some(&want) {
                 return Ok(());

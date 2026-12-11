@@ -1,11 +1,10 @@
 //! A game controller as Android reports it (Bluetooth or USB, the framework's input
-//! events) turned into [`Gamepad`], the state the ROS joy driver used to publish. Where
-//! its right stick and triggers are depends on the controller ([`AxisLayout`]).
+//! events) turned into [`Gamepad`]. Where its right stick and triggers are depends on the
+//! controller ([`AxisLayout`]).
 //!
-//! On the Pi the joy node repeated the last state at 20 Hz for as long as the js device
-//! existed. Here the main loop does the same with [`PadState::publish`], and "the device
-//! exists" is Android's list of input devices (`InputDevice.getDeviceIds`), checked once
-//! a second. One difference: when the app loses the screen (another app, the notification
+//! The main loop repeats the last state at 20 Hz ([`PadState::publish`]) for as long as
+//! the controller exists in Android's list of input devices (`InputDevice.getDeviceIds`),
+//! checked once a second. When the app loses the screen (another app, the notification
 //! shade, the screen off) the controller's events stop coming to the app, and a release
 //! of LB would be missed; the state is then reset to "nothing pressed" ([`PadState::reset`]).
 
@@ -205,7 +204,7 @@ impl PadState {
     pub fn on_axes(&mut self, device: i32, a: Axes) {
         self.seen(device);
         let layout = self.layouts.iter().find(|(d, _)| *d == device).map_or_else(AxisLayout::default, |(_, l)| *l);
-        // Android: right and down positive. Gamepad (as ROS joy): left and up positive.
+        // Android: right and down positive. Gamepad: left and up positive.
         let stick = |v: f32| -clean(v).clamp(-1.0, 1.0);
         self.pad.left_x = stick(a.x);
         self.pad.left_y = stick(a.y);

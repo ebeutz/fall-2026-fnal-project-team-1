@@ -49,7 +49,7 @@ fn folder_ok(folder: &str) -> Result<&'static str, String> {
 
 /// The name a file is stored under: `filename` without any folder, its stem cleaned like a
 /// route name, its extension one the player plays (lower case).
-pub fn stored_name(filename: &str) -> Result<String, String> {
+fn stored_name(filename: &str) -> Result<String, String> {
     let base = filename.rsplit(['/', '\\']).next().unwrap_or("");
     let Some((stem, ext)) = base.rsplit_once('.') else {
         return Err(format!("'{base}': not an audio file (mp3, ogg, wav or flac)"));

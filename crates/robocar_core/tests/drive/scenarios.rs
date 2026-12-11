@@ -136,7 +136,7 @@ fn routes_under_gps_noise() {
     }
 }
 
-/// Without the gyroscope the yaw rate comes from the steering angle sent, as on the Pi:
+/// Without the gyroscope the yaw rate comes from the steering angle sent:
 /// with the steering trim the heading drifts and the GPS course has to keep correcting it.
 #[test]
 fn without_the_gyroscope() {
@@ -323,7 +323,7 @@ fn a_slow_route_goes_around_slowly() {
 /// A parked car standing half a metre into the route from its left: around it like a cone,
 /// further out. (One square across the car's path, with the GPS a little to one side,
 /// can leave no way around it within the steering the camera sees: the car then stops
-/// short of it and waits, as it did at a wall on the Pi.)
+/// short of it and waits.)
 #[test]
 fn parked_car_on_the_route() {
     for seed in 1..=4 {
@@ -455,7 +455,7 @@ fn nobody_looks_for_people() {
     }
 
     // `require_people_check` off: without its model the camera does not even see the
-    // person, and nothing else does (on the Pi the lidar did). This is the run that shows
+    // person, and nothing else does. This is the run that shows
     // why the check is on: the car drives into them.
     let mut setup = on_straight(1);
     setup.cfg.navigator.require_people_check = false;
@@ -499,7 +499,7 @@ fn gps_jumps_sideways() {
     assert!(swing < 1.0, "turned {swing} rad for a jump");
 }
 
-/// The control thread stops (the app hangs, was: a node dies): the VESC driver's own
+/// The control thread stops (the app hangs): the VESC driver's own
 /// command timeout brakes the car.
 #[test]
 fn the_control_loop_stops() {

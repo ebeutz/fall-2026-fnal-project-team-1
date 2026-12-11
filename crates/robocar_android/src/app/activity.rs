@@ -246,7 +246,7 @@ fn touch(x: f32, y: f32, process: &Process, screen: &Screen, app: &AndroidApp) {
             }
             None => log::info!("emergency stop: no release before the car has started"),
         };
-        let tap = screen.estop.lock().unwrap_or_else(|p| p.into_inner()).tap(&*process.taps, engaged, Instant::now(), engage, release);
+        let tap = crate::lock(&screen.estop).tap(&*process.taps, engaged, Instant::now(), engage, release);
         if tap == Tap::TooSoon {
             log::info!("emergency stop: release refused (tapped within 3 s)");
         }

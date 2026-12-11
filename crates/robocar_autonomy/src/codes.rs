@@ -1,7 +1,7 @@
-//! Numeric codes shared with robocar_interfaces (NavStatus.MODE_*, SafetyStatus.STATE_*).
-//! The message definitions carry the same values; a test in each node keeps them in sync.
+//! The numeric codes of the navigator's mode and the safety governor's state, shared by
+//! everything that reads their statuses.
 
-/// `robocar_interfaces/NavStatus.mode`.
+/// `robocar_core::navigator::NavStatus::mode`.
 pub mod nav {
     pub const IDLE: u8 = 0;
     pub const FOLLOWING: u8 = 1;
@@ -27,7 +27,7 @@ pub mod nav {
     }
 }
 
-/// `robocar_interfaces/SafetyStatus.state`.
+/// `robocar_core::safety::SafetyStatus::state`.
 pub mod safety {
     pub const IDLE: u8 = 0;
     pub const CLEAR: u8 = 1;

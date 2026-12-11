@@ -183,8 +183,8 @@ fn cones_are_found_by_colour_and_must_stand_on_the_floor() {
     assert!((c.distance as f64 - 0.2 * f / 120.0).abs() < 0.03 && c.in_path && out.inference_ms == 0.0, "{c:?}");
     // The same shape above the horizon is no cone on the floor (an orange shirt, a face) ...
     assert!(d.process(&cone_frame(200), Instant::now(), gravity).objects.is_empty());
-    // ... unless the tilt is not measured: then every blob is kept, as before the Pi knew
-    // the floor, and its distance comes from its size.
+    // ... unless the tilt is not measured: then every blob is kept, and its distance comes
+    // from its size.
     let mut d = Detector::new(fast(), None);
     let out = d.process(&cone_frame(200), Instant::now(), CameraPose::default());
     assert!(out.objects.len() == 1 && (out.objects[0].distance as f64 - f * 0.45 / 120.0).abs() < 0.03, "{:?}", out.objects);
@@ -906,7 +906,7 @@ fn orange_things_that_are_not_cones() {
         }
     }
     // Hands low in the picture (someone crouching by the car) cannot be told from a small
-    // cone by colour and place: a known limit, as on the Pi. Recorded, not asserted away.
+    // cone by colour and place: a known limit. Recorded, not asserted away.
     // Frames of one colour or of noise: no cones (a frame all orange is the exception: an
     // orange thing filling the view, a near cone or wall, is reported).
     for colour in [[0, 0, 0], [255, 255, 255], [128, 128, 128], [255, 0, 255], [0, 0, 255]] {

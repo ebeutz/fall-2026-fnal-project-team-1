@@ -1,4 +1,4 @@
-//! The phone's GNSS receiver, in place of the external receiver and its NMEA driver.
+//! The phone's GNSS receiver.
 //!
 //! Android delivers positions to a LocationListener, which would be Java code. Instead the
 //! app asks LocationManager for updates from the "gps" provider as fast as it gives them
@@ -9,10 +9,10 @@
 //! provider rather than "fused": fused mixes in Wi-Fi and cell positions (tens of metres)
 //! and smooths, which hides from the estimator how good each fix really is.
 //!
-//! What a fix carries: the receiver's own accuracy estimate (in place of the Pi's HDOP x
-//! UERE), its speed and bearing (the NMEA course over ground) with their accuracies
-//! (Android 8+, so every phone the app runs on), and when it was measured: a fix is
-//! 0.3-1 s old when the app reads it, and the estimator puts it where the car was then.
+//! What a fix carries: the receiver's own accuracy estimate, its speed and bearing (the
+//! NMEA course over ground) with their accuracies (Android 8+, so every phone the app runs
+//! on), and when it was measured: a fix is 0.3-1 s old when the app reads it, and the
+//! estimator puts it where the car was then.
 
 use robocar_core::msgs::{Fix, MagneticReference};
 use std::time::{Duration, Instant};

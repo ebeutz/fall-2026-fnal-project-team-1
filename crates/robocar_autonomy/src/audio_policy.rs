@@ -38,10 +38,6 @@ impl Mood {
         }
     }
 
-    pub fn from_name(s: &str) -> Option<Mood> {
-        Mood::ALL.into_iter().find(|m| m.folder() == s)
-    }
-
     /// How long a new situation must last before the music changes: stops change it at
     /// once, the rest wait so the music does not flap.
     pub fn settle_time(self) -> Duration {
@@ -52,12 +48,12 @@ impl Mood {
     }
 }
 
-/// The car's state as the audio node sees it.
+/// The car's state as the audio policy sees it.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DriveState {
     pub nav_mode: u8,
     pub safety_state: u8,
-    /// A controller is driving (robocar-safety reports the command source).
+    /// A controller is driving (the governor reports the command source).
     pub manual: bool,
 }
 
@@ -279,10 +275,10 @@ impl Announcer {
 
     /// Announcements for changes of the navigator's mode and the safety state.
     ///
-    /// `nav_mode` and `safety_state` are `None` while there is no recent status from
-    /// that node (it is starting, restarting or gone). Nothing is said about a state
-    /// that is not known: a safety node that went quiet has not released the emergency
-    /// stop. `commanded` says that a speed is being asked for
+    /// `nav_mode` and `safety_state` are `None` while there is no status from the
+    /// navigator or the governor. Nothing is said about a state that is not known: a
+    /// governor that is not heard from has not released the emergency stop. `commanded`
+    /// says that a speed is being asked for
     /// (`SafetyStatus.requested_speed` is not zero): someone is driving.
     pub fn on_status(&mut self, now: Instant, nav_mode: Option<u8>, safety_state: Option<u8>, commanded: bool, route: &str) -> Vec<String> {
         let mut out = Vec::new();
@@ -399,7 +395,6 @@ mod tests {
         assert_eq!(st(nav::AVOIDING, safety::CLEAR, false), Mood::Caution);
         assert_eq!(st(nav::FOLLOWING, safety::STOP_PERSON, false), Mood::Stopped);
         assert_eq!(st(nav::ARRIVED, safety::IDLE, false), Mood::Arrived);
-        assert_eq!(Mood::from_name("cruise"), Some(Mood::Cruise));
     }
 
     #[test]
@@ -476,14 +471,14 @@ mod tests {
         assert!(on(0, None, None).is_empty());
         assert_eq!(on(1, Some(nav::FOLLOWING), Some(safety::CLEAR)), vec!["Starting the route loop."]);
         assert_eq!(on(2, Some(nav::FOLLOWING), Some(safety::ESTOP)), vec!["Emergency stop."]);
-        // robocar-safety is restarted: no status for a few seconds. The emergency stop
-        // was not released (the website repeats it to the new node), so do not say so.
+        // No status from the governor for a few seconds: the emergency stop was not
+        // released, so do not say so.
         assert!(on(5, Some(nav::FOLLOWING), None).is_empty());
         assert!(on(8, Some(nav::FOLLOWING), Some(safety::ESTOP)).is_empty());
-        // The navigator is restarted: the route has not been "stopped" until it says so.
+        // No status from the navigator: the route has not been "stopped" until it says so.
         assert!(on(10, None, Some(safety::ESTOP)).is_empty());
         assert_eq!(on(13, Some(nav::IDLE), Some(safety::ESTOP)), vec!["Route stopped."]);
-        // A safety node that comes back without the stop did release it.
+        // A governor that is heard again without the stop did release it.
         assert!(on(15, Some(nav::IDLE), None).is_empty());
         assert_eq!(on(18, Some(nav::IDLE), Some(safety::IDLE)), vec!["Emergency stop released."]);
     }
@@ -491,7 +486,7 @@ mod tests {
     #[test]
     fn a_parked_car_does_not_announce_the_people_around_it() {
         use crate::safety::{govern, SafetyParams, Situation};
-        // What robocar-safety reports while nobody drives and somebody stands 2 m in
+        // What the governor reports while nobody drives and somebody stands 2 m in
         // front of the car, or the car is parked facing a wall: what would block a start.
         let params = SafetyParams::default();
         let open = Situation { free_ahead: Some(10.0), free_behind: Some(5.0), ..Default::default() };

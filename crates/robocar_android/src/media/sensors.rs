@@ -1,10 +1,9 @@
 //! The phone's accelerometer (and its fused gravity sensor), gyroscope, magnetometer and
 //! barometer, read through ASensorManager on a thread of their own.
 //!
-//! They replace three things the Pi had to be told: the camera's tilt (`camera_pitch_deg`
-//! came from the config), which way up the camera was mounted (fixed), and the yaw rate,
-//! which came from the steering angle only. The yaw rate is the gyro projected on the
-//! vertical, so it is right however the phone sits in its mount.
+//! They give the camera's tilt, which way up the camera is mounted, and the yaw rate. The
+//! yaw rate is the gyro projected on the vertical, so it is right however the phone sits in
+//! its mount.
 //!
 //! For the car they are turned into its level frame (forward, left, up; `LevelFrame` from
 //! gravity and the mount's yaw, `camera_yaw_deg`) and queued for the app to pass on:
@@ -180,7 +179,8 @@ impl Fusion {
         (now.saturating_duration_since(at) <= GRAVITY_MAX_AGE).then_some(self.gravity?)
     }
 
-    pub(crate) fn gravity(&self, now: Instant) -> Option<[f32; 3]> {
+    #[cfg(test)]
+    fn gravity(&self, now: Instant) -> Option<[f32; 3]> {
         self.fresh_gravity(now).map(|g| [g[0] as f32, g[1] as f32, g[2] as f32])
     }
 
@@ -368,13 +368,7 @@ impl Sensors {
     }
 
     fn fusion(&self) -> std::sync::MutexGuard<'_, Fusion> {
-        self.shared.fusion.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Low-passed gravity in the device frame (m/s², pointing up as Android's accelerometer
-    /// reports it: flat face-up is about [0, 0, 9.8]).
-    pub fn gravity(&self) -> Option<[f32; 3]> {
-        self.fusion().gravity(Instant::now())
+        crate::lock(&self.shared.fusion)
     }
 
     /// Rotation rate about the vertical in rad/s, counter-clockwise seen from above positive,
@@ -539,7 +533,7 @@ mod ndk {
                         break;
                     }
                     let (now_ns, now) = (clock_ns(libc::CLOCK_BOOTTIME), Instant::now());
-                    let mut fusion = shared.fusion.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut fusion = crate::lock(&shared.fusion);
                     for ev in &events[..n as usize] {
                         fold(&mut fusion, ev, now_ns, now, fused);
                     }
@@ -992,7 +986,7 @@ mod tests {
     fn off_android_the_sensors_say_so() {
         let s = Sensors::start();
         assert_eq!(s.status(), "sensors: not on Android");
-        assert!(s.gravity().is_none() && s.yaw_rate().is_none() && s.camera_pitch_deg().is_none());
+        assert!(s.yaw_rate().is_none() && s.camera_pitch_deg().is_none());
         assert_eq!(s.image_rotation(90), 0);
         assert_eq!(s.device_orientation(), None);
         s.set_mount_yaw(f64::NAN);

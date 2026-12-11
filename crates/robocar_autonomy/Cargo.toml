@@ -1,6 +1,6 @@
 [package]
 name = "robocar_autonomy"
-description = "Robocar autonomy without ROS: GPS geometry and route files, pure pursuit, lidar clearance and gap finding, the safety governor, camera geometry and the traffic-cone colour detector, and the audio policy. Unit-tested on any machine."
+description = "Robocar autonomy: GPS geometry and route files, pure pursuit, clearance and the way around obstacles, the safety governor, camera geometry and the traffic-cone colour detector, and the audio policy. Unit-tested on any machine."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

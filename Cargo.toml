@@ -39,7 +39,7 @@ robocar_hw = { path = "crates/robocar_hw" }
 robocar_autonomy = { path = "crates/robocar_autonomy" }
 robocar_core = { path = "crates/robocar_core" }
 robocar_vision = { path = "crates/robocar_vision" }
-robocar_audio = { path = "crates/robocar_audio", default-features = false }
+robocar_audio = { path = "crates/robocar_audio" }
 robocar_sim = { path = "crates/robocar_sim" }
 robocar_config = { path = "crates/robocar_config" }
 anyhow = "1"

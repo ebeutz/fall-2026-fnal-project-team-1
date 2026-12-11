@@ -48,7 +48,7 @@ impl Leaving {
 }
 
 /// The camera counts as not looking for people after this long without a frame its
-/// model saw, s. The same as robocar-safety's CAMERA_QUIET.
+/// model saw, s. The same as the governor's `CAMERA_QUIET` (`robocar_core::safety`).
 pub const PEOPLE_QUIET: f64 = 1.0;
 
 /// Whether somebody is looking for people in front of the car: the detector's model saw

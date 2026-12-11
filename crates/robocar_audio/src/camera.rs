@@ -24,7 +24,9 @@ use image::codecs::jpeg::JpegEncoder;
 use image::{Rgb, RgbImage};
 use robocar_core::drive::SimSnapshot;
 use robocar_core::msgs::{Detection, Detections};
-use tiny_http::{Header, Request, Response};
+use tiny_http::{Request, Response};
+
+use crate::web::header;
 
 /// The paths of the stream and of the still.
 pub const STREAM_PATH: &str = "/camera.mjpg";
@@ -204,10 +206,6 @@ impl Drop for Viewer<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
     }
-}
-
-fn header(name: &str, value: &str) -> Header {
-    Header::from_bytes(name, value).expect("static header is valid")
 }
 
 /// The headers of every camera reply: not kept, not sniffed, and not for other sites'

@@ -32,7 +32,7 @@ fn same_content(mut src: impl Read, len: u64, dest: &Path) -> bool {
 /// never looks complete. Ok(true) when it was copied.
 ///
 /// The bytes are compared, not only the size: a retrained model of the same network has
-/// exactly the same size, and an app update with one used to keep the old model.
+/// exactly the same size, and an app update with one must not keep the old model.
 pub fn install<R: Read>(mut open: impl FnMut() -> Option<(R, u64)>, name: &str, dest: &Path) -> Result<bool, String> {
     let (asset, len) = open().ok_or_else(|| format!("{name} is not in the APK"))?;
     if same_content(asset, len, dest) {

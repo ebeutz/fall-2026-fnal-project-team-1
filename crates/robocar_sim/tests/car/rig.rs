@@ -361,12 +361,6 @@ impl Rig {
         self.input(|i| i.press_b = true);
     }
 
-    /// Release the stop directly (`Car::set_estop`, as the lifecycle and the tests do).
-    pub fn release_now(&mut self) {
-        self.car.set_estop(false);
-        self.watch.released(self.t());
-    }
-
     /// The app goes to the background (engages the stop) or comes back.
     pub fn pause_app(&mut self, paused: bool) {
         let was = lock(&self.inputs).paused;

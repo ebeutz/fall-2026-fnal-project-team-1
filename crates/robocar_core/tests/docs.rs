@@ -533,7 +533,7 @@ fn the_first_drive_steps_are_numbered_in_order() {
 /// route*). Each phrase is in the README and in the code that shows or says it.
 #[test]
 fn the_readme_quotes_the_apps_own_words() {
-    let website = [include_str!("../../robocar_audio/src/web.rs"), include_str!("../../robocar_audio/src/index.html")].concat();
+    let website = [include_str!("../../robocar_audio/src/web.rs"), include_str!("../../robocar_audio/src/web/page.rs"), include_str!("../../robocar_audio/src/index.html")].concat();
     let screen = [
         include_str!("../../robocar_android/src/app/screen.rs"),
         include_str!("../../robocar_android/src/app/render.rs"),

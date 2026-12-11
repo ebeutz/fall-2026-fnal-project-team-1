@@ -1,7 +1,6 @@
 //! Runtime permissions: the camera, and the location for the GNSS receiver.
 //!
-//! On the Pi the processes simply opened their devices. Android asks the user once, with
-//! its own dialog (Activity.requestPermissions); the app checks with
+//! Android asks the user once, with its own dialog (Activity.requestPermissions); the app checks with
 //! Context.checkSelfPermission until they are granted and shows what is missing.
 
 use super::{app_context, caught, with_env, JResult};

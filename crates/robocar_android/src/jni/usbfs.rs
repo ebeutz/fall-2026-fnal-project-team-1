@@ -1,8 +1,7 @@
 //! Bytes to and from the VESC (and the lidar) over the USB device file that Android hands the app
 //! (UsbDeviceConnection.getFileDescriptor): Linux usbfs ioctls, as libusb does it.
 //!
-//! The kernel's cdc_acm driver did this on the Pi. An app may not open /dev/ttyACM*, so
-//! the line settings are class requests sent with USBDEVFS_CONTROL and the data goes over
+//! An app may not open /dev/ttyACM* (the kernel's cdc_acm driver), so the line settings are class requests sent with USBDEVFS_CONTROL and the data goes over
 //! the bulk endpoints with USBDEVFS_BULK.
 
 use super::usb_desc::{self, CdcPorts};

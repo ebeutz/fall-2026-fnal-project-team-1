@@ -1374,7 +1374,6 @@ dependencies = [
  "libc",
  "log",
  "ndk",
- "ndk-context",
  "ndk-sys",
  "robocar_audio",
  "robocar_autonomy",
@@ -1383,7 +1382,6 @@ dependencies = [
  "robocar_hw",
  "robocar_sim",
  "robocar_vision",
- "serde",
  "toml",
 ]
 

@@ -1,5 +1,5 @@
 //! The phone's own IPv4 addresses, for the "website at http://<ip>:8000" line on the
-//! screen (on the Pi the README told people to look the address up).
+//! screen.
 
 use std::net::Ipv4Addr;
 

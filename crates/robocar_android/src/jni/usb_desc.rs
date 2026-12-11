@@ -2,10 +2,8 @@
 //!
 //! The VESC is an STM32 "virtual COM port": a USB CDC-ACM device with a communication
 //! interface (class 0x02, where the line settings go) and a data interface (class 0x0A)
-//! with one bulk IN and one bulk OUT endpoint, which carry the bytes. On the Pi the
-//! kernel's cdc_acm driver did this and the node opened /dev/ttyACM0; on the phone the app
-//! gets the raw device (UsbDeviceConnection.getRawDescriptors) and talks to the endpoints
-//! itself.
+//! with one bulk IN and one bulk OUT endpoint, which carry the bytes. The app gets the raw
+//! device (UsbDeviceConnection.getRawDescriptors) and talks to the endpoints itself.
 
 /// What the app needs to talk to a CDC-ACM device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

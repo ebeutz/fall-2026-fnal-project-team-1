@@ -47,7 +47,7 @@ mod android {
     static APP_CONTEXT: OnceLock<Global<JObject<'static>>> = OnceLock::new();
 
     /// A JNI error as text; a caught Java exception as "ClassName: message".
-    pub fn describe(e: Error) -> String {
+    fn describe(e: Error) -> String {
         match e {
             Error::CaughtJavaException { name, msg, .. } => format!("{name}: {msg}"),
             // The app's own errors (see `fail`).
@@ -128,11 +128,11 @@ mod android {
     }
 
     /// `PendingIntent.FLAG_MUTABLE` (API 31).
-    pub const FLAG_MUTABLE: i32 = 0x0200_0000;
+    const FLAG_MUTABLE: i32 = 0x0200_0000;
     /// `PendingIntent.FLAG_IMMUTABLE` (API 23).
-    pub const FLAG_IMMUTABLE: i32 = 0x0400_0000;
+    const FLAG_IMMUTABLE: i32 = 0x0400_0000;
     /// `PendingIntent.FLAG_UPDATE_CURRENT`.
-    pub const FLAG_UPDATE_CURRENT: i32 = 0x0800_0000;
+    const FLAG_UPDATE_CURRENT: i32 = 0x0800_0000;
 
     /// A broadcast PendingIntent for `action`, made explicit with `setPackage(<own
     /// package>)`: nothing receives it (the app has no Java code), it only exists because

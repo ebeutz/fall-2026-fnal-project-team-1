@@ -49,8 +49,8 @@ pub fn spawn_all(shared: &Arc<Shared>, app: AndroidApp, detector_cfg: DetectorCo
     spawn("status", move || status_loop(s));
 }
 
-/// The website, as robocar-audio served it on the Pi. Anyone on the phone's network (its
-/// Wi-Fi or hotspot) can reach it.
+/// The website (robocar_audio::web). Anyone on the phone's network (its Wi-Fi or hotspot)
+/// can reach it.
 pub fn spawn_web(shared: &Arc<Shared>, drive: Arc<dyn Drive>, audio: Arc<Audio>, routes_dir: PathBuf, estop_taps: Arc<web::EstopTaps>, camera: Arc<CameraFeed>, settings: Arc<Settings>) {
     let s = shared.clone();
     spawn("web", move || {
@@ -154,7 +154,7 @@ fn detector_loop(s: Arc<Shared>, app: AndroidApp, cfg: DetectorConfig, model: Pa
             detector.recalibrate();
         }
         // Settings applied on the website (its thresholds and geometry; the model stays).
-        let new_cfg = s.new_detector_cfg.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let new_cfg = crate::lock(&s.new_detector_cfg).take();
         if let Some(new_cfg) = new_cfg {
             detector.reconfigure(new_cfg);
         }

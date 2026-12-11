@@ -14,7 +14,7 @@
 
   <uses-sdk android:minSdkVersion="${minSdk}" android:targetSdkVersion="35"/>
 
-  <!-- The phone's back camera stands in for the OAK-D. -->
+  <!-- The phone's back camera: what the detector sees. -->
   <uses-permission android:name="android.permission.CAMERA"/>
   <!-- GNSS fixes for the navigator. -->
   <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>

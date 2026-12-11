@@ -10,14 +10,15 @@
 
 use std::f64::consts::{PI, TAU};
 
-/// The car's footprint and where the lidar sits.
+/// The car's footprint.
 #[derive(Clone, Copy, Debug)]
 pub struct CarGeometry {
     /// Half the car's width, m.
     pub half_width: f64,
     /// Extra clearance kept on each side, m.
     pub margin: f64,
-    /// The lidar's position ahead of the rear axle, m.
+    /// The point ahead of the rear axle that [`clearance`] measures the nearest point's
+    /// direction from, m.
     pub lidar_x: f64,
     /// The front bumper's position ahead of the rear axle, m.
     pub front_x: f64,
@@ -36,36 +37,6 @@ impl CarGeometry {
     fn band(&self) -> f64 {
         self.half_width + self.margin
     }
-
-    /// True for points inside the car's own outline (the lidar seeing the car itself).
-    fn is_self(&self, x: f64, y: f64) -> bool {
-        x > -self.rear_x && x < self.front_x && y.abs() < self.half_width
-    }
-}
-
-/// The part of a sensor_msgs/LaserScan this needs.
-#[derive(Clone, Copy, Debug)]
-pub struct Scan<'a> {
-    pub angle_min: f32,
-    pub angle_increment: f32,
-    pub range_min: f32,
-    pub range_max: f32,
-    pub ranges: &'a [f32],
-}
-
-/// The valid returns of a scan as (x, y) in the car frame, without self-hits.
-pub fn scan_points(scan: &Scan, g: &CarGeometry) -> Vec<(f64, f64)> {
-    let lo = scan.range_min.max(0.01);
-    scan.ranges
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| r.is_finite() && **r >= lo && **r <= scan.range_max)
-        .map(|(i, &r)| {
-            let a = (scan.angle_min + i as f32 * scan.angle_increment) as f64;
-            (g.lidar_x + r as f64 * a.cos(), r as f64 * a.sin())
-        })
-        .filter(|&(x, y)| !g.is_self(x, y))
-        .collect()
 }
 
 /// Points outlining a round obstacle seen by another sensor (an object found by the
@@ -181,44 +152,18 @@ fn entry(d: f64, r: f64, half: f64, lead: f64, tail: f64) -> Option<f64> {
     }
 }
 
-/// Distance the rear bumper can back up in a straight line.
-pub fn free_behind(points: &[(f64, f64)], g: &CarGeometry, max_dist: f64) -> f64 {
-    free_behind_arc(points, 0.0, g, max_dist)
-}
-
-/// A summary of the space around the car (what robocar-safety publishes as `clearance`).
+/// The point nearest the car.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Clearance {
-    /// Free distance straight ahead of the front bumper, m.
-    pub front: f64,
-    /// Free distance straight behind the rear bumper, m.
-    pub rear: f64,
-    /// Gap between the car's left / right side and the nearest point beside it, m.
-    pub left: f64,
-    pub right: f64,
-    /// Nearest return and its direction in the car frame (rad, 0 = ahead, + = left).
+    /// Its distance from the car's outline, m (`max_dist` when nothing is nearer), and its
+    /// direction from `lidar_x` (rad, 0 = ahead, + = left).
     pub nearest: f64,
     pub nearest_angle: f64,
 }
 
 pub fn clearance(points: &[(f64, f64)], g: &CarGeometry, max_dist: f64) -> Clearance {
-    let mut c = Clearance {
-        front: free_along_arc(points, 0.0, g, max_dist),
-        rear: free_behind(points, g, max_dist),
-        left: max_dist,
-        right: max_dist,
-        nearest: max_dist,
-        nearest_angle: 0.0,
-    };
+    let mut c = Clearance { nearest: max_dist, nearest_angle: 0.0 };
     for &(x, y) in points {
-        if x >= -g.rear_x && x <= g.front_x {
-            let gap = (y.abs() - g.half_width).max(0.0);
-            if y > 0.0 {
-                c.left = c.left.min(gap);
-            } else {
-                c.right = c.right.min(gap);
-            }
-        }
         // Distance from the car's outline (a box), so the nearest point is the one that
         // matters for a collision, not the one nearest the axle.
         let ex = (x - g.front_x).max(-g.rear_x - x).max(0.0);
@@ -232,50 +177,6 @@ pub fn clearance(points: &[(f64, f64)], g: &CarGeometry, max_dist: f64) -> Clear
     c
 }
 
-/// A direction to drive in and how far it is free.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Heading {
-    /// Relative to the car's heading, rad (+ = left).
-    pub angle: f64,
-    /// Free distance along that direction, m.
-    pub free: f64,
-}
-
-/// Free distance along a straight line at `angle` from the car's heading.
-pub fn free_along_ray(points: &[(f64, f64)], angle: f64, g: &CarGeometry, max_dist: f64) -> f64 {
-    let (c, s) = (angle.cos(), angle.sin());
-    let band = g.band();
-    let mut free = max_dist;
-    for &(x, y) in points {
-        let along = x * c + y * s;
-        let lateral = -x * s + y * c;
-        if lateral.abs() <= band && along > g.front_x - 0.05 {
-            free = free.min((along - g.front_x).max(0.0));
-        }
-    }
-    free
-}
-
-/// The open direction closest to `desired` (follow-the-gap): every direction within
-/// `max_angle` is scored by how far it is free (up to `horizon`) minus how far it turns
-/// away from `desired`. Directions free for less than `min_free` are never chosen.
-pub fn best_heading(points: &[(f64, f64)], g: &CarGeometry, desired: f64, max_angle: f64, horizon: f64, min_free: f64) -> Option<Heading> {
-    let steps = 45;
-    let mut best: Option<(f64, Heading)> = None;
-    for k in 0..=2 * steps {
-        let angle = -max_angle + max_angle * k as f64 / steps as f64;
-        let free = free_along_ray(points, angle, g, horizon);
-        if free < min_free {
-            continue;
-        }
-        let score = free / horizon - 0.6 * (angle - desired).abs() / max_angle.max(1e-3);
-        if best.is_none_or(|(s, _)| score > s) {
-            best = Some((score, Heading { angle, free }));
-        }
-    }
-    best.map(|(_, h)| h)
-}
-
 /// A steering angle to drive at and how far its circle is free.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Steering {
@@ -285,24 +186,18 @@ pub struct Steering {
     pub free: f64,
 }
 
-/// The steering angle to go around an obstacle with. Every angle within `max_steer` is
-/// scored by how far its circle is free (`free_along_arc`, judged up to `horizon` or a
-/// quarter turn) minus how far it is from `desired`, the angle that follows the route, and
-/// from `previous`, the angle chosen last time, so that the choice does not flip from one
-/// side of an obstacle to the other between two cycles. Angles whose circle is free for
-/// less than `min_free` are never chosen.
+/// The steering angle to go around an obstacle with, among the angles from `range.0` to
+/// `range.1` (rad, + = left) only (a detour must not turn towards an object it has lost
+/// sight of beside the car). Every angle in the range is scored by how far its circle is
+/// free (`free_along_arc`, judged up to `horizon` or a quarter turn) minus how far it is
+/// from `desired`, the angle that follows the route, and from `previous`, the angle chosen
+/// last time, so that the choice does not flip from one side of an obstacle to the other
+/// between two cycles. Angles whose circle is free for less than `min_free` are never
+/// chosen.
 ///
-/// `best_heading` judges straight lines, but the car drives circles and robocar-safety
-/// checks circles: a line can be open while the circle that turns towards it clips the
-/// obstacle, and then the governor holds the car in front of it for good.
-#[allow(clippy::too_many_arguments)]
-pub fn best_steering(points: &[(f64, f64)], g: &CarGeometry, wheelbase: f64, desired: f64, previous: Option<f64>, max_steer: f64, horizon: f64, min_free: f64) -> Option<Steering> {
-    let max = max_steer.abs();
-    best_steering_between(points, g, wheelbase, desired, previous, (-max, max), horizon, min_free)
-}
-
-/// [`best_steering`] among the angles from `range.0` to `range.1` (rad, + = left) only:
-/// for a detour that must not turn towards an object it has lost sight of beside the car.
+/// Circles, not straight lines: the car drives circles and the governor checks circles. A
+/// line can be open while the circle that turns towards it clips the obstacle, and then
+/// the governor holds the car in front of it for good.
 #[allow(clippy::too_many_arguments)]
 pub fn best_steering_between(points: &[(f64, f64)], g: &CarGeometry, wheelbase: f64, desired: f64, previous: Option<f64>, range: (f64, f64), horizon: f64, min_free: f64) -> Option<Steering> {
     let steps = 20;
@@ -349,9 +244,19 @@ mod tests {
         r
     }
 
+    /// The returns of such a scan in the car frame.
     fn pts(ranges: &[f32]) -> Vec<(f64, f64)> {
-        let scan = Scan { angle_min: -PI as f32, angle_increment: (TAU / 360.0) as f32, range_min: 0.05, range_max: 12.0, ranges };
-        scan_points(&scan, &g())
+        let step = (TAU / 360.0) as f32;
+        let lidar_x = g().lidar_x;
+        ranges
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.is_finite() && **r >= 0.05 && **r <= 12.0)
+            .map(|(i, &r)| {
+                let a = (-PI as f32 + i as f32 * step) as f64;
+                (lidar_x + r as f64 * a.cos(), r as f64 * a.sin())
+            })
+            .collect()
     }
 
     #[test]
@@ -495,9 +400,8 @@ mod tests {
         assert!(f < 1.0, "{f}");
         assert!((f - first_inside(p[0], 1.28, -1.0, g.margin, 2.0).unwrap()).abs() < 0.01);
         assert_eq!(free_behind_arc(&p, -1.28, &g, 10.0), 10.0);
-        // Straight back is what it was.
-        assert_eq!(free_behind_arc(&[(-1.0, 0.1)], 0.0, &g, 10.0), free_behind(&[(-1.0, 0.1)], &g, 10.0));
-        assert!((free_behind(&[(-1.0, 0.1)], &g, 10.0) - 0.9).abs() < 1e-9);
+        // Straight back: the gap from the rear bumper.
+        assert!((free_behind_arc(&[(-1.0, 0.1)], 0.0, &g, 10.0) - 0.9).abs() < 1e-9);
         // 2 cm off the right side by the nose, backing up with the wheels turned left: the
         // nose swings right into it within 10 cm.
         let f = free_behind_arc(&[(0.40, -0.17)], 1.28, &g, 10.0);
@@ -512,67 +416,35 @@ mod tests {
     fn clearance_summary() {
         let p = vec![(3.0, 0.0), (-1.0, 0.0), (0.2, 0.5), (0.2, -0.3)];
         let c = clearance(&p, &g(), 10.0);
-        assert!((c.front - 2.55).abs() < 1e-9);
-        assert!((c.rear - 0.9).abs() < 1e-9);
-        assert!((c.left - 0.35).abs() < 1e-9);
-        assert!((c.right - 0.15).abs() < 1e-9);
         assert!((c.nearest - 0.15).abs() < 1e-9);
         assert!(c.nearest_angle < 0.0);
     }
 
-    #[test]
-    fn self_hits_are_ignored() {
-        // A return 0.1 m from the lidar, inside the car's outline.
-        let p = pts(&scan_with(&[(-0.1, 0.05)]));
-        assert!(p.is_empty());
-    }
-
-    #[test]
-    fn gap_goes_around_a_cone() {
-        // Cone 2 m ahead, slightly right: the open direction is to the left of it.
-        let mut p = obstacle_points(2.0, -0.1, 0.15);
-        // A wall far on the right as well.
-        p.extend((0..20).map(|k| (k as f64 * 0.3, -1.5)));
-        let h = best_heading(&p, &g(), 0.0, 0.6, 6.0, 1.0).unwrap();
-        assert!(h.angle > 0.1, "{h:?}");
-        assert!(h.free >= 1.0);
-        // Nothing in the way: straight on.
-        let h = best_heading(&[], &g(), 0.1, 0.6, 6.0, 1.0).unwrap();
-        assert!((h.angle - 0.1).abs() < 0.02, "{h:?}");
-        // Boxed in: no heading.
-        let wall: Vec<_> = (-30..=30).map(|k| (0.8, k as f64 * 0.05)).collect();
-        assert!(best_heading(&wall, &g(), 0.0, 0.6, 6.0, 1.0).is_none());
-    }
-
-    /// The navigator steered for an open straight line; the governor checks the circle
-    /// that steering drives. With a cone 0.45 m ahead of the bumper there is an open line
-    /// to one side, the gentle circle the navigator turned it into runs into the cone, and
-    /// the governor held the car there for good while the navigator reported going around.
+    /// The circle the steering drives has to be free, not a straight line: with a cone
+    /// 0.45 m ahead of the bumper there is an open line to one side, but the circles that
+    /// turn towards it run into the cone, and the governor would hold the car there for
+    /// good while the navigator reported going around.
     #[test]
     fn steering_goes_around_on_a_circle_that_is_free() {
         let nav = CarGeometry { margin: 0.15, ..g() };
         let close = obstacle_points(0.9, 0.0, 0.15);
-        let h = best_heading(&close, &nav, 0.0, 0.7, 4.0, 1.0).unwrap();
-        let old_steer = (2.0 * 0.33 * h.angle.sin() / h.free.clamp(1.0, 2.5)).atan();
-        let old_free = free_along_arc(&close, old_steer.tan() / 0.33, &g(), 10.0);
-        assert!(old_free < 0.5, "the old choice: open line at {} rad, steering {old_steer}, free for {old_free} m", h.angle);
         // No circle the car can drive gets past from there, and that is what is said.
-        assert!(best_steering(&close, &nav, 0.33, 0.0, None, 0.26, 4.0, 1.0).is_none());
+        assert!(best_steering_between(&close, &nav, 0.33, 0.0, None, (-0.26, 0.26), 4.0, 1.0).is_none());
         // From further back the circle chosen is free for the governor as well, which
         // keeps a narrower margin.
         let cone = obstacle_points(1.65, 0.0, 0.15);
-        let s = best_steering(&cone, &nav, 0.33, 0.0, None, 0.26, 4.0, 1.0).unwrap();
+        let s = best_steering_between(&cone, &nav, 0.33, 0.0, None, (-0.26, 0.26), 4.0, 1.0).unwrap();
         assert!(s.angle.abs() > 0.1, "{s:?}");
         assert!(free_along_arc(&cone, s.angle.tan() / 0.33, &g(), 10.0) >= 1.0);
         // Once a side is chosen it is kept: dead ahead, both sides score the same.
-        let left = best_steering(&cone, &nav, 0.33, 0.0, Some(0.2), 0.26, 4.0, 1.0).unwrap();
-        let right = best_steering(&cone, &nav, 0.33, 0.0, Some(-0.2), 0.26, 4.0, 1.0).unwrap();
+        let left = best_steering_between(&cone, &nav, 0.33, 0.0, Some(0.2), (-0.26, 0.26), 4.0, 1.0).unwrap();
+        let right = best_steering_between(&cone, &nav, 0.33, 0.0, Some(-0.2), (-0.26, 0.26), 4.0, 1.0).unwrap();
         assert!(left.angle > 0.1 && right.angle < -0.1, "{left:?} {right:?}");
         // Nothing in the way: the route's own steering.
-        let s = best_steering(&[], &nav, 0.33, 0.13, None, 0.26, 4.0, 1.0).unwrap();
+        let s = best_steering_between(&[], &nav, 0.33, 0.13, None, (-0.26, 0.26), 4.0, 1.0).unwrap();
         assert!((s.angle - 0.13).abs() < 1e-9, "{s:?}");
         // A wall across, close: no circle is free for 1 m.
         let wall: Vec<_> = (-60..=60).map(|k| (1.0, k as f64 * 0.05)).collect();
-        assert!(best_steering(&wall, &nav, 0.33, 0.0, None, 0.26, 4.0, 1.0).is_none());
+        assert!(best_steering_between(&wall, &nav, 0.33, 0.0, None, (-0.26, 0.26), 4.0, 1.0).is_none());
     }
 }

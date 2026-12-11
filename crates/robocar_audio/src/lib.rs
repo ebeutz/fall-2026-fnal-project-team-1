@@ -1,11 +1,11 @@
 //! robocar-audio as a library: the sound engine, the phone's sound output and the phone
-//! website. On the Pi a ROS 2 node (main.rs) ran it; on the phone the app does
-//! (`robocar_android`), and the car (`robocar_core::car::Car`) reaches it through
-//! [`audio::AudioHandle`], so there is no node and no ROS here any more.
+//! website. The app (`robocar_android`) runs it, and the car (`robocar_core::car::Car`)
+//! reaches it through [`audio::AudioHandle`].
 
 pub mod audio;
 pub mod camera;
 pub mod config;
+mod recent;
 pub mod remote;
 pub mod settings;
 pub mod speaker;

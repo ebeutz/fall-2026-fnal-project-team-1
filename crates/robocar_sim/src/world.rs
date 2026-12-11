@@ -2,8 +2,8 @@
 //! north), and the true distance between the car's outline and each of them.
 //!
 //! Everything is a circle: the camera reports objects, not surfaces. A post (or a piece of
-//! wall) is one the camera does not see: the car hits it, and the accelerometer finds out.
-//! Posts are solid: the car stops at them. The others are not (a scenario measures how
+//! wall) is one the camera does not see (the optional lidar does). Posts are solid: the car
+//! stops at them. The others are not (a scenario measures how
 //! close the car came, or how fast it touched).
 
 #[derive(Clone, Copy, Debug, PartialEq)]

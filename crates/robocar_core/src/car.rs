@@ -1,4 +1,4 @@
-//! The car:[`Control`] behind a mutex, the 20 Hz control thread, the VESC link, the car's
+//! The car: [`Control`] behind a mutex, the 20 Hz control thread, the VESC link, the car's
 //! voice and music, and what the website and the phone's screen show.
 //!
 //! The app feeds it: GPS fixes, the phone's motion sensors (accelerometer, gyroscope,
@@ -6,11 +6,10 @@
 //! byte link to the VESC ([`Car::run_vesc`], on a thread of the app's, reconnecting
 //! when it returns). The website talks to it through [`Drive`].
 //!
-//! Changes from the Pi, where each part was a ROS node: the website's commands go straight
-//! to the navigator and its emergency stop straight to the governor (no topics, so nothing
-//! to repeat for a restarting node); the announcements and the music follow the statuses
-//! from the same process (was `robocar-audio`'s timer). Every status is always fresh while
-//! the control thread runs: `nav_online` and `safety_online` mean that.
+//! The website's commands go straight to the navigator and its emergency stop straight to
+//! the governor; the announcements and the music follow the statuses in the same process.
+//! Every status is always fresh while the control thread runs: `nav_online` and
+//! `safety_online` mean that.
 
 use crate::config::{Config, VescConfig};
 use crate::control::Control;
@@ -113,7 +112,7 @@ struct Reported {
     lidar_link: Option<String>,
 }
 
-/// The car's voice and music: what robocar-audio's timer did.
+/// The car's voice and music: what it says and which music fits.
 #[derive(Default)]
 struct Policy {
     announcer: Announcer,
@@ -382,8 +381,8 @@ impl Car {
     }
 
     /// The game controller's state. Android reports changes only: call this with the
-    /// current state at least every 100 ms while a controller is connected (as the Pi's
-    /// joystick node repeated it at 20 Hz), and with `connected: false` when it goes. The
+    /// current state at least every 100 ms while a controller is connected, and with
+    /// `connected: false` when it goes. The
     /// controller counts as gone `joy_timeout` after the last call.
     ///
     /// A press of Start (≡, Menu) steps the headlight's switch: Auto, On, Off, Auto. Start is
@@ -776,7 +775,7 @@ impl Drive for Car {
     }
 
     /// The navigator's answer (or what is wrong with the command) becomes its status
-    /// message, as on the Pi; the command itself always arrives.
+    /// message; the command itself always arrives.
     fn command(&self, cmd: &str) -> Result<(), String> {
         let now = self.clock.now();
         let mut c = lock(&self.control);

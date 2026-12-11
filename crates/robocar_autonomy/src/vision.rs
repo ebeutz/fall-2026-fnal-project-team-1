@@ -3,39 +3,7 @@
 //! The YOLO model (COCO classes) knows people, vehicles, stop signs and traffic lights,
 //! but not traffic cones, so cones are found by colour: saturated orange blobs whose
 //! shape is roughly that of a cone. A model trained with a cone class can be used
-//! instead (robocar-detector's `class_names`); both feed the same `Detection` messages.
-
-/// A pinhole model of the colour camera (no distortion).
-#[derive(Clone, Copy, Debug)]
-pub struct CameraModel {
-    pub width: u32,
-    pub height: u32,
-    /// Horizontal field of view, rad. OAK-D Lite colour camera: about 69 deg.
-    pub hfov: f64,
-}
-
-impl CameraModel {
-    /// Focal length in pixels (square pixels assumed).
-    pub fn focal(&self) -> f64 {
-        self.width as f64 / 2.0 / (self.hfov / 2.0).tan()
-    }
-
-    /// Direction of image column `x`: rad, 0 = straight ahead, + = left.
-    pub fn bearing(&self, x: f64) -> f64 {
-        ((self.width as f64 / 2.0 - x) / self.focal()).atan()
-    }
-
-    /// Distance to an object of known real height that spans `h_px` rows, m.
-    pub fn distance_from_height(&self, h_px: f64, real_height: f64) -> Option<f64> {
-        (h_px >= 4.0).then(|| self.focal() * real_height / h_px)
-    }
-
-    /// (forward, left) in metres from the camera, for an object at depth `z` (m, along
-    /// the optical axis) in column `x`.
-    pub fn position(&self, x: f64, z: f64) -> (f64, f64) {
-        (z, z * (self.width as f64 / 2.0 - x) / self.focal())
-    }
-}
+//! instead (`[detector] class_names`); both give the same detections.
 
 /// An axis-aligned box in image pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -56,41 +24,6 @@ impl BBox {
     pub fn center_x(&self) -> f32 {
         (self.x1 + self.x2) / 2.0
     }
-}
-
-/// Depth of an object from a 16UC1 depth image (millimetres, 0 = unknown), in metres.
-/// `bbox` is in the colour image's pixels; `scale` = depth width / colour width (1 when
-/// the depth is aligned at the same size). Uses the box's centre (where the object is,
-/// rather than the background around it) and takes a low percentile, so the object's
-/// nearest part counts but a few bad pixels do not.
-pub fn box_depth(depth_le: &[u8], dw: usize, dh: usize, bbox: &BBox, scale: f32) -> Option<f64> {
-    if dw == 0 || dh == 0 || depth_le.len() < dw * dh * 2 {
-        return None;
-    }
-    let (w, h) = (bbox.width() * scale, bbox.height() * scale);
-    let x1 = ((bbox.x1 * scale + 0.3 * w).floor().max(0.0) as usize).min(dw - 1);
-    let x2 = ((bbox.x2 * scale - 0.3 * w).ceil().max(0.0) as usize).min(dw - 1);
-    let y1 = ((bbox.y1 * scale + 0.2 * h).floor().max(0.0) as usize).min(dh - 1);
-    let y2 = ((bbox.y2 * scale - 0.2 * h).ceil().max(0.0) as usize).min(dh - 1);
-    let (x2, y2) = (x2.max(x1), y2.max(y1));
-    let n = (x2 - x1 + 1) * (y2 - y1 + 1);
-    let stride = ((n as f64 / 400.0).sqrt().ceil() as usize).max(1);
-    let mut vals = Vec::with_capacity(450);
-    for y in (y1..=y2).step_by(stride) {
-        for x in (x1..=x2).step_by(stride) {
-            let i = (y * dw + x) * 2;
-            let mm = u16::from_le_bytes([depth_le[i], depth_le[i + 1]]);
-            if mm > 0 && mm < 20_000 {
-                vals.push(mm);
-            }
-        }
-    }
-    // Too few valid pixels (textureless, too close): unknown.
-    if vals.len() < 5 {
-        return None;
-    }
-    vals.sort_unstable();
-    Some(vals[vals.len() / 4] as f64 / 1000.0)
 }
 
 /// Is an object at (forward, left) m from the car's front within the band the car will
@@ -225,7 +158,8 @@ pub fn find_cones(rgb: &[u8], w: usize, h: usize, p: &ConeParams) -> Vec<Blob> {
 }
 
 /// Could a cone-coloured blob with this box be a cone standing on the floor? `cal` must
-/// know the floor (`ground_fits > 0`); `z` is the stereo depth in the box, if there is any.
+/// know the floor (`ground_fits > 0`); `z` is a measured depth of the box (m, along the
+/// optical axis), if there is one.
 ///
 /// Orange is a common colour: faces and hands in warm light, clothes, bricks, wood, a
 /// sunset. What tells a cone from them is where it is: its foot is on the floor, and it
@@ -260,44 +194,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn camera_geometry() {
-        let cam = CameraModel { width: 640, height: 400, hfov: 69f64.to_radians() };
-        assert!(cam.bearing(320.0).abs() < 1e-12);
-        assert!((cam.bearing(0.0) - 34.5f64.to_radians()).abs() < 1e-9);
-        assert!(cam.bearing(600.0) < 0.0, "right of centre is negative");
-        let (f, l) = cam.position(0.0, 2.0);
-        assert!((f - 2.0).abs() < 1e-12 && (l - 2.0 * 34.5f64.to_radians().tan()).abs() < 1e-9);
-        // A 1.7 m person 2 m away is about 0.75 of the focal length tall in pixels.
-        let h = cam.focal() * 1.7 / 2.0;
-        assert!((cam.distance_from_height(h, 1.7).unwrap() - 2.0).abs() < 1e-9);
+    fn in_path_is_the_band_ahead() {
         assert!(in_path(2.0, 0.2, 0.5, 4.0));
         assert!(!in_path(2.0, 0.8, 0.5, 4.0));
         assert!(!in_path(5.0, 0.0, 0.5, 4.0));
-    }
-
-    #[test]
-    fn depth_of_a_box() {
-        let (w, h) = (64usize, 40usize);
-        let mut d = vec![0u8; w * h * 2];
-        let mut set = |x: usize, y: usize, mm: u16| {
-            let i = (y * w + x) * 2;
-            d[i..i + 2].copy_from_slice(&mm.to_le_bytes());
-        };
-        for y in 0..h {
-            for x in 0..w {
-                set(x, y, 5000); // background 5 m
-            }
-        }
-        for y in 10..30 {
-            for x in 20..40 {
-                set(x, y, 1500); // object 1.5 m
-            }
-        }
-        // The box in a 2x larger colour image.
-        let b = BBox { x1: 40.0, y1: 20.0, x2: 80.0, y2: 60.0 };
-        assert_eq!(box_depth(&d, w, h, &b, 0.5), Some(1.5));
-        let empty = vec![0u8; w * h * 2];
-        assert_eq!(box_depth(&empty, w, h, &b, 0.5), None);
     }
 
     #[test]
@@ -347,7 +247,7 @@ mod tests {
         let (w, h) = (640u32, 400u32);
         let cal = CameraCalibration { height: 0.22, pitch_deg: 9.0, ground_fits: 5, ..CameraCalibration::configured(69.0, 0.33, 0.22, 9.0) };
         let (f, th) = (cal.focal_px(w), 9f64.to_radians());
-        // Image row and stereo depth of a point `ahead` of the camera, `up` above the floor.
+        // Image row and depth of a point `ahead` of the camera, `up` above the floor.
         let see = |ahead: f64, up: f64| {
             let rel = up - cal.height;
             let (z, y) = (ahead * th.cos() - rel * th.sin(), -ahead * th.sin() - rel * th.cos());
@@ -395,76 +295,7 @@ mod tests {
     }
 
     #[test]
-    fn a_cone_is_told_from_what_is_not_on_the_floor_through_stereo_noise() {
-        use crate::camera_calib::{fit_ground, CameraCalibration};
-        use crate::depth_scan::tests::{scene, stereo};
-        let (w, h) = (640u32, 400u32);
-        // The car's camera as configured: 20 cm up, level, 40 cm ahead of the rear axle.
-        let truth = CameraCalibration::configured(69.0, 0.40, 0.20, 0.0);
-        let f = truth.focal_px(w);
-        // The box in the image of the part from `low` to `high` above the floor of
-        // something 30 cm wide standing `x0` ahead of the rear axle.
-        let part = |x0: f64, low: f64, high: f64| {
-            let z = x0 - truth.x;
-            let row = |up: f64| (h as f64 / 2.0 - f * (up - truth.height) / z).clamp(0.0, h as f64) as f32;
-            BBox { x1: (320.0 - f * 0.15 / z) as f32, y1: row(high), x2: (320.0 + f * 0.15 / z) as f32, y2: row(low) }
-        };
-        let mut seed = 0;
-        for subpixel in [false, true] {
-            for x0 in [1.2, 2.0, 3.0, 4.5] {
-                seed += 1;
-                // A 45 cm cone. The floor is fitted to the same noisy image, as the node does.
-                let mut img = scene(&truth, Some((x0, -0.15, 0.15, 0.45)), 100.0);
-                stereo(&mut img, subpixel, 0.2, seed);
-                let g = fit_ground(&img, 640, 400, 640, 69.0).expect("floor");
-                let cal = CameraCalibration { height: g.height, pitch_deg: g.pitch_deg, ground_fits: 1, ..truth };
-                let cone = part(x0, 0.0, 0.45);
-                let z = box_depth(&img, 640, 400, &cone, 1.0);
-                assert!(z.is_some() && cone_on_floor(&cone, z, &cal, w, h), "cone at {x0} m, subpixel {subpixel}: depth {z:?}, {}", cal.summary());
-                // Someone 1.8 m tall stands there instead: a bag in the hand, an orange
-                // shirt, and (from far enough to be in the image) the face are no cones.
-                let mut img = scene(&truth, Some((x0, -0.15, 0.15, 1.8)), 100.0);
-                stereo(&mut img, subpixel, 0.2, seed + 100);
-                for (low, high) in [(0.3, 0.55), (0.5, 1.0), (1.45, 1.7)] {
-                    let b = part(x0, low, high);
-                    if b.height() < 8.0 {
-                        continue; // above the image from this near
-                    }
-                    let z = box_depth(&img, 640, 400, &b, 1.0);
-                    assert!(z.is_some() && !cone_on_floor(&b, z, &cal, w, h), "{low} to {high} m up at {x0} m, subpixel {subpixel}: depth {z:?}");
-                }
-            }
-        }
-    }
-
-    #[test]
     fn odd_boxes_and_images_do_not_panic() {
-        let (w, h) = (64usize, 40usize);
-        let d: Vec<u8> = 1500u16.to_le_bytes().repeat(w * h);
-        let inside = BBox { x1: 10.0, y1: 10.0, x2: 30.0, y2: 30.0 };
-        assert_eq!(box_depth(&d, w, h, &inside, 1.0), Some(1.5));
-        // No image, fewer bytes than the size says.
-        assert_eq!(box_depth(&[], 0, 0, &inside, 1.0), None);
-        assert_eq!(box_depth(&d[..100], w, h, &inside, 1.0), None);
-        assert_eq!(box_depth(&d, w, h + 1, &inside, 1.0), None);
-        // Boxes outside the image, inside out, without size, and not numbers: the nearest
-        // pixels of the image are read, never anything past its end.
-        for b in [
-            BBox { x1: -500.0, y1: -500.0, x2: -400.0, y2: -400.0 },
-            BBox { x1: 1e9, y1: 1e9, x2: 2e9, y2: 2e9 },
-            BBox { x1: 30.0, y1: 30.0, x2: 10.0, y2: 10.0 },
-            BBox { x1: 20.0, y1: 20.0, x2: 20.0, y2: 20.0 },
-            BBox { x1: f32::NAN, y1: f32::NAN, x2: f32::NAN, y2: f32::NAN },
-            BBox { x1: f32::NEG_INFINITY, y1: 0.0, x2: f32::INFINITY, y2: 40.0 },
-        ] {
-            for scale in [1.0, 0.0, f32::NAN, f32::INFINITY, 1e9] {
-                let _ = box_depth(&d, w, h, &b, scale);
-            }
-        }
-        // Values that are no depth: 0 (no match) and 20 m or more.
-        let far: Vec<u8> = 65535u16.to_le_bytes().repeat(w * h);
-        assert_eq!(box_depth(&far, w, h, &inside, 1.0), None);
-
         let p = ConeParams::default();
         assert!(find_cones(&[], 0, 0, &p).is_empty());
         assert!(find_cones(&[250, 90, 10], 1, 1, &p).is_empty());

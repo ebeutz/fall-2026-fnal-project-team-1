@@ -1,7 +1,5 @@
 //! The app's folders.
 //!
-//! On the Pi these were /var/lib/robocar/{routes,music} and /etc/robocar/robocar.toml.
-//! On the phone:
 //! - `Context.getExternalFilesDir(null)` (Android/data/<package>/files): routes/, music/
 //!   and robocar.toml, which a computer sees over USB (file transfer), so music and the
 //!   configuration can be changed without rebuilding the app;

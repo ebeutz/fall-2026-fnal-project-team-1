@@ -169,7 +169,8 @@ const HEADLIGHT_OFF: &str = "Headlight off.";
 const HEADLIGHT_AUTO: &str = "Headlight automatic.";
 
 /// Every sentence [`HeadlightView::sentence`] can say.
-pub fn every_sentence() -> Vec<&'static str> {
+#[cfg(test)]
+pub(crate) fn every_sentence() -> Vec<&'static str> {
     let lamps = [Lamp::CameraClosed, Lamp::NoFlash, Lamp::Switching, Lamp::Lit, Lamp::Out, Lamp::PutOut];
     let mut all: Vec<&'static str> = TorchMode::ALL.into_iter().flat_map(|mode| lamps.map(|lamp| HeadlightView { mode, lamp }.sentence())).collect();
     all.sort();

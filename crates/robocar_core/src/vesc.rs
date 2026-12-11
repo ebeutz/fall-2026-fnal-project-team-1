@@ -1,5 +1,4 @@
-//! The VESC driver (was `robocar-vesc`): speed and steering commands to the motor
-//! controller, telemetry back.
+//! The VESC driver: speed and steering commands to the motor controller, telemetry back.
 //!
 //! A zero speed stops the motor with a zero speed set-point (`COMM_SET_RPM 0`), which
 //! makes the VESC brake; zero current would only release the motor and let the car coast.
@@ -12,12 +11,9 @@
 //! drive it against an emulated VESC on simulated time); [`run`] is the loop that drives it
 //! over a [`VescTransport`].
 //!
-//! Changes from the Pi: the link is whatever the app opened (USB host on the phone), not a
-//! serial port found through sysfs; when it fails, `run` returns and the app reconnects.
-//! The raw `commands/motor/*` and `commands/servo/position` topics, the battery and
-//! `vesc/state` messages and the odometry pose and TF are gone: the car's speed and the
-//! steering angle sent are what the rest of the car uses, and the battery voltage is on
-//! the phone's screen.
+//! The link is whatever the app opened (USB host on the phone); when it fails, `run`
+//! returns and the app reconnects. The car's speed and the steering angle sent are what
+//! the rest of the car uses, and the battery voltage is on the phone's screen.
 
 use crate::config::VescConfig;
 use crate::msgs::Cmd;

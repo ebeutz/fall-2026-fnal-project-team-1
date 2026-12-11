@@ -1,13 +1,12 @@
 //! The phone's back camera through NDK Camera2: YUV_420_888 frames from an AImageReader,
 //! converted to an upright RGB image for the detector.
 //!
-//! On the Pi the OAK-D Lite streamed a fixed 640x480 colour image plus stereo depth over USB.
-//! Here there is no depth, the stream size is the nearest one the phone offers to `[camera]`
-//! width x height, the frame rate is held near `fps`, and the camera reopens itself (with a
-//! growing pause) when Android takes it away (another app, the screen going off) or it stalls.
+//! The stream size is the nearest one the phone offers to `[camera]` width x height, the
+//! frame rate is held near `fps`, and the camera reopens itself (with a growing pause) when
+//! Android takes it away (another app, the screen going off) or it stalls.
 //!
-//! Night driving, which the Pi did not know about: the camera also reports how light it is
-//! (`Camera::lighting`: the picture's mean brightness, read from the Y plane before the
+//! For night driving the camera also reports how light it is (`Camera::lighting`: the
+//! picture's mean brightness, read from the Y plane before the
 //! colour conversion, and the exposure time and ISO auto exposure chose, from the capture
 //! results), and it lights the phone's flashlight as a headlight when the scene is dark
 //! (`[camera] torch`, see robocar_core's `headlight::TorchPolicy`). The flash sits on the
@@ -30,7 +29,7 @@ use robocar_core::msgs::Lighting;
 use std::time::{Duration, Instant};
 
 /// The `[camera]` table of robocar.toml (in robocar_config, which the website's checks use).
-pub use robocar_config::camera::{CameraConfig, TorchMode};
+pub use robocar_config::camera::CameraConfig;
 
 /// The offered size nearest to `want`, comparing width and height ratios on a log scale (so
 /// 1280x960 and 320x240 are equally far from 640x480, and a different aspect ratio counts).
@@ -119,12 +118,8 @@ pub struct CameraInfo {
 }
 
 impl CameraInfo {
-    /// Horizontal field of view in degrees of the image rotated by `rotation`.
-    pub fn hfov_deg(&self, rotation: u32) -> Option<f64> {
-        self.hfov_deg_at(rotation, None)
-    }
-
-    /// The same with the focal length a capture result gave (`lens_in_use`).
+    /// Horizontal field of view in degrees of the image rotated by `rotation`, with the
+    /// focal length a capture result gave (`lens_in_use`).
     pub fn hfov_deg_at(&self, rotation: u32, result_focal_mm: Option<f32>) -> Option<f64> {
         lens_in_use(self.lens?, result_focal_mm).hfov_deg(self.stream, rotation)
     }
@@ -268,12 +263,13 @@ pub fn lighting_without_camera(ambient_lux: Option<f32>, now: Instant) -> Lighti
 }
 
 #[cfg(target_os = "android")]
-pub use self::ndk::{Camera, CameraFrame};
+pub use self::ndk::Camera;
 
 #[cfg(target_os = "android")]
 mod ndk {
     use super::{choose_fps_range, choose_size, fps_ranges, frame_stamp, lens_geometry, mean_luma, stream_sizes, CameraConfig, CameraInfo, Meter};
     use crate::media::yuv::{yuv420_to_rgb, Yuv420, YuvRange};
+    use crate::lock;
     use crate::media::clock_ns;
     use image::RgbImage;
     use ndk_sys::*;
@@ -282,7 +278,7 @@ mod ndk {
     use std::ffi::{c_void, CStr, CString};
     use std::ptr::null_mut;
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-    use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+    use std::sync::{Arc, Condvar, Mutex};
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
 
@@ -354,10 +350,6 @@ mod ndk {
         headlight: Arc<Headlight>,
     }
 
-    fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-        m.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
     impl Shared {
         fn set_status(&self, s: String) {
             *lock(&self.status) = s;
@@ -421,11 +413,6 @@ mod ndk {
             Ok(Camera { shared, info, watchdog: Some(watchdog) })
         }
 
-        /// Characteristics read when the camera was opened.
-        pub fn info(&self) -> &CameraInfo {
-            &self.info
-        }
-
         /// SENSOR_ORIENTATION, for `Sensors::image_rotation`.
         pub fn sensor_orientation(&self) -> i32 {
             self.info.sensor_orientation
@@ -436,15 +423,8 @@ mod ndk {
             self.shared.rotation.store(rotation % 360 / 90 * 90, Ordering::Relaxed);
         }
 
-        /// The newest frame, or None when there is none from the last second (not started
-        /// yet, stalled, reopening). The same frame is returned until a newer one arrives:
-        /// compare stamps, or use `wait_newer`.
-        pub fn latest(&self) -> Option<CameraFrame> {
-            let slot = lock(&self.shared.slot);
-            fresh(&slot)
-        }
-
-        /// Waits up to `timeout` for a frame newer than `after` (any fresh frame if None).
+        /// Waits up to `timeout` for a frame newer than `after` (any fresh frame if None);
+        /// None when there is none from the last second (not started yet, stalled, reopening).
         pub fn wait_newer(&self, after: Option<Instant>, timeout: Duration) -> Option<CameraFrame> {
             let deadline = Instant::now() + timeout;
             let mut slot = lock(&self.shared.slot);
@@ -480,9 +460,6 @@ mod ndk {
             meter.set_ambient(ambient_lux, now);
             meter.lighting(ambient_lux, now)
         }
-
-        /// Stops streaming and releases the camera (the same as dropping it).
-        pub fn close(self) {}
     }
 
     impl Drop for Camera {
@@ -1156,6 +1133,7 @@ mod ndk {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use robocar_config::camera::TorchMode;
 
     #[test]
     fn config_defaults_and_unknown_keys() {
@@ -1316,12 +1294,12 @@ mod tests {
             fast_noise_reduction: false,
         };
         let listed = info(&[2.2, 4.1]);
-        let first = listed.hfov_deg(0).unwrap();
+        let first = listed.hfov_deg_at(0, None).unwrap();
         let used = listed.hfov_deg_at(0, Some(4.1)).unwrap();
         assert!(first > 100.0 && (used - 68.6).abs() < 0.5, "{first} {used}");
         assert_eq!(listed.hfov_deg_at(0, Some(0.0)), Some(first), "none heard yet");
         assert_eq!(listed.hfov_deg_at(0, Some(f32::NAN)), Some(first));
-        assert_eq!(info(&[4.1]).hfov_deg(0), Some(used));
+        assert_eq!(info(&[4.1]).hfov_deg_at(0, None), Some(used));
         // Upright on the car (rotated 90°) the width is the sensor's height.
         assert!((listed.hfov_deg_at(90, Some(4.1)).unwrap() - 54.2).abs() < 0.5);
     }
@@ -1342,7 +1320,7 @@ mod tests {
         let z = lens_geometry(&[0.0], &[5.6, 4.2], &[4000, 3000], &[0, 0, 4000, 3000]).unwrap();
         assert_eq!(z.hfov_deg((640, 480), 0), None);
         let info = CameraInfo { id: "0".into(), sensor_orientation: 90, stream: (640, 480), fps_range: None, continuous_af: false, lens: None, flash: false, fast_noise_reduction: false };
-        assert_eq!(info.hfov_deg(90), None);
+        assert_eq!(info.hfov_deg_at(90, None), None);
     }
 
     #[test]

@@ -1,13 +1,13 @@
-//! Splitting `robocar.toml` into the parts each crate parses (moved here from the app,
-//! `robocar_android::app::config`, which re-exports it, so the website checks a file with
-//! the code the app reads it with).
+//! Splitting `robocar.toml` into the parts each crate parses (here rather than in the app,
+//! whose `robocar_android::app::config` uses it, so the website checks a file with the code
+//! the app reads it with).
 //!
-//! On the Pi every node read its own `[nodes.<name>.params]`. On the phone one file has a
-//! table per part: `[vesc] [teleop] [safety] [navigator]` (robocar_core), `[detector]`
-//! (robocar_vision), `[audio]` (robocar_audio), `[camera]` (the app's camera),
-//! `[simulator]` (robocar_sim). robocar_core and robocar_audio pick their tables from the
-//! whole text themselves; the detector, camera and simulator tables are taken out here.
-//! Errors are collected for the screen; the part with the error then runs on its defaults.
+//! One file has a table per part: `[vesc] [teleop] [safety] [navigator] [lidar]`
+//! (robocar_core), `[detector]` (robocar_vision), `[audio]` (robocar_audio), `[camera]`
+//! (the app's camera), `[simulator]` (robocar_sim). robocar_core and robocar_audio pick
+//! their tables from the whole text themselves; the detector, camera and simulator tables
+//! are taken out here. Errors are collected for the screen; the part with the error then
+//! runs on its defaults.
 
 use toml::Table;
 

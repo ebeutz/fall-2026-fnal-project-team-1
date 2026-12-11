@@ -6,7 +6,6 @@
 //! either never undoes the stop. On the phone the memory is robocar_audio's
 //! `web::EstopTaps`, shared with the website ([`TapMemory`]).
 
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// As robocar_audio::web::ESTOP_RELEASE_HOLD.
@@ -23,39 +22,6 @@ pub trait TapMemory {
     /// A tap that releases at `now`: `release` runs under the lock only if allowed;
     /// false (a refused one, which counts as a tap) if not.
     fn release_with(&self, now: Instant, release: &mut dyn FnMut()) -> bool;
-
-    /// The stop was engaged (a tap) at `now`, with nothing else to do.
-    fn engaged(&self, now: Instant) {
-        self.engage_with(now, &mut || {});
-    }
-
-    /// Whether a release at `now` may go through (with nothing to do under the lock).
-    fn may_release(&self, now: Instant) -> bool {
-        self.release_with(now, &mut || {})
-    }
-}
-
-/// The rule on its own, as robocar_audio::web::EstopTaps applies it (for the tests, and
-/// any build without the website).
-#[derive(Debug, Default)]
-pub struct LocalTaps(Mutex<Option<Instant>>);
-
-impl TapMemory for LocalTaps {
-    fn engage_with(&self, now: Instant, engage: &mut dyn FnMut()) {
-        let mut last = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        *last = Some(now);
-        engage();
-    }
-
-    fn release_with(&self, now: Instant, release: &mut dyn FnMut()) -> bool {
-        let mut last = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        if last.is_some_and(|t| now.saturating_duration_since(t) < RELEASE_HOLD) {
-            *last = Some(now);
-            return false;
-        }
-        release();
-        true
-    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -106,7 +72,29 @@ pub fn bar_height(height: i32, px_per_dp: f32) -> i32 {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
+
+    /// The rule on its own, as robocar_audio::web::EstopTaps applies it.
+    #[derive(Debug, Default)]
+    struct LocalTaps(Mutex<Option<Instant>>);
+
+    impl TapMemory for LocalTaps {
+        fn engage_with(&self, now: Instant, engage: &mut dyn FnMut()) {
+            let mut last = crate::lock(&self.0);
+            *last = Some(now);
+            engage();
+        }
+
+        fn release_with(&self, now: Instant, release: &mut dyn FnMut()) -> bool {
+            let mut last = crate::lock(&self.0);
+            if last.is_some_and(|t| now.saturating_duration_since(t) < RELEASE_HOLD) {
+                *last = Some(now);
+                return false;
+            }
+            release();
+            true
+        }
+    }
 
     /// A tap with nothing to run.
     fn tap(e: &mut ScreenEstop, taps: &dyn TapMemory, engaged: bool, now: Instant) -> Tap {
@@ -180,9 +168,9 @@ mod tests {
         let ms = |m| t0 + Duration::from_millis(m);
         let taps = LocalTaps::default();
         let mut e = ScreenEstop::default();
-        taps.engaged(ms(0));
+        taps.engage_with(ms(0), &mut || {});
         assert_eq!(tap(&mut e, &taps, true, ms(1000)), Tap::TooSoon);
-        assert!(!taps.may_release(ms(2000)), "the screen's refused release held back the website");
+        assert!(!taps.release_with(ms(2000), &mut || {}), "the screen's refused release held back the website");
         assert_eq!(tap(&mut e, &taps, true, ms(5100)), Tap::Release);
     }
 
@@ -236,8 +224,8 @@ mod tests {
             assert_eq!(tap(&mut e, &taps, false, t0 + Duration::from_millis(i)), Tap::Engage);
         }
         // A clock reading older than the last tap (two threads) counts as "just now".
-        taps.engaged(t0 + Duration::from_secs(10));
-        assert!(!taps.may_release(t0));
+        taps.engage_with(t0 + Duration::from_secs(10), &mut || {});
+        assert!(!taps.release_with(t0, &mut || {}));
     }
 
     #[test]

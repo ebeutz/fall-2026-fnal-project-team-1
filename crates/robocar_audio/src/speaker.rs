@@ -1,7 +1,6 @@
 //! The phone's sound output, kept open.
 //!
-//! On the Pi the speaker was opened once and kept for the life of the node. On Android an
-//! output stream (AAudio, through rodio and cpal) is closed for good when the audio route
+//! On Android an output stream (AAudio, through rodio and cpal) is closed for good when the audio route
 //! changes under it: headphones or a Bluetooth speaker connecting or going away, or the
 //! audio server restarting. A stream opened once would leave the car mute until the app
 //! restarts. `Speaker` therefore hands out one mixer that stays valid, and a thread of its
@@ -34,7 +33,7 @@ pub struct Speaker {
 
 impl Speaker {
     /// Open the default output device. An error means there is none right now; the car
-    /// then runs without sound, as on a Pi without a speaker.
+    /// then runs without sound.
     pub fn open() -> Result<Speaker, String> {
         let (mixer, source) = rodio::mixer::mixer(NonZero::new(CHANNELS).expect("non-zero"), NonZero::new(RATE).expect("non-zero"));
         let source = Arc::new(Mutex::new(source));

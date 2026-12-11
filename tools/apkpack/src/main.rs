@@ -99,7 +99,7 @@ fn parse_build(args: &[String]) -> Result<BuildArgs, String> {
 /// ABIs Android knows (`lib/<abi>/`).
 const ABIS: [&str; 5] = ["arm64-v8a", "armeabi-v7a", "x86", "x86_64", "riscv64"];
 
-/// An asset name must be a plain relative path. `--asset ../x=...` used to put an entry
+/// An asset name must be a plain relative path: `--asset ../x=...` would put an entry
 /// `assets/../x` into the APK (outside assets/, where Android does not look and unzip
 /// tools write outside their folder).
 fn check_asset_name(name: &str) -> Result<(), String> {

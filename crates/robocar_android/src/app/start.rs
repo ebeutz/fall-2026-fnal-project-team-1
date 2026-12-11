@@ -7,6 +7,7 @@ use super::estop::TapMemory;
 use super::lifecycle::{ActivityEvent, ActivityState, CarStop, Lifecycle, PausedDrive, Reaction};
 use super::workers;
 use crate::jni::{self as aj, dirs::AppDirs};
+use crate::lock;
 use crate::media::camera::CameraConfig;
 use crate::media::light::LightSensor;
 use crate::media::sensors::Sensors;
@@ -75,10 +76,6 @@ pub struct Shared {
     /// `[detector]` settings applied on the website's Settings page, for the detector
     /// thread to take before its next frame.
     pub new_detector_cfg: Arc<Mutex<Option<DetectorConfig>>>,
-}
-
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 impl Shared {

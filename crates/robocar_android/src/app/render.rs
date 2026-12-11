@@ -11,10 +11,11 @@ use super::canvas::Canvas;
 use super::estop::ScreenEstop;
 use super::screen::{self, Geometry, Insets, Layout, Line, Priority, ScreenModel};
 use super::start::{Process, Shared};
+use crate::lock;
 use ndk::hardware_buffer_format::HardwareBufferFormat;
 use ndk::native_window::NativeWindow;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const FRAME: Duration = Duration::from_millis(80);
@@ -32,10 +33,6 @@ pub struct Screen {
     insets: Mutex<Insets>,
     /// The screen's density (AConfiguration, dpi); 0 while unknown.
     density: AtomicU32,
-}
-
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 impl Screen {

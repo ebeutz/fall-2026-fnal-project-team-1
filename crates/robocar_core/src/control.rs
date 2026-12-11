@@ -1,13 +1,11 @@
 //! Everything the car decides, without threads: the controller, the navigator and the
-//! safety governor, and what passes between them (the topics of the Raspberry Pi
-//! version). [`crate::car::Car`] wraps it in a mutex and calls [`Control::tick`] 20 times a
-//! second; the closed-loop tests (`tests/drive`) call the same methods on simulated time.
+//! safety governor, and what passes between them. [`crate::car::Car`] wraps it in a mutex
+//! and calls [`Control::tick`] 20 times a second; the closed-loop tests (`tests/drive`) call the same methods on simulated time.
 //!
 //! One cycle: the controller's command, then the navigator's (with the governor's state
-//! of the cycle before), then the governor picks one and limits its speed. On the Pi these
-//! were three processes on their own timers, so a command took up to a cycle per hop.
+//! of the cycle before), then the governor picks one and limits its speed.
 //!
-//! The phone's own sensors, new on the phone, come in here too:
+//! The phone's own sensors come in here too:
 //! * the accelerometer and gyroscope ([`Control::on_imu`]): standing still (the gyroscope's
 //!   bias), wheel slip and stalls (the route pauses, the controller's throttle is ignored
 //!   until released), see `robocar_autonomy::inertial`;
@@ -418,7 +416,7 @@ impl Control {
 
     /// Telemetry from the VESC: the speed (m/s) and the steering angle last sent (rad).
     /// The yaw rate is the gyroscope's while it reports (it also sees the wheels slip and
-    /// the steering trim), else the steering angle's on the bicycle model, as on the Pi.
+    /// the steering trim), else the steering angle's on the bicycle model.
     ///
     /// On a slope the odometry counts the horizontal part of the distance. The wheels'
     /// speed also feeds the motion watch (slip, stalls, standing) and the slope.

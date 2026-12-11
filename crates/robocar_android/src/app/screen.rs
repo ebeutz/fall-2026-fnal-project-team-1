@@ -2,8 +2,7 @@
 //! car's status lines, and the emergency stop bar at the bottom; with the simulator, its
 //! button, and while simulating a SIMULATION banner and the simulated car's map.
 //!
-//! The Pi had no screen; the website was the only view. The phone on the car is the
-//! obvious place to see what the car sees and to stop it.
+//! The phone on the car is the obvious place to see what the car sees and to stop it.
 //!
 //! Text is sized in dp, as Android sizes its own (sp is dp here): the status lines about
 //! 12-14 dp a character, the bar's words and the banner at least 16 dp, read at arm's

@@ -24,7 +24,9 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Instant;
+
+use crate::recent::Recent;
 
 /// What the app gives the Settings page.
 pub trait ConfigApp: Send + Sync {
@@ -102,9 +104,6 @@ pub struct Pending {
     pub restart: Vec<(String, String)>,
 }
 
-/// How long a refused form stays to be shown again.
-const SHOWN_KEPT: Duration = Duration::from_secs(10 * 60);
-const SHOWN_CLIENTS: usize = 64;
 /// The largest robocar.toml accepted (the shipped one is about 20 kB).
 pub const MAX_FILE_BYTES: u64 = 256 * 1024;
 
@@ -119,7 +118,8 @@ pub struct Settings {
     /// The text the app started with, and the text in force now.
     started: String,
     running: Mutex<String>,
-    shown: Mutex<HashMap<IpAddr, (Instant, Shown)>>,
+    /// What came of each client's last action (and a refused form, to show it again).
+    shown: Recent<Shown>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -141,7 +141,7 @@ impl Settings {
             Schema::default()
         });
         let defaults = app.defaults();
-        Settings { file, shipped, schema, defaults, app, running: Mutex::new(started.clone()), started, shown: Mutex::new(HashMap::new()) }
+        Settings { file, shipped, schema, defaults, app, running: Mutex::new(started.clone()), started, shown: Recent::default() }
     }
 
     pub fn app(&self) -> &dyn ConfigApp {
@@ -229,7 +229,7 @@ impl Settings {
     }
 
     /// The problems of `errors`, each with the table and key it names.
-    pub fn locate(&self, errors: &[String], text: &str) -> Vec<Problem> {
+    fn locate(&self, errors: &[String], text: &str) -> Vec<Problem> {
         let file = plain(text).unwrap_or_default();
         errors
             .iter()
@@ -274,7 +274,7 @@ impl Settings {
 
     /// The changes a form asks for to `text` (only values that differ from what is in
     /// force for it), or the problems of its fields. Fields not in the form are left alone.
-    pub fn form_changes(&self, text: &str, form: &HashMap<String, String>) -> Result<Vec<Change>, Vec<Problem>> {
+    fn form_changes(&self, text: &str, form: &HashMap<String, String>) -> Result<Vec<Change>, Vec<Problem>> {
         let file = plain(text).map_err(|e| vec![Problem { text: e, ..Problem::default() }])?;
         let mut changes = Vec::new();
         let mut problems = Vec::new();
@@ -332,7 +332,7 @@ impl Settings {
     }
 
     /// The retired keys ([`ConfigApp::retired`]) that `text` has, as (table, key).
-    pub fn retired_keys(&self, text: &str) -> Vec<(String, String)> {
+    fn retired_keys(&self, text: &str) -> Vec<(String, String)> {
         let file = plain(text).unwrap_or_default();
         file.iter()
             .filter_map(|(t, v)| Some((t, v.as_table()?)))
@@ -363,23 +363,14 @@ impl Settings {
 
     /// Keep what came of `client`'s action, to show after the redirect.
     pub fn remember(&self, client: Option<IpAddr>, shown: Shown) {
-        let Some(client) = client else { return };
-        let now = Instant::now();
-        let mut all = lock(&self.shown);
-        all.retain(|_, (t, _)| now.saturating_duration_since(*t) < SHOWN_KEPT);
-        if !all.contains_key(&client) && all.len() >= SHOWN_CLIENTS {
-            if let Some(oldest) = all.iter().min_by_key(|(_, (t, _))| *t).map(|(c, _)| *c) {
-                all.remove(&oldest);
-            }
+        if let Some(client) = client {
+            self.shown.put(client, Instant::now(), shown);
         }
-        all.insert(client, (now, shown));
     }
 
     /// What came of `client`'s last action, if recent.
     pub fn recall(&self, client: Option<IpAddr>) -> Option<Shown> {
-        let all = lock(&self.shown);
-        let (t, s) = all.get(&client?)?;
-        (t.elapsed() < SHOWN_KEPT).then(|| s.clone())
+        self.shown.get(client?, Instant::now())
     }
 }
 

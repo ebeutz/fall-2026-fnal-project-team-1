@@ -1,15 +1,15 @@
-//! The robocar as one process, without ROS.
+//! The robocar as one process.
 //!
-//! On the Raspberry Pi every part was a ROS 2 node. On the phone they are threads of the
-//! app, and the topics they used are plain method calls and the types in [`msgs`]. The
-//! decisions themselves are still in `robocar_autonomy`; this crate holds what the nodes
-//! added around them: the controller ([`teleop`]), the website's drive page ([`remote`]), the safety governor's command mux and
-//! freshness checks ([`safety`]), the navigator's state machine with its route files and
-//! recording ([`navigator`]), the VESC driver ([`vesc`]), the obstacles the camera
-//! gives in place of the lidar ([`obstacles`]), the optional LD06 lidar's points
-//! ([`lidar`]), and the headlight's switch
-//! ([`headlight`]). [`control::Control`] ties them together without threads, on a clock
-//! given by the caller; [`car::Car`] runs it at 20 Hz and adds the VESC link, the voice and music, and the website's view ([`drive`]).
+//! The parts of the car are threads of the app, talking through plain method calls and
+//! the types in [`msgs`]. The decisions themselves are in `robocar_autonomy`; this crate
+//! holds what is around them: the controller ([`teleop`]), the website's drive page
+//! ([`remote`]), the safety governor's command mux and freshness checks ([`safety`]), the
+//! navigator's state machine with its route files and recording ([`navigator`]), the VESC
+//! driver ([`vesc`]), the obstacles the camera gives ([`obstacles`]), the optional LD06
+//! lidar's points ([`lidar`]), and the headlight's switch ([`headlight`]).
+//! [`control::Control`] ties them together without threads, on a clock given by the
+//! caller; [`car::Car`] runs it at 20 Hz and adds the VESC link, the voice and music, and
+//! the website's view ([`drive`]).
 //!
 //! Nothing here depends on Android: the app (`robocar_android`) supplies the sensors
 //! (camera detections, GPS fixes, the gyroscope, the gamepad) and a byte link to the VESC

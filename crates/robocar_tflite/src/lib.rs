@@ -23,7 +23,7 @@ mod interp;
 #[cfg(test)]
 mod tests;
 
-pub use runtime::{nnapi_devices, Accelerator, Model, NnapiDevice, Output};
+pub use runtime::{Accelerator, Model, Output};
 
 use std::path::Path;
 
@@ -67,7 +67,7 @@ fn translate(g: &onnx::Graph, options: &Options) -> Result<ir::Graph, String> {
 }
 
 /// ONNX model bytes -> .tflite file bytes, and a short summary of what is in it.
-pub fn convert(onnx_bytes: &[u8], options: &Options) -> Result<(Vec<u8>, String), String> {
+fn convert(onnx_bytes: &[u8], options: &Options) -> Result<(Vec<u8>, String), String> {
     let (g, cut) = prepare(onnx_bytes, options)?;
     let t = translate(&g, options)?;
     let mut counts = std::collections::BTreeMap::new();

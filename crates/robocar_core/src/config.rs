@@ -1,11 +1,8 @@
 //! The car's settings: the `[vesc]`, `[teleop]`, `[safety]`, `[navigator]` and `[lidar]` tables
 //! of `robocar.toml` (`[lidar]` is `crate::lidar::LidarConfig`).
 //!
-//! On the Raspberry Pi these were the ROS parameters of each node
-//! (`[nodes.<node>.params]`); the defaults are the values that file shipped with. Keys that
-//! only made sense there are gone: device ports, ROS frame names, the joystick's axis and
-//! button numbers (Android reports a standard gamepad), the lidar's ROS node (`[lidar]` is new), `use_depth`
-//! (there is no stereo depth), `routes_dir` (the app gives it), `publish_odom`/`publish_tf`.
+//! The defaults are the values `config/robocar.toml` ships with (`robocar_config` tests
+//! that they agree).
 //!
 //! The same file holds other parts' tables (`[detector]`, `[audio]`, `[camera]`):
 //! [`Config::from_toml`] reads only its own and leaves the rest alone. A key it does not
@@ -284,14 +281,15 @@ pub struct SafetyConfig {
     pub person_hold: f64,
     pub estop_at_start: bool,
     /// The camera counts as not running after this long without a frame, s: `blind_speed`
-    /// then applies. (On the Pi: a lidar scan older than this.)
+    /// then applies. (The camera's frames are the scan here; a lidar has its own `[lidar]
+    /// timeout`.)
     pub scan_timeout: f64,
     /// A speed command older than this counts as none, s.
     pub cmd_timeout: f64,
     /// Free distance beyond this is reported as this, m.
     pub max_range: f64,
     /// How fast the free distance ahead (and behind) may grow, m/s. The camera misses an
-    /// object in a frame now and then (a lidar did not): one frame without it must not
+    /// object in a frame now and then: one frame without it must not
     /// read as an open road and let the car lunge forward. 0 or less: no limit.
     pub free_growth_rate: f64,
     /// Radius given to an object the camera reports, by class, m. The camera reports the
@@ -300,7 +298,7 @@ pub struct SafetyConfig {
     pub person_radius: f64,
     /// Cars, trucks, buses, motorcycles, bicycles.
     pub vehicle_radius: f64,
-    /// Traffic cones. (On the Pi: `cone_radius` of the navigator.)
+    /// Traffic cones.
     pub cone_radius: f64,
     /// Everything else the camera names (dogs, stop signs, ...).
     pub other_radius: f64,

@@ -1,4 +1,4 @@
-//! What the phone's camera sees, and where it is (was the `robocar-detector` ROS node).
+//! What the phone's camera sees, and where it is.
 //!
 //! The app hands every camera frame (upright RGB) to `Detector::process`, which returns
 //! the objects in it as `robocar_core::msgs::Detections`. Two detectors run on the frame:
@@ -9,12 +9,12 @@
 //!   one trained with a cone class: give its names in `class_names`).
 //!
 //! Each object gets a distance, a bearing, a position in the car frame and an `in_path`
-//! flag that the safety governor uses to stop for people. The phone has no stereo depth
-//! and the car no lidar any more, so the distance comes from where the box's bottom meets
-//! the ground (the camera's height and tilt known) and from the object's typical size,
-//! each with its error, combined by `robocar_autonomy::camera_range` (which says how, and
-//! why a far person is no longer brought near by a small tilt error). Each object also
-//! says how well its distance is known and how it was found.
+//! flag that the safety governor uses to stop for people. The phone has no stereo depth,
+//! so the distance comes from where the box's bottom meets the ground (the camera's height
+//! and tilt known) and from the object's typical size, each with its error, combined by
+//! `robocar_autonomy::camera_range` (which says how, and why a small tilt error does not
+//! bring a far person near). Each object also says how well its distance is known and how
+//! it was found.
 //!
 //! The tilt for the distances is the one learnt while the car stands still (gravity is
 //! then gravity alone), corrected for the slope it stands on when the car knows it, and
@@ -22,10 +22,8 @@
 //! leans with every acceleration (atan(a/g): 2 m/s² is 11°; braking makes everything look
 //! nearer, speeding up further). Until the car has stood still, the phone's gravity, with
 //! a larger error; without one, `camera_pitch_deg`.
-//! For the same reason the camera no longer calibrates itself from the floor in the depth
-//! image and from lidar matches, and there is no `scan/depth` (obstacles and drops from
-//! the depth) either. What it needs comes from the phone instead: the field of view from
-//! the camera's characteristics, the tilt from gravity (`CameraPose`); the height, the
+//! The rest of the camera's geometry comes from the phone and the config: the field of view
+//! from the camera's characteristics, the tilt from gravity (`CameraPose`); the height, the
 //! position and the aim from the config.
 //!
 //! The model never holds up the rest (see `model`): while it loads, if it cannot be
@@ -50,9 +48,9 @@
 //! Under orange street lamps (sodium) the whole picture can turn orange: watch the cone
 //! colour detector for false cones on the first night drive (`cone_sat_min` is the knob).
 
-pub mod engine;
-pub mod model;
-pub mod yolo;
+mod engine;
+mod model;
+mod yolo;
 
 use image::RgbImage;
 use model::{Answer, Model, Status};
@@ -207,7 +205,7 @@ const EDGE: f32 = 3.0;
 
 /// Where the tilt in use comes from, and so how well it is known.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TiltSource {
+enum TiltSource {
     /// `camera_pitch_deg`: the phone has no gravity reading.
     Configured,
     /// The phone's gravity, smoothed; the car's motion not known (no VESC) or it has not
@@ -222,7 +220,7 @@ pub enum TiltSource {
 
 impl TiltSource {
     /// σ of the tilt, deg, without the ground's own unevenness.
-    pub fn sigma_deg(self) -> f64 {
+    fn sigma_deg(self) -> f64 {
         match self {
             TiltSource::Configured => 2.0,
             TiltSource::Gravity => 1.0,
@@ -231,7 +229,7 @@ impl TiltSource {
         }
     }
 
-    pub fn label(self) -> &'static str {
+    fn label(self) -> &'static str {
         match self {
             TiltSource::Configured => "configured",
             TiltSource::Gravity => "gravity",
@@ -539,9 +537,9 @@ fn geometry_with(cfg: &DetectorConfig, hfov_deg: Option<f64>, tilt: Option<(f64,
     let pitch = tilt.map_or(cfg.camera_pitch_deg, |(p, _)| p + cfg.tilt_offset_deg);
     let cal = CameraCalibration {
         yaw_deg: cfg.camera_yaw_deg,
-        // ground_depth and cone_on_floor only trust height and tilt once the Pi had fitted
-        // the floor in the stereo depth. On the phone the configured height and the tilt
-        // (from gravity, else configured) are all there is: they count as known.
+        // ground_depth and cone_on_floor only trust height and tilt when the floor is known
+        // (`ground_fits` > 0). The configured height and the tilt (from gravity, else
+        // configured) are all there is: they count as known.
         ground_fits: 1,
         ..CameraCalibration::configured(hfov.unwrap_or(cfg.hfov_deg).clamp(20.0, 150.0), cfg.camera_x, cfg.camera_height, pitch)
     };
@@ -647,7 +645,7 @@ fn place(found: &[Found], g: &Geometry, w: u32, h: u32, cfg: &DetectorConfig) ->
     for f in found {
         // Orange is a common colour, and the navigator steers round every cone: only what
         // stands on the floor is one. That needs the tilt: with only a configured one (no
-        // gravity reading) every blob is kept, as on the Pi before it had found the floor.
+        // gravity reading) every blob is kept.
         if f.by_colour && cfg.cone_floor_check && g.pitch_from_gravity && !vision::cone_on_floor(&f.bbox, None, cal, w, h) {
             continue;
         }
@@ -815,7 +813,7 @@ fn load_names(path: &str) -> Vec<String> {
 }
 
 /// One line for the log: "person 2.1m±0.3 (ground+size) IN PATH, traffic cone 3.4m±0.4 (ground)".
-pub fn summary(d: &Detections) -> String {
+fn summary(d: &Detections) -> String {
     if d.objects.is_empty() {
         return "nothing".into();
     }

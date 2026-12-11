@@ -2,7 +2,7 @@
 //!
 //! Accepted inputs (detected from the content, not the file name):
 //! * **GPX** 1.0/1.1: track points (`trkpt`), else route points (`rtept`), else waypoints
-//!   (`wpt`). What `robocar-navigator` records, and what most GPS tools export.
+//!   (`wpt`). What the navigator records, and what most GPS tools export.
 //! * **KML** (Google My Maps, Google Earth): the coordinates of every `LineString` in
 //!   document order, else of `gx:Track`, else every `Point` (placemark) in order.
 //! * **GeoJSON**: `LineString`/`MultiLineString` coordinates, else `Point`s.

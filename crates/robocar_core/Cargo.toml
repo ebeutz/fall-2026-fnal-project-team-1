@@ -1,6 +1,6 @@
 [package]
 name = "robocar_core"
-description = "The robocar without ROS: the safety governor, the GPS navigator, teleop and the VESC driver as threads of one process, wired together by `Car`. Platform-independent; the Android app feeds it sensors and a VESC link."
+description = "The robocar as one process: the safety governor, the GPS navigator, teleop and the VESC driver as threads, wired together by `Car`. Platform-independent; the Android app feeds it sensors and a VESC link."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

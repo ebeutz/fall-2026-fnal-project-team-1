@@ -58,15 +58,6 @@ pub fn device_orientation(prev: u32, up: [f64; 3]) -> u32 {
 /// the right seen from the screen.
 pub const DEFAULT_DEVICE_ORIENTATION: u32 = 270;
 
-/// The display rotation (Surface.ROTATION_*, in degrees) that shows the screen upright on a
-/// phone turned `device_orientation` (clockwise, as [`device_orientation`] gives it): the
-/// display turns the other way. With `sensorLandscape`, 90 for device orientation 270 and
-/// 270 for 90. Only the drawing depends on it: the camera, the tilt, the compass and the
-/// yaw rate come from the device's own axes and gravity, the same in either landscape.
-pub fn display_rotation(device_orientation: u32) -> u32 {
-    (360 - device_orientation % 360 / 90 * 90) % 360
-}
-
 /// How the phone sits, in words, for the screen: seen from the screen (from behind the car,
 /// the way the back camera looks), where its USB port is.
 pub fn describe(device_orientation: u32) -> &'static str {
@@ -335,17 +326,17 @@ mod tests {
 
     #[test]
     fn both_landscapes_on_the_car() {
-        // (device orientation, display rotation, how it sits, the buffer's turn for a
-        // sensor at 90 and at 270). USB port left: the left edge on top (90), the display
-        // turned 270; USB port right: Android's usual landscape.
+        // (device orientation, how it sits, the buffer's turn for a sensor at 90 and at
+        // 270). USB port left: the left edge on top (90); USB port right: Android's usual
+        // landscape.
         let cases = [
-            (0, 0, "portrait", 90, 270),
-            (90, 270, "landscape, USB port left", 180, 0),
-            (180, 180, "portrait, upside down", 270, 90),
-            (270, 90, "landscape, USB port right", 0, 180),
+            (0, "portrait", 90, 270),
+            (90, "landscape, USB port left", 180, 0),
+            (180, "portrait, upside down", 270, 90),
+            (270, "landscape, USB port right", 0, 180),
         ];
         let lens = LensGeometry { focal_mm: 4.4, physical_mm: (6.4, 4.8), pixel_array: (4000.0, 3000.0), active: (4000.0, 3000.0) };
-        for (turned, display, words, rot90, rot270) in cases {
+        for (turned, words, rot90, rot270) in cases {
             for pitch in [-5.0, 0.0, 10.0, 25.0] {
                 let up = up_vector(mounted(turned, pitch).map(|v| v * G)).unwrap();
                 // Found from gravity alone, whatever the app assumed before.
@@ -358,7 +349,6 @@ mod tests {
                 assert!((yaw_rate(w, up) - 0.4).abs() < 1e-12, "{turned}");
                 assert!((yaw_rate(w.map(|v| -v), up) + 0.4).abs() < 1e-12, "{turned}");
             }
-            assert_eq!(display_rotation(turned), display);
             assert_eq!(describe(turned), words);
             assert_eq!(image_rotation(90, turned), rot90);
             assert_eq!(image_rotation(270, turned), rot270);
@@ -374,7 +364,6 @@ mod tests {
         assert!((camera_pitch_deg(up_vector(left).unwrap()) - camera_pitch_deg(up_vector(right).unwrap())).abs() < 1e-12);
         assert_eq!(device_orientation(270, up_vector(left).unwrap()), 90);
         assert_eq!(device_orientation(90, up_vector(right).unwrap()), 270);
-        assert_eq!(display_rotation(450), 270);
         assert_eq!(describe(DEFAULT_DEVICE_ORIENTATION), "landscape, USB port right");
     }
 

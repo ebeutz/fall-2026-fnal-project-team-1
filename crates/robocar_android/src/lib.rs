@@ -1,6 +1,6 @@
 //! The robocar Android app: a NativeActivity (`android.app.lib_name = robocar_android`)
-//! written entirely in Rust, which turns a phone mounted on the car into what the
-//! Raspberry Pi 5, the OAK-D Lite, the GNSS receiver and the LD06 lidar were.
+//! written entirely in Rust, which runs the car on a phone mounted on it: the phone's
+//! camera, GNSS receiver and sensors, and the VESC and the optional LD06 lidar on USB.
 //!
 //! - [`media`]: the phone's camera (NDK Camera2) and motion sensors (ASensorManager);
 //! - [`jni`]: the Android services without an NDK API, called through JNI (permissions,
@@ -16,3 +16,11 @@
 pub mod app;
 pub mod jni;
 pub mod media;
+
+use std::sync::{Mutex, MutexGuard};
+
+/// Lock `m`, also after a thread panicked while holding it: every lock in the app guards
+/// plain state that stays usable, and the car must keep running.
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}

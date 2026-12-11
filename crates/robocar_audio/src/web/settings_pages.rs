@@ -28,15 +28,6 @@ fn head(title: &str) -> String {
     PAGE_TEMPLATE[..end].replacen("<title>Robocar</title>", &format!("<title>{}</title>", escape_html(title)), 1) + EXTRA_CSS
 }
 
-fn html_reply(body: String) -> Reply {
-    Response::from_string(body)
-        .with_header(header("Content-Type", "text/html; charset=utf-8"))
-        .with_header(header("Cache-Control", "no-store"))
-        .with_header(header("Content-Security-Policy", PAGE_CSP))
-        .with_header(header("X-Frame-Options", "DENY"))
-        .with_header(header("X-Content-Type-Options", "nosniff"))
-}
-
 fn back(anchor: &str) -> Reply {
     Response::from_string("").with_status_code(303).with_header(header("Location", &format!("/settings?r=1#{anchor}")))
 }
@@ -47,8 +38,7 @@ fn fields(body: &[u8]) -> HashMap<String, String> {
 }
 
 fn boundary(request: &Request) -> Option<String> {
-    let ctype = request_header(request, "Content-Type")?;
-    ctype.split(';').find_map(|p| p.trim().strip_prefix("boundary=")).map(|b| b.trim_matches('"').to_string())
+    request_header(request, "Content-Type").and_then(multipart_boundary)
 }
 
 fn key_list(keys: &[(String, String)]) -> String {
