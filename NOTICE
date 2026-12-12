@@ -1,8 +1,10 @@
 This repository is licensed under the WTFPL, version 2 (see LICENSE), with these exceptions:
 
-  * slides.pdf, wherever it is or will be in this repository, and any copy of it, is NOT
-    licensed under the WTFPL or under any other licence. All rights are reserved: it must
-    not be distributed or used under any circumstances.
+  * slides.pdf, wherever it is or will be in this repository, and any copy of it, is
+    PROPRIETARY. It is NOT licensed under the WTFPL or under any other licence, and having
+    access to this repository gives you NO RIGHTS TO IT WHATSOEVER: not to use, copy,
+    distribute, modify, publish or display it, in whole or in part. All rights are
+    reserved. It must not be distributed or used under any circumstances.
 
   * third_party/tiny_http/ is tiny_http 0.12.0 and keeps its own licence, MIT or
     Apache-2.0 (see the LICENSE-MIT and LICENSE-APACHE files there). The changes made to it

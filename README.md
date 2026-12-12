@@ -1646,8 +1646,10 @@ configuration, documentation and the test signing key in `keys/test/`. The excep
 * **The models**, which are not in the repository: the build downloads the model and its
   licence (below) and keeps that licence.
 * **`slides.pdf`** (wherever it is or will be in the repository, and any copy of it) is
-  **not** licensed under the WTFPL or under any other licence. All rights are reserved: it
-  must not be distributed or used under any circumstances.
+  **proprietary**. It is **not** licensed under the WTFPL or under any other licence, and
+  having access to this repository gives **no rights to it whatsoever**: not to use, copy,
+  distribute, modify, publish or display it, in whole or in part. All rights are reserved.
+  It must not be distributed or used under any circumstances.
 
 The crates the workspace depends on (`Cargo.lock`) keep their own licences, as do the two
 things the APK carries that are not this workspace's:
