@@ -3,7 +3,9 @@
 This is tiny_http 0.12.0 as published on crates.io (checksum
 `389915df6413a2e74fb181895f933386023c71110878cd0825588928e64cdc82`, upstream commit
 212b1c45852fef2093dc1374875a9393c55eb4b9; licence: MIT or Apache-2.0, see LICENSE-MIT and
-LICENSE-APACHE). The root Cargo.toml uses it through `[patch.crates-io]`.
+LICENSE-APACHE; it keeps that licence). The changes below are, like the rest of the
+repository, under the WTFPL (the root `LICENSE`). The root Cargo.toml uses it through
+`[patch.crates-io]`.
 
 Why: tiny_http 0.12.0 reads a request's header lines into memory with no limit on their
 length or number. On the car's network, one client sending a header without end could grow
