@@ -1,0 +1,14 @@
+This repository is licensed under the WTFPL, version 2 (see LICENSE), with these exceptions:
+
+  * slides.pdf, wherever it is or will be in this repository, and any copy of it, is NOT
+    licensed under the WTFPL or under any other licence. All rights are reserved: it must
+    not be distributed or used under any circumstances.
+
+  * third_party/tiny_http/ is tiny_http 0.12.0 and keeps its own licence, MIT or
+    Apache-2.0 (see the LICENSE-MIT and LICENSE-APACHE files there). The changes made to it
+    for this project (listed in third_party/tiny_http/ROBOCAR.md) are WTFPL.
+
+  * The models (LibreYOLO9t), which are not in this repository, keep their own licence
+    (MIT), which the build downloads and ships next to the model.
+
+See README.md, section "License".

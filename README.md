@@ -68,7 +68,8 @@ slowly, with someone holding the controller.
 |---|---|
 | `OBJECTIVES.md` | The project objectives, and how and how far each one is met |
 | `HARDWARE.md` | The phone, the VESC, the controller, how they connect, power |
-| `LICENSE` | The WTFPL, the licence of everything here but `third_party/tiny_http/` and the models ([License](#license)) |
+| `LICENSE` | The WTFPL, the licence of everything here but `third_party/tiny_http/`, the models and `slides.pdf` ([License](#license)) |
+| `NOTICE` | What the WTFPL does not cover: `third_party/tiny_http/`, the models, `slides.pdf` |
 | `config/robocar.toml` | The configuration, packed into the APK and copied to the phone at first start; every key is documented there |
 | `crates/robocar_android` | The app: a NativeActivity in Rust. `src/app` (start-up, threads, the screen, the controller, the emergency stop bar), `src/jni` (UsbManager, LocationManager, TextToSpeech, permissions, folders, called through JNI), `src/media` (NDK Camera2 and the motion sensors). `AndroidManifest.xml` |
 | `crates/robocar_core` | The car as one process: the 20 Hz control thread, the controller, the safety governor, the navigator, the VESC driver, the obstacles from the camera. `tests/drive`: closed-loop drives on a simulated car |
@@ -1634,8 +1635,9 @@ closed-loop drives after changing the governor, the navigator or the defaults.
 
 ## License
 
-Everything in this repository is licensed under the **WTFPL**, version 2 (the text is in
-[`LICENSE`](LICENSE); `license = "WTFPL"` in the root `Cargo.toml`): the code, scripts,
+Everything in this repository, except what is listed below, is licensed under the
+**WTFPL**, version 2 (the text is in [`LICENSE`](LICENSE); `license = "WTFPL"` in the root
+`Cargo.toml`; the exceptions are also in [`NOTICE`](NOTICE)): the code, scripts,
 configuration, documentation and the test signing key in `keys/test/`. The exceptions:
 
 * **`third_party/tiny_http/`**: tiny_http 0.12.0 is not this project's work and keeps its
@@ -1643,6 +1645,9 @@ configuration, documentation and the test signing key in `keys/test/`. The excep
   to it for the car (marked `// robocar:`, listed in `ROBOCAR.md`) are WTFPL as well.
 * **The models**, which are not in the repository: the build downloads the model and its
   licence (below) and keeps that licence.
+* **`slides.pdf`** (wherever it is or will be in the repository, and any copy of it) is
+  **not** licensed under the WTFPL or under any other licence. All rights are reserved: it
+  must not be distributed or used under any circumstances.
 
 The crates the workspace depends on (`Cargo.lock`) keep their own licences, as do the two
 things the APK carries that are not this workspace's:
