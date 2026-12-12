@@ -471,7 +471,7 @@ fn going_to_the_background_or_closing_ends_the_streams() {
 #[test]
 fn a_public_dns_name_gets_no_picture() {
     let (s, frames) = feed_site("host", FeedConfig::default(), None);
-    let _cam = Camera::run(frames, 15.0);
+    let cam = Camera::run(frames, 15.0);
     for host in ["evil.example:8000", "car.attacker.com"] {
         let r = Stream::open(s.port, &[("Host", host)]).err().expect("refused");
         assert_eq!(r.status, 403, "{host}");
@@ -479,7 +479,9 @@ fn a_public_dns_name_gets_no_picture() {
     }
     assert_eq!(s.camera.viewers(), 0);
     assert_eq!(s.camera.encodes(), 0);
-    // By the phone's address or a local name it works.
+    // By the phone's address or a local name it works, once there is a picture (a busy
+    // machine can start the test camera late: a still before it is a 503).
+    assert!(settles(5.0, || cam.frames() > 0), "the test camera never sent a frame");
     for host in ["192.168.1.23:8000", "phone.local:8000", "[fe80::1]:8000"] {
         assert_eq!(raw(s.port, &request("GET", "/camera.jpg", &[("Host", host)], b"")).status, 200, "{host}");
     }
